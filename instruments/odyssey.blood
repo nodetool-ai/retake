@@ -1,0 +1,1521 @@
+namespace retake.instruments.odyssey
+
+// Component-level circuit model of the ARP Odyssey duophonic/monophonic analog synthesizer
+// (Models 2800 Mk I, 2810-2815 Mk II, 2820-2823 Mk III), built on `retake.instruments.circuit`.
+//
+// Power rails: +/-15.0 V regulated analog supply (AGND = 0 V).
+// Single Volts <-> Retake sample boundary:
+//   1.0 Retake audio sample (raw pre-host) == NOMINAL_AUDIO_VOLTS (2.0 V peak at VCF/VCA).
+//
+// Three distinct encapsulated VCF submodules (SI units, oversampled coupled damped Newton):
+// - Mk I  4023: 2-pole (12 dB/oct) state-variable / dual-integrator VCF (2x 1 nF, diode-clamped res)
+// - Mk II 4035: 4-pole (24 dB/oct) Moog-style NPN transistor ladder (4x 15 nF, 2*V_T, odd-harmonic sat)
+// - Mk III 4075: 4-pole (24 dB/oct) cascaded transistor / LM3900-style VCF (4x 1 nF, asymmetric Norton
+//   mirror clipping + characteristic ~11.5 kHz upper-cutoff ceiling)
+//
+// Plus: series 1-pole RC HPF (10 nF), dual PolyBLEP VCOs with duophonic low/high note priority &
+// fractional VCO 1 -> VCO 2 hard sync, CD4001 CMOS XOR digital ring modulator, white/pink noise,
+// Sample & Hold (S&H) 2-channel mixer + RC lag, dual AR + ADSR RC envelopes, and CA3080-style OTA VCA.
+//
+// Hardware specimen validation status: unverified (see `references/hardware/odyssey/rev1/sources.md`).
+
+/// Volts corresponding to unity (1.0) raw Retake sample amplitude at VCF input / VCA output.
+pub const NOMINAL_AUDIO_VOLTS: f64 = 2.0
+
+/// Component ID bases for deterministic per-unit trim derivation.
+pub const COMP_VCO1_TUNE: u64 = 10
+pub const COMP_VCO2_TUNE: u64 = 11
+pub const COMP_VCF_CAP_BASE: u64 = 20
+pub const COMP_VCF_CUT_TRIM: u64 = 30
+pub const COMP_VCF_RES_TRIM: u64 = 31
+pub const COMP_NOISE_STREAM: u64 = 40
+pub const COMP_THERMAL_STREAM: u64 = 41
+pub const COMP_EVENT_PHASE: u64 = 50
+
+/// ARP Odyssey VCF submodule revision selector.
+@derive(Copy, std.Eq)
+pub enum FilterRev {
+    /// Mk I (Model 2800 "Whiteface"): 4023 12 dB/oct 2-pole state-variable VCF
+    Rev4023,
+    /// Mk II (Models 2810-2815 Black & Gold): 4035 24 dB/oct 4-pole transistor ladder VCF
+    Rev4035,
+    /// Mk III (Models 2820-2823 Black & Orange): 4075 24 dB/oct 4-pole cascaded VCF (~11.5 kHz ceiling)
+    Rev4075,
+}
+
+pub fn FilterRev.code(r: FilterRev) -> i64 {
+    match r {
+        .Rev4023 => 4023,
+        .Rev4035 => 4035,
+        .Rev4075 => 4075,
+    }
+}
+
+pub fn FilterRev.name(r: FilterRev) -> str {
+    match r {
+        .Rev4023 => "4023 (Mk I 12 dB/oct SVF)",
+        .Rev4035 => "4035 (Mk II 24 dB/oct Ladder)",
+        .Rev4075 => "4075 (Mk III 24 dB/oct Cascaded)",
+    }
+}
+
+/// Complete front-panel patch for the ARP Odyssey synthesizer.
+@derive(Copy)
+pub struct OdysseyPatch {
+    /// VCF submodule revision: `.Rev4023`, `.Rev4035`, or `.Rev4075`
+    pub filter_rev: FilterRev = .Rev4035,
+    /// Portamento / glide time [0.0 .. 1.0]
+    pub portamento: f64 = 0.0,
+    /// Analog component spread / vintage drift [0.0 .. 1.0]
+    pub vintage: f64 = 0.20,
+
+    // --- VCO 1 (Low-note priority in duophonic mode, Hard Sync master) ---
+    /// Coarse transpose in semitones
+    pub vco1_semi: f64 = 0.0,
+    /// Waveform selector: false = Sawtooth, true = Pulse
+    pub vco1_pulse: bool = false,
+    /// Pulse width [0.05 .. 0.95]
+    pub vco1_pw: f64 = 0.50,
+    /// LFO -> VCO 1 pitch depth (semitones)
+    pub vco1_lfo_amt: f64 = 0.0,
+    /// S&H -> VCO 1 pitch depth (semitones)
+    pub vco1_sh_amt: f64 = 0.0,
+
+    // --- VCO 2 (High-note priority in duophonic mode, Hard Sync slave) ---
+    /// Coarse transpose in semitones
+    pub vco2_semi: f64 = 0.0,
+    /// Fine detune in semitones
+    pub vco2_fine: f64 = 0.08,
+    /// Hard sync VCO 2 to VCO 1
+    pub vco2_sync: bool = false,
+    /// Waveform selector: false = Sawtooth, true = Pulse
+    pub vco2_pulse: bool = false,
+    /// Pulse width [0.05 .. 0.95]
+    pub vco2_pw: f64 = 0.50,
+    /// ADSR -> VCO 2 pitch sweep (semitones, classic for sync leads)
+    pub vco2_adsr_amt: f64 = 0.0,
+    /// LFO -> VCO 2 PWM depth
+    pub vco2_pwm_lfo: f64 = 0.0,
+    /// S&H -> VCO 2 pitch depth (semitones)
+    pub vco2_sh_amt: f64 = 0.0,
+
+    // --- Audio Mixer (into VCF input summing node) ---
+    pub mix_vco1: f64 = 0.80,
+    pub mix_vco2: f64 = 0.75,
+    /// CMOS CD4001 XOR digital ring modulator level [0.0 .. 1.0]
+    pub mix_ring: f64 = 0.0,
+    /// Noise generator level [0.0 .. 1.0]
+    pub mix_noise: f64 = 0.0,
+    /// Noise color: false = White, true = Pink
+    pub noise_pink: bool = false,
+    /// Pre-VCF input drive multiplier [0.2 .. 3.0]
+    pub vcf_drive: f64 = 1.0,
+
+    // --- LFO & Sample & Hold (S&H) Mixer ---
+    /// LFO rate in Hz [0.2 .. 30.0]
+    pub lfo_hz: f64 = 5.5,
+    /// S&H mixer channel A (VCO 1 sawtooth) weight [0.0 .. 1.0]
+    pub sh_mix_vco1: f64 = 0.25,
+    /// S&H mixer channel B (Noise) weight [0.0 .. 1.0]
+    pub sh_mix_noise: f64 = 0.85,
+    /// S&H output RC lag / slew [0.0 .. 1.0]
+    pub sh_lag: f64 = 0.0,
+
+    // --- VCF & Series HPF ---
+    /// Base VCF cutoff frequency in Hz [20.0 .. 20000.0]
+    pub vcf_cutoff_hz: f64 = 900.0,
+    /// VCF resonance [0.0 .. 1.0] (near 1.0 self-oscillates)
+    pub vcf_res: f64 = 0.30,
+    /// Keyboard tracking [0.0 .. 1.0] (1.0 = full 1 V/oct)
+    pub vcf_kbd: f64 = 0.75,
+    /// ADSR -> VCF cutoff depth (octaves, bipolar [-6 .. +6])
+    pub vcf_adsr_amt: f64 = 3.2,
+    /// AR -> VCF cutoff depth (octaves)
+    pub vcf_ar_amt: f64 = 0.0,
+    /// S&H -> VCF cutoff depth (octaves)
+    pub vcf_sh_amt: f64 = 0.0,
+    /// LFO -> VCF cutoff depth (octaves)
+    pub vcf_lfo_amt: f64 = 0.0,
+    /// Dedicated series 1-pole HPF cutoff frequency in Hz [16.0 .. 8000.0] (16.0 = bypass)
+    pub hpf_cutoff_hz: f64 = 16.0,
+
+    // --- ADSR Envelope Generator ---
+    pub adsr_attack: f64 = 0.008,
+    pub adsr_decay: f64 = 0.28,
+    pub adsr_sustain: f64 = 0.35,
+    pub adsr_release: f64 = 0.22,
+
+    // --- AR Envelope Generator ---
+    pub ar_attack: f64 = 0.005,
+    pub ar_release: f64 = 0.20,
+
+    // --- VCA ---
+    /// Initial VCA Gain slider (drone bias) [0.0 .. 1.0]
+    pub vca_gain_bias: f64 = 0.0,
+    /// AR -> VCA control depth [0.0 .. 1.0]
+    pub vca_ar_amt: f64 = 0.0,
+    /// ADSR -> VCA control depth [0.0 .. 1.0]
+    pub vca_adsr_amt: f64 = 1.0,
+
+    // --- Output ---
+    pub output_gain: f64 = 0.42,
+    pub pan: f64 = 0.0,
+}
+
+// ============================================================================
+// Iconic Factory Presets (8 ARP Odyssey Patches)
+// ============================================================================
+
+/// Classic Mk II 4035 ladder funk lead (Herbie Hancock / Stevie Wonder style).
+pub fn funk_4035_lead() -> OdysseyPatch {
+    OdysseyPatch {
+        filter_rev: .Rev4035,
+        portamento: 0.16,
+        vintage: 0.25,
+        vco1_semi: 0.0, vco1_pulse: false,
+        vco2_semi: 0.0, vco2_fine: 0.09, vco2_pulse: true, vco2_pw: 0.38,
+        mix_vco1: 0.88, mix_vco2: 0.72, vcf_drive: 1.35,
+        vcf_cutoff_hz: 420.0, vcf_res: 0.56, vcf_kbd: 0.85, vcf_adsr_amt: 4.1,
+        hpf_cutoff_hz: 32.0,
+        adsr_attack: 0.004, adsr_decay: 0.24, adsr_sustain: 0.22, adsr_release: 0.18,
+        ar_attack: 0.003, ar_release: 0.16,
+        vca_ar_amt: 0.85, vca_adsr_amt: 0.20,
+        output_gain: 0.46,
+    }
+}
+
+/// Mk I 4023 "Whiteface" 12 dB/oct biting electro/acid bass.
+pub fn whiteface_4023_bass() -> OdysseyPatch {
+    OdysseyPatch {
+        filter_rev: .Rev4023,
+        portamento: 0.06,
+        vintage: 0.30,
+        vco1_semi: -12.0, vco1_pulse: false,
+        vco2_semi: -12.0, vco2_fine: 0.06, vco2_pulse: true, vco2_pw: 0.32,
+        mix_vco1: 0.92, mix_vco2: 0.80, vcf_drive: 1.40,
+        vcf_cutoff_hz: 240.0, vcf_res: 0.62, vcf_kbd: 0.60, vcf_adsr_amt: 3.8,
+        hpf_cutoff_hz: 20.0,
+        adsr_attack: 0.003, adsr_decay: 0.22, adsr_sustain: 0.18, adsr_release: 0.14,
+        ar_attack: 0.003, ar_release: 0.15,
+        vca_ar_amt: 0.0, vca_adsr_amt: 1.0,
+        output_gain: 0.42,
+    }
+}
+
+/// Mk III 4075 24 dB/oct screaming hard-sync lead with ADSR sweeping VCO 2 pitch.
+pub fn mk3_4075_sync() -> OdysseyPatch {
+    OdysseyPatch {
+        filter_rev: .Rev4075,
+        portamento: 0.12,
+        vintage: 0.22,
+        vco1_semi: 0.0, vco1_pulse: false,
+        vco2_semi: 7.0, vco2_fine: 0.0, vco2_sync: true, vco2_pulse: false,
+        vco2_adsr_amt: 22.0,
+        mix_vco1: 0.25, mix_vco2: 0.98, vcf_drive: 1.30,
+        vcf_cutoff_hz: 1600.0, vcf_res: 0.44, vcf_kbd: 1.0, vcf_adsr_amt: 2.6,
+        hpf_cutoff_hz: 60.0,
+        adsr_attack: 0.015, adsr_decay: 0.36, adsr_sustain: 0.25, adsr_release: 0.24,
+        ar_attack: 0.004, ar_release: 0.22,
+        vca_ar_amt: 1.0, vca_adsr_amt: 0.0,
+        output_gain: 0.44,
+    }
+}
+
+/// CMOS CD4001 XOR digital ring modulator metallic sci-fi bell / FX.
+pub fn ring_mod_sci_fi() -> OdysseyPatch {
+    OdysseyPatch {
+        filter_rev: .Rev4023,
+        vintage: 0.18,
+        vco1_semi: 0.0, vco1_pulse: true, vco1_pw: 0.50,
+        vco2_semi: 19.0, vco2_fine: 0.37, vco2_pulse: true, vco2_pw: 0.50,
+        vco2_adsr_amt: -5.0,
+        mix_vco1: 0.10, mix_vco2: 0.10, mix_ring: 0.95, mix_noise: 0.08, vcf_drive: 1.15,
+        vcf_cutoff_hz: 1400.0, vcf_res: 0.68, vcf_kbd: 0.50, vcf_adsr_amt: 2.8,
+        hpf_cutoff_hz: 180.0,
+        adsr_attack: 0.003, adsr_decay: 0.45, adsr_sustain: 0.12, adsr_release: 0.42,
+        ar_attack: 0.003, ar_release: 0.40,
+        vca_ar_amt: 0.0, vca_adsr_amt: 1.0,
+        output_gain: 0.42,
+    }
+}
+
+/// Classic ARP Odyssey Sample & Hold stepped filter + pitch arpeggio.
+pub fn sh_stepped_arp() -> OdysseyPatch {
+    OdysseyPatch {
+        filter_rev: .Rev4035,
+        vintage: 0.20,
+        vco1_semi: 0.0, vco1_pulse: false, vco1_sh_amt: 7.0,
+        vco2_semi: -12.0, vco2_fine: 0.05, vco2_pulse: true, vco2_pw: 0.40, vco2_sh_amt: 7.0,
+        mix_vco1: 0.85, mix_vco2: 0.70, mix_noise: 0.05, vcf_drive: 1.15,
+        lfo_hz: 9.0, sh_mix_vco1: 0.35, sh_mix_noise: 0.85, sh_lag: 0.08,
+        vcf_cutoff_hz: 650.0, vcf_res: 0.74, vcf_kbd: 0.50, vcf_adsr_amt: 1.2, vcf_sh_amt: 2.8,
+        hpf_cutoff_hz: 40.0,
+        adsr_attack: 0.005, adsr_decay: 0.30, adsr_sustain: 0.65, adsr_release: 0.25,
+        ar_attack: 0.005, ar_release: 0.25,
+        vca_ar_amt: 1.0, vca_adsr_amt: 0.0,
+        output_gain: 0.42,
+    }
+}
+
+/// Duophonic fifth / interval lead (VCO 1 tracks low key, VCO 2 tracks high key).
+pub fn duophonic_fifth() -> OdysseyPatch {
+    OdysseyPatch {
+        filter_rev: .Rev4035,
+        portamento: 0.08,
+        vintage: 0.24,
+        vco1_semi: 0.0, vco1_pulse: false,
+        vco2_semi: 0.0, vco2_fine: 0.04, vco2_pulse: false,
+        mix_vco1: 0.85, mix_vco2: 0.85, vcf_drive: 1.10,
+        vcf_cutoff_hz: 780.0, vcf_res: 0.42, vcf_kbd: 0.80, vcf_adsr_amt: 3.0,
+        hpf_cutoff_hz: 24.0,
+        adsr_attack: 0.012, adsr_decay: 0.32, adsr_sustain: 0.48, adsr_release: 0.28,
+        ar_attack: 0.010, ar_release: 0.26,
+        vca_ar_amt: 0.0, vca_adsr_amt: 1.0,
+        output_gain: 0.44,
+    }
+}
+
+/// Bright Mk I 4023 12 dB/oct analog brass stab.
+pub fn mk1_4023_brass() -> OdysseyPatch {
+    OdysseyPatch {
+        filter_rev: .Rev4023,
+        vintage: 0.32,
+        vco1_semi: 0.0, vco1_pulse: false,
+        vco2_semi: 0.0, vco2_fine: 0.12, vco2_pulse: false,
+        mix_vco1: 0.84, mix_vco2: 0.84, vcf_drive: 1.15,
+        vcf_cutoff_hz: 520.0, vcf_res: 0.30, vcf_kbd: 0.70, vcf_adsr_amt: 3.4,
+        hpf_cutoff_hz: 45.0,
+        adsr_attack: 0.055, adsr_decay: 0.38, adsr_sustain: 0.52, adsr_release: 0.26,
+        ar_attack: 0.040, ar_release: 0.24,
+        vca_ar_amt: 0.0, vca_adsr_amt: 1.0,
+        output_gain: 0.42,
+    }
+}
+
+/// Warm dark Mk III 4075 resonant sub-bass / drone.
+pub fn mk3_4075_sub_drone() -> OdysseyPatch {
+    OdysseyPatch {
+        filter_rev: .Rev4075,
+        vintage: 0.25,
+        vco1_semi: -12.0, vco1_pulse: true, vco1_pw: 0.50,
+        vco2_semi: -12.0, vco2_fine: 0.05, vco2_pulse: false,
+        mix_vco1: 0.90, mix_vco2: 0.65, mix_noise: 0.03, noise_pink: true, vcf_drive: 1.45,
+        vcf_cutoff_hz: 180.0, vcf_res: 0.52, vcf_kbd: 0.50, vcf_adsr_amt: 2.2,
+        hpf_cutoff_hz: 16.0,
+        adsr_attack: 0.010, adsr_decay: 0.45, adsr_sustain: 0.40, adsr_release: 0.35,
+        ar_attack: 0.008, ar_release: 0.32,
+        vca_ar_amt: 1.0, vca_adsr_amt: 0.0,
+        output_gain: 0.46,
+    }
+}
+
+/// Default component-model profile for ARP Odyssey (4x oversampling = 192 kHz).
+pub fn default_profile(
+    unit_seed: u64 = 0x4F44595353455931u64,
+    tolerance_scale: f64 = 0.0,
+) -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .Legacy,
+        unit_seed,
+        model_version: 1,
+        trim_id: 0,
+        oversample: 4,
+        temp_kelvin: retake.instruments.circuit.T_NOMINAL,
+        tolerance_scale: std.f64.clamp(tolerance_scale, 0.0, 1.0),
+        noise_enabled: true,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+// ============================================================================
+// 1. VCF Submodule 4023 (Mk I, 12 dB/oct 2-Pole State-Variable / Dual-Integrator)
+// ============================================================================
+
+/// Circuit parameters for the ARP 4023 12 dB/oct 2-pole VCF (SI units).
+@derive(Copy)
+pub struct Filter4023Params {
+    pub c_pole0: f64 = 1.0e-9,
+    pub c_pole1: f64 = 1.0e-9,
+    pub r_leak: f64 = 200.0e6,
+    pub v_lin: f64 = 1.15,
+    pub v_asym: f64 = 0.028,
+    pub v_fb_clip: f64 = 1.8,
+}
+
+pub fn Filter4023Params.for_profile(
+    profile: retake.instruments.circuit.ModelProfile,
+    vintage_scale: f64,
+) -> Filter4023Params {
+    let sc = std.f64.clamp(profile.tolerance_scale * vintage_scale, 0.0, 2.0)
+    let base = Filter4023Params {}
+    if sc <= 0.0 { return base }
+    let us = profile.unit_seed
+    Filter4023Params {
+        c_pole0: base.c_pole0 * retake.instruments.circuit.component_spread(us, 0, COMP_VCF_CAP_BASE + 0, 0.035, sc),
+        c_pole1: base.c_pole1 * retake.instruments.circuit.component_spread(us, 0, COMP_VCF_CAP_BASE + 1, 0.035, sc),
+        ..base
+    }
+}
+
+/// Physical 2-node coupled trapezoidal Newton solver for the ARP 4023 12 dB/oct VCF.
+@derive(Copy)
+pub struct Odyssey4023Filter {
+    pub params: Filter4023Params,
+    pub c0: retake.instruments.circuit.CapCompanion,
+    pub c1: retake.instruments.circuit.CapCompanion,
+    pub v_bp: f64 = 0.0,
+    pub v_lp: f64 = 0.0,
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+}
+
+pub fn Odyssey4023Filter.new(params: Filter4023Params) -> Odyssey4023Filter {
+    Odyssey4023Filter {
+        params,
+        c0: retake.instruments.circuit.CapCompanion.new(params.c_pole0, 0.0),
+        c1: retake.instruments.circuit.CapCompanion.new(params.c_pole1, 0.0),
+    }
+}
+
+@inline
+priv fn f4023_cell_i(v_diff: f64, gm: f64, v_lin: f64, asym: f64) -> (f64, f64) {
+    let inv_vl = 1.0 / v_lin
+    let (th, s2) = retake.instruments.circuit.tanh_sech2((v_diff + asym) * inv_vl)
+    let (th0, _) = retake.instruments.circuit.tanh_sech2(asym * inv_vl)
+    (gm * v_lin * (th - th0), gm * std.f64.max(s2, 1.0e-12))
+}
+
+priv fn Odyssey4023Filter.step_once(
+    mut f: Odyssey4023Filter,
+    v_in: f64,
+    fc_hz: f64,
+    res01: f64,
+    h: f64,
+) -> (bool, u64, u64, f64) {
+    let p = f.params
+    let fc = std.f64.clamp(fc_hz, 16.0, 22000.0)
+    let gm = retake.instruments.TAU * fc * 1.0e-9
+    let g_leak = 1.0 / p.r_leak
+    let r = std.f64.clamp(res01, 0.0, 1.0)
+    let d = 2.0 * (1.0 - 1.04 * r)
+
+    let g0 = f.c0.conductance(h)
+    let ih0 = f.c0.history_current(h)
+    let g1 = f.c1.conductance(h)
+    let ih1 = f.c1.history_current(h)
+
+    let i_scale = std.f64.max(1.0e-10, 1.0e-6 * gm)
+    let v_bp = f.v_bp
+    let v_lp = f.v_lp
+    let damped: u64 = 0
+
+    for iter in 0..8u64 {
+        let inv_cl = 1.0 / p.v_fb_clip
+        let (th_cl, s2_cl) = retake.instruments.circuit.tanh_sech2(v_bp * inv_cl)
+        let v_excess = v_bp - p.v_fb_clip * th_cl
+        let dv_excess = 1.0 - s2_cl
+        let v_damp = d * v_bp + 0.55 * v_excess
+        let dv_damp = d + 0.55 * dv_excess
+
+        let (i0, di0) = f4023_cell_i(v_in - v_lp - v_damp, gm, p.v_lin, p.v_asym)
+        let (i1, di1) = f4023_cell_i(v_bp, gm, p.v_lin, -0.5 * p.v_asym)
+
+        let r0 = (g0 * v_bp + ih0) + g_leak * v_bp - i0
+        let r1 = (g1 * v_lp + ih1) + g_leak * v_lp - i1
+        let err = std.f64.max(r0.abs(), r1.abs()) / i_scale
+        if !err.is_finite() {
+            return (false, iter + 1, damped, err)
+        }
+        if err <= 1.0 {
+            f.v_bp = retake.instruments.flush_denormal(v_bp)
+            f.v_lp = retake.instruments.flush_denormal(v_lp)
+            f.c0.commit(v_bp, h)
+            f.c1.commit(v_lp, h)
+            return (true, iter, damped, err)
+        }
+
+        let jm = retake.instruments.circuit.Jacobian.zero(2)
+        jm.set(0, 0, g0 + g_leak + di0 * dv_damp)
+        jm.set(0, 1, di0)
+        jm.set(1, 0, -di1)
+        jm.set(1, 1, g1 + g_leak)
+        let rhs = retake.instruments.circuit.NodeVec.from_2(-r0, -r1)
+        let dx_opt = retake.instruments.circuit.solve_linear(jm, rhs)
+        let dx = if dx_opt is .Some(dv) { dv } else {
+            return (false, iter + 1, damped, err)
+        }
+
+        let alpha = 1.0
+        let accepted = false
+        for di_k in 0..6u64 {
+            let c_bp = v_bp + alpha * dx.v[0]
+            let c_lp = v_lp + alpha * dx.v[1]
+            if c_bp.is_finite() && c_lp.is_finite() {
+                let (tc, sc2) = retake.instruments.circuit.tanh_sech2(c_bp * inv_cl)
+                let vd = d * c_bp + 0.55 * (c_bp - p.v_fb_clip * tc)
+                let (ci0, _) = f4023_cell_i(v_in - c_lp - vd, gm, p.v_lin, p.v_asym)
+                let (ci1, _) = f4023_cell_i(c_bp, gm, p.v_lin, -0.5 * p.v_asym)
+                let cr0 = (g0 * c_bp + ih0) + g_leak * c_bp - ci0
+                let cr1 = (g1 * c_lp + ih1) + g_leak * c_lp - ci1
+                let cerr = std.f64.max(cr0.abs(), cr1.abs()) / i_scale
+                if cerr.is_finite() && (cerr < err || cerr <= 1.0) {
+                    v_bp = c_bp
+                    v_lp = c_lp
+                    if di_k > 0 { damped += 1 }
+                    accepted = true
+                    break
+                }
+            }
+            alpha *= 0.5
+        }
+        if !accepted {
+            return (false, iter + 1, damped, err)
+        }
+    }
+
+    f.v_bp = retake.instruments.flush_denormal(v_bp)
+    f.v_lp = retake.instruments.flush_denormal(v_lp)
+    f.c0.commit(v_bp, h)
+    f.c1.commit(v_lp, h)
+    (true, 8, damped, 0.0)
+}
+
+/// Steps the 4023 2-pole VCF by `h` seconds with two-half-step retry on divergence.
+pub fn Odyssey4023Filter.step_dt(
+    mut f: Odyssey4023Filter,
+    v_in: f64,
+    fc_hz: f64,
+    res01: f64,
+    h: f64,
+) -> f64 {
+    f.stats.solves += 1
+    let saved = f
+    let (ok, it, dm, res) = f.step_once(v_in, fc_hz, res01, h)
+    f.stats.total_iters += it
+    if it > f.stats.max_iters_used { f.stats.max_iters_used = it }
+    f.stats.damped_steps += dm
+    if ok {
+        if res.is_finite() {
+            f.stats.last_residual = res
+            if res > f.stats.max_residual { f.stats.max_residual = res }
+        }
+        return f.v_lp
+    }
+
+    // Two half-steps from saved state
+    let st = f.stats
+    f = saved
+    f.stats = st
+    f.stats.half_step_retries += 1
+    let (ok1, it1, dm1, _) = f.step_once(v_in, fc_hz, res01, 0.5 * h)
+    f.stats.total_iters += it1
+    f.stats.damped_steps += dm1
+    if ok1 {
+        let (ok2, it2, dm2, r2) = f.step_once(v_in, fc_hz, res01, 0.5 * h)
+        f.stats.total_iters += it2
+        f.stats.damped_steps += dm2
+        if ok2 {
+            if r2.is_finite() { f.stats.last_residual = r2 }
+            return f.v_lp
+        }
+    }
+
+    let st2 = f.stats
+    f = saved
+    f.stats = st2
+    f.stats.failures += 1
+    f.v_lp *= 0.995
+    f.v_lp
+}
+
+// ============================================================================
+// 2. VCF Submodule 4035 (Mk II, 24 dB/oct 4-Pole Moog-Style Transistor Ladder)
+// ============================================================================
+
+/// Circuit parameters for the ARP 4035 24 dB/oct 4-pole transistor ladder VCF (SI units).
+@derive(Copy)
+pub struct Filter4035Params {
+    pub c_pole0: f64 = 15.0e-9,
+    pub c_pole1: f64 = 15.0e-9,
+    pub c_pole2: f64 = 15.0e-9,
+    pub c_pole3: f64 = 15.0e-9,
+    pub r_leak: f64 = 50.0e6,
+    pub gamma_in: f64 = 0.042,
+    pub v_t: f64 = retake.instruments.circuit.VT_NOMINAL,
+    pub k_res_max: f64 = 4.15,
+}
+
+pub fn Filter4035Params.for_profile(
+    profile: retake.instruments.circuit.ModelProfile,
+    vintage_scale: f64,
+) -> Filter4035Params {
+    let sc = std.f64.clamp(profile.tolerance_scale * vintage_scale, 0.0, 2.0)
+    let base = Filter4035Params {
+        v_t: retake.instruments.circuit.thermal_voltage(profile.temp_kelvin),
+        ..Filter4035Params {}
+    }
+    if sc <= 0.0 { return base }
+    let us = profile.unit_seed
+    Filter4035Params {
+        c_pole0: base.c_pole0 * retake.instruments.circuit.component_spread(us, 0, COMP_VCF_CAP_BASE + 0, 0.030, sc),
+        c_pole1: base.c_pole1 * retake.instruments.circuit.component_spread(us, 0, COMP_VCF_CAP_BASE + 1, 0.030, sc),
+        c_pole2: base.c_pole2 * retake.instruments.circuit.component_spread(us, 0, COMP_VCF_CAP_BASE + 2, 0.030, sc),
+        c_pole3: base.c_pole3 * retake.instruments.circuit.component_spread(us, 0, COMP_VCF_CAP_BASE + 3, 0.030, sc),
+        ..base
+    }
+}
+
+/// Physical 4-node coupled trapezoidal Newton solver for the ARP 4035 24 dB/oct ladder VCF.
+@derive(Copy)
+pub struct Odyssey4035Filter {
+    pub params: Filter4035Params,
+    pub c0: retake.instruments.circuit.CapCompanion,
+    pub c1: retake.instruments.circuit.CapCompanion,
+    pub c2: retake.instruments.circuit.CapCompanion,
+    pub c3: retake.instruments.circuit.CapCompanion,
+    pub v: [f64; 4] = [0.0; 4],
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+}
+
+pub fn Odyssey4035Filter.new(params: Filter4035Params) -> Odyssey4035Filter {
+    Odyssey4035Filter {
+        params,
+        c0: retake.instruments.circuit.CapCompanion.new(params.c_pole0, 0.0),
+        c1: retake.instruments.circuit.CapCompanion.new(params.c_pole1, 0.0),
+        c2: retake.instruments.circuit.CapCompanion.new(params.c_pole2, 0.0),
+        c3: retake.instruments.circuit.CapCompanion.new(params.c_pole3, 0.0),
+    }
+}
+
+priv fn Odyssey4035Filter.step_once(
+    mut f: Odyssey4035Filter,
+    v_in: f64,
+    fc_hz: f64,
+    res01: f64,
+    h: f64,
+) -> (bool, u64, u64, f64) {
+    let p = f.params
+    let fc = std.f64.clamp(fc_hz, 16.0, 22000.0)
+    let two_vt = 2.0 * p.v_t
+    let inv_2vt = 1.0 / two_vt
+    let i_b = retake.instruments.TAU * fc * 15.0e-9 * two_vt
+    let gm_base = i_b * inv_2vt
+    let g_leak = 1.0 / p.r_leak
+    let k_fb = p.k_res_max * std.f64.clamp(res01, 0.0, 1.0)
+    let v_in_lad = p.gamma_in * v_in
+
+    let gc: [f64; 4] = [f.c0.conductance(h), f.c1.conductance(h), f.c2.conductance(h), f.c3.conductance(h)]
+    let ih: [f64; 4] = [f.c0.history_current(h), f.c1.history_current(h), f.c2.history_current(h), f.c3.history_current(h)]
+
+    let i_scale = std.f64.max(1.0e-11, 1.0e-7 * i_b)
+    let x = f.v
+    let damped: u64 = 0
+
+    for iter in 0..8u64 {
+        let (t_in, s_in) = retake.instruments.circuit.tanh_sech2((v_in_lad - k_fb * x[3]) * inv_2vt)
+        let tv: [f64; 4] = [0.0; 4]
+        let sv: [f64; 4] = [0.0; 4]
+        for s in 0..4u64 {
+            let (t, s2) = retake.instruments.circuit.tanh_sech2(x[s] * inv_2vt)
+            tv[s] = t
+            sv[s] = std.f64.max(s2, 1.0e-12)
+        }
+
+        let res = retake.instruments.circuit.NodeVec.zero(4)
+        let jm = retake.instruments.circuit.Jacobian.zero(4)
+        let worst: f64 = 0.0
+        for s in 0..4u64 {
+            let t_prev = if s == 0 { t_in } else { tv[s - 1] }
+            let rs = (gc[s] * x[s] + ih[s]) + g_leak * x[s] - i_b * (t_prev - tv[s])
+            res.v[s] = -rs
+            let ae = rs.abs() / i_scale
+            if !ae.is_finite() { return (false, iter + 1, damped, ae) }
+            if ae > worst { worst = ae }
+
+            jm.set(s, s, gc[s] + g_leak + gm_base * sv[s])
+            if s == 0 {
+                jm.set(0, 3, gm_base * k_fb * std.f64.max(s_in, 1.0e-12))
+            } else {
+                jm.set(s, s - 1, -gm_base * sv[s - 1])
+            }
+        }
+
+        if worst <= 1.0 {
+            for s in 0..4u64 { f.v[s] = retake.instruments.flush_denormal(x[s]) }
+            f.c0.commit(x[0], h)
+            f.c1.commit(x[1], h)
+            f.c2.commit(x[2], h)
+            f.c3.commit(x[3], h)
+            return (true, iter, damped, worst)
+        }
+
+        let dx_opt = retake.instruments.circuit.solve_linear(jm, res)
+        let dx = if dx_opt is .Some(dv) { dv } else {
+            return (false, iter + 1, damped, worst)
+        }
+
+        let alpha = 1.0
+        let accepted = false
+        for di_k in 0..6u64 {
+            let cx: [f64; 4] = [
+                x[0] + alpha * dx.v[0],
+                x[1] + alpha * dx.v[1],
+                x[2] + alpha * dx.v[2],
+                x[3] + alpha * dx.v[3],
+            ]
+            if cx[0].is_finite() && cx[1].is_finite() && cx[2].is_finite() && cx[3].is_finite() {
+                let (ct_in, _) = retake.instruments.circuit.tanh_sech2((v_in_lad - k_fb * cx[3]) * inv_2vt)
+                let ctv: [f64; 4] = [0.0; 4]
+                for s in 0..4u64 {
+                    let (ct, _) = retake.instruments.circuit.tanh_sech2(cx[s] * inv_2vt)
+                    ctv[s] = ct
+                }
+                let cworst: f64 = 0.0
+                for s in 0..4u64 {
+                    let tp = if s == 0 { ct_in } else { ctv[s - 1] }
+                    let crs = (gc[s] * cx[s] + ih[s]) + g_leak * cx[s] - i_b * (tp - ctv[s])
+                    let cae = crs.abs() / i_scale
+                    if cae > cworst { cworst = cae }
+                }
+                if cworst.is_finite() && (cworst < worst || cworst <= 1.0) {
+                    x = cx
+                    if di_k > 0 { damped += 1 }
+                    accepted = true
+                    break
+                }
+            }
+            alpha *= 0.5
+        }
+        if !accepted {
+            return (false, iter + 1, damped, worst)
+        }
+    }
+
+    for s in 0..4u64 { f.v[s] = retake.instruments.flush_denormal(x[s]) }
+    f.c0.commit(x[0], h)
+    f.c1.commit(x[1], h)
+    f.c2.commit(x[2], h)
+    f.c3.commit(x[3], h)
+    (true, 8, damped, 0.0)
+}
+
+/// Steps the 4035 4-pole transistor ladder VCF by `h` seconds with two-half-step retry.
+pub fn Odyssey4035Filter.step_dt(
+    mut f: Odyssey4035Filter,
+    v_in: f64,
+    fc_hz: f64,
+    res01: f64,
+    h: f64,
+) -> f64 {
+    f.stats.solves += 1
+    let saved = f
+    let (ok, it, dm, res) = f.step_once(v_in, fc_hz, res01, h)
+    f.stats.total_iters += it
+    if it > f.stats.max_iters_used { f.stats.max_iters_used = it }
+    f.stats.damped_steps += dm
+    if ok {
+        if res.is_finite() {
+            f.stats.last_residual = res
+            if res > f.stats.max_residual { f.stats.max_residual = res }
+        }
+        return f.v[3] / f.params.gamma_in
+    }
+
+    let st = f.stats
+    f = saved
+    f.stats = st
+    f.stats.half_step_retries += 1
+    let (ok1, it1, dm1, _) = f.step_once(v_in, fc_hz, res01, 0.5 * h)
+    f.stats.total_iters += it1
+    f.stats.damped_steps += dm1
+    if ok1 {
+        let (ok2, it2, dm2, r2) = f.step_once(v_in, fc_hz, res01, 0.5 * h)
+        f.stats.total_iters += it2
+        f.stats.damped_steps += dm2
+        if ok2 {
+            if r2.is_finite() { f.stats.last_residual = r2 }
+            return f.v[3] / f.params.gamma_in
+        }
+    }
+
+    let st2 = f.stats
+    f = saved
+    f.stats = st2
+    f.stats.failures += 1
+    f.v[3] *= 0.995
+    f.v[3] / f.params.gamma_in
+}
+
+// ============================================================================
+// 3. VCF Submodule 4075 (Mk III, 24 dB/oct 4-Pole Cascaded Norton / LM3900-Style)
+// ============================================================================
+
+/// Circuit parameters for the ARP 4075 24 dB/oct cascaded VCF (SI units).
+@derive(Copy)
+pub struct Filter4075Params {
+    pub c_pole0: f64 = 1.0e-9,
+    pub c_pole1: f64 = 1.0e-9,
+    pub c_pole2: f64 = 1.0e-9,
+    pub c_pole3: f64 = 1.0e-9,
+    pub r_leak: f64 = 200.0e6,
+    /// Characteristic ARP 4075 upper-cutoff ceiling (~11.5 kHz)
+    pub fc_ceiling_hz: f64 = 11500.0,
+    pub v_lin: f64 = 1.45,
+    /// Asymmetric LM3900 Norton current-mirror quadratic factor (< 0.5 for monotonicity)
+    pub asym_quad: f64 = 0.14,
+    pub k_res_max: f64 = 4.18,
+    pub v_fb_lim: f64 = 2.6,
+}
+
+pub fn Filter4075Params.for_profile(
+    profile: retake.instruments.circuit.ModelProfile,
+    vintage_scale: f64,
+) -> Filter4075Params {
+    let sc = std.f64.clamp(profile.tolerance_scale * vintage_scale, 0.0, 2.0)
+    let base = Filter4075Params {}
+    if sc <= 0.0 { return base }
+    let us = profile.unit_seed
+    Filter4075Params {
+        c_pole0: base.c_pole0 * retake.instruments.circuit.component_spread(us, 0, COMP_VCF_CAP_BASE + 0, 0.035, sc),
+        c_pole1: base.c_pole1 * retake.instruments.circuit.component_spread(us, 0, COMP_VCF_CAP_BASE + 1, 0.035, sc),
+        c_pole2: base.c_pole2 * retake.instruments.circuit.component_spread(us, 0, COMP_VCF_CAP_BASE + 2, 0.035, sc),
+        c_pole3: base.c_pole3 * retake.instruments.circuit.component_spread(us, 0, COMP_VCF_CAP_BASE + 3, 0.035, sc),
+        ..base
+    }
+}
+
+/// Physical 4-node coupled trapezoidal Newton solver for the ARP 4075 24 dB/oct cascaded VCF.
+@derive(Copy)
+pub struct Odyssey4075Filter {
+    pub params: Filter4075Params,
+    pub c0: retake.instruments.circuit.CapCompanion,
+    pub c1: retake.instruments.circuit.CapCompanion,
+    pub c2: retake.instruments.circuit.CapCompanion,
+    pub c3: retake.instruments.circuit.CapCompanion,
+    pub v: [f64; 4] = [0.0; 4],
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+}
+
+pub fn Odyssey4075Filter.new(params: Filter4075Params) -> Odyssey4075Filter {
+    Odyssey4075Filter {
+        params,
+        c0: retake.instruments.circuit.CapCompanion.new(params.c_pole0, 0.0),
+        c1: retake.instruments.circuit.CapCompanion.new(params.c_pole1, 0.0),
+        c2: retake.instruments.circuit.CapCompanion.new(params.c_pole2, 0.0),
+        c3: retake.instruments.circuit.CapCompanion.new(params.c_pole3, 0.0),
+    }
+}
+
+/// Computes the ARP 4075 effective cutoff with characteristic ~11.5 kHz upper-cutoff rolloff.
+@inline
+pub fn Filter4075Params.effective_cutoff_hz(p: Filter4075Params, fc_req_hz: f64) -> f64 {
+    let fc = std.f64.max(fc_req_hz, 16.0)
+    let (th, _) = retake.instruments.circuit.tanh_sech2(fc / p.fc_ceiling_hz)
+    p.fc_ceiling_hz * th
+}
+
+@inline
+priv fn f4075_norton_cell_i(v_diff: f64, gm: f64, v_lin: f64, asym_quad: f64) -> (f64, f64) {
+    let (th, s2) = retake.instruments.circuit.tanh_sech2(v_diff / v_lin)
+    let i_val = gm * v_lin * (th + asym_quad * th * th)
+    let di_dv = gm * s2 * (1.0 + 2.0 * asym_quad * th)
+    (i_val, std.f64.max(di_dv, 1.0e-12 * gm))
+}
+
+priv fn Odyssey4075Filter.step_once(
+    mut f: Odyssey4075Filter,
+    v_in: f64,
+    fc_hz: f64,
+    res01: f64,
+    h: f64,
+) -> (bool, u64, u64, f64) {
+    let p = f.params
+    let fc_eff = p.effective_cutoff_hz(fc_hz)
+    let gm = retake.instruments.TAU * fc_eff * 1.0e-9
+    let g_leak = 1.0 / p.r_leak
+    let k_fb = p.k_res_max * std.f64.clamp(res01, 0.0, 1.0)
+    let inv_fb = 1.0 / p.v_fb_lim
+
+    let gc: [f64; 4] = [f.c0.conductance(h), f.c1.conductance(h), f.c2.conductance(h), f.c3.conductance(h)]
+    let ih: [f64; 4] = [f.c0.history_current(h), f.c1.history_current(h), f.c2.history_current(h), f.c3.history_current(h)]
+
+    let i_scale = std.f64.max(1.0e-10, 1.0e-6 * gm)
+    let x = f.v
+    let damped: u64 = 0
+
+    for iter in 0..8u64 {
+        let (th_fb, s2_fb) = retake.instruments.circuit.tanh_sech2(x[3] * inv_fb)
+        let v_fb = p.v_fb_lim * th_fb
+        let dv_fb = std.f64.max(s2_fb, 1.0e-12)
+
+        let inputs: [f64; 4] = [v_in - k_fb * v_fb, x[0], x[1], x[2]]
+        let res = retake.instruments.circuit.NodeVec.zero(4)
+        let jm = retake.instruments.circuit.Jacobian.zero(4)
+        let worst: f64 = 0.0
+
+        for s in 0..4u64 {
+            let (i_cell, di) = f4075_norton_cell_i(inputs[s] - x[s], gm, p.v_lin, p.asym_quad)
+            let rs = (gc[s] * x[s] + ih[s]) + g_leak * x[s] - i_cell
+            res.v[s] = -rs
+            let ae = rs.abs() / i_scale
+            if !ae.is_finite() { return (false, iter + 1, damped, ae) }
+            if ae > worst { worst = ae }
+
+            jm.set(s, s, gc[s] + g_leak + di)
+            if s == 0 {
+                jm.set(0, 3, k_fb * dv_fb * di)
+            } else {
+                jm.set(s, s - 1, -di)
+            }
+        }
+
+        if worst <= 1.0 {
+            for s in 0..4u64 { f.v[s] = retake.instruments.flush_denormal(x[s]) }
+            f.c0.commit(x[0], h)
+            f.c1.commit(x[1], h)
+            f.c2.commit(x[2], h)
+            f.c3.commit(x[3], h)
+            return (true, iter, damped, worst)
+        }
+
+        let dx_opt = retake.instruments.circuit.solve_linear(jm, res)
+        let dx = if dx_opt is .Some(dv) { dv } else {
+            return (false, iter + 1, damped, worst)
+        }
+
+        let alpha = 1.0
+        let accepted = false
+        for di_k in 0..6u64 {
+            let cx: [f64; 4] = [
+                x[0] + alpha * dx.v[0],
+                x[1] + alpha * dx.v[1],
+                x[2] + alpha * dx.v[2],
+                x[3] + alpha * dx.v[3],
+            ]
+            if cx[0].is_finite() && cx[1].is_finite() && cx[2].is_finite() && cx[3].is_finite() {
+                let (cth_fb, _) = retake.instruments.circuit.tanh_sech2(cx[3] * inv_fb)
+                let cv_fb = p.v_fb_lim * cth_fb
+                let cinputs: [f64; 4] = [v_in - k_fb * cv_fb, cx[0], cx[1], cx[2]]
+                let cworst: f64 = 0.0
+                for s in 0..4u64 {
+                    let (ci_cell, _) = f4075_norton_cell_i(cinputs[s] - cx[s], gm, p.v_lin, p.asym_quad)
+                    let crs = (gc[s] * cx[s] + ih[s]) + g_leak * cx[s] - ci_cell
+                    let cae = crs.abs() / i_scale
+                    if cae > cworst { cworst = cae }
+                }
+                if cworst.is_finite() && (cworst < worst || cworst <= 1.0) {
+                    x = cx
+                    if di_k > 0 { damped += 1 }
+                    accepted = true
+                    break
+                }
+            }
+            alpha *= 0.5
+        }
+        if !accepted {
+            return (false, iter + 1, damped, worst)
+        }
+    }
+
+    for s in 0..4u64 { f.v[s] = retake.instruments.flush_denormal(x[s]) }
+    f.c0.commit(x[0], h)
+    f.c1.commit(x[1], h)
+    f.c2.commit(x[2], h)
+    f.c3.commit(x[3], h)
+    (true, 8, damped, 0.0)
+}
+
+/// Steps the 4075 4-pole cascaded VCF by `h` seconds with two-half-step retry.
+pub fn Odyssey4075Filter.step_dt(
+    mut f: Odyssey4075Filter,
+    v_in: f64,
+    fc_hz: f64,
+    res01: f64,
+    h: f64,
+) -> f64 {
+    f.stats.solves += 1
+    let saved = f
+    let (ok, it, dm, res) = f.step_once(v_in, fc_hz, res01, h)
+    f.stats.total_iters += it
+    if it > f.stats.max_iters_used { f.stats.max_iters_used = it }
+    f.stats.damped_steps += dm
+    if ok {
+        if res.is_finite() {
+            f.stats.last_residual = res
+            if res > f.stats.max_residual { f.stats.max_residual = res }
+        }
+        return f.v[3]
+    }
+
+    let st = f.stats
+    f = saved
+    f.stats = st
+    f.stats.half_step_retries += 1
+    let (ok1, it1, dm1, _) = f.step_once(v_in, fc_hz, res01, 0.5 * h)
+    f.stats.total_iters += it1
+    f.stats.damped_steps += dm1
+    if ok1 {
+        let (ok2, it2, dm2, r2) = f.step_once(v_in, fc_hz, res01, 0.5 * h)
+        f.stats.total_iters += it2
+        f.stats.damped_steps += dm2
+        if ok2 {
+            if r2.is_finite() { f.stats.last_residual = r2 }
+            return f.v[3]
+        }
+    }
+
+    let st2 = f.stats
+    f = saved
+    f.stats = st2
+    f.stats.failures += 1
+    f.v[3] *= 0.995
+    f.v[3]
+}
+
+// ============================================================================
+// 4. Series 1-Pole Physical RC High-Pass Filter (C_hp = 10 nF)
+// ============================================================================
+
+/// Physical 1-pole RC High-Pass Filter (`C_hp = 10 nF`, variable `R_hp`) solved via `CapCompanion`.
+@derive(Copy)
+pub struct OdysseyHpf {
+    pub cap: retake.instruments.circuit.CapCompanion,
+}
+
+pub fn OdysseyHpf.new(c_farad: f64 = 10.0e-9) -> OdysseyHpf {
+    OdysseyHpf { cap: retake.instruments.circuit.CapCompanion.new(c_farad, 0.0) }
+}
+
+/// Solves `(g_c + g_r) * v_out = g_c * v_in + i_eq_cap` and commits capacitor voltage `v_in - v_out`.
+@inline
+pub fn OdysseyHpf.step_dt(mut hpf: OdysseyHpf, v_in: f64, cutoff_hz: f64, h: f64) -> f64 {
+    let fc = std.f64.clamp(cutoff_hz, 8.0, 12000.0)
+    let g_r = retake.instruments.TAU * fc * hpf.cap.c
+    let g_c = hpf.cap.conductance(h)
+    let i_eq = hpf.cap.history_current(h)
+    let v_out = (g_c * v_in + i_eq) / (g_c + g_r)
+    hpf.cap.commit(v_in - v_out, h)
+    retake.instruments.flush_denormal(v_out)
+}
+
+// ============================================================================
+// 5. Dual VCOs with Fractional Hard Sync (VCO 1 -> VCO 2) & CD4001 XOR Ring Mod
+// ============================================================================
+
+/// Dual ARP Odyssey VCO pair with VCO 1 -> VCO 2 fractional Hard Sync and CMOS XOR Ring Modulator.
+@derive(Copy)
+pub struct OdysseyVcoPair {
+    pub p1: f64 = 0.0,
+    pub p2: f64 = 0.0,
+    pub blep_saw2: f64 = 0.0,
+    pub blep_pulse2: f64 = 0.0,
+}
+
+pub fn OdysseyVcoPair.new(init_p1: f64, init_p2: f64) -> OdysseyVcoPair {
+    OdysseyVcoPair {
+        p1: retake.instruments.wrap_phase(init_p1),
+        p2: retake.instruments.wrap_phase(init_p2),
+    }
+}
+
+/// Output tuple from one oversampled VCO tick.
+@derive(Copy)
+pub struct VcoOutputs {
+    pub vco1: f64 = 0.0,
+    pub vco1_saw: f64 = 0.0,
+    pub vco2: f64 = 0.0,
+    /// CD4001 CMOS digital XOR of VCO 1 and VCO 2 square waves (`-1.0` or `+1.0`).
+    pub ring_xor: f64 = 0.0,
+}
+
+/// Advances VCO 1 (master) and VCO 2 (hard-sync slave) by one sub-sample `dt` seconds.
+@inline
+pub fn OdysseyVcoPair.tick(
+    mut v: OdysseyVcoPair,
+    f1_hz: f64,
+    f2_hz: f64,
+    v1_pulse: bool,
+    pw1_in: f64,
+    v2_pulse: bool,
+    pw2_in: f64,
+    sync_vco2: bool,
+    dt: f64,
+) -> VcoOutputs {
+    let pw1 = std.f64.clamp(pw1_in, 0.05, 0.95)
+    let pw2 = std.f64.clamp(pw2_in, 0.05, 0.95)
+    let dt1 = std.f64.clamp(f1_hz * dt, 0.0, 0.45)
+    let dt2 = std.f64.clamp(f2_hz * dt, 0.0, 0.45)
+
+    // 1. Advance VCO 1 (Sync Master)
+    let old_p1 = v.p1
+    let new_p1 = old_p1 + dt1
+    let wrapped1 = new_p1 >= 1.0
+    let sync_frac: f64 = 0.0
+    if wrapped1 {
+        sync_frac = if dt1 > 1.0e-12 { std.f64.clamp((1.0 - old_p1) / dt1, 0.0, 1.0) } else { 0.0 }
+        v.p1 = new_p1 - new_p1.floor()
+    } else {
+        v.p1 = new_p1
+    }
+
+    let saw1 = (2.0 * v.p1 - 1.0) - retake.instruments.poly_blep(v.p1, dt1)
+    let raw_p1 = if v.p1 < pw1 { 1.0 } else { -1.0 }
+    let pulse1 = raw_p1
+        + retake.instruments.poly_blep(v.p1, dt1)
+        - retake.instruments.poly_blep(retake.instruments.wrap_phase(v.p1 - pw1 + 1.0), dt1)
+    let out1 = if v1_pulse { pulse1 } else { saw1 }
+
+    // 2. Advance VCO 2 (Hard-Sync Slave)
+    let old_p2 = v.p2
+    let next_blep_saw2: f64 = 0.0
+    let next_blep_pulse2: f64 = 0.0
+
+    if sync_vco2 && wrapped1 {
+        // Compute VCO 2 phase right at the fractional master wrap instant
+        let p2_at_sync = retake.instruments.wrap_phase(old_p2 + sync_frac * dt2)
+        // Discontinuity magnitudes on hard reset back to phase 0
+        let saw_jump = -1.0 - (2.0 * p2_at_sync - 1.0) // = -2 * p2_at_sync
+        let prev_pl = if p2_at_sync < pw2 { 1.0 } else { -1.0 }
+        let pulse_jump = 1.0 - prev_pl
+        let omf = 1.0 - sync_frac
+        v.blep_saw2 += 0.5 * saw_jump * omf * omf
+        next_blep_saw2 -= 0.5 * saw_jump * sync_frac * sync_frac
+        v.blep_pulse2 += 0.5 * pulse_jump * omf * omf
+        next_blep_pulse2 -= 0.5 * pulse_jump * sync_frac * sync_frac
+        v.p2 = retake.instruments.wrap_phase((1.0 - sync_frac) * dt2)
+    } else {
+        let new_p2 = old_p2 + dt2
+        v.p2 = if new_p2 >= 1.0 { new_p2 - new_p2.floor() } else { new_p2 }
+    }
+
+    let saw2 = (2.0 * v.p2 - 1.0) - retake.instruments.poly_blep(v.p2, dt2) + v.blep_saw2
+    let raw_p2 = if v.p2 < pw2 { 1.0 } else { -1.0 }
+    let pulse2 = raw_p2
+        + retake.instruments.poly_blep(v.p2, dt2)
+        - retake.instruments.poly_blep(retake.instruments.wrap_phase(v.p2 - pw2 + 1.0), dt2)
+        + v.blep_pulse2
+    v.blep_saw2 = next_blep_saw2
+    v.blep_pulse2 = next_blep_pulse2
+    let out2 = if v2_pulse { pulse2 } else { saw2 }
+
+    // 3. CD4001 CMOS XOR Digital Ring Modulator (square outputs of VCO 1 & VCO 2)
+    let sq1_hi = v.p1 < 0.5
+    let sq2_hi = v.p2 < 0.5
+    let ring_xor = if sq1_hi != sq2_hi { 1.0 } else { -1.0 }
+
+    VcoOutputs { vco1: out1, vco1_saw: saw1, vco2: out2, ring_xor }
+}
+
+// ============================================================================
+// 6. White / Pink Noise, Sample & Hold (S&H) Mixer + Lag, Dual AR + ADSR EGs
+// ============================================================================
+
+/// Independent white/pink noise generator.
+@derive(Copy)
+pub struct OdysseyNoise {
+    pub rng: retake.engine.Rng,
+    pub b0: f64 = 0.0,
+    pub b1: f64 = 0.0,
+    pub b2: f64 = 0.0,
+}
+
+pub fn OdysseyNoise.new(seed: u64) -> OdysseyNoise {
+    OdysseyNoise { rng: retake.engine.Rng.new(seed) }
+}
+
+@inline
+pub fn OdysseyNoise.tick(mut n: OdysseyNoise, pink: bool) -> f64 {
+    let w = n.rng.noise()
+    if !pink { return w }
+    n.b0 = 0.99765 * n.b0 + w * 0.0990460
+    n.b1 = 0.96300 * n.b1 + w * 0.2965164
+    n.b2 = 0.57000 * n.b2 + w * 1.0526913
+    std.f64.clamp((n.b0 + n.b1 + n.b2 + w * 0.1848) * 0.28, -1.5, 1.5)
+}
+
+/// ARP Odyssey Sample & Hold (S&H) 2-channel mixer, hold capacitor, and RC Lag slew limiter.
+@derive(Copy)
+pub struct OdysseySampleHold {
+    pub held_v: f64 = 0.0,
+    pub lag_v: f64 = 0.0,
+    pub initialized: bool = false,
+}
+
+@inline
+pub fn OdysseySampleHold.tick(
+    mut sh: OdysseySampleHold,
+    clock_edge: bool,
+    vco1_saw: f64,
+    noise_val: f64,
+    mix_vco1: f64,
+    mix_noise: f64,
+    lag_amount: f64,
+    dt: f64,
+) -> f64 {
+    if !sh.initialized || clock_edge {
+        sh.initialized = true
+        let sum = vco1_saw * mix_vco1 + noise_val * mix_noise
+        sh.held_v = std.f64.clamp(sum, -1.25, 1.25)
+    }
+    let lag = std.f64.clamp(lag_amount, 0.0, 1.0)
+    if lag <= 0.001 {
+        sh.lag_v = sh.held_v
+    } else {
+        let tau = 0.0004 * std.f64.pow(450.0, lag)
+        let alpha = 1.0 - (-dt / tau).exp()
+        sh.lag_v += alpha * (sh.held_v - sh.lag_v)
+    }
+    sh.lag_v
+}
+
+/// Exponential RC ADSR envelope generator.
+@derive(Copy)
+pub struct OdysseyAdsr {
+    pub stage: i64 = 0, // 0=A, 1=D, 2=S, 3=R, 4=Done
+    pub level: f64 = 0.0,
+    pub attack_s: f64 = 0.008,
+    pub decay_s: f64 = 0.25,
+    pub sustain: f64 = 0.4,
+    pub release_s: f64 = 0.20,
+}
+
+pub fn OdysseyAdsr.new(att: f64, dec: f64, sus: f64, rel: f64) -> OdysseyAdsr {
+    OdysseyAdsr {
+        attack_s: std.f64.max(att, 0.0008),
+        decay_s: std.f64.max(dec, 0.002),
+        sustain: std.f64.clamp(sus, 0.0, 1.0),
+        release_s: std.f64.max(rel, 0.002),
+    }
+}
+
+@inline
+pub fn OdysseyAdsr.tick(mut e: OdysseyAdsr, gate_open: bool, dt: f64) -> f64 {
+    if !gate_open && e.stage < 3 { e.stage = 3 }
+    if e.stage == 0 {
+        let c = 1.0 - (-1.792 * dt / e.attack_s).exp()
+        e.level += c * (1.20 - e.level)
+        if e.level >= 1.0 {
+            e.level = 1.0
+            e.stage = 1
+        }
+    } else if e.stage == 1 {
+        let c = 1.0 - (-4.605 * dt / e.decay_s).exp()
+        e.level += c * (e.sustain - e.level)
+        if (e.level - e.sustain).abs() < 1.0e-4 {
+            e.level = e.sustain
+            e.stage = 2
+        }
+    } else if e.stage == 2 {
+        e.level = e.sustain
+    } else if e.stage == 3 {
+        let c = 1.0 - (-4.605 * dt / e.release_s).exp()
+        e.level += c * (0.0 - e.level)
+        if e.level < 1.0e-5 {
+            e.level = 0.0
+            e.stage = 4
+        }
+    } else {
+        e.level = 0.0
+    }
+    e.level
+}
+
+/// Exponential RC AR envelope generator.
+@derive(Copy)
+pub struct OdysseyAr {
+    pub stage: i64 = 0, // 0=A, 1=Hold, 2=R, 3=Done
+    pub level: f64 = 0.0,
+    pub attack_s: f64 = 0.005,
+    pub release_s: f64 = 0.20,
+}
+
+pub fn OdysseyAr.new(att: f64, rel: f64) -> OdysseyAr {
+    OdysseyAr {
+        attack_s: std.f64.max(att, 0.0008),
+        release_s: std.f64.max(rel, 0.002),
+    }
+}
+
+@inline
+pub fn OdysseyAr.tick(mut e: OdysseyAr, gate_open: bool, dt: f64) -> f64 {
+    if !gate_open && e.stage < 2 { e.stage = 2 }
+    if e.stage == 0 {
+        let c = 1.0 - (-1.792 * dt / e.attack_s).exp()
+        e.level += c * (1.20 - e.level)
+        if e.level >= 1.0 {
+            e.level = 1.0
+            e.stage = 1
+        }
+    } else if e.stage == 1 {
+        e.level = 1.0
+    } else if e.stage == 2 {
+        let c = 1.0 - (-4.605 * dt / e.release_s).exp()
+        e.level += c * (0.0 - e.level)
+        if e.level < 1.0e-5 {
+            e.level = 0.0
+            e.stage = 3
+        }
+    } else {
+        e.level = 0.0
+    }
+    e.level
+}
+
+/// CA3080-style OTA VCA soft saturation + control voltage gain.
+@inline
+priv fn ota_vca_process(v_in: f64, cv: f64) -> f64 {
+    let v_lin = 5.5
+    let (th, _) = retake.instruments.circuit.tanh_sech2(v_in / v_lin)
+    v_lin * th * std.f64.clamp(cv, 0.0, 1.35)
+}
+
+// ============================================================================
+// 7. Full Voice Render (`play_model_output`, `play_model`, `play`)
+// ============================================================================
+
+/// Truthful per-block provenance tags for the ARP Odyssey engine.
+pub fn odyssey_block_tags(rev: FilterRev) -> Vec<retake.instruments.circuit.BlockTag> {
+    let vcf_note = match rev {
+        .Rev4023 => "4023 Mk I 2-pole 12 dB/oct SVF (2x 1nF, damped Newton, diode-clamped res; hardware: unverified)",
+        .Rev4035 => "4035 Mk II 4-pole 24 dB/oct transistor ladder (4x 15nF, 2*V_T coupled Newton; hardware: unverified)",
+        .Rev4075 => "4075 Mk III 4-pole 24 dB/oct cascaded Norton/LM3900-style (4x 1nF, ~11.5 kHz ceiling; hardware: unverified)",
+    }
+    [
+        retake.instruments.circuit.BlockTag.new("vco_pair_duophonic", .Approximation, "Dual PolyBLEP saw/pulse VCOs, low/high duophonic priority & VCO1->VCO2 hard sync"),
+        retake.instruments.circuit.BlockTag.new("ring_mod_xor", .CircuitDerived, "CD4001 CMOS digital XOR of VCO 1 & VCO 2 square waves (oversampled)"),
+        retake.instruments.circuit.BlockTag.new("noise_and_sh", .Approximation, "White/Pink noise & LFO-clocked 2-ch S&H mixer with RC Lag"),
+        retake.instruments.circuit.BlockTag.new("vcf_submodule", .CircuitDerived, vcf_note),
+        retake.instruments.circuit.BlockTag.new("series_hpf", .CircuitDerived, "1-pole 6 dB/oct physical RC HPF (10 nF CapCompanion)"),
+        retake.instruments.circuit.BlockTag.new("eg_adsr_ar_vca", .Approximation, "Dual exponential RC ADSR + AR envelopes & CA3080-style OTA VCA"),
+    ]
+}
+
+/// Renders one trigger through the component-level ARP Odyssey engine, returning raw + hosted
+/// `Sound`s, limiter statistics, solver convergence telemetry, and truthful provenance tags.
+///
+/// Duophonic keyboard logic: when `t.hz` contains 2 or more pitches, VCO 1 tracks `min(hz)`
+/// (low-note priority) and VCO 2 tracks `max(hz)` (high-note priority) through the single shared
+/// VCF -> HPF -> VCA path.
+pub fn play_model_output(
+    t: retake.engine.Trigger,
+    patch: OdysseyPatch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let rel_s = std.f64.max(
+        if patch.vca_adsr_amt > 0.01 { patch.adsr_release } else { 0.04 },
+        if patch.vca_ar_amt > 0.01 { patch.ar_release } else { 0.04 },
+    )
+    let tail_s = std.f64.clamp(rel_s * 1.15 + 0.04, 0.06, 3.5)
+    let raw = retake.engine.Sound.new_capped(t.gate + tail_s, t.max_frames)
+    let n_frames = raw.frames()
+
+    // Duophonic low/high note assignment
+    let pitches = retake.instruments.trigger_pitches(t, 220.0)
+    let lo_hz = pitches[0]
+    let hi_hz = pitches[0]
+    for k in 1..pitches.len() {
+        if pitches[k] < lo_hz { lo_hz = pitches[k] }
+        if pitches[k] > hi_hz { hi_hz = pitches[k] }
+    }
+    let is_duo = pitches.len() >= 2 && (hi_hz - lo_hz).abs() > 0.01
+    let target_m1 = retake.instruments.hz_to_midi(lo_hz)
+    let target_m2 = retake.instruments.hz_to_midi(hi_hz)
+    let cur_m1 = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { target_m1 }
+    let cur_m2 = if t.from_hz > 0.0 && !is_duo { cur_m1 } else { target_m2 }
+
+    let porta_s = if patch.portamento > 0.001 {
+        0.004 * std.f64.pow(250.0, std.f64.clamp(patch.portamento, 0.0, 1.0))
+    } else if t.from_hz > 0.0 {
+        0.045
+    } else {
+        0.0005
+    }
+    let porta_coeff = 1.0 - (-retake.instruments.INV_RATE / porta_s).exp()
+
+    let us = profile.unit_seed
+    let trim_sc = std.f64.clamp(profile.tolerance_scale * patch.vintage, 0.0, 1.5)
+    let cal_vco1 = retake.instruments.circuit.component_offset(us, 0, COMP_VCO1_TUNE, 0.14, trim_sc)
+    let cal_vco2 = retake.instruments.circuit.component_offset(us, 0, COMP_VCO2_TUNE, 0.16, trim_sc)
+    let cal_cut_oct = retake.instruments.circuit.component_offset(us, 0, COMP_VCF_CUT_TRIM, 0.08, trim_sc)
+    let cal_res = retake.instruments.circuit.component_offset(us, 0, COMP_VCF_RES_TRIM, 0.025, trim_sc)
+
+    let ev_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(t.seed, 0, COMP_EVENT_PHASE))
+    let init_p1 = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { 0.0 }
+    let init_p2 = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { 0.17 }
+
+    let vco = OdysseyVcoPair.new(init_p1, init_p2)
+    let noise = OdysseyNoise.new(retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_NOISE_STREAM))
+    let thermal_rng = retake.engine.Rng.new(retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_THERMAL_STREAM))
+    let sh = OdysseySampleHold {}
+    let adsr = OdysseyAdsr.new(patch.adsr_attack, patch.adsr_decay, patch.adsr_sustain, patch.adsr_release)
+    let ar = OdysseyAr.new(patch.ar_attack, patch.ar_release)
+
+    let f4023 = Odyssey4023Filter.new(Filter4023Params.for_profile(profile, patch.vintage))
+    let f4035 = Odyssey4035Filter.new(Filter4035Params.for_profile(profile, patch.vintage))
+    let f4075 = Odyssey4075Filter.new(Filter4075Params.for_profile(profile, patch.vintage))
+    let hpf = OdysseyHpf.new(10.0e-9)
+    let dc_out = retake.instruments.DcBlocker.new(8.0)
+
+    let os_fac = if profile.oversample <= 1 { 2u64 } else { profile.oversample }
+    let rc = retake.instruments.circuit.RateConverter.new(os_fac)
+    let dt_sub = rc.step_dt(retake.instruments.RATE)
+
+    let lfo_hz = std.f64.clamp(patch.lfo_hz, 0.1, 40.0)
+    let lfo_phase: f64 = 0.0
+    let res_eff = std.f64.clamp(patch.vcf_res + cal_res, 0.0, 0.995)
+    let base_cut_log2 = std.f64.log2(std.f64.clamp(patch.vcf_cutoff_hz, 16.0, 22000.0))
+    let drive = std.f64.clamp(patch.vcf_drive, 0.1, 4.0)
+
+    let last_vco1_saw: f64 = 0.0
+
+    for i in 0..n_frames {
+        let sec = i.to_f64() * retake.instruments.INV_RATE
+        let gate_open = sec < t.gate
+
+        cur_m1 += porta_coeff * (target_m1 - cur_m1)
+        cur_m2 += porta_coeff * (target_m2 - cur_m2)
+
+        let env_adsr = adsr.tick(gate_open, retake.instruments.INV_RATE)
+        let env_ar = ar.tick(gate_open, retake.instruments.INV_RATE)
+
+        // LFO + Sample & Hold clock edge detection
+        let next_lfo = lfo_phase + lfo_hz * retake.instruments.INV_RATE
+        let lfo_edge = next_lfo >= 1.0
+        lfo_phase = if lfo_edge { next_lfo - next_lfo.floor() } else { next_lfo }
+        let lfo_sine = (retake.instruments.TAU * lfo_phase).sin()
+
+        let sh_noise = noise.tick(patch.noise_pink)
+        let sh_val = sh.tick(
+            lfo_edge,
+            last_vco1_saw,
+            sh_noise,
+            patch.sh_mix_vco1,
+            patch.sh_mix_noise,
+            patch.sh_lag,
+            retake.instruments.INV_RATE,
+        )
+
+        // Pitch calculations (1 V/oct)
+        let m1 = std.f64.clamp(
+            cur_m1 + patch.vco1_semi + cal_vco1 + lfo_sine * patch.vco1_lfo_amt + sh_val * patch.vco1_sh_amt,
+            -12.0, 144.0,
+        )
+        let m2 = std.f64.clamp(
+            cur_m2 + patch.vco2_semi + patch.vco2_fine + cal_vco2
+                + env_adsr * patch.vco2_adsr_amt
+                + sh_val * patch.vco2_sh_amt,
+            -12.0, 144.0,
+        )
+        let f1_hz = retake.instruments.midi_to_hz(m1)
+        let f2_hz = retake.instruments.midi_to_hz(m2)
+        let pw2 = std.f64.clamp(patch.vco2_pw + lfo_sine * patch.vco2_pwm_lfo * 0.42, 0.05, 0.95)
+
+        // VCF cutoff CV summing (1 V/oct)
+        let kbd_oct = ((cur_m1 - 60.0) / 12.0) * std.f64.clamp(patch.vcf_kbd, 0.0, 1.2)
+        let cut_oct = base_cut_log2
+            + kbd_oct
+            + env_adsr * patch.vcf_adsr_amt
+            + env_ar * patch.vcf_ar_amt
+            + sh_val * patch.vcf_sh_amt
+            + lfo_sine * patch.vcf_lfo_amt
+            + cal_cut_oct
+        let cutoff_hz = std.f64.clamp(std.f64.exp2(cut_oct), 16.0, 22000.0)
+
+        let vca_cv = std.f64.clamp(
+            patch.vca_gain_bias + patch.vca_ar_amt * env_ar + patch.vca_adsr_amt * env_adsr,
+            0.0, 1.25,
+        )
+
+        let out_sub: [f64; 8] = [0.0; 8]
+        for sub in 0..rc.factor {
+            let vo = vco.tick(
+                f1_hz, f2_hz,
+                patch.vco1_pulse, patch.vco1_pw,
+                patch.vco2_pulse, pw2,
+                patch.vco2_sync,
+                dt_sub,
+            )
+            last_vco1_saw = vo.vco1_saw
+
+            let n_audio = if profile.noise_enabled && patch.mix_noise > 1.0e-5 {
+                noise.tick(patch.noise_pink)
+            } else {
+                0.0
+            }
+
+            // Resistive audio mixer summing into VCF input (Volts)
+            let mix_unit = vo.vco1 * patch.mix_vco1
+                + vo.vco2 * patch.mix_vco2
+                + vo.ring_xor * patch.mix_ring
+                + n_audio * patch.mix_noise * 0.85
+            let thermal_v = if profile.noise_enabled { thermal_rng.noise() * 1.5e-4 } else { 0.0 }
+            let v_vcf_in = (mix_unit * 0.55 * drive) * NOMINAL_AUDIO_VOLTS + thermal_v
+
+            // Selected VCF submodule (4023 / 4035 / 4075)
+            let v_vcf_out = match patch.filter_rev {
+                .Rev4023 => f4023.step_dt(v_vcf_in, cutoff_hz, res_eff, dt_sub),
+                .Rev4035 => f4035.step_dt(v_vcf_in, cutoff_hz, res_eff, dt_sub),
+                .Rev4075 => f4075.step_dt(v_vcf_in, cutoff_hz, res_eff, dt_sub),
+            }
+
+            // Dedicated series 1-pole RC HPF -> CA3080 OTA VCA
+            let v_hpf = if patch.hpf_cutoff_hz > 16.5 {
+                hpf.step_dt(v_vcf_out, patch.hpf_cutoff_hz, dt_sub)
+            } else {
+                v_vcf_out
+            }
+            let v_vca = ota_vca_process(v_hpf, vca_cv)
+            out_sub[sub] = v_vca / NOMINAL_AUDIO_VOLTS
+        }
+
+        let y_raw = dc_out.process(rc.decimate_from(out_sub))
+        raw.set(i, y_raw, y_raw)
+
+        raw.trace("pitch", "Hz", i, f1_hz)
+        if is_duo {
+            raw.trace("pitch_2", "Hz", i, f2_hz)
+        }
+        raw.trace("cutoff", "Hz", i, cutoff_hz)
+        raw.trace("level", "", i, vca_cv * t.gain)
+        raw.trace("adsr", "", i, env_adsr)
+        if patch.vcf_sh_amt != 0.0 || patch.vco1_sh_amt != 0.0 || patch.vco2_sh_amt != 0.0 {
+            raw.trace("sh", "", i, sh_val)
+        }
+    }
+
+    let solver_stats = match patch.filter_rev {
+        .Rev4023 => f4023.stats,
+        .Rev4035 => f4035.stats,
+        .Rev4075 => f4075.stats,
+    }
+
+    let host_gain = patch.output_gain * t.gain
+    let (hosted, lim) = retake.instruments.circuit.host_stage(
+        raw, host_gain, patch.pan, 0.54, 0.68, profile.host_limit,
+    )
+    hosted.traces = raw.traces.clone()
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim,
+        solver: solver_stats,
+        profile,
+        blocks: odyssey_block_tags(patch.filter_rev),
+        volts_per_unit: NOMINAL_AUDIO_VOLTS,
+    }
+}
+
+/// Opt-in Retake-compatible component-model entry point returning hosted `Sound`.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    patch: OdysseyPatch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.engine.Sound {
+    play_model_output(t, patch, profile).hosted
+}
+
+/// Primary ARP Odyssey entry point returning a Retake-hosted `retake.engine.Sound`.
+pub fn play(t: retake.engine.Trigger, patch: OdysseyPatch) -> retake.engine.Sound {
+    play_model(t, patch, default_profile())
+}

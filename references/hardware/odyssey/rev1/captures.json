@@ -1,0 +1,87 @@
+{
+  "engine": "odyssey",
+  "revision": "rev1",
+  "hardware_target": "ARP Odyssey (Models 2800 Mk I 4023 / 2810 Mk II 4035 / 2820 Mk III 4075)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical ARP Odyssey recordings exist in this repository. All entries below are deterministic offline reference simulations or planned hardware capture protocols. Never treat missing captures as a hardware pass.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "vcf_in_sum / vca_out_raw",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_odyssey_three_filters",
+      "script": "references/hardware/offline/odyssey_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "filter_4023_12db_transfer_res_overdrive",
+        "filter_4035_24db_ladder_transfer_res_overdrive",
+        "filter_4075_24db_cascaded_ceiling_overdrive",
+        "step_size_convergence_2x_4x_8x_all_revs",
+        "self_oscillation_fc1000_all_revs"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "odyssey_2800_4023_cal_sweep",
+      "checksum": null,
+      "unit_id": "TBD_ODYSSEY_MK1_2800",
+      "revision": "Mk I (Model 2800, 4023 VCF)",
+      "tuning": "A4=440Hz after 30 min warm-up",
+      "patch_settings": "VCO 1 saw only, HPF bypass, 4023 VCF sweeps across 5 cutoffs x 4 resonances x 3 drive levels",
+      "stimulus": "Direct VCF audio-in sine sweep + 250 Hz overdrive tones",
+      "controller_timing": "Static slider holds, 3 s per step",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "odyssey_2810_4035_cal_sweep",
+      "checksum": null,
+      "unit_id": "TBD_ODYSSEY_MK2_2810",
+      "revision": "Mk II (Model 2810/2815, 4035 VCF)",
+      "tuning": "A4=440Hz after 30 min warm-up",
+      "patch_settings": "VCO 1 saw only, HPF bypass, 4035 ladder sweeps across 5 cutoffs x 4 resonances x 3 drive levels",
+      "stimulus": "Direct VCF audio-in sine sweep + 250 Hz overdrive tones",
+      "controller_timing": "Static slider holds, 3 s per step",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "odyssey_2820_4075_val_heldout",
+      "checksum": null,
+      "unit_id": "TBD_ODYSSEY_MK3_2820",
+      "revision": "Mk III (Model 2820/2823, 4075 VCF)",
+      "tuning": "A4=440Hz after 30 min warm-up",
+      "patch_settings": "4075 upper-cutoff rolloff verification (10-18 kHz), hard sync lead, XOR ring mod, S&H stepped sequence",
+      "stimulus": "Direct VCF sine sweep + played duophonic/sync diagnostic sequences",
+      "controller_timing": "Gate 0.5 s / 1.5 s, repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+U_4023,ARP 4023 Submodule,2-pole 12 dB/oct SVF VCF,unverified,potted module spread,27.0,Circuit-derived (topology) / Approximation (knee),fixed,Mk I (Model 2800) encapsulated 12 dB/oct dual-integrator VCF
+C_4023_1..2,Polystyrene/Mylar cap,1.0 nF,unverified,+-5%,27.0,Circuit-derived,fixed,Two integrating capacitors in 4023 state-variable filter
+R_LEAK_4023,Effective pole shunt,200 MOhm,unverified,est.,27.0,Approximation,fitted,Op-amp / buffer leakage across 4023 integrating nodes
+U_4035,ARP 4035 Submodule,4-pole 24 dB/oct transistor ladder VCF,unverified,potted module spread,27.0,Circuit-derived,fixed,Mk II (Models 2810-2815) Moog-style matched NPN transistor ladder; V_T = 25.865 mV at 300.15 K
+C_4035_1..4,Mylar/Film cap,15 nF,unverified,+-5%,27.0,Circuit-derived,fixed,Four matched ladder stage capacitors in 4035 submodule
+R_IN_4035,Input divider ratio,gamma = 0.042,unverified,+-2%,27.0,Circuit-derived,fixed,Attenuates audio mixer into 4035 ladder base differential pair (2*V_T = 51.73 mV)
+R_LEAK_4035,Ladder buffer shunt,50 MOhm,unverified,est.,27.0,Approximation,fitted,Finite transistor beta & differential output buffer loading
+U_4075,ARP 4075 Submodule,4-pole 24 dB/oct cascaded VCF,unverified,potted module spread,27.0,Circuit-derived (cascade) / Approximation (Norton mirror),fixed,Mk III (Models 2820-2823) cascaded transistor / LM3900-style VCF
+C_4075_1..4,Film cap,1.0 nF,unverified,+-5%,27.0,Circuit-derived,fixed,Four cascaded stage capacitors in 4075 submodule
+F_CEIL_4075,4075 upper cutoff ceiling,11500 Hz,unverified,+-10%,27.0,Circuit-derived (documented ARP design error),fitted,Asymptotic current ceiling from stock 4075 exponential converter resistor values
+C_HPF,Film capacitor,10 nF,unverified,+-5%,27.0,Circuit-derived,fixed,Series 1-pole HPF capacitor between VCF and VCA (variable R_hp ~2 kOhm to 1 MOhm)
+U_RING,CD4001 CMOS Gate,Digital XOR Ring Modulator,unverified,CMOS logic,27.0,Circuit-derived,fixed,XOR of VCO 1 and VCO 2 square outputs mapped to bipolar audio bus
+U_VCO1_2,Discrete saw/pulse VCOs,Dual 1 V/oct VCOs,unverified,trim calibrated,27.0,Approximation,fixed,VCO 1 (master / low note) and VCO 2 (sync slave / high note)
+C_SH,Polystyrene hold cap,10 nF,unverified,+-5%,27.0,Approximation,fixed,Sample & Hold storage capacitor with variable RC Lag slew limiter
+U_EG_ADSR_AR,Discrete RC EGs,ADSR + AR Envelopes,unverified,+-10%,27.0,Approximation,fixed,Dual exponential RC envelope generators (ADSR and AR)
+U_VCA,CA3080-style OTA,Output VCA,unverified,IC lot spread,27.0,Approximation,fixed,Differential-pair OTA VCA with initial VCA Gain bias and EG control

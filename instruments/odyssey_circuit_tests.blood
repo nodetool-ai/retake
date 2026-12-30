@@ -1,0 +1,381 @@
+namespace retake.instruments.odyssey
+
+// Comprehensive component-level circuit verification suite for the ARP Odyssey.
+// Every test name includes both `odyssey` and `circuit` so `blood test instruments --release -k odyssey`
+// and `blood test instruments --release -k circuit` both select all tests.
+
+/// Streaming Goertzel single-bin DFT helper (zero heap allocation).
+@derive(Copy)
+priv struct Goertzel {
+    coeff: f64 = 0.0,
+    cos_w: f64 = 0.0,
+    sin_w: f64 = 0.0,
+    q1: f64 = 0.0,
+    q2: f64 = 0.0,
+    n: u64 = 0,
+}
+
+priv fn Goertzel.new(target_hz: f64, sample_rate: f64) -> Goertzel {
+    let w = retake.instruments.TAU * target_hz / sample_rate
+    let cw = w.cos()
+    let sw = w.sin()
+    Goertzel { coeff: 2.0 * cw, cos_w: cw, sin_w: sw }
+}
+
+@inline
+priv fn Goertzel.push(mut g: Goertzel, x: f64) {
+    let q0 = g.coeff * g.q1 - g.q2 + x
+    g.q2 = g.q1
+    g.q1 = q0
+    g.n += 1
+}
+
+priv fn Goertzel.amplitude(g: Goertzel) -> f64 {
+    if g.n == 0 { return 0.0 }
+    let re = g.q1 - g.q2 * g.cos_w
+    let im = g.q2 * g.sin_w
+    (2.0 * (re * re + im * im).sqrt()) / g.n.to_f64()
+}
+
+priv fn db20(x: f64) -> f64 {
+    20.0 * std.f64.log10(std.f64.max(x.abs(), 1.0e-15))
+}
+
+priv fn measure_filter_gain_db(
+    rev: FilterRev,
+    freq_hz: f64,
+    fc_hz: f64,
+    res01: f64,
+    amp_v: f64,
+    os_factor: u64,
+) -> (f64, u64) {
+    let sr = retake.instruments.RATE * os_factor.to_f64()
+    let h = 1.0 / sr
+    let f4023 = Odyssey4023Filter.new(Filter4023Params {})
+    let f4035 = Odyssey4035Filter.new(Filter4035Params {})
+    let f4075 = Odyssey4075Filter.new(Filter4075Params {})
+
+    let n_settle = (0.04 * sr).to_u64()
+    let n_meas = (0.04 * sr).to_u64()
+    let omega = retake.instruments.TAU * freq_hz / sr
+    let g = Goertzel.new(freq_hz, sr)
+
+    for i in 0..(n_settle + n_meas) {
+        let vin = amp_v * (omega * i.to_f64()).sin()
+        let y = match rev {
+            .Rev4023 => f4023.step_dt(vin, fc_hz, res01, h),
+            .Rev4035 => f4035.step_dt(vin, fc_hz, res01, h),
+            .Rev4075 => f4075.step_dt(vin, fc_hz, res01, h),
+        }
+        assert y.is_finite()
+        if i >= n_settle { g.push(y) }
+    }
+    let fails = match rev {
+        .Rev4023 => f4023.stats.failures,
+        .Rev4035 => f4035.stats.failures,
+        .Rev4075 => f4075.stats.failures,
+    }
+    (db20(g.amplitude() / amp_v), fails)
+}
+
+priv fn measure_filter_h1_h2_h3(
+    rev: FilterRev,
+    f0_hz: f64,
+    fc_hz: f64,
+    res01: f64,
+    drive_v: f64,
+) -> (f64, f64, f64, u64) {
+    let sr = retake.instruments.RATE * 4.0
+    let h = 1.0 / sr
+    let f4023 = Odyssey4023Filter.new(Filter4023Params {})
+    let f4035 = Odyssey4035Filter.new(Filter4035Params {})
+    let f4075 = Odyssey4075Filter.new(Filter4075Params {})
+
+    let n_settle = (0.04 * sr).to_u64()
+    let n_meas = (0.04 * sr).to_u64()
+    let omega = retake.instruments.TAU * f0_hz / sr
+    let g1 = Goertzel.new(f0_hz, sr)
+    let g2 = Goertzel.new(2.0 * f0_hz, sr)
+    let g3 = Goertzel.new(3.0 * f0_hz, sr)
+
+    for i in 0..(n_settle + n_meas) {
+        let vin = drive_v * (omega * i.to_f64()).sin()
+        let y = match rev {
+            .Rev4023 => f4023.step_dt(vin, fc_hz, res01, h),
+            .Rev4035 => f4035.step_dt(vin, fc_hz, res01, h),
+            .Rev4075 => f4075.step_dt(vin, fc_hz, res01, h),
+        }
+        assert y.is_finite()
+        if i >= n_settle {
+            g1.push(y); g2.push(y); g3.push(y)
+        }
+    }
+    let fails = match rev {
+        .Rev4023 => f4023.stats.failures,
+        .Rev4035 => f4035.stats.failures,
+        .Rev4075 => f4075.stats.failures,
+    }
+    (g1.amplitude(), g2.amplitude(), g3.amplitude(), fails)
+}
+
+priv fn trig(hz: f64 = 220.0, gate: f64 = 0.25, seed: u64 = 2810, max_frames: u64 = 0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: "odyssey", gate, hz: [hz], from_hz: 0.0, gain: 1.0, vowel: "", seed, beat: 0.5, max_frames,
+    }
+}
+
+priv fn sound_rms_peak(s: retake.engine.Sound) -> (f64, f64) {
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        if v.abs() > peak { peak = v.abs() }
+        sq += v * v
+    }
+    let rms = if s.samples.is_empty() { 0.0 } else { (sq / s.samples.len().to_f64()).sqrt() }
+    (rms, peak)
+}
+
+// ============================================================================
+// 1. All Three Filter Revisions: 12 dB/oct vs 24 dB/oct Slopes & Convergence
+// ============================================================================
+
+test "odyssey circuit filter slopes 4023 vs 4035 vs 4075 and convergence" {
+    // A) 4023 (12 dB/oct 2-pole): -6 dB at fc=1000 Hz, ~10.6 dB/oct slope from 2k to 4k
+    let (g4023_fc, f0) = measure_filter_gain_db(.Rev4023, 1000.0, 1000.0, 0.0, 0.005, 4)
+    let (g4023_2k, f1) = measure_filter_gain_db(.Rev4023, 2000.0, 1000.0, 0.0, 0.005, 4)
+    let (g4023_4k, f2) = measure_filter_gain_db(.Rev4023, 4000.0, 1000.0, 0.0, 0.005, 4)
+    assert f0 == 0 && f1 == 0 && f2 == 0
+    assert (g4023_fc - (-6.03)).abs() < 0.35
+    let slope_4023 = g4023_2k - g4023_4k
+    assert slope_4023 > 9.5 && slope_4023 < 12.2
+
+    // B) 4035 (24 dB/oct 4-pole ladder): -12 dB at fc=1000 Hz, ~21.3 dB/oct slope from 2k to 4k
+    let (g4035_fc, f3) = measure_filter_gain_db(.Rev4035, 1000.0, 1000.0, 0.0, 0.005, 4)
+    let (g4035_2k, f4) = measure_filter_gain_db(.Rev4035, 2000.0, 1000.0, 0.0, 0.005, 4)
+    let (g4035_4k, f5) = measure_filter_gain_db(.Rev4035, 4000.0, 1000.0, 0.0, 0.005, 4)
+    assert f3 == 0 && f4 == 0 && f5 == 0
+    assert (g4035_fc - (-12.05)).abs() < 0.35
+    let slope_4035 = g4035_2k - g4035_4k
+    assert slope_4035 > 19.5 && slope_4035 < 24.2
+    assert slope_4035 > slope_4023 + 8.0
+
+    // C) 4075 (24 dB/oct 4-pole cascaded): -12 dB at fc=1000 Hz, ~21.3 dB/oct slope
+    let (g4075_fc, f6) = measure_filter_gain_db(.Rev4075, 1000.0, 1000.0, 0.0, 0.005, 4)
+    let (g4075_2k, f7) = measure_filter_gain_db(.Rev4075, 2000.0, 1000.0, 0.0, 0.005, 4)
+    let (g4075_4k, f8) = measure_filter_gain_db(.Rev4075, 4000.0, 1000.0, 0.0, 0.005, 4)
+    assert f6 == 0 && f7 == 0 && f8 == 0
+    assert (g4075_fc - (-12.10)).abs() < 0.40
+    let slope_4075 = g4075_2k - g4075_4k
+    assert slope_4075 > 19.5 && slope_4075 < 24.2
+
+    // D) Characteristic 4075 upper-cutoff rolloff (~11.5 kHz ceiling):
+    //    At fc_req = 18 kHz, 12 kHz tone is markedly darker on 4075 than 4035 or 4023
+    let (hi_4023, _) = measure_filter_gain_db(.Rev4023, 12000.0, 18000.0, 0.0, 0.005, 4)
+    let (hi_4035, _) = measure_filter_gain_db(.Rev4035, 12000.0, 18000.0, 0.0, 0.005, 4)
+    let (hi_4075, _) = measure_filter_gain_db(.Rev4075, 12000.0, 18000.0, 0.0, 0.005, 4)
+    assert hi_4075 < hi_4035 - 6.0
+    assert hi_4075 < hi_4023 - 9.0
+
+    // E) Step-size convergence (4x vs 8x < 0.1 dB) on all three submodules
+    let revs: [FilterRev; 3] = [.Rev4023, .Rev4035, .Rev4075]
+    for r_i in 0..3u64 {
+        let (g4, fa) = measure_filter_gain_db(revs[r_i], 250.0, 1000.0, 0.50, 0.01, 4)
+        let (g8, fb) = measure_filter_gain_db(revs[r_i], 250.0, 1000.0, 0.50, 0.01, 8)
+        assert fa == 0 && fb == 0
+        assert (g4 - g8).abs() < 0.1
+    }
+}
+
+// ============================================================================
+// 2. Distinct Saturation Signatures & Self-Oscillation Across 4023 / 4035 / 4075
+// ============================================================================
+
+test "odyssey circuit filter saturation signatures and self oscillation" {
+    // Overdrive at 250 Hz, fc=1200 Hz, res=0.40, drive=2.0 Vpk:
+    // - 4035 ladder: strong odd H3 (> -25 dBc), near-zero even H2 (< -100 dBc)
+    // - 4075 Norton cascaded: distinct asymmetric even H2 (much stronger than 4035) + odd H3
+    // - 4023 SVF: distinct lower THD than 4035 ladder at equal drive
+    let (a1_23, a2_23, a3_23, f23) = measure_filter_h1_h2_h3(.Rev4023, 250.0, 1200.0, 0.40, 2.0)
+    let (a1_35, a2_35, a3_35, f35) = measure_filter_h1_h2_h3(.Rev4035, 250.0, 1200.0, 0.40, 2.0)
+    let (a1_75, a2_75, a3_75, f75) = measure_filter_h1_h2_h3(.Rev4075, 250.0, 1200.0, 0.40, 2.0)
+    assert f23 == 0 && f35 == 0 && f75 == 0
+
+    let h2_35_dbc = db20(a2_35 / std.f64.max(a1_35, 1.0e-12))
+    let h3_35_dbc = db20(a3_35 / std.f64.max(a1_35, 1.0e-12))
+    let h2_75_dbc = db20(a2_75 / std.f64.max(a1_75, 1.0e-12))
+    let h3_75_dbc = db20(a3_75 / std.f64.max(a1_75, 1.0e-12))
+    let h3_23_dbc = db20(a3_23 / std.f64.max(a1_23, 1.0e-12))
+
+    // 4035: odd-dominant ladder saturation
+    assert h3_35_dbc > -25.0
+    assert h2_35_dbc < -90.0
+    // 4075: asymmetric Norton mirror produces substantial H2 (> 30 dB above 4035's H2)
+    assert h2_75_dbc > h2_35_dbc + 30.0
+    assert h2_75_dbc > -58.0
+    // 4023: cleaner H3 than heavily driven 4035 ladder
+    assert h3_35_dbc > h3_23_dbc + 15.0
+
+    // Self-oscillation stability at res = 0.99, fc = 1000 Hz across all 3 submodules
+    let sr = retake.instruments.RATE * 4.0
+    let h = 1.0 / sr
+    let n_tot = (0.16 * sr).to_u64()
+    let tail_i = (0.11 * sr).to_u64()
+
+    let flt23 = Odyssey4023Filter.new(Filter4023Params {})
+    let flt35 = Odyssey4035Filter.new(Filter4035Params {})
+    let flt75 = Odyssey4075Filter.new(Filter4075Params {})
+    let pk23: f64 = 0.0
+    let pk35: f64 = 0.0
+    let pk75: f64 = 0.0
+
+    for i in 0..n_tot {
+        let kick = if i < 4 { 0.005 } else { 0.0 }
+        let y23 = flt23.step_dt(kick, 1000.0, 0.99, h)
+        let y35 = flt35.step_dt(kick, 1000.0, 0.99, h)
+        let y75 = flt75.step_dt(kick, 1000.0, 0.99, h)
+        assert y23.is_finite() && y35.is_finite() && y75.is_finite()
+        if i >= tail_i {
+            if y23.abs() > pk23 { pk23 = y23.abs() }
+            if y35.abs() > pk35 { pk35 = y35.abs() }
+            if y75.abs() > pk75 { pk75 = y75.abs() }
+        }
+    }
+    assert flt23.stats.failures == 0 && flt35.stats.failures == 0 && flt75.stats.failures == 0
+    assert pk23 > 0.05 && pk23 < 8.0
+    assert pk35 > 0.02 && pk35 < 8.0
+    assert pk75 > 0.05 && pk75 < 8.0
+}
+
+// ============================================================================
+// 3. Series RC HPF, CMOS XOR Ring Modulator, Hard Sync & Sample & Hold
+// ============================================================================
+
+test "odyssey circuit hpf xor ring mod hard sync and sample hold" {
+    // A) Physical 1-pole RC HPF (10 nF CapCompanion) attenuates 100 Hz while passing 4 kHz at fc=800 Hz
+    let sr = retake.instruments.RATE * 4.0
+    let h = 1.0 / sr
+    let hpf_lo = OdysseyHpf.new(10.0e-9)
+    let hpf_hi = OdysseyHpf.new(10.0e-9)
+    let g_lo = Goertzel.new(100.0, sr)
+    let g_hi = Goertzel.new(4000.0, sr)
+    let n_hp = (0.06 * sr).to_u64()
+    for i in 0..n_hp {
+        let s_lo = (retake.instruments.TAU * 100.0 * i.to_f64() * h).sin()
+        let s_hi = (retake.instruments.TAU * 4000.0 * i.to_f64() * h).sin()
+        let y_lo = hpf_lo.step_dt(s_lo, 800.0, h)
+        let y_hi = hpf_hi.step_dt(s_hi, 800.0, h)
+        if i >= n_hp / 2 {
+            g_lo.push(y_lo); g_hi.push(y_hi)
+        }
+    }
+    assert db20(g_lo.amplitude()) < -15.0
+    assert db20(g_hi.amplitude()) > -0.5
+
+    // B) CD4001 CMOS XOR Ring Modulator: VCO1=300 Hz, VCO2=500 Hz produces strong 200 Hz & 800 Hz sidebands
+    let vco_rm = OdysseyVcoPair.new(0.0, 0.0)
+    let g200 = Goertzel.new(200.0, sr)
+    let g300 = Goertzel.new(300.0, sr)
+    let g800 = Goertzel.new(800.0, sr)
+    let n_rm = (0.05 * sr).to_u64()
+    for _ in 0..n_rm {
+        let vo = vco_rm.tick(300.0, 500.0, true, 0.5, true, 0.5, false, h)
+        assert vo.ring_xor == 1.0 || vo.ring_xor == -1.0
+        g200.push(vo.ring_xor)
+        g300.push(vo.ring_xor)
+        g800.push(vo.ring_xor)
+    }
+    // XOR of 300 & 500 Hz squares has strong |500-300|=200 Hz & 500+300=800 Hz sidebands, suppressed 300 Hz carrier
+    assert g200.amplitude() > 0.35
+    assert g800.amplitude() > 0.35
+    assert g300.amplitude() < 0.05
+
+    // C) VCO 1 -> VCO 2 Hard Sync: locks VCO 2 fundamental to VCO 1 (200 Hz) even when VCO 2 is tuned to 530 Hz
+    let vco_sync = OdysseyVcoPair.new(0.0, 0.0)
+    let g_m200 = Goertzel.new(200.0, sr)
+    let g_s530 = Goertzel.new(530.0, sr)
+    for _ in 0..n_rm {
+        let vo = vco_sync.tick(200.0, 530.0, false, 0.5, false, 0.5, true, h)
+        g_m200.push(vo.vco2)
+        g_s530.push(vo.vco2)
+    }
+    assert g_m200.amplitude() > g_s530.amplitude() * 2.0
+
+    // D) Sample & Hold (S&H) mixer + RC Lag: holds constant between clock edges and smooths with lag
+    let sh_step = OdysseySampleHold {}
+    let sh_lag = OdysseySampleHold {}
+    let rng = retake.engine.Rng.new(4075)
+    let first_hold = sh_step.tick(true, 0.5, rng.noise(), 0.5, 0.5, 0.0, retake.instruments.INV_RATE)
+    let same_hold = sh_step.tick(false, -0.9, rng.noise(), 0.5, 0.5, 0.0, retake.instruments.INV_RATE)
+    assert first_hold == same_hold
+    let next_hold = sh_step.tick(true, -0.9, rng.noise(), 0.5, 0.5, 0.0, retake.instruments.INV_RATE)
+    assert next_hold != first_hold
+
+    let l0 = sh_lag.tick(true, 1.0, 0.0, 1.0, 0.0, 0.6, retake.instruments.INV_RATE)
+    let l1 = sh_lag.tick(true, -1.0, 0.0, 1.0, 0.0, 0.6, retake.instruments.INV_RATE)
+    // Lag prevents an instantaneous jump from +1.0 to -1.0
+    assert (l1 - l0).abs() < 0.5
+}
+
+// ============================================================================
+// 4. Full Presets, Duophonic Priority, Determinism & Capped-Prefix Equality
+// ============================================================================
+
+test "odyssey circuit presets duophonic determinism and capped prefix" {
+    let prof = default_profile(2810, 0.25)
+    let presets: [OdysseyPatch; 8] = [
+        funk_4035_lead(),
+        whiteface_4023_bass(),
+        mk3_4075_sync(),
+        ring_mod_sci_fi(),
+        sh_stepped_arp(),
+        duophonic_fifth(),
+        mk1_4023_brass(),
+        mk3_4075_sub_drone(),
+    ]
+
+    for k in 0..8u64 {
+        let out = play_model_output(trig(220.0, 0.18, 100 + k), presets[k], prof)
+        assert out.is_clean()
+        assert out.solver.solves > 0
+        assert out.solver.failures == 0
+        assert out.volts_per_unit == NOMINAL_AUDIO_VOLTS
+        let (rms_raw, pk_raw) = sound_rms_peak(out.raw)
+        let (rms_host, pk_host) = sound_rms_peak(out.hosted)
+        assert rms_raw > 0.01 && pk_raw < 10.0
+        assert rms_host > 0.005 && pk_host <= 0.70
+    }
+
+    // Duophonic low/high note priority: passing [220, 330] emits both pitch (220) and pitch_2 (330) traces
+    let duo_trig = retake.engine.Trigger {
+        sound: "odyssey", gate: 0.20, hz: [330.0, 220.0], from_hz: 0.0, gain: 1.0, vowel: "", seed: 77, beat: 0.5,
+    }
+    let duo_out = play_model_output(duo_trig, duophonic_fifth(), default_profile(77, 0.0))
+    assert duo_out.is_clean()
+    let has_pitch2 = false
+    for ti in 0..duo_out.hosted.traces.len() {
+        if duo_out.hosted.traces[ti].name == "pitch_2" {
+            has_pitch2 = true
+        }
+    }
+    assert has_pitch2
+
+    // Determinism: identical trigger + patch + profile produces bit-identical output
+    let a = play_model(trig(196.0, 0.16, 4035), funk_4035_lead(), prof)
+    let b = play_model(trig(196.0, 0.16, 4035), funk_4035_lead(), prof)
+    assert a.samples.len() == b.samples.len()
+    for i in 0..a.samples.len() {
+        assert a.samples[i] == b.samples[i]
+    }
+
+    // Capped-prefix equality: max_frames render matches full render sample-for-sample on prefix
+    let cap_n: u64 = 3072
+    let full = play(trig(146.83, 0.22, 4023, 0), whiteface_4023_bass())
+    let capped = play(trig(146.83, 0.22, 4023, cap_n), whiteface_4023_bass())
+    assert capped.frames() == cap_n
+    assert full.frames() > cap_n
+    for i in 0..(cap_n * 2) {
+        assert capped.samples[i] == full.samples[i]
+    }
+}
