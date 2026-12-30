@@ -1,0 +1,21 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+IC_TOG,MK50240,12-note Top-Octave Generator (2.00024 MHz),unverified,datasheet spec,26.85,Circuit-derived (S1/S2),fixed,Integer divisors 478..253 for C8..B8; max error 1.194 cents vs 12-TET
+IC_DIV_1_12,CD4024 (x12),7-stage binary ripple counter,unverified,datasheet spec,26.85,Circuit-derived (S1),fixed,Phase-locked divide-by-2^k chains per pitch class
+R_LADDER,R-2R-4R-8R resistor network,22k / 47k / 100k / 220k,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Sums 4 consecutive binary divider outputs into 16-step staircase sawtooth
+C_KEY_ENV,Per-key keying capacitor,1.0 uF,unverified,+-10%,26.85,Circuit-derived (S1),fixed,RC timing capacitor for per-key Crescendo (attack) & Sustain (release)
+R_CRESC,Crescendo attack pot + series R,4.7 kOhm to 1.0 MOhm,unverified,+-10%,26.85,Circuit-derived (S1),fixed,Sets RC attack time constant tau_att = R_att * C_env (4.7 ms to 1.0 s)
+R_SUST,Sustain release pot + series R,15 kOhm to 2.2 MOhm,unverified,+-10%,26.85,Circuit-derived (S1),fixed,Sets RC release time constant tau_rel = R_rel * C_env (15 ms to 2.2 s)
+FLT_VIOLIN,Active MFB + Sallen-Key formant,HP 320 Hz + BP 1.15/3.1 kHz + LP 6.2 kHz,unverified,+-5%,26.85,Approximation (S1),fitted,4-foot Violin bright bowed string formant bank
+FLT_VIOLA,Active MFB + Sallen-Key formant,HP 190 Hz + BP 480/1450 Hz + LP 4.2 kHz,unverified,+-5%,26.85,Approximation (S1),fitted,8-foot Viola warm mid-range string formant bank
+FLT_CELLO,Active MFB + Sallen-Key formant,HP 95 Hz + BP 240/780 Hz + LP 2.4 kHz,unverified,+-5%,26.85,Approximation (S1),fitted,8-foot Cello resonant chest string formant bank
+FLT_CBASS,Active MFB + Sallen-Key formant,HP 42 Hz + BP 145 Hz + LP 540 Hz,unverified,+-5%,26.85,Approximation (S1),fitted,16-foot Contrabass fundamental bass formant bank
+FLT_HORN,Active MFB + Sallen-Key formant,HP 140 Hz + BP 550 Hz + LP 1.45 kHz,unverified,+-5%,26.85,Approximation (S1),fitted,8-foot French Horn warm mellow brass formant bank
+FLT_TRUMPET,Active MFB + Sallen-Key formant,HP 420 Hz + BP 1.85/3.7 kHz + LP 5.4 kHz,unverified,+-5%,26.85,Approximation (S1),fitted,4-foot Trumpet bright nasal brass formant bank
+IC_BBD_ABC,TDA1022 (x3),512-stage two-phase BBD,unverified,datasheet spec,26.85,Circuit-derived (S1/S3),fixed,3 parallel 512-stage BBDs; exact delay t_D = 256 / f_clk
+OSC_LFO_SLOW,3-phase RC phase-shift LFO,0.60 Hz (0/120/240 deg),unverified,+-10%,26.85,Circuit-derived (S1/S4),fitted,Slow chorus sweep (+-1.35 ms nominal excursion)
+OSC_LFO_FAST,3-phase RC phase-shift LFO,6.00 Hz (0/120/240 deg),unverified,+-10%,26.85,Circuit-derived (S1/S4),fitted,Fast vibrato shimmer (+-0.28 ms nominal excursion)
+NET_PRE_EMPH,RC pre-emphasis shelf,R1=22k || C1=2.2nF R2=22k Rload=100k,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Pre-BBD HF boost improving BBD SNR
+LPF_AA,3rd-order Sallen-Key + RC LPF,fc = 8.5 kHz R=10k Rload=100k,unverified,+-5%,26.85,Circuit-derived (S1/S4),fitted,Pre-BBD anti-aliasing low-pass filter
+LPF_RECON_ABC,3rd-order Sallen-Key + RC LPF (x3),fc = 8.2 kHz R=10k Rload=44k,unverified,+-5%,26.85,Circuit-derived (S1/S4),fitted,Post-BBD clock-removal reconstruction filter per BBD line
+NET_DE_EMPH_ABC,RC de-emphasis shelf (x3),R3=22k R4=15k C2=1.47nF Rload=100k,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Complementary post-BBD HF de-emphasis
+CTE_LOSS,TDA1022 transfer inefficiency,0.00025 per transfer,unverified,est.,26.85,Approximation,fitted,Models cumulative HF smearing across 512 transfers (0.0 in clean mode)

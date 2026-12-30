@@ -1,0 +1,12 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,Main analog +15V rail,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,Main analog -15V rail,none,N/A,Circuit-derived
+tog_master_clk,DGND,Hz,+7.5 V CMOS,CMOS,LC/XTAL osc,2.00024 MHz nominal,MK50240 Pin 2 clock input,none,N/A (clock Hz),Circuit-derived
+div_saw_key,AGND,V,0.0 V (AC-coupled),~47 kOhm,~10 kOhm,-2.5 to +2.5 Vpk,CD4024 + R-2R-4R-8R sawtooth output per key,pitch (Hz),0.4 unit/V,Circuit-derived
+key_env_cap,AGND,V,0.0 to +15.0 V,~1 MOhm,R_att / R_rel,0.0 to +15.0 V,Per-key 1.0 uF RC Crescendo/Sustain capacitor,level (normalized 0..1),0.0667 unit/V,Circuit-derived
+formant_bus_mono,AGND,V,0.0 V (AC-coupled),~22 kOhm,~1 kOhm,-2.0 to +2.0 Vpk,Summed 6-voice formant bus before Ensemble board,none,0.5 unit/V (1.0 unit = 2.0 Vpk),Approximation
+bbd_pre_lpf_out,AGND,V,+6.5 V (TDA1022 bias),~100 kOhm,~1 kOhm,1.3 Vrms nominal AC on bias,Pre-emphasis + 8.5 kHz AA LPF into TDA1022 A/B/C,none,0.5 unit/V,Circuit-derived
+bbd_clk_a_phi12,AGND,Hz,0 to -15 V clock,CMOS gate,VCO clock A,45.6 to 107.3 kHz (0 deg LFO),TDA1022 Line A Phi1/Phi2 clock pins,ensemble_delay_a (ms),N/A (clock Hz / delay ms),Circuit-derived
+bbd_clk_b_phi12,AGND,Hz,0 to -15 V clock,CMOS gate,VCO clock B,45.6 to 107.3 kHz (120 deg LFO),TDA1022 Line B Phi1/Phi2 clock pins,none,N/A (clock Hz),Circuit-derived
+bbd_clk_c_phi12,AGND,Hz,0 to -15 V clock,CMOS gate,VCO clock C,45.6 to 107.3 kHz (240 deg LFO),TDA1022 Line C Phi1/Phi2 clock pins,none,N/A (clock Hz),Circuit-derived
+ensemble_out_lr,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,Post-reconstruction 3-phase ensemble output before host limiter,raw Sound L/R,1.0 Retake sample = 2.0 Vpk,Circuit-derived / Approximation

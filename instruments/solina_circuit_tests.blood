@@ -1,0 +1,431 @@
+namespace retake.instruments.solina_circuit_tests
+
+// Comprehensive circuit-level tests for the ARP / Eminent Solina String Ensemble (`solina`).
+// Every test name includes both `solina` and `circuit`.
+
+priv fn goertzel_mag(samples: Vec<f64>, start: u64, len: u64, freq_hz: f64) -> f64 {
+    let w = retake.instruments.TAU * freq_hz * retake.instruments.INV_RATE
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let n_f = len.to_f64()
+    for i in 0..len {
+        let win = 0.5 - 0.5 * (retake.instruments.TAU * i.to_f64() / n_f).cos()
+        let x = samples[start + i] * win
+        let ang = w * i.to_f64()
+        re += x * ang.cos()
+        im -= x * ang.sin()
+    }
+    4.0 * (re * re + im * im).sqrt() / n_f
+}
+
+priv fn make_trig(hz: Vec<f64>, gate: f64, gain: f64, seed: u64, max_frames: u64 = 0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: "solina",
+        gate,
+        hz: hz.clone(),
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+        max_frames,
+    }
+}
+
+priv fn measure_tda1022_pulse_delay_explicit(clk_hz: f64) -> (f64, u64) {
+    let bbd = retake.instruments.solina.Tda1022Explicit.new(true, 100)
+    let t0: f64 = 60.0
+    let sigma: f64 = 4.5
+    let n_samples: u64 = 750
+    let w_sum: f64 = 0.0
+    let wt_sum: f64 = 0.0
+    for i in 0..n_samples {
+        let ti = i.to_f64()
+        let d = (ti - t0) / sigma
+        let x = if d.abs() < 8.0 { (-0.5 * d * d).exp() } else { 0.0 }
+        let y = bbd.tick(x, clk_hz)
+        let e = y * y
+        w_sum += e
+        wt_sum += ti * e
+    }
+    assert w_sum > 0.1
+    ((wt_sum / w_sum) - t0, bbd.transfer_count)
+}
+
+priv fn measure_tda1022_pulse_delay_compact(clk_hz: f64) -> (f64, u64) {
+    let bbd = retake.instruments.solina.Tda1022Compact.new(true, 100)
+    let t0: f64 = 60.0
+    let sigma: f64 = 4.5
+    let n_samples: u64 = 750
+    let w_sum: f64 = 0.0
+    let wt_sum: f64 = 0.0
+    for i in 0..n_samples {
+        let ti = i.to_f64()
+        let d = (ti - t0) / sigma
+        let x = if d.abs() < 8.0 { (-0.5 * d * d).exp() } else { 0.0 }
+        let y = bbd.tick(x, clk_hz)
+        let e = y * y
+        w_sum += e
+        wt_sum += ti * e
+    }
+    assert w_sum > 0.1
+    ((wt_sum / w_sum) - t0, bbd.transfer_count)
+}
+
+test "solina circuit MK50240 divide-down pitch accuracy and octave phase locking" {
+    // 1. Verify MK50240 integer division ratios across all 12 pitch classes (C4..B4)
+    //    stay within 1.25 cents of 12-TET and match exact CD4024 power-of-2 octave ratios.
+    let max_cents: f64 = 0.0
+    for pc in 0..12i64 {
+        let midi4 = 60 + pc
+        let f_mk = retake.instruments.solina.mk50240_freq_hz(midi4)
+        let f_et = retake.instruments.midi_to_hz(midi4.to_f64())
+        let cents = (1200.0 * std.f64.log2(f_mk / f_et)).abs()
+        if cents > max_cents { max_cents = cents }
+        // Exact divide-by-2 across octaves (C3 = C4/2, C5 = C4*2)
+        let f_oct3 = retake.instruments.solina.mk50240_freq_hz(midi4 - 12)
+        let f_oct5 = retake.instruments.solina.mk50240_freq_hz(midi4 + 12)
+        assert (f_mk / f_oct3 - 2.0).abs() < 1.0e-12
+        assert (f_oct5 / f_mk - 2.0).abs() < 1.0e-12
+    }
+    assert max_cents < 1.25
+
+    // 2. Verify strict phase locking in DivideDownBank across octaves of the same pitch class:
+    //    For any sample, phase(oct 4) == wrap_phase(2 * phase(oct 3)) and phase(oct 5) == wrap_phase(2 * phase(oct 4)).
+    let prof = retake.instruments.solina.solina_nominal_profile()
+    let bank = retake.instruments.solina.DivideDownBank.new(true, 0.0, prof, 1234)
+    for _ in 0..4800u64 {
+        bank.step()
+        let (p3, dt3) = bank.divider_phase_dt(9, 5) // A3
+        let (p4, dt4) = bank.divider_phase_dt(9, 4) // A4
+        let (p5, dt5) = bank.divider_phase_dt(9, 3) // A5
+        let err_34 = (retake.instruments.wrap_phase(p3 * 2.0) - p4).abs()
+        let err_45 = (retake.instruments.wrap_phase(p4 * 2.0) - p5).abs()
+        let d34 = std.f64.min(err_34, 1.0 - err_34)
+        let d45 = std.f64.min(err_45, 1.0 - err_45)
+        assert d34 < 1.0e-9
+        assert d45 < 1.0e-9
+        assert (dt4 / dt3 - 2.0).abs() < 1.0e-12
+        assert (dt5 / dt4 - 2.0).abs() < 1.0e-12
+    }
+
+    // 3. Verify resistor-ladder staircase sawtooth produces strong fundamental + 2nd + 3rd harmonics
+    //    at exact MK50240 A4 (~440.1937 Hz).
+    let bank2 = retake.instruments.solina.DivideDownBank.new(true, 0.0, prof, 42)
+    let n: u64 = 8192
+    let buf: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        bank2.step()
+        let (p, dt) = bank2.divider_phase_dt(9, 4) // A4
+        buf[i] = retake.instruments.solina.resistor_ladder_saw(p, dt)
+    }
+    let f_a4 = retake.instruments.solina.mk50240_freq_hz(69)
+    let h1 = goertzel_mag(buf, 1024, 4096, f_a4)
+    let h2 = goertzel_mag(buf, 1024, 4096, 2.0 * f_a4)
+    let h3 = goertzel_mag(buf, 1024, 4096, 3.0 * f_a4)
+    assert h1 > 0.45
+    assert h2 > h1 * 0.35 && h2 < h1 * 0.70
+    assert h3 > h1 * 0.20 && h3 < h1 * 0.50
+}
+
+test "solina circuit formant filter banks spectral shaping across all 6 registrations" {
+    let freqs: Vec<f64> = [120.0, 240.0, 500.0, 1150.0, 1850.0, 3100.0, 6000.0]
+    let n: u64 = 4096
+
+    let g_violin: Vec<f64> = []
+    let g_viola: Vec<f64> = []
+    let g_cello: Vec<f64> = []
+    let g_cbass: Vec<f64> = []
+    let g_horn: Vec<f64> = []
+    let g_trumpet: Vec<f64> = []
+
+    for f in freqs {
+        let f_vn = retake.instruments.solina.SolinaFormantBank.violin()
+        let f_va = retake.instruments.solina.SolinaFormantBank.viola()
+        let f_vc = retake.instruments.solina.SolinaFormantBank.cello()
+        let f_cb = retake.instruments.solina.SolinaFormantBank.contrabass()
+        let f_hn = retake.instruments.solina.SolinaFormantBank.horn()
+        let f_tp = retake.instruments.solina.SolinaFormantBank.trumpet()
+
+        let b_vn: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        let b_va: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        let b_vc: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        let b_cb: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        let b_hn: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        let b_tp: Vec<f64> = Vec.filled<f64>(n, 0.0)
+
+        for i in 0..n {
+            let x = (retake.instruments.TAU * f * i.to_f64() * retake.instruments.INV_RATE).sin()
+            b_vn[i] = f_vn.tick(x)
+            b_va[i] = f_va.tick(x)
+            b_vc[i] = f_vc.tick(x)
+            b_cb[i] = f_cb.tick(x)
+            b_hn[i] = f_hn.tick(x)
+            b_tp[i] = f_tp.tick(x)
+        }
+        g_violin.push(goertzel_mag(b_vn, 1024, 2048, f))
+        g_viola.push(goertzel_mag(b_va, 1024, 2048, f))
+        g_cello.push(goertzel_mag(b_vc, 1024, 2048, f))
+        g_cbass.push(goertzel_mag(b_cb, 1024, 2048, f))
+        g_horn.push(goertzel_mag(b_hn, 1024, 2048, f))
+        g_trumpet.push(goertzel_mag(b_tp, 1024, 2048, f))
+    }
+
+    // Violin: bright upper formants at 1150 Hz and 3100 Hz, strong bass cut at 120 Hz.
+    assert g_violin[5] > g_violin[0] * 6.0
+    assert g_violin[3] > 1.5 && g_violin[5] > 1.8
+
+    // Viola: woody mid peak at 500 Hz, warmer than Violin at 3100 Hz.
+    assert g_viola[2] > g_viola[0] * 3.5
+    assert g_viola[2] > g_viola[5] * 2.0
+
+    // Cello: deep chest peak at 240 Hz, strong HF rolloff at 6000 Hz.
+    assert g_cello[1] > g_cello[6] * 12.0
+    assert g_cello[1] > 1.5
+
+    // Contrabass: strongest at 120 Hz, heavily low-passed above 1150 Hz.
+    assert g_cbass[0] > 1.1
+    assert g_cbass[0] > g_cbass[3] * 5.0
+    assert g_cbass[6] < 0.02
+
+    // Horn: mellow brass peaking at 500 Hz, rolling off smoothly at 3100 Hz & 6000 Hz.
+    assert g_horn[2] > g_horn[0] * 3.5
+    assert g_horn[2] > g_horn[5] * 8.0
+
+    // Trumpet: nasal bright brass peaking strongly at 1850 Hz, cutting 120 Hz.
+    assert g_trumpet[4] > 2.0
+    assert g_trumpet[4] > g_trumpet[0] * 12.0
+    assert g_trumpet[4] > g_horn[4] * 4.0
+}
+
+test "solina circuit TDA1022 512-stage fixed-clock delay and explicit vs compact equivalence" {
+    let clocks: Vec<f64> = [45000.0, 64000.0, 96000.0, 128000.0]
+    let pipeline = retake.instruments.solina.TDA1022_PIPELINE_LATENCY_SAMPLES
+
+    for clk in clocks {
+        let expected_bbd_samples = retake.instruments.solina.tda1022_delay_sec(clk) * retake.instruments.RATE
+        let expected_total = expected_bbd_samples + pipeline
+        let expected_edges = (2.0 * clk * 750.0 * retake.instruments.INV_RATE).floor().to_u64()
+
+        let exp_res = measure_tda1022_pulse_delay_explicit(clk)
+        let cmp_res = measure_tda1022_pulse_delay_compact(clk)
+
+        assert (exp_res.0 - expected_total).abs() < 0.25
+        assert (cmp_res.0 - expected_total).abs() < 0.25
+        assert (exp_res.0 - cmp_res.0).abs() < 1.0e-9
+
+        let edge_diff = if exp_res.1 >= expected_edges { exp_res.1 - expected_edges } else { expected_edges - exp_res.1 }
+        assert edge_diff <= 2
+        assert exp_res.1 == cmp_res.1
+    }
+
+    // Clean-mode swept 3-phase ensemble: Explicit 512-stage vs Compact 256-ring must agree to < 1e-11.
+    let c_exp = retake.instruments.solina.SolinaEnsembleChorus.new(retake.instruments.solina.SolinaEnsembleConfig {
+        enabled: true,
+        use_explicit: true,
+        clean_mode: true,
+        seed: 77,
+    })
+    let c_cmp = retake.instruments.solina.SolinaEnsembleChorus.new(retake.instruments.solina.SolinaEnsembleConfig {
+        enabled: true,
+        use_explicit: false,
+        clean_mode: true,
+        seed: 77,
+    })
+
+    let max_diff: f64 = 0.0
+    for i in 0..4800u64 {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let x = 0.35 * (retake.instruments.TAU * 330.0 * t).sin()
+              + 0.18 * (retake.instruments.TAU * 1320.0 * t).sin()
+        let a = c_exp.tick(x)
+        let b = c_cmp.tick(x)
+        let d = std.f64.max((a.0 - b.0).abs(), (a.1 - b.1).abs())
+        if d > max_diff { max_diff = d }
+    }
+    assert max_diff < 1.0e-11
+}
+
+test "solina circuit 3-phase BBD delay excursion zero-mean sum and stereo decorrelation" {
+    // 1. Sweep full 2.0 s (>1 slow cycle at 0.60 Hz and 12 fast cycles at 6.00 Hz) in clean mode.
+    let ens = retake.instruments.solina.SolinaEnsembleChorus.new(retake.instruments.solina.SolinaEnsembleConfig {
+        enabled: true,
+        depth: 1.0,
+        mix: 1.0,
+        lfo_slow_hz: 0.60,
+        lfo_fast_hz: 6.00,
+        stereo_width: 0.90,
+        clean_mode: true,
+        seed: 314,
+    })
+
+    let min_a: f64 = 100.0
+    let max_a: f64 = 0.0
+    let min_b: f64 = 100.0
+    let max_b: f64 = 0.0
+    let min_c: f64 = 100.0
+    let max_c: f64 = 0.0
+    let max_mean_err: f64 = 0.0
+
+    for _ in 0..96000u64 {
+        let pr = ens.tick_probe(0.0)
+        if pr.delay_a_ms < min_a { min_a = pr.delay_a_ms }
+        if pr.delay_a_ms > max_a { max_a = pr.delay_a_ms }
+        if pr.delay_b_ms < min_b { min_b = pr.delay_b_ms }
+        if pr.delay_b_ms > max_b { max_b = pr.delay_b_ms }
+        if pr.delay_c_ms < min_c { min_c = pr.delay_c_ms }
+        if pr.delay_c_ms > max_c { max_c = pr.delay_c_ms }
+        let mean_d = (pr.delay_a_ms + pr.delay_b_ms + pr.delay_c_ms) / 3.0
+        let err = (mean_d - retake.instruments.solina.SOLINA_CENTER_DELAY_MS).abs()
+        if err > max_mean_err { max_mean_err = err }
+    }
+
+    // All 3 lines hit [~2.39, ~5.61] ms and their instantaneous average stays identically 4.00 ms!
+    assert (min_a - 2.386).abs() < 0.05 && (max_a - 5.614).abs() < 0.05
+    assert (min_b - 2.386).abs() < 0.05 && (max_b - 5.614).abs() < 0.05
+    assert (min_c - 2.386).abs() < 0.05 && (max_c - 5.614).abs() < 0.05
+    assert max_mean_err < 1.0e-9
+
+    // 2. Stereo decorrelation: Ensemble ON vs Ensemble OFF (dry) on a sustained chord.
+    let trig = make_trig([261.625565, 329.627557, 391.995436], 0.45, 0.9, 505)
+    let prof = retake.instruments.solina.solina_nominal_profile()
+    let out_ens = retake.instruments.solina.render_model(trig, retake.instruments.solina.classic_ensemble_strings(), prof)
+    let out_dry = retake.instruments.solina.render_model(trig, retake.instruments.solina.dry_formant_strings(), prof)
+    assert out_ens.is_clean() && out_dry.is_clean()
+
+    let e_ll: f64 = 0.0
+    let e_rr: f64 = 0.0
+    let e_lr: f64 = 0.0
+    let d_ll: f64 = 0.0
+    let d_rr: f64 = 0.0
+    let d_lr: f64 = 0.0
+    let n_check = std.num.min(out_ens.raw.frames(), out_dry.raw.frames())
+    for i in 2400..n_check {
+        let el = out_ens.raw.samples[i * 2].to_f64()
+        let er = out_ens.raw.samples[i * 2 + 1].to_f64()
+        e_ll += el * el
+        e_rr += er * er
+        e_lr += el * er
+
+        let dl = out_dry.raw.samples[i * 2].to_f64()
+        let dr = out_dry.raw.samples[i * 2 + 1].to_f64()
+        d_ll += dl * dl
+        d_rr += dr * dr
+        d_lr += dl * dr
+    }
+    let corr_ens = e_lr / (e_ll * e_rr).sqrt()
+    let corr_dry = d_lr / (d_ll * d_rr).sqrt()
+
+    // Dry formant strings are strictly mono (corr == +1.0); 3-phase ensemble is clearly decorrelated!
+    assert (corr_dry - 1.0).abs() < 1.0e-5
+    assert corr_ens < 0.85 && corr_ens > -0.85
+}
+
+test "solina circuit RC crescendo and sustain envelope timing" {
+    // 1. Exact RC 10-90% rise time = ln(9) * tau_att ~= 2.19722 * R_att * C_env
+    //    and 90-10% release fall time = ln(9) * tau_rel ~= 2.19722 * R_rel * C_env.
+    let env = retake.instruments.solina.RcKeyEnv.new(0.45, 0.35, 1.0)
+    let tau_att = env.tau_att_sec()
+    let tau_rel = env.tau_rel_sec()
+    let ln9 = 2.1972245773362196
+
+    let t_att_10: f64 = -1.0
+    let t_att_90: f64 = -1.0
+    for i in 0..48000u64 {
+        let v = env.tick(true)
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        if t_att_10 < 0.0 && v >= 0.10 { t_att_10 = t }
+        if t_att_90 < 0.0 && v >= 0.90 { t_att_90 = t }
+    }
+    assert t_att_10 >= 0.0 && t_att_90 > t_att_10
+    let meas_rise = t_att_90 - t_att_10
+    let theo_rise = ln9 * tau_att
+    assert (meas_rise - theo_rise).abs() / theo_rise < 0.02
+
+    let t_rel_90: f64 = -1.0
+    let t_rel_10: f64 = -1.0
+    for i in 0..96000u64 {
+        let v = env.tick(false)
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        if t_rel_90 < 0.0 && v <= 0.90 { t_rel_90 = t }
+        if t_rel_10 < 0.0 && v <= 0.10 { t_rel_10 = t }
+    }
+    assert t_rel_90 >= 0.0 && t_rel_10 > t_rel_90
+    let meas_fall = t_rel_10 - t_rel_90
+    let theo_fall = ln9 * tau_rel
+    assert (meas_fall - theo_fall).abs() / theo_fall < 0.02
+
+    // 2. Verify monotonic ordering: crescendo 0.1 < 0.5 < 0.9 and sustain 0.1 < 0.5 < 0.9.
+    let e_fast = retake.instruments.solina.RcKeyEnv.new(0.10, 0.10, 1.0)
+    let e_mid  = retake.instruments.solina.RcKeyEnv.new(0.50, 0.50, 1.0)
+    let e_slow = retake.instruments.solina.RcKeyEnv.new(0.90, 0.90, 1.0)
+    assert e_fast.tau_att_sec() < e_mid.tau_att_sec() && e_mid.tau_att_sec() < e_slow.tau_att_sec()
+    assert e_fast.tau_rel_sec() < e_mid.tau_rel_sec() && e_mid.tau_rel_sec() < e_slow.tau_rel_sec()
+}
+
+test "solina circuit presets finite outputs determinism and exact max_frames prefix" {
+    let prof = retake.instruments.solina.solina_default_profile()
+    let presets: Vec<retake.instruments.solina.SolinaPatch> = [
+        retake.instruments.solina.classic_ensemble_strings(),
+        retake.instruments.solina.violin_viola_swell(),
+        retake.instruments.solina.cello_contrabass(),
+        retake.instruments.solina.brass_ensemble(),
+        retake.instruments.solina.dry_formant_strings(),
+        retake.instruments.solina.deep_shimmer_pad(),
+        retake.instruments.solina.chamber_quartet(),
+        retake.instruments.solina.space_choir_ensemble(),
+    ]
+
+    // 1. All 8 presets render cleanly with finite outputs, valid block provenance, and audible energy.
+    let t_chord = make_trig([220.0, 261.625565, 329.627557], 0.18, 0.90, 808)
+    for k in 0..presets.len() {
+        let out = retake.instruments.solina.render_model(t_chord, presets[k], prof)
+        assert out.is_clean()
+        assert out.blocks.len() == 4
+        assert out.limiter.max_raw_peak > 0.005
+        assert out.limiter.max_hosted_peak <= 0.66 + 1.0e-4
+    }
+
+    // 2. Verify named traces ("pitch", "level", "ensemble_delay_a") on ensemble preset.
+    let out_cls = retake.instruments.solina.render_model(t_chord, presets[0], prof)
+    let has_pitch = false
+    let has_level = false
+    let has_ens = false
+    for tr in out_cls.hosted.traces {
+        if tr.name == "pitch" { has_pitch = true }
+        if tr.name == "level" { has_level = true }
+        if tr.name == "ensemble_delay_a" { has_ens = true }
+    }
+    assert has_pitch && has_level && has_ens
+
+    // 3. Short gate (4 ms) renders cleanly with zero NaN/Inf.
+    let t_short = make_trig([440.0], 0.004, 0.85, 909)
+    let s_short = retake.instruments.solina.play(t_short, presets[0])
+    assert s_short.frames() > 0
+    for i in 0..s_short.samples.len() {
+        assert s_short.samples[i].is_finite()
+    }
+
+    // 4. Determinism: identical `play` and `play_model` calls produce bit-for-bit identical audio.
+    let a = retake.instruments.solina.play(t_chord, presets[0])
+    let b = retake.instruments.solina.play(t_chord, presets[0])
+    assert a.samples.len() == b.samples.len()
+    for i in 0..a.samples.len() {
+        assert a.samples[i] == b.samples[i]
+    }
+    let m1 = retake.instruments.solina.play_model(t_chord, presets[3], prof)
+    let m2 = retake.instruments.solina.play_model(t_chord, presets[3], prof)
+    assert m1.samples.len() == m2.samples.len()
+    for i in 0..m1.samples.len() {
+        assert m1.samples[i] == m2.samples[i]
+    }
+
+    // 5. Exact `max_frames` capped-prefix equality: capped render equals full prefix bit-for-bit.
+    let cap_n: u64 = 2048
+    let t_cap = make_trig([220.0, 261.625565, 329.627557], 0.18, 0.90, 808, cap_n)
+    let c = retake.instruments.solina.play(t_cap, presets[0])
+    assert c.frames() == cap_n
+    for i in 0..(cap_n * 2) {
+        assert c.samples[i] == a.samples[i]
+    }
+}

@@ -1,0 +1,68 @@
+{
+  "engine": "solina",
+  "revision": "rev1",
+  "hardware_target": "ARP / Eminent Solina String Ensemble (MK50240 + CD4024 Divide-Down + 6-Voice Formant Banks + 3-Phase TDA1022 512-Stage BBD Ensemble)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical ARP Solina or Eminent 310 audio recordings or BBD clock captures exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "formant_bus_mono / ensemble_out_lr",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_solina_rev1",
+      "script": "references/hardware/offline/solina_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 48000,
+      "fixtures": [
+        "mk50240_top_octave_ratios_and_cd4024_chain",
+        "six_registration_formant_filter_banks",
+        "tda1022_512_stage_fixed_clock_delays",
+        "three_phase_0_120_240_dual_lfo_ensemble_trajectories"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "solina_cal_dry_registrations_and_keyer",
+      "checksum": null,
+      "unit_id": "TBD_SOLINA_UNIT",
+      "revision": "ARP Solina Series 22 / Mk1",
+      "tuning": "A4=440Hz (MK50240 master clock trimmed)",
+      "patch_settings": "Ensemble OFF; each of Violin, Viola, Trumpet, Horn, Cello, Contrabass soloed; Crescendo/Sustain min, mid, max",
+      "stimulus": "Single notes C2..C6 + octaves (phase-lock check) + short/long gates",
+      "controller_timing": "Capture >= 4 s per note and release tail",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized line input, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "solina_val_three_phase_ensemble_and_chords",
+      "checksum": null,
+      "unit_id": "TBD_SOLINA_UNIT",
+      "revision": "ARP Solina Series 22 / Mk1",
+      "tuning": "A4=440Hz",
+      "patch_settings": "Ensemble ON; Violin+Viola, Full Strings, Brass Ensemble, quiet-input noise floor",
+      "stimulus": "Sustained chords + impulse train + sine probe for BBD delay recovery",
+      "controller_timing": "Capture >= 10 s (>= 6 full slow-LFO cycles at 0.6 Hz)",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized line input",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

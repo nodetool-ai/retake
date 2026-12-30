@@ -1,0 +1,1617 @@
+namespace retake.instruments.solina
+
+// Component-level circuit model of the ARP / Eminent Solina String Ensemble (Rev 1).
+//
+// Truthfulness labels per block (per references/component-modelling.md):
+// - MK50240 12-note Top-Octave Generator & CD4024 binary divide-down phase locking:
+//   [Circuit-derived] Exact Mostek MK50240 integer divisors (478..253 from 2.00024 MHz)
+//   driving shared power-of-2 divider chains so all octaves of a pitch class stay phase-locked.
+// - R-2R-4R-8R resistor-ladder 16-step sawtooth wave shaper:
+//   [Circuit-derived topology / Approximation anti-aliasing] Physical 22k/47k/100k/220k weighted
+//   4-bit binary divider sum with PolyBLEP edge band-limiting at 48 kHz.
+// - Per-key RC Crescendo (attack) & Sustain (release) keying gates:
+//   [Circuit-derived] Trapezoidal `CapCompanion` (1.0 uF, variable R_att / R_rel, +15 V rail).
+// - 6-Voice Formant Filter Banks (Violin, Viola, Trumpet, Horn, Cello, Contrabass):
+//   [Circuit-derived topology / Approximation component values] 2x-substepped trapezoidal
+//   passive RC HPF, Sallen-Key 2nd-order LPF, and active MFB bandpass resonators in SI units.
+// - 3-Phase Philips TDA1022 512-Stage BBD Ensemble Chorus:
+//   [Circuit-derived BBD delay law & 3-phase dual-LFO topology / Approximation CTE, noise, stereo pan]
+//   Exact 512-stage (256 Phi1 + 256 Phi2) delay t_D = 256 / f_clk, dual 3-phase LFOs
+//   (~0.60 Hz slow + ~6.00 Hz fast at 0/120/240 deg), RC pre-/de-emphasis, and 3rd-order
+//   Sallen-Key + RC anti-aliasing (~8.5 kHz) and reconstruction (~8.2 kHz) filters.
+// - End-to-end hardware specimen comparison: Unverified (no physical recordings in repo).
+
+// ============================================================================
+// Public Patch Type & Iconic Presets
+// ============================================================================
+
+/// Patch parameters for the ARP / Eminent Solina String Ensemble.
+@derive(Copy)
+pub struct SolinaPatch {
+    /// 4-foot Violin bright bowed string registration [0..1]
+    pub violin: f64 = 0.85,
+    /// 8-foot Viola warm mid-range string registration [0..1]
+    pub viola: f64 = 0.80,
+    /// 8-foot Cello resonant lower string registration [0..1]
+    pub cello: f64 = 0.35,
+    /// 16-foot Contrabass fundamental bass registration [0..1]
+    pub contrabass: f64 = 0.25,
+    /// 8-foot French Horn warm mellow brass registration [0..1]
+    pub horn: f64 = 0.0,
+    /// 4-foot Trumpet bright nasal brass registration [0..1]
+    pub trumpet: f64 = 0.0,
+    /// Crescendo (RC attack time): 0.0 (~4.7 ms tau) to 1.0 (~1.0 s tau)
+    pub crescendo: f64 = 0.28,
+    /// Sustain (RC release time): 0.0 (~15 ms tau) to 1.0 (~2.2 s tau)
+    pub sustain: f64 = 0.45,
+    /// Enables the signature 3-phase TDA1022 BBD Ensemble Chorus
+    pub ensemble_on: bool = true,
+    /// Modulation depth multiplier for the dual 3-phase LFOs [0..1.5]
+    pub ensemble_depth: f64 = 1.0,
+    /// Wet/dry mix when `ensemble_on` is true (1.0 = authentic 100% 3-phase BBD wet)
+    pub ensemble_mix: f64 = 1.0,
+    /// Slow 3-phase LFO frequency in Hz (nominal ~0.60 Hz)
+    pub lfo_slow_hz: f64 = 0.60,
+    /// Fast 3-phase LFO frequency in Hz (nominal ~6.00 Hz)
+    pub lfo_fast_hz: f64 = 6.00,
+    /// Stereo spread of the 3 BBD phases (0.0 = authentic Mk1 mono, 1.0 = wide L/C/R stereo)
+    pub stereo_width: f64 = 0.85,
+    /// true = authentic Mostek MK50240 integer division ratios; false = exact 12-TET divide-down
+    pub use_mk50240_tuning: bool = true,
+    /// Master oscillator fine-tune trim in cents
+    pub master_tune_cents: f64 = 0.0,
+    /// Output gain scaling into host stage
+    pub output_gain: f64 = 0.42,
+}
+
+/// Iconic ARP Solina Violin + Viola + Cello 3-phase ensemble strings.
+pub fn classic_ensemble_strings() -> SolinaPatch {
+    SolinaPatch {
+        violin: 0.88,
+        viola: 0.82,
+        cello: 0.38,
+        contrabass: 0.20,
+        horn: 0.0,
+        trumpet: 0.0,
+        crescendo: 0.28,
+        sustain: 0.48,
+        ensemble_on: true,
+        ensemble_depth: 1.0,
+        ensemble_mix: 1.0,
+        lfo_slow_hz: 0.60,
+        lfo_fast_hz: 6.00,
+        stereo_width: 0.85,
+        output_gain: 0.42,
+    }
+}
+
+/// Slow orchestral crescendo swell focusing on upper Violin + Viola choir.
+pub fn violin_viola_swell() -> SolinaPatch {
+    SolinaPatch {
+        violin: 0.95,
+        viola: 0.90,
+        cello: 0.15,
+        contrabass: 0.0,
+        horn: 0.0,
+        trumpet: 0.0,
+        crescendo: 0.68,
+        sustain: 0.62,
+        ensemble_on: true,
+        ensemble_depth: 1.05,
+        ensemble_mix: 1.0,
+        lfo_slow_hz: 0.56,
+        lfo_fast_hz: 5.80,
+        stereo_width: 0.90,
+        output_gain: 0.42,
+    }
+}
+
+/// Deep resonant lower string section (Cello 8' + Contrabass 16').
+pub fn cello_contrabass() -> SolinaPatch {
+    SolinaPatch {
+        violin: 0.0,
+        viola: 0.20,
+        cello: 0.92,
+        contrabass: 0.88,
+        horn: 0.0,
+        trumpet: 0.0,
+        crescendo: 0.32,
+        sustain: 0.52,
+        ensemble_on: true,
+        ensemble_depth: 0.95,
+        ensemble_mix: 0.92,
+        lfo_slow_hz: 0.58,
+        lfo_fast_hz: 5.90,
+        stereo_width: 0.72,
+        output_gain: 0.45,
+    }
+}
+
+/// Vintage Solina brass section combining mellow 8' Horn and bright 4' Trumpet.
+pub fn brass_ensemble() -> SolinaPatch {
+    SolinaPatch {
+        violin: 0.0,
+        viola: 0.0,
+        cello: 0.15,
+        contrabass: 0.0,
+        horn: 0.90,
+        trumpet: 0.82,
+        crescendo: 0.16,
+        sustain: 0.30,
+        ensemble_on: true,
+        ensemble_depth: 0.80,
+        ensemble_mix: 0.85,
+        lfo_slow_hz: 0.62,
+        lfo_fast_hz: 6.10,
+        stereo_width: 0.78,
+        output_gain: 0.42,
+    }
+}
+
+/// Pure dry divide-down formant strings with the 3-phase BBD ensemble bypassed.
+pub fn dry_formant_strings() -> SolinaPatch {
+    SolinaPatch {
+        violin: 0.85,
+        viola: 0.80,
+        cello: 0.45,
+        contrabass: 0.25,
+        horn: 0.0,
+        trumpet: 0.0,
+        crescendo: 0.20,
+        sustain: 0.38,
+        ensemble_on: false,
+        ensemble_depth: 1.0,
+        ensemble_mix: 0.0,
+        stereo_width: 0.0,
+        output_gain: 0.42,
+    }
+}
+
+/// Lush wide slow-attack shimmer pad with long sustain and deep 3-phase modulation.
+pub fn deep_shimmer_pad() -> SolinaPatch {
+    SolinaPatch {
+        violin: 0.90,
+        viola: 0.85,
+        cello: 0.70,
+        contrabass: 0.45,
+        horn: 0.25,
+        trumpet: 0.0,
+        crescendo: 0.76,
+        sustain: 0.82,
+        ensemble_on: true,
+        ensemble_depth: 1.25,
+        ensemble_mix: 1.0,
+        lfo_slow_hz: 0.52,
+        lfo_fast_hz: 6.20,
+        stereo_width: 1.0,
+        output_gain: 0.38,
+    }
+}
+
+/// Intimate chamber string quartet (Viola + Cello + light Violin, tighter ensemble).
+pub fn chamber_quartet() -> SolinaPatch {
+    SolinaPatch {
+        violin: 0.55,
+        viola: 0.88,
+        cello: 0.75,
+        contrabass: 0.15,
+        horn: 0.0,
+        trumpet: 0.0,
+        crescendo: 0.24,
+        sustain: 0.40,
+        ensemble_on: true,
+        ensemble_depth: 0.70,
+        ensemble_mix: 0.82,
+        lfo_slow_hz: 0.65,
+        lfo_fast_hz: 5.50,
+        stereo_width: 0.65,
+        output_gain: 0.44,
+    }
+}
+
+/// Airy 1970s cosmic choir strings (Oxygene-style Violin + Viola + mellow Horn).
+pub fn space_choir_ensemble() -> SolinaPatch {
+    SolinaPatch {
+        violin: 0.92,
+        viola: 0.78,
+        cello: 0.30,
+        contrabass: 0.0,
+        horn: 0.52,
+        trumpet: 0.18,
+        crescendo: 0.55,
+        sustain: 0.72,
+        ensemble_on: true,
+        ensemble_depth: 1.18,
+        ensemble_mix: 1.0,
+        lfo_slow_hz: 0.55,
+        lfo_fast_hz: 6.30,
+        stereo_width: 0.95,
+        output_gain: 0.40,
+    }
+}
+
+// ============================================================================
+// 1. MK50240 Top-Octave Generator & CD4024 Binary Divide-Down Chains
+// ============================================================================
+
+/// Nominal MK50240 master clock frequency (Hz) centering 12-TET error within +-1.2 cents.
+pub const MK50240_MASTER_HZ: f64 = 2000240.0
+
+/// Exact Mostek MK50240 integer division ratio for pitch class `pc` in 0..11 (C..B) at octave 8.
+pub fn mk50240_divisor(pc: u64) -> f64 {
+    let divs: [f64; 12] = [
+        478.0, // C
+        451.0, // C#
+        426.0, // D
+        402.0, // D#
+        379.0, // E
+        358.0, // F
+        338.0, // F#
+        319.0, // G
+        301.0, // G#
+        284.0, // A
+        268.0, // A#
+        253.0, // B
+    ]
+    divs[pc % 12u64]
+}
+
+/// Exact MK50240 + CD4024 divide-down frequency (Hz) for a MIDI note (C4 = 60, A4 = 69).
+/// Octave 8 (C8 = MIDI 108 .. B8 = MIDI 119) is the top-octave reference divided by 2^stage.
+pub fn mk50240_freq_hz(midi_note: i64, master_clk_hz: f64 = MK50240_MASTER_HZ) -> f64 {
+    let clamped = std.num.clamp(midi_note, 12, 119)
+    let pc = ((clamped % 12) + 12) % 12
+    let oct = clamped / 12 - 1 // MIDI 60 -> oct 4, MIDI 108 -> oct 8
+    let f_top8 = master_clk_hz / mk50240_divisor(pc.to_u64())
+    let stage = 8 - oct
+    f_top8 / std.f64.exp2(stage.to_f64())
+}
+
+/// Physical 12-note Top-Octave Generator + CD4024 divide-down bank.
+/// Maintains ONE continuous cycle accumulator per pitch class (wrapped mod 256.0 = 2^8 cycles),
+/// guaranteeing strict phase locking across all octaves (stages 0..8) of every pitch class.
+@derive(Copy)
+pub struct DivideDownBank {
+    /// Unwrapped octave-8 cycle counter mod 256.0 for each of the 12 pitch classes (C..B).
+    pub top_cycles: [f64; 12] = [0.0; 12],
+    /// Per-sample octave-8 phase increment (cycles / host sample) for each pitch class.
+    pub top_incs: [f64; 12] = [0.0; 12],
+    /// Exact octave-8 frequencies in Hz for each pitch class.
+    pub top_freqs: [f64; 12] = [0.0; 12],
+}
+
+pub fn DivideDownBank.new(
+    use_mk50240: bool,
+    master_tune_cents: f64,
+    profile: retake.instruments.circuit.ModelProfile,
+    event_seed: u64,
+) -> DivideDownBank {
+    let tune_mult = std.f64.exp2(master_tune_cents / 1200.0)
+    let top_cycles: [f64; 12] = [0.0; 12]
+    let top_incs: [f64; 12] = [0.0; 12]
+    let top_freqs: [f64; 12] = [0.0; 12]
+
+    for pc in 0..12u64 {
+        let base_f8 = if use_mk50240 {
+            MK50240_MASTER_HZ / mk50240_divisor(pc)
+        } else {
+            // Exact 12-TET octave 8 (MIDI 108 + pc)
+            retake.instruments.midi_to_hz((108u64 + pc).to_f64())
+        }
+        // Subtle unit-specific master drift only when tolerance_scale > 0 (<= +-0.4 cents)
+        let drift = retake.instruments.circuit.component_spread(profile.unit_seed, pc, 101, 0.00023, profile.tolerance_scale)
+        let f8 = base_f8 * tune_mult * drift
+        top_freqs[pc] = f8
+        top_incs[pc] = f8 * retake.instruments.INV_RATE
+        // Free-running top-octave initial phase derived deterministically from event_seed
+        let ph_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(event_seed, pc, 1))
+        top_cycles[pc] = ph_rng.unit() * 256.0
+    }
+
+    DivideDownBank { top_cycles, top_incs, top_freqs }
+}
+
+/// Advances all 12 top-octave master oscillators by one host sample (mod 256.0 = 2^8).
+@inline
+pub fn DivideDownBank.step(mut bank: DivideDownBank) {
+    for pc in 0..12u64 {
+        let next = bank.top_cycles[pc] + bank.top_incs[pc]
+        bank.top_cycles[pc] = if next >= 256.0 { next - 256.0 } else { next }
+    }
+}
+
+/// Returns the phase-locked divider phase in [0, 1) and per-sample frequency increment `dt`
+/// for pitch class `pc` (0..11) at CD4024 divider stage `stage` (0 = oct 8, 4 = oct 4, 8 = oct 0).
+@inline
+pub fn DivideDownBank.divider_phase_dt(bank: DivideDownBank, pc: u64, stage: u64) -> (f64, f64) {
+    let p = pc % 12u64
+    let st = std.num.min(stage, 8u64)
+    let div_pow2 = std.f64.exp2(st.to_f64())
+    let ph = retake.instruments.wrap_phase(bank.top_cycles[p] / div_pow2)
+    let dt = bank.top_incs[p] / div_pow2
+    (ph, dt)
+}
+
+/// Synthesizes one sample of the CD4024 + R-2R-4R-8R resistor-ladder 16-step staircase sawtooth
+/// (physical resistor weights 22k, 47k, 100k, 220k) with PolyBLEP edge band-limiting.
+/// Any divider stage above 0.45 * Fs is muted to guarantee zero aliasing.
+@inline
+pub fn resistor_ladder_saw(phase: f64, dt: f64) -> f64 {
+    // Physical conductances of the 4-stage resistor ladder: 22k, 47k, 100k, 220k
+    let g0 = 1.0 / 22000.0
+    let g1 = 1.0 / 47000.0
+    let g2 = 1.0 / 100000.0
+    let g3 = 1.0 / 220000.0
+    let inv_norm = 1.0 / (g0 + g1 + g2 + g3)
+
+    let sum: f64 = 0.0
+    let p = phase
+    let d = dt
+
+    // Bit 0 (fundamental f)
+    if d < 0.45 {
+        let p_half = if p >= 0.5 { p - 0.5 } else { p + 0.5 }
+        let sq0 = (if p < 0.5 { -1.0 } else { 1.0 })
+            - retake.instruments.poly_blep(p, d)
+            + retake.instruments.poly_blep(p_half, d)
+        sum += g0 * sq0
+    }
+    // Bit 1 (2f)
+    let d1 = d * 2.0
+    if d1 < 0.45 {
+        let p1 = retake.instruments.wrap_phase(p * 2.0)
+        let p1_half = if p1 >= 0.5 { p1 - 0.5 } else { p1 + 0.5 }
+        let sq1 = (if p1 < 0.5 { -1.0 } else { 1.0 })
+            - retake.instruments.poly_blep(p1, d1)
+            + retake.instruments.poly_blep(p1_half, d1)
+        sum += g1 * sq1
+    }
+    // Bit 2 (4f)
+    let d2 = d * 4.0
+    if d2 < 0.45 {
+        let p2 = retake.instruments.wrap_phase(p * 4.0)
+        let p2_half = if p2 >= 0.5 { p2 - 0.5 } else { p2 + 0.5 }
+        let sq2 = (if p2 < 0.5 { -1.0 } else { 1.0 })
+            - retake.instruments.poly_blep(p2, d2)
+            + retake.instruments.poly_blep(p2_half, d2)
+        sum += g2 * sq2
+    }
+    // Bit 3 (8f)
+    let d3 = d * 8.0
+    if d3 < 0.45 {
+        let p3 = retake.instruments.wrap_phase(p * 8.0)
+        let p3_half = if p3 >= 0.5 { p3 - 0.5 } else { p3 + 0.5 }
+        let sq3 = (if p3 < 0.5 { -1.0 } else { 1.0 })
+            - retake.instruments.poly_blep(p3, d3)
+            + retake.instruments.poly_blep(p3_half, d3)
+        sum += g3 * sq3
+    }
+
+    sum * inv_norm
+}
+
+// ============================================================================
+// 2. Per-Key RC Crescendo / Sustain Keying Gate (CapCompanion SI Units)
+// ============================================================================
+
+/// Solina per-key RC attack/release envelope solved via trapezoidal `CapCompanion`.
+/// Physical parts: C_env = 1.0 uF, +15.0 V gate rail, R_att in [4.7 kOhm, 1.0 MOhm],
+/// R_rel in [15 kOhm, 2.2 MOhm].
+@derive(Copy)
+pub struct RcKeyEnv {
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub r_att_ohm: f64,
+    pub r_rel_ohm: f64,
+    pub g_att: f64,
+    pub g_rel: f64,
+    pub v_rail: f64 = 15.0,
+}
+
+/// Maps normalized `crescendo` [0..1] to physical attack resistance R_att (Ohms).
+pub fn crescendo_to_r_ohm(crescendo: f64) -> f64 {
+    let c = std.f64.clamp(crescendo, 0.0, 1.0)
+    4700.0 * std.f64.pow(1000000.0 / 4700.0, c)
+}
+
+/// Maps normalized `sustain` [0..1] to physical release resistance R_rel (Ohms).
+pub fn sustain_to_r_ohm(sustain: f64) -> f64 {
+    let s = std.f64.clamp(sustain, 0.0, 1.0)
+    15000.0 * std.f64.pow(2200000.0 / 15000.0, s)
+}
+
+pub fn RcKeyEnv.new(crescendo: f64, sustain: f64, cap_spread: f64 = 1.0) -> RcKeyEnv {
+    let c_env = 1.0e-6 * std.f64.clamp(cap_spread, 0.8, 1.2)
+    let r_att = crescendo_to_r_ohm(crescendo)
+    let r_rel = sustain_to_r_ohm(sustain)
+    RcKeyEnv {
+        cap: retake.instruments.circuit.CapCompanion.new(c_env, 0.0),
+        r_att_ohm: r_att,
+        r_rel_ohm: r_rel,
+        g_att: 1.0 / r_att,
+        g_rel: 1.0 / r_rel,
+    }
+}
+
+/// Returns the physical RC attack time constant tau_att = R_att * C_env (seconds).
+pub fn RcKeyEnv.tau_att_sec(e: RcKeyEnv) -> f64 {
+    e.r_att_ohm * e.cap.c
+}
+
+/// Returns the physical RC release time constant tau_rel = R_rel * C_env (seconds).
+pub fn RcKeyEnv.tau_rel_sec(e: RcKeyEnv) -> f64 {
+    e.r_rel_ohm * e.cap.c
+}
+
+/// Advances the RC keyer capacitor by one host sample and returns normalized gate gain in [0, 1].
+@inline
+pub fn RcKeyEnv.tick(mut e: RcKeyEnv, gate_high: bool) -> f64 {
+    let h = retake.instruments.INV_RATE
+    let gc = e.cap.conductance(h)
+    let i_hist = gc * e.cap.v_prev + e.cap.i_prev
+    let v_next = if gate_high {
+        (e.g_att * e.v_rail + i_hist) / (e.g_att + gc)
+    } else {
+        i_hist / (e.g_rel + gc)
+    }
+    let v_clamped = std.f64.clamp(v_next, 0.0, e.v_rail)
+    e.cap.commit(v_clamped, h)
+    v_clamped / e.v_rail
+}
+
+// ============================================================================
+// 3. Circuit-Derived Formant Filter Banks (2x Trapezoidal SI-Unit Networks)
+// ============================================================================
+
+/// 1st-order passive RC high-pass filter using trapezoidal `CapCompanion` at 2x host rate.
+@derive(Copy)
+pub struct PassiveRcHp1 {
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub g_r: f64,
+    pub h: f64,
+    pub x_prev: f64 = 0.0,
+}
+
+pub fn PassiveRcHp1.new(fc_hz: f64, r_ohm: f64 = 10000.0) -> PassiveRcHp1 {
+    let fc = std.f64.clamp(fc_hz, 15.0, 16000.0)
+    let c = 1.0 / (retake.instruments.TAU * fc * r_ohm)
+    PassiveRcHp1 {
+        cap: retake.instruments.circuit.CapCompanion.new(c, 0.0),
+        g_r: 1.0 / r_ohm,
+        h: 0.5 * retake.instruments.INV_RATE,
+    }
+}
+
+@inline
+priv fn PassiveRcHp1.step_sub(mut f: PassiveRcHp1, x: f64) -> f64 {
+    let gc = f.cap.conductance(f.h)
+    let i_hist = gc * f.cap.v_prev + f.cap.i_prev
+    let vo = (gc * x - i_hist) / (gc + f.g_r)
+    f.cap.commit(x - vo, f.h)
+    vo
+}
+
+@inline
+pub fn PassiveRcHp1.tick(mut f: PassiveRcHp1, x: f64) -> f64 {
+    let xm = 0.5 * (f.x_prev + x)
+    f.x_prev = x
+    let _ = f.step_sub(xm)
+    f.step_sub(x)
+}
+
+/// 2nd-order active Sallen-Key low-pass filter solved with trapezoidal `CapCompanion` at 2x rate.
+@derive(Copy)
+pub struct SallenKeyLp2 {
+    pub cap1: retake.instruments.circuit.CapCompanion,
+    pub cap2: retake.instruments.circuit.CapCompanion,
+    pub g: f64,
+    pub h: f64,
+    pub a11: f64,
+    pub a12: f64,
+    pub a21: f64,
+    pub a22: f64,
+    pub inv_det: f64,
+    pub x_prev: f64 = 0.0,
+}
+
+pub fn SallenKeyLp2.new(fc_hz: f64, q: f64, r_ohm: f64 = 10000.0) -> SallenKeyLp2 {
+    let fc = std.f64.clamp(fc_hz, 40.0, 18000.0)
+    let q_c = std.f64.clamp(q, 0.35, 8.0)
+    let w0 = retake.instruments.TAU * fc
+    let c1 = (2.0 * q_c) / (w0 * r_ohm)
+    let c2 = 1.0 / (2.0 * q_c * w0 * r_ohm)
+    let h = 0.5 * retake.instruments.INV_RATE
+    let g = 1.0 / r_ohm
+    let gc1 = 2.0 * c1 / h
+    let gc2 = 2.0 * c2 / h
+    let a11 = 2.0 * g + gc1
+    let a12 = -(g + gc1)
+    let a21 = -g
+    let a22 = g + gc2
+    let inv_det = 1.0 / (a11 * a22 - a12 * a21)
+    SallenKeyLp2 {
+        cap1: retake.instruments.circuit.CapCompanion.new(c1, 0.0),
+        cap2: retake.instruments.circuit.CapCompanion.new(c2, 0.0),
+        g, h, a11, a12, a21, a22, inv_det,
+    }
+}
+
+@inline
+priv fn SallenKeyLp2.step_sub(mut f: SallenKeyLp2, x: f64) -> f64 {
+    let gc1 = f.cap1.conductance(f.h)
+    let gc2 = f.cap2.conductance(f.h)
+    let ih1 = gc1 * f.cap1.v_prev + f.cap1.i_prev
+    let ih2 = gc2 * f.cap2.v_prev + f.cap2.i_prev
+    let r1 = f.g * x + ih1
+    let r2 = ih2
+    let va = (f.a22 * r1 - f.a12 * r2) * f.inv_det
+    let vb = (-f.a21 * r1 + f.a11 * r2) * f.inv_det
+    f.cap1.commit(va - vb, f.h)
+    f.cap2.commit(vb, f.h)
+    vb
+}
+
+@inline
+pub fn SallenKeyLp2.tick(mut f: SallenKeyLp2, x: f64) -> f64 {
+    let xm = 0.5 * (f.x_prev + x)
+    f.x_prev = x
+    let _ = f.step_sub(xm)
+    f.step_sub(x)
+}
+
+/// Multiple-Feedback (MFB) active op-amp bandpass formant resonator (2x trapezoidal bilinear).
+@derive(Copy)
+pub struct ActiveMfbBp {
+    pub b0: f64,
+    pub b2: f64,
+    pub a1: f64,
+    pub a2: f64,
+    pub z1: f64 = 0.0,
+    pub z2: f64 = 0.0,
+    pub x_prev: f64 = 0.0,
+}
+
+pub fn ActiveMfbBp.new(f0_hz: f64, q: f64, gain: f64) -> ActiveMfbBp {
+    let w0 = retake.instruments.TAU * std.f64.clamp(f0_hz, 40.0, 16000.0)
+    let q_c = std.f64.clamp(q, 0.4, 12.0)
+    let fs = 2.0 * retake.instruments.RATE
+    let k = 2.0 * fs
+    let a0 = k * k + (w0 / q_c) * k + w0 * w0
+    let b0 = (gain * (w0 / q_c) * k) / a0
+    ActiveMfbBp {
+        b0,
+        b2: -b0,
+        a1: (2.0 * (w0 * w0 - k * k)) / a0,
+        a2: (k * k - (w0 / q_c) * k + w0 * w0) / a0,
+    }
+}
+
+@inline
+priv fn ActiveMfbBp.step_sub(mut f: ActiveMfbBp, x: f64) -> f64 {
+    let y = f.b0 * x + f.z1
+    f.z1 = retake.instruments.flush_denormal(-f.a1 * y + f.z2)
+    f.z2 = retake.instruments.flush_denormal(f.b2 * x - f.a2 * y)
+    y
+}
+
+@inline
+pub fn ActiveMfbBp.tick(mut f: ActiveMfbBp, x: f64) -> f64 {
+    let xm = 0.5 * (f.x_prev + x)
+    f.x_prev = x
+    let _ = f.step_sub(xm)
+    f.step_sub(x)
+}
+
+/// Complete formant filter bank for one Solina registration (HP -> LP -> parallel MFB formants).
+@derive(Copy)
+pub struct SolinaFormantBank {
+    pub hp: PassiveRcHp1,
+    pub lp: SallenKeyLp2,
+    pub bp1: ActiveMfbBp,
+    pub bp2: ActiveMfbBp,
+    pub dry_body: f64,
+    pub has_bp2: bool,
+}
+
+pub fn SolinaFormantBank.violin() -> SolinaFormantBank {
+    SolinaFormantBank {
+        hp: PassiveRcHp1.new(320.0),
+        lp: SallenKeyLp2.new(6200.0, 0.72),
+        bp1: ActiveMfbBp.new(1150.0, 2.2, 1.35),
+        bp2: ActiveMfbBp.new(3100.0, 2.4, 1.60),
+        dry_body: 0.45,
+        has_bp2: true,
+    }
+}
+
+pub fn SolinaFormantBank.viola() -> SolinaFormantBank {
+    SolinaFormantBank {
+        hp: PassiveRcHp1.new(190.0),
+        lp: SallenKeyLp2.new(4200.0, 0.70),
+        bp1: ActiveMfbBp.new(480.0, 1.9, 1.50),
+        bp2: ActiveMfbBp.new(1450.0, 2.1, 1.15),
+        dry_body: 0.45,
+        has_bp2: true,
+    }
+}
+
+pub fn SolinaFormantBank.cello() -> SolinaFormantBank {
+    SolinaFormantBank {
+        hp: PassiveRcHp1.new(95.0),
+        lp: SallenKeyLp2.new(2400.0, 0.75),
+        bp1: ActiveMfbBp.new(240.0, 1.8, 1.60),
+        bp2: ActiveMfbBp.new(780.0, 2.0, 1.05),
+        dry_body: 0.50,
+        has_bp2: true,
+    }
+}
+
+pub fn SolinaFormantBank.contrabass() -> SolinaFormantBank {
+    SolinaFormantBank {
+        hp: PassiveRcHp1.new(42.0),
+        lp: SallenKeyLp2.new(540.0, 1.05),
+        bp1: ActiveMfbBp.new(145.0, 1.5, 0.90),
+        bp2: ActiveMfbBp.new(300.0, 1.0, 0.0),
+        dry_body: 0.70,
+        has_bp2: false,
+    }
+}
+
+pub fn SolinaFormantBank.horn() -> SolinaFormantBank {
+    SolinaFormantBank {
+        hp: PassiveRcHp1.new(140.0),
+        lp: SallenKeyLp2.new(1450.0, 0.92),
+        bp1: ActiveMfbBp.new(550.0, 2.2, 1.55),
+        bp2: ActiveMfbBp.new(1000.0, 1.0, 0.0),
+        dry_body: 0.42,
+        has_bp2: false,
+    }
+}
+
+pub fn SolinaFormantBank.trumpet() -> SolinaFormantBank {
+    SolinaFormantBank {
+        hp: PassiveRcHp1.new(420.0),
+        lp: SallenKeyLp2.new(5400.0, 0.80),
+        bp1: ActiveMfbBp.new(1850.0, 2.6, 1.80),
+        bp2: ActiveMfbBp.new(3700.0, 2.3, 1.25),
+        dry_body: 0.35,
+        has_bp2: true,
+    }
+}
+
+@inline
+pub fn SolinaFormantBank.tick(mut b: SolinaFormantBank, x: f64) -> f64 {
+    let band = b.lp.tick(b.hp.tick(x))
+    let p1 = b.bp1.tick(band)
+    let p2 = if b.has_bp2 { b.bp2.tick(band) } else { 0.0 }
+    b.dry_body * band + p1 + p2
+}
+
+// ============================================================================
+// 4. 3-Phase Philips TDA1022 512-Stage BBD Ensemble Chorus
+// ============================================================================
+
+/// Physical Philips TDA1022 bucket count (256 Phi1 + 256 Phi2 stages).
+pub const TDA1022_STAGES: u64 = 512
+pub const TDA1022_CLOCK_CYCLES: f64 = 256.0
+pub const TDA1022_MIN_CLK_HZ: f64 = 15000.0
+pub const TDA1022_MAX_CLK_HZ: f64 = 250000.0
+
+/// Constant pipeline latency of 6-point Lagrange interpolation (2.0) + ZOH box average (0.5).
+pub const TDA1022_PIPELINE_LATENCY_SAMPLES: f64 = 2.5
+
+/// Nominal Solina ensemble center delay and slow/fast LFO excursions (ms).
+pub const SOLINA_CENTER_DELAY_MS: f64 = 4.00
+pub const SOLINA_SLOW_DEPTH_MS: f64 = 1.35
+pub const SOLINA_FAST_DEPTH_MS: f64 = 0.28
+
+/// Exact TDA1022 delay in seconds for clock frequency `clk_hz`: t_D = 512 / (2 * f_clk) = 256 / f_clk.
+@inline
+pub fn tda1022_delay_sec(clk_hz: f64) -> f64 {
+    let f = std.f64.clamp(clk_hz, TDA1022_MIN_CLK_HZ, TDA1022_MAX_CLK_HZ)
+    TDA1022_CLOCK_CYCLES / f
+}
+
+/// Exact TDA1022 clock frequency (Hz) required to produce `delay_sec` seconds of delay.
+@inline
+pub fn tda1022_clock_hz_for_delay(delay_sec: f64) -> f64 {
+    let d = std.f64.max(delay_sec, 1.0e-6)
+    std.f64.clamp(TDA1022_CLOCK_CYCLES / d, TDA1022_MIN_CLK_HZ, TDA1022_MAX_CLK_HZ)
+}
+
+@inline
+priv fn lagrange6(h0: f64, h1: f64, h2: f64, h3: f64, h4: f64, h5: f64, u: f64) -> f64 {
+    let um2 = u - 2.0
+    let um1 = u - 1.0
+    let up1 = u + 1.0
+    let up2 = u + 2.0
+    let um3 = u - 3.0
+
+    let l0 = -(up1 * u * um1 * um2 * um3) / 120.0
+    let l1 =  (up2 * u * um1 * um2 * um3) / 24.0
+    let l2 = -(up2 * up1 * um1 * um2 * um3) / 12.0
+    let l3 =  (up2 * up1 * u * um2 * um3) / 12.0
+    let l4 = -(up2 * up1 * u * um1 * um3) / 24.0
+    let l5 =  (up2 * up1 * u * um1 * um2) / 120.0
+
+    l0 * h0 + l1 * h1 + l2 * h2 + l3 * h3 + l4 * h4 + l5 * h5
+}
+
+@inline
+priv fn bbd_bias_clip(x: f64, bias_offset: f64, headroom: f64) -> f64 {
+    let inv_h = 1.0 / std.f64.max(headroom, 0.05)
+    let y_sig = headroom * ((x + bias_offset) * inv_h).tanh()
+    let y_dc = headroom * (bias_offset * inv_h).tanh()
+    y_sig - y_dc
+}
+
+/// Circuit-derived RC pre-emphasis shelf network (trapezoidal `CapCompanion` at 2x rate).
+@derive(Copy)
+pub struct SolinaPreEmphasis {
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub g1: f64,
+    pub g_shunt: f64,
+    pub h: f64,
+    pub dc_norm: f64,
+    pub x_prev: f64 = 0.0,
+}
+
+pub fn SolinaPreEmphasis.new() -> SolinaPreEmphasis {
+    // R1 = 22k || C1 = 2.2 nF, R2 = 22k, R_load = 100k
+    let g1 = 1.0 / 22000.0
+    let g_shunt = (1.0 / 22000.0) + (1.0 / 100000.0)
+    SolinaPreEmphasis {
+        cap: retake.instruments.circuit.CapCompanion.new(2.2e-9, 0.0),
+        g1,
+        g_shunt,
+        h: 0.5 * retake.instruments.INV_RATE,
+        dc_norm: (g1 + g_shunt) / g1,
+    }
+}
+
+@inline
+priv fn SolinaPreEmphasis.step_sub(mut f: SolinaPreEmphasis, x: f64) -> f64 {
+    let gc = f.cap.conductance(f.h)
+    let i_hist = gc * f.cap.v_prev + f.cap.i_prev
+    let g_in = f.g1 + gc
+    let vo = (g_in * x - i_hist) / (g_in + f.g_shunt)
+    f.cap.commit(x - vo, f.h)
+    vo * f.dc_norm
+}
+
+@inline
+pub fn SolinaPreEmphasis.tick(mut f: SolinaPreEmphasis, x: f64) -> f64 {
+    let xm = 0.5 * (f.x_prev + x)
+    f.x_prev = x
+    let _ = f.step_sub(xm)
+    f.step_sub(x)
+}
+
+/// Circuit-derived complementary RC de-emphasis network (trapezoidal `CapCompanion` at 2x rate).
+@derive(Copy)
+pub struct SolinaDeEmphasis {
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub g3: f64,
+    pub g4: f64,
+    pub g_load: f64,
+    pub h: f64,
+    pub dc_norm: f64,
+    pub x_prev: f64 = 0.0,
+}
+
+pub fn SolinaDeEmphasis.new() -> SolinaDeEmphasis {
+    let g3 = 1.0 / 22000.0
+    let g4 = 1.0 / 15000.0
+    let g_load = 1.0 / 100000.0
+    SolinaDeEmphasis {
+        cap: retake.instruments.circuit.CapCompanion.new(1.47e-9, 0.0),
+        g3,
+        g4,
+        g_load,
+        h: 0.5 * retake.instruments.INV_RATE,
+        dc_norm: (g3 + g_load) / g3,
+    }
+}
+
+@inline
+priv fn SolinaDeEmphasis.step_sub(mut f: SolinaDeEmphasis, x: f64) -> f64 {
+    let gc = f.cap.conductance(f.h)
+    let i_hist = gc * f.cap.v_prev + f.cap.i_prev
+    let inv_s = 1.0 / (f.g4 + gc)
+    let g_br = f.g4 * gc * inv_s
+    let i_br = f.g4 * i_hist * inv_s
+    let vo = (f.g3 * x + i_br) / (f.g3 + f.g_load + g_br)
+    let vm = (f.g4 * vo + i_hist) * inv_s
+    f.cap.commit(vm, f.h)
+    vo * f.dc_norm
+}
+
+@inline
+pub fn SolinaDeEmphasis.tick(mut f: SolinaDeEmphasis, x: f64) -> f64 {
+    let xm = 0.5 * (f.x_prev + x)
+    f.x_prev = x
+    let _ = f.step_sub(xm)
+    f.step_sub(x)
+}
+
+/// 3rd-order active Sallen-Key + loaded passive RC low-pass filter for BBD anti-aliasing / reconstruction.
+@derive(Copy)
+pub struct SolinaAnalogLpf3 {
+    pub sk: SallenKeyLp2,
+    pub cap3: retake.instruments.circuit.CapCompanion,
+    pub g3: f64,
+    pub inv_g3_tot: f64,
+    pub dc_norm: f64,
+    pub h: f64,
+    pub x_prev: f64 = 0.0,
+}
+
+pub fn SolinaAnalogLpf3.new_butterworth(cutoff_hz: f64, r_ohm: f64, r_load_ohm: f64) -> SolinaAnalogLpf3 {
+    let fc = std.f64.clamp(cutoff_hz, 500.0, 18000.0)
+    let h = 0.5 * retake.instruments.INV_RATE
+    let sk = SallenKeyLp2.new(fc, 1.0, r_ohm)
+    let c3 = 1.0 / (retake.instruments.TAU * fc * r_ohm)
+    let g3 = 1.0 / r_ohm
+    let gc3 = 2.0 * c3 / h
+    let g_load = 1.0 / std.f64.max(r_load_ohm, 100.0)
+    SolinaAnalogLpf3 {
+        sk,
+        cap3: retake.instruments.circuit.CapCompanion.new(c3, 0.0),
+        g3,
+        inv_g3_tot: 1.0 / (g3 + gc3 + g_load),
+        dc_norm: (g3 + g_load) / g3,
+        h,
+    }
+}
+
+pub fn SolinaAnalogLpf3.anti_alias() -> SolinaAnalogLpf3 {
+    SolinaAnalogLpf3.new_butterworth(8500.0, 10000.0, 100000.0)
+}
+
+pub fn SolinaAnalogLpf3.reconstruct() -> SolinaAnalogLpf3 {
+    SolinaAnalogLpf3.new_butterworth(8200.0, 10000.0, 44000.0)
+}
+
+@inline
+priv fn SolinaAnalogLpf3.step_sub(mut f: SolinaAnalogLpf3, x: f64) -> f64 {
+    let vb = f.sk.step_sub(x)
+    let gc3 = f.cap3.conductance(f.h)
+    let ih3 = gc3 * f.cap3.v_prev + f.cap3.i_prev
+    let v_out = (f.g3 * vb + ih3) * f.inv_g3_tot
+    f.cap3.commit(v_out, f.h)
+    v_out * f.dc_norm
+}
+
+@inline
+pub fn SolinaAnalogLpf3.tick(mut f: SolinaAnalogLpf3, x: f64) -> f64 {
+    let xm = 0.5 * (f.x_prev + x)
+    f.x_prev = x
+    let _ = f.step_sub(xm)
+    f.step_sub(x)
+}
+
+/// Explicit 512-stage Philips TDA1022 two-phase charge-transfer reference model.
+pub struct Tda1022Explicit {
+    pub q: Vec<f64>,
+    pub half_phase: f64 = 0.0,
+    pub next_is_phi2: bool = false,
+    pub transfer_count: u64 = 0,
+    pub h0: f64 = 0.0,
+    pub h1: f64 = 0.0,
+    pub h2: f64 = 0.0,
+    pub h3: f64 = 0.0,
+    pub h4: f64 = 0.0,
+    pub h5: f64 = 0.0,
+    pub clean_mode: bool = false,
+    pub transfer_ineff: f64 = 2.5e-4,
+    pub bias_offset: f64 = 0.030,
+    pub headroom: f64 = 1.35,
+    pub clock_feedthrough: f64 = 1.6e-4,
+    pub noise_amp: f64 = 1.2e-4,
+    pub rng: retake.engine.Rng,
+}
+
+pub fn Tda1022Explicit.new(clean_mode: bool, seed: u64) -> Tda1022Explicit {
+    let rng = retake.engine.Rng.new(seed)
+    let bias = if clean_mode { 0.0 } else { 0.028 + 0.015 * rng.noise() }
+    Tda1022Explicit {
+        q: Vec.filled<f64>(TDA1022_STAGES, 0.0),
+        clean_mode,
+        transfer_ineff: if clean_mode { 0.0 } else { 2.5e-4 },
+        bias_offset: bias,
+        headroom: 1.35,
+        clock_feedthrough: if clean_mode { 0.0 } else { 1.6e-4 },
+        noise_amp: if clean_mode { 0.0 } else { 1.2e-4 },
+        rng,
+    }
+}
+
+@inline
+priv fn Tda1022Explicit.current_out(b: Tda1022Explicit) -> f64 {
+    let base = b.q[TDA1022_STAGES - 1]
+    if b.clean_mode {
+        base
+    } else {
+        let ft = if b.next_is_phi2 { b.clock_feedthrough } else { -b.clock_feedthrough }
+        base + ft
+    }
+}
+
+pub fn Tda1022Explicit.tick(mut b: Tda1022Explicit, x_in: f64, clk_hz: f64) -> f64 {
+    b.h0 = b.h1
+    b.h1 = b.h2
+    b.h2 = b.h3
+    b.h3 = b.h4
+    b.h4 = b.h5
+    b.h5 = x_in
+
+    let f_cp = std.f64.clamp(clk_hz, TDA1022_MIN_CLK_HZ, TDA1022_MAX_CLK_HZ)
+    let d_half = 2.0 * f_cp * retake.instruments.INV_RATE
+    let inv_d_half = 1.0 / d_half
+
+    let eps = if b.clean_mode {
+        0.0
+    } else {
+        let ratio = f_cp / 150000.0
+        std.f64.clamp(b.transfer_ineff * (1.0 + 0.4 * ratio * ratio), 0.0, 0.02)
+    }
+    let eta = 1.0 - eps
+
+    let alpha_prev: f64 = 0.0
+    let out_acc: f64 = 0.0
+    let rem = d_half
+
+    while b.half_phase + rem >= 1.0 {
+        let need = 1.0 - b.half_phase
+        let alpha_edge = std.f64.clamp(alpha_prev + need * inv_d_half, alpha_prev, 1.0)
+        out_acc += (alpha_edge - alpha_prev) * b.current_out()
+
+        rem -= need
+        b.half_phase = 0.0
+        alpha_prev = alpha_edge
+
+        if !b.next_is_phi2 {
+            let x_interp = lagrange6(b.h0, b.h1, b.h2, b.h3, b.h4, b.h5, alpha_edge)
+            let x_samp = if b.clean_mode {
+                x_interp
+            } else {
+                let noisy = x_interp + b.noise_amp * b.rng.noise()
+                bbd_bias_clip(noisy, b.bias_offset, b.headroom)
+            }
+            let idx: u64 = TDA1022_STAGES - 2
+            while idx >= 2 {
+                b.q[idx] = eta * b.q[idx - 1] + eps * b.q[idx]
+                idx -= 2
+            }
+            b.q[0] = eta * x_samp + eps * b.q[0]
+        } else {
+            let idx: u64 = TDA1022_STAGES - 1
+            while idx >= 1 {
+                b.q[idx] = eta * b.q[idx - 1] + eps * b.q[idx]
+                if idx == 1 { break }
+                idx -= 2
+            }
+        }
+
+        b.next_is_phi2 = !b.next_is_phi2
+        b.transfer_count += 1
+    }
+
+    b.half_phase += rem
+    out_acc += (1.0 - alpha_prev) * b.current_out()
+    retake.instruments.flush_denormal(out_acc)
+}
+
+/// Compact event-driven 512-stage TDA1022 model (256-entry Phi1/Phi2 ring + 4-pole CTE loss).
+/// Mathematically identical to `Tda1022Explicit` in clean_mode across steady and swept clocks.
+pub struct Tda1022Compact {
+    pub ring: Vec<f64>,
+    pub write_idx: u64 = 0,
+    pub out_hold: f64 = 0.0,
+    pub half_phase: f64 = 0.0,
+    pub next_is_phi2: bool = false,
+    pub transfer_count: u64 = 0,
+    pub h0: f64 = 0.0,
+    pub h1: f64 = 0.0,
+    pub h2: f64 = 0.0,
+    pub h3: f64 = 0.0,
+    pub h4: f64 = 0.0,
+    pub h5: f64 = 0.0,
+    pub ti0: f64 = 0.0,
+    pub ti1: f64 = 0.0,
+    pub ti2: f64 = 0.0,
+    pub ti3: f64 = 0.0,
+    pub clean_mode: bool = false,
+    pub transfer_ineff: f64 = 2.5e-4,
+    pub bias_offset: f64 = 0.030,
+    pub headroom: f64 = 1.35,
+    pub clock_feedthrough: f64 = 1.6e-4,
+    pub noise_amp: f64 = 1.2e-4,
+    pub rng: retake.engine.Rng,
+}
+
+pub fn Tda1022Compact.new(clean_mode: bool, seed: u64) -> Tda1022Compact {
+    let rng = retake.engine.Rng.new(seed)
+    let bias = if clean_mode { 0.0 } else { 0.028 + 0.015 * rng.noise() }
+    Tda1022Compact {
+        ring: Vec.filled<f64>(256, 0.0),
+        clean_mode,
+        transfer_ineff: if clean_mode { 0.0 } else { 2.5e-4 },
+        bias_offset: bias,
+        headroom: 1.35,
+        clock_feedthrough: if clean_mode { 0.0 } else { 1.6e-4 },
+        noise_amp: if clean_mode { 0.0 } else { 1.2e-4 },
+        rng,
+    }
+}
+
+@inline
+priv fn Tda1022Compact.current_out(b: Tda1022Compact) -> f64 {
+    if b.clean_mode {
+        b.out_hold
+    } else {
+        let ft = if b.next_is_phi2 { b.clock_feedthrough } else { -b.clock_feedthrough }
+        b.out_hold + ft
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Tda1022Compact.tick(mut b: Tda1022Compact, x_in: f64, clk_hz: f64) -> f64 {
+    b.h0 = b.h1
+    b.h1 = b.h2
+    b.h2 = b.h3
+    b.h3 = b.h4
+    b.h4 = b.h5
+    b.h5 = x_in
+
+    let f_cp = std.f64.clamp(clk_hz, TDA1022_MIN_CLK_HZ, TDA1022_MAX_CLK_HZ)
+    let d_half = 2.0 * f_cp * retake.instruments.INV_RATE
+    let inv_d_half = 1.0 / d_half
+
+    let eps = if b.clean_mode {
+        0.0
+    } else {
+        let ratio = f_cp / 150000.0
+        std.f64.clamp(b.transfer_ineff * (1.0 + 0.4 * ratio * ratio), 0.0, 0.02)
+    }
+
+    // Match 512-transfer Nyquist attenuation ((1-eps)/(1+eps))^512 with 4 clock-synchronous poles.
+    let eps4 = if eps > 0.0 {
+        let r = std.f64.pow((1.0 - eps) / (1.0 + eps), 128.0)
+        (1.0 - r) / (1.0 + r)
+    } else {
+        0.0
+    }
+    let eta4 = 1.0 - eps4
+
+    let alpha_prev: f64 = 0.0
+    let out_acc: f64 = 0.0
+    let rem = d_half
+
+    while b.half_phase + rem >= 1.0 {
+        let need = 1.0 - b.half_phase
+        let alpha_edge = std.f64.clamp(alpha_prev + need * inv_d_half, alpha_prev, 1.0)
+        out_acc += (alpha_edge - alpha_prev) * b.current_out()
+
+        rem -= need
+        b.half_phase = 0.0
+        alpha_prev = alpha_edge
+
+        if !b.next_is_phi2 {
+            let x_interp = lagrange6(b.h0, b.h1, b.h2, b.h3, b.h4, b.h5, alpha_edge)
+            let x_samp = if b.clean_mode {
+                x_interp
+            } else {
+                let noisy = x_interp + b.noise_amp * b.rng.noise()
+                bbd_bias_clip(noisy, b.bias_offset, b.headroom)
+            }
+            let x_stored = if eps4 > 0.0 {
+                b.ti0 = eta4 * x_samp + eps4 * b.ti0
+                b.ti1 = eta4 * b.ti0 + eps4 * b.ti1
+                b.ti2 = eta4 * b.ti1 + eps4 * b.ti2
+                b.ti3 = eta4 * b.ti2 + eps4 * b.ti3
+                b.ti3
+            } else {
+                x_samp
+            }
+            b.ring[b.write_idx] = x_stored
+            b.write_idx = (b.write_idx + 1u64) & 255u64
+        } else {
+            b.out_hold = b.ring[b.write_idx]
+        }
+
+        b.next_is_phi2 = !b.next_is_phi2
+        b.transfer_count += 1
+    }
+
+    b.half_phase += rem
+    out_acc += (1.0 - alpha_prev) * b.current_out()
+    retake.instruments.flush_denormal(out_acc)
+}
+
+/// Configuration for the 3-phase TDA1022 Solina Ensemble Chorus board.
+@derive(Copy)
+pub struct SolinaEnsembleConfig {
+    pub enabled: bool = true,
+    pub depth: f64 = 1.0,
+    pub mix: f64 = 1.0,
+    pub lfo_slow_hz: f64 = 0.60,
+    pub lfo_fast_hz: f64 = 6.00,
+    pub stereo_width: f64 = 0.85,
+    pub use_explicit: bool = false,
+    pub clean_mode: bool = false,
+    pub bypass_filters: bool = false,
+    /// If > 0.0, locks all 3 BBD clocks to this fixed frequency (Hz) for bench delay checks.
+    pub fixed_clock_hz: f64 = 0.0,
+    pub lfo_init_slow: f64 = 0.0,
+    pub lfo_init_fast: f64 = 0.0,
+    pub seed: u64 = 0,
+}
+
+/// Per-sample diagnostic probe from `SolinaEnsembleChorus.tick_probe`.
+@derive(Copy)
+pub struct SolinaEnsembleProbe {
+    pub out_l: f64,
+    pub out_r: f64,
+    pub dry: f64,
+    pub wet_a: f64,
+    pub wet_b: f64,
+    pub wet_c: f64,
+    pub clk_a_hz: f64,
+    pub clk_b_hz: f64,
+    pub clk_c_hz: f64,
+    pub delay_a_ms: f64,
+    pub delay_b_ms: f64,
+    pub delay_c_ms: f64,
+}
+
+/// Full 3-phase Philips TDA1022 512-stage BBD Ensemble Chorus board.
+pub struct SolinaEnsembleChorus {
+    pub cfg: SolinaEnsembleConfig,
+    pub slow_phase: f64 = 0.0,
+    pub fast_phase: f64 = 0.0,
+    pub clk_trim_a: f64 = 1.0,
+    pub clk_trim_b: f64 = 1.0,
+    pub clk_trim_c: f64 = 1.0,
+    pub pre_emph: SolinaPreEmphasis,
+    pub aa_lpf: SolinaAnalogLpf3,
+    pub rec_a: SolinaAnalogLpf3,
+    pub rec_b: SolinaAnalogLpf3,
+    pub rec_c: SolinaAnalogLpf3,
+    pub de_a: SolinaDeEmphasis,
+    pub de_b: SolinaDeEmphasis,
+    pub de_c: SolinaDeEmphasis,
+    pub dc_l: retake.instruments.DcBlocker,
+    pub dc_r: retake.instruments.DcBlocker,
+    pub exp_a: Tda1022Explicit,
+    pub exp_b: Tda1022Explicit,
+    pub exp_c: Tda1022Explicit,
+    pub cmp_a: Tda1022Compact,
+    pub cmp_b: Tda1022Compact,
+    pub cmp_c: Tda1022Compact,
+    pub out_noise_l: retake.engine.Rng,
+    pub out_noise_r: retake.engine.Rng,
+    pub out_noise_amp: f64 = 0.0,
+}
+
+pub fn SolinaEnsembleChorus.new(cfg: SolinaEnsembleConfig) -> SolinaEnsembleChorus {
+    let trim_rng = retake.engine.Rng.new(retake.instruments.mix_seed(cfg.seed, 0x501Au64))
+    let no_trim = cfg.clean_mode || cfg.fixed_clock_hz > 0.0
+    let clk_trim_a = if no_trim { 1.0 } else { 1.0 + 0.003 * trim_rng.noise() }
+    let clk_trim_b = if no_trim { 1.0 } else { 1.0 + 0.003 * trim_rng.noise() }
+    let clk_trim_c = if no_trim { 1.0 } else { 1.0 + 0.003 * trim_rng.noise() }
+
+    let seed_a = retake.instruments.mix_seed(cfg.seed, 0x50A1u64)
+    let seed_b = retake.instruments.mix_seed(cfg.seed, 0x50B2u64)
+    let seed_c = retake.instruments.mix_seed(cfg.seed, 0x50C3u64)
+    let seed_nl = retake.instruments.mix_seed(cfg.seed, 0x50D4u64)
+    let seed_nr = retake.instruments.mix_seed(cfg.seed, 0x50E5u64)
+
+    SolinaEnsembleChorus {
+        cfg,
+        slow_phase: retake.instruments.wrap_phase(cfg.lfo_init_slow),
+        fast_phase: retake.instruments.wrap_phase(cfg.lfo_init_fast),
+        clk_trim_a,
+        clk_trim_b,
+        clk_trim_c,
+        pre_emph: SolinaPreEmphasis.new(),
+        aa_lpf: SolinaAnalogLpf3.anti_alias(),
+        rec_a: SolinaAnalogLpf3.reconstruct(),
+        rec_b: SolinaAnalogLpf3.reconstruct(),
+        rec_c: SolinaAnalogLpf3.reconstruct(),
+        de_a: SolinaDeEmphasis.new(),
+        de_b: SolinaDeEmphasis.new(),
+        de_c: SolinaDeEmphasis.new(),
+        dc_l: retake.instruments.DcBlocker.new(12.0),
+        dc_r: retake.instruments.DcBlocker.new(12.0),
+        exp_a: Tda1022Explicit.new(cfg.clean_mode, seed_a),
+        exp_b: Tda1022Explicit.new(cfg.clean_mode, seed_b),
+        exp_c: Tda1022Explicit.new(cfg.clean_mode, seed_c),
+        cmp_a: Tda1022Compact.new(cfg.clean_mode, seed_a),
+        cmp_b: Tda1022Compact.new(cfg.clean_mode, seed_b),
+        cmp_c: Tda1022Compact.new(cfg.clean_mode, seed_c),
+        out_noise_l: retake.engine.Rng.new(seed_nl),
+        out_noise_r: retake.engine.Rng.new(seed_nr),
+        out_noise_amp: if cfg.clean_mode { 0.0 } else { 5.5e-5 },
+    }
+}
+
+/// Computes instantaneous (clk_a, clk_b, clk_c) in Hz for the 3-phase 0/120/240 deg dual LFOs.
+pub fn SolinaEnsembleChorus.current_clocks_hz(c: SolinaEnsembleChorus) -> (f64, f64, f64) {
+    if c.cfg.fixed_clock_hz > 0.0 {
+        let f = std.f64.clamp(c.cfg.fixed_clock_hz, TDA1022_MIN_CLK_HZ, TDA1022_MAX_CLK_HZ)
+        return (f, f, f)
+    }
+    let depth = std.f64.clamp(c.cfg.depth, 0.0, 1.5)
+    let th_s = retake.instruments.TAU * c.slow_phase
+    let th_f = retake.instruments.TAU * c.fast_phase
+    let off_120 = retake.instruments.TAU / 3.0
+    let off_240 = 2.0 * retake.instruments.TAU / 3.0
+
+    let mod_a = depth * (SOLINA_SLOW_DEPTH_MS * th_s.sin() + SOLINA_FAST_DEPTH_MS * th_f.sin())
+    let mod_b = depth * (SOLINA_SLOW_DEPTH_MS * (th_s + off_120).sin() + SOLINA_FAST_DEPTH_MS * (th_f + off_120).sin())
+    let mod_c = depth * (SOLINA_SLOW_DEPTH_MS * (th_s + off_240).sin() + SOLINA_FAST_DEPTH_MS * (th_f + off_240).sin())
+
+    let da_s = std.f64.clamp(SOLINA_CENTER_DELAY_MS + mod_a, 1.2, 12.0) * 0.001
+    let db_s = std.f64.clamp(SOLINA_CENTER_DELAY_MS + mod_b, 1.2, 12.0) * 0.001
+    let dc_s = std.f64.clamp(SOLINA_CENTER_DELAY_MS + mod_c, 1.2, 12.0) * 0.001
+
+    let clk_a = std.f64.clamp(tda1022_clock_hz_for_delay(da_s) * c.clk_trim_a, TDA1022_MIN_CLK_HZ, TDA1022_MAX_CLK_HZ)
+    let clk_b = std.f64.clamp(tda1022_clock_hz_for_delay(db_s) * c.clk_trim_b, TDA1022_MIN_CLK_HZ, TDA1022_MAX_CLK_HZ)
+    let clk_c = std.f64.clamp(tda1022_clock_hz_for_delay(dc_s) * c.clk_trim_c, TDA1022_MIN_CLK_HZ, TDA1022_MAX_CLK_HZ)
+    (clk_a, clk_b, clk_c)
+}
+
+/// Processes one mono formant-bus sample through the 3-phase TDA1022 ensemble board.
+pub fn SolinaEnsembleChorus.tick_probe(mut c: SolinaEnsembleChorus, x: f64) -> SolinaEnsembleProbe {
+    let clks = c.current_clocks_hz()
+    let clk_a = clks.0
+    let clk_b = clks.1
+    let clk_c = clks.2
+    let delay_a_ms = tda1022_delay_sec(clk_a) * 1000.0
+    let delay_b_ms = tda1022_delay_sec(clk_b) * 1000.0
+    let delay_c_ms = tda1022_delay_sec(clk_c) * 1000.0
+
+    // Advance both 3-phase LFOs continuously even in bypass.
+    c.slow_phase = retake.instruments.wrap_phase(c.slow_phase + c.cfg.lfo_slow_hz * retake.instruments.INV_RATE)
+    c.fast_phase = retake.instruments.wrap_phase(c.fast_phase + c.cfg.lfo_fast_hz * retake.instruments.INV_RATE)
+
+    if !c.cfg.enabled && c.cfg.fixed_clock_hz <= 0.0 {
+        return SolinaEnsembleProbe {
+            out_l: x, out_r: x, dry: x,
+            wet_a: 0.0, wet_b: 0.0, wet_c: 0.0,
+            clk_a_hz: clk_a, clk_b_hz: clk_b, clk_c_hz: clk_c,
+            delay_a_ms, delay_b_ms, delay_c_ms,
+        }
+    }
+
+    let bbd_in = if c.cfg.bypass_filters {
+        x
+    } else {
+        c.aa_lpf.tick(c.pre_emph.tick(x))
+    }
+
+    let raw_a = if c.cfg.use_explicit { c.exp_a.tick(bbd_in, clk_a) } else { c.cmp_a.tick(bbd_in, clk_a) }
+    let raw_b = if c.cfg.use_explicit { c.exp_b.tick(bbd_in, clk_b) } else { c.cmp_b.tick(bbd_in, clk_b) }
+    let raw_c = if c.cfg.use_explicit { c.exp_c.tick(bbd_in, clk_c) } else { c.cmp_c.tick(bbd_in, clk_c) }
+
+    let wet_a = if c.cfg.bypass_filters { raw_a } else { c.de_a.tick(c.rec_a.tick(raw_a)) }
+    let wet_b = if c.cfg.bypass_filters { raw_b } else { c.de_b.tick(c.rec_b.tick(raw_b)) }
+    let wet_c = if c.cfg.bypass_filters { raw_c } else { c.de_c.tick(c.rec_c.tick(raw_c)) }
+
+    // 3-phase stereo matrix: width=0 -> exact mono average (A+B+C)/3; width=1 -> A left, B center, C right.
+    let w = std.f64.clamp(c.cfg.stereo_width, 0.0, 1.0)
+    let mono_wet = (wet_a + wet_b + wet_c) * (1.0 / 3.0)
+    let wide_l = 0.58 * wet_a + 0.34 * wet_b + 0.08 * wet_c
+    let wide_r = 0.08 * wet_a + 0.34 * wet_b + 0.58 * wet_c
+    let sum_l = (1.0 - w) * mono_wet + w * wide_l
+    let sum_r = (1.0 - w) * mono_wet + w * wide_r
+
+    let mix = std.f64.clamp(c.cfg.mix, 0.0, 1.0)
+    // Scale wet slightly (+1.35x) to compensate incoherent 3-phase summing RMS drop vs dry.
+    let pre_l = (1.0 - mix) * x + mix * sum_l * 1.35
+    let pre_r = (1.0 - mix) * x + mix * sum_r * 1.35
+
+    let out_l = if c.cfg.bypass_filters {
+        pre_l
+    } else {
+        c.dc_l.process(pre_l) + c.out_noise_amp * c.out_noise_l.noise()
+    }
+    let out_r = if c.cfg.bypass_filters {
+        pre_r
+    } else {
+        c.dc_r.process(pre_r) + c.out_noise_amp * c.out_noise_r.noise()
+    }
+
+    SolinaEnsembleProbe {
+        out_l, out_r, dry: x,
+        wet_a, wet_b, wet_c,
+        clk_a_hz: clk_a, clk_b_hz: clk_b, clk_c_hz: clk_c,
+        delay_a_ms, delay_b_ms, delay_c_ms,
+    }
+}
+
+@inline
+pub fn SolinaEnsembleChorus.tick(mut c: SolinaEnsembleChorus, x: f64) -> (f64, f64) {
+    let p = c.tick_probe(x)
+    (p.out_l, p.out_r)
+}
+
+// ============================================================================
+// 5. Complete Component-Level Render Engine (`play`, `play_model`, `render_model`)
+// ============================================================================
+
+/// Default component-model profile for Solina Rev 1.
+pub fn solina_default_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .Legacy,
+        oversample: 2,
+        provenance: .CircuitDerived,
+        ..retake.instruments.circuit.ModelProfile {}
+    }
+}
+
+/// Clean nominal bench profile (zero component spread, noise disabled).
+pub fn solina_nominal_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .Legacy,
+        oversample: 2,
+        tolerance_scale: 0.0,
+        noise_enabled: false,
+        provenance: .CircuitDerived,
+        ..retake.instruments.circuit.ModelProfile {}
+    }
+}
+
+priv fn solina_block_tags() -> Vec<retake.instruments.circuit.BlockTag> {
+    [
+        retake.instruments.circuit.BlockTag.new(
+            "top_octave_divide_down",
+            .CircuitDerived,
+            "MK50240 integer divisors + CD4024 phase-locked divide-down + R-2R-4R-8R ladder sawtooth",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "rc_keying_gates",
+            .CircuitDerived,
+            "Per-key 1.0 uF CapCompanion RC Crescendo/Sustain envelope (+15 V rail)",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "formant_filter_banks",
+            .Approximation,
+            "2x trapezoidal passive RC HPF + Sallen-Key LP + active MFB formant banks (Violin/Viola/Trumpet/Horn/Cello/Contrabass)",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "tda1022_three_phase_ensemble",
+            .CircuitDerived,
+            "3x Philips TDA1022 512-stage clocked BBD (t_D = 256/f_clk) + 0/120/240 deg dual LFOs + AA/recon LPFs",
+        ),
+    ]
+}
+
+@derive(Copy)
+priv struct KeyVoice {
+    pub pc: u64,
+    pub stage_8ft: u64,
+    pub stage_4ft: u64,
+    pub stage_16ft: u64,
+    pub vel_gain: f64,
+    pub env: RcKeyEnv,
+}
+
+/// Renders one note or polyphonic chord through the full Solina component-level circuit,
+/// returning `CircuitOutput` with raw hardware audio, hosted audio, limiter stats, and block tags.
+pub fn render_model(
+    t: retake.engine.Trigger,
+    patch: SolinaPatch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_notes = pitches.len()
+
+    // Compute physical RC release tail (4.5 * tau_rel, clamped to [0.06, 4.5] s)
+    let r_rel = sustain_to_r_ohm(patch.sustain)
+    let tau_rel = r_rel * 1.0e-6
+    let rel_sec = std.f64.clamp(4.5 * tau_rel + 0.03, 0.06, 4.5)
+    let raw = retake.engine.Sound.new_capped(std.f64.max(0.0, t.gate) + rel_sec, t.max_frames)
+    let n_frames = raw.frames()
+    let gate_frames = (std.f64.max(0.0, t.gate) * retake.instruments.RATE).round().to_u64()
+
+    // Shared 12-note MK50240 + CD4024 divide-down bank (strictly phase-locked across all voices!)
+    let bank = DivideDownBank.new(patch.use_mk50240_tuning, patch.master_tune_cents, profile, t.seed)
+
+    // Per-key voices & RC keying gates
+    let voices: Vec<KeyVoice> = []
+    let trace_hz: Vec<f64> = []
+    for k in 0..n_notes {
+        let midi = std.num.clamp(retake.instruments.hz_to_midi(pitches[k]).round().to_i64(), 24, 108)
+        let pc = (((midi % 12) + 12) % 12).to_u64()
+        let oct = midi / 12 - 1 // MIDI 60 -> oct 4 -> stage_8ft = 4
+        let st8 = std.num.clamp(8 - oct, 1, 7).to_u64()
+        let st4 = if st8 > 0 { st8 - 1 } else { 0u64 }
+        let st16 = std.num.min(st8 + 1, 8u64)
+
+        let vel = if k < t.velocities.len() {
+            std.f64.clamp(t.velocities[k].to_f64() / 127.0, 0.15, 1.0)
+        } else {
+            1.0
+        }
+        let cap_sp = retake.instruments.circuit.component_spread(profile.unit_seed, k, 201, 0.06, profile.tolerance_scale)
+        voices.push(KeyVoice {
+            pc,
+            stage_8ft: st8,
+            stage_4ft: st4,
+            stage_16ft: st16,
+            vel_gain: vel,
+            env: RcKeyEnv.new(patch.crescendo, patch.sustain, cap_sp),
+        })
+        let actual_hz = bank.top_freqs[pc] / std.f64.exp2(st8.to_f64())
+        trace_hz.push(actual_hz)
+    }
+
+    // 6 shared formant filter banks (per Solina hardware architecture: keyed voices sum onto
+    // 16' / 8' / 4' footage buses which feed the 6 parallel formant filter networks)
+    let flt_violin = SolinaFormantBank.violin()
+    let flt_viola = SolinaFormantBank.viola()
+    let flt_cello = SolinaFormantBank.cello()
+    let flt_cbass = SolinaFormantBank.contrabass()
+    let flt_horn = SolinaFormantBank.horn()
+    let flt_trumpet = SolinaFormantBank.trumpet()
+
+    let v_violin = std.f64.clamp(patch.violin, 0.0, 1.0)
+    let v_viola = std.f64.clamp(patch.viola, 0.0, 1.0)
+    let v_cello = std.f64.clamp(patch.cello, 0.0, 1.0)
+    let v_cbass = std.f64.clamp(patch.contrabass, 0.0, 1.0)
+    let v_horn = std.f64.clamp(patch.horn, 0.0, 1.0)
+    let v_trumpet = std.f64.clamp(patch.trumpet, 0.0, 1.0)
+
+    let reg_sum = v_violin + v_viola + v_cello + v_cbass + v_horn + v_trumpet
+    let bus_norm = (0.34 / (n_notes.to_f64()).sqrt()) / std.f64.max(1.0, reg_sum * 0.52)
+
+    // Shared 3-phase TDA1022 BBD Ensemble Chorus board
+    let ens_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(t.seed, 0, 301))
+    let ens_cfg = SolinaEnsembleConfig {
+        enabled: patch.ensemble_on,
+        depth: patch.ensemble_depth,
+        mix: patch.ensemble_mix,
+        lfo_slow_hz: patch.lfo_slow_hz,
+        lfo_fast_hz: patch.lfo_fast_hz,
+        stereo_width: patch.stereo_width,
+        use_explicit: false,
+        clean_mode: !profile.noise_enabled && profile.tolerance_scale <= 0.0,
+        bypass_filters: false,
+        fixed_clock_hz: 0.0,
+        lfo_init_slow: ens_rng.unit(),
+        lfo_init_fast: ens_rng.unit(),
+        seed: retake.instruments.circuit.noise_stream_seed(profile.unit_seed, t.seed, 401),
+    }
+    let ensemble = SolinaEnsembleChorus.new(ens_cfg)
+
+    let lvl_frames: Vec<u32> = []
+    let lvl_vals: Vec<f32> = []
+    let ens_frames: Vec<u32> = []
+    let ens_vals: Vec<f32> = []
+
+    for i in 0..n_frames {
+        let held = i < gate_frames
+        bank.step()
+
+        let bus_4ft: f64 = 0.0
+        let bus_8ft: f64 = 0.0
+        let bus_16ft: f64 = 0.0
+        let env_peak: f64 = 0.0
+
+        for k in 0..n_notes {
+            let ev = voices[k].env.tick(held)
+            if ev > env_peak { env_peak = ev }
+            if ev > 1.0e-6 {
+                let amp = ev * voices[k].vel_gain
+                if v_violin > 0.001 || v_trumpet > 0.001 {
+                    let (p4, dt4) = bank.divider_phase_dt(voices[k].pc, voices[k].stage_4ft)
+                    bus_4ft += amp * resistor_ladder_saw(p4, dt4)
+                }
+                if v_viola > 0.001 || v_cello > 0.001 || v_horn > 0.001 {
+                    let (p8, dt8) = bank.divider_phase_dt(voices[k].pc, voices[k].stage_8ft)
+                    bus_8ft += amp * resistor_ladder_saw(p8, dt8)
+                }
+                if v_cbass > 0.001 {
+                    let (p16, dt16) = bank.divider_phase_dt(voices[k].pc, voices[k].stage_16ft)
+                    bus_16ft += amp * resistor_ladder_saw(p16, dt16)
+                }
+            }
+        }
+
+        // 6-voice parallel formant filter banks
+        let formant_sum: f64 = 0.0
+        if v_violin > 0.001  { formant_sum += v_violin  * flt_violin.tick(bus_4ft) }
+        if v_viola > 0.001   { formant_sum += v_viola   * flt_viola.tick(bus_8ft) }
+        if v_cello > 0.001   { formant_sum += v_cello   * flt_cello.tick(bus_8ft) }
+        if v_cbass > 0.001   { formant_sum += v_cbass   * flt_cbass.tick(bus_16ft) }
+        if v_horn > 0.001    { formant_sum += v_horn    * flt_horn.tick(bus_8ft) }
+        if v_trumpet > 0.001 { formant_sum += v_trumpet * flt_trumpet.tick(bus_4ft) }
+
+        let formant_bus = formant_sum * bus_norm
+        let pr = ensemble.tick_probe(formant_bus)
+        raw.set(i, pr.out_l, pr.out_r)
+
+        if i % 48 == 0 || i + 1 == n_frames {
+            lvl_frames.push(i.to_u32())
+            lvl_vals.push((env_peak * t.gain).to_f32())
+            if patch.ensemble_on {
+                ens_frames.push(i.to_u32())
+                ens_vals.push(pr.delay_a_ms.to_f32())
+            }
+        }
+    }
+
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw,
+        patch.output_gain * t.gain,
+        0.0,
+        0.54,
+        0.66,
+        profile.host_limit,
+    )
+
+    if n_frames > 0 {
+        let last_f = (n_frames - 1).to_u32()
+        if n_notes == 1 {
+            let pf: Vec<u32> = []
+            let pv: Vec<f32> = []
+            let f: u64 = 0
+            while f < n_frames {
+                pf.push(f.to_u32())
+                pv.push(trace_hz[0].to_f32())
+                f += 48
+            }
+            if pf.len() == 0 || pf[pf.len() - 1] != last_f {
+                pf.push(last_f)
+                pv.push(trace_hz[0].to_f32())
+            }
+            hosted.traces.push(retake.engine.Trace { name: "pitch", unit: "Hz", chord_note: .None, frames: pf, values: pv })
+        } else {
+            for k in 0..n_notes {
+                let pf: Vec<u32> = []
+                let pv: Vec<f32> = []
+                let f: u64 = 0
+                while f < n_frames {
+                    pf.push(f.to_u32())
+                    pv.push(trace_hz[k].to_f32())
+                    f += 48
+                }
+                if pf.len() == 0 || pf[pf.len() - 1] != last_f {
+                    pf.push(last_f)
+                    pv.push(trace_hz[k].to_f32())
+                }
+                hosted.traces.push(retake.engine.Trace { name: "pitch", unit: "Hz", chord_note: .Some(k), frames: pf, values: pv })
+            }
+        }
+        hosted.traces.push(retake.engine.Trace { name: "level", unit: "", chord_note: .None, frames: lvl_frames, values: lvl_vals })
+        if patch.ensemble_on {
+            hosted.traces.push(retake.engine.Trace { name: "ensemble_delay_a", unit: "ms", chord_note: .None, frames: ens_frames, values: ens_vals })
+        }
+    }
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: retake.instruments.circuit.SolverStats {},
+        profile,
+        blocks: solina_block_tags(),
+        volts_per_unit: 2.0,
+    }
+}
+
+/// Renders one note or chord through the Solina component-level model with default Rev 1 profile.
+pub fn play(t: retake.engine.Trigger, patch: SolinaPatch) -> retake.engine.Sound {
+    render_model(t, patch, solina_default_profile()).hosted
+}
+
+/// Opt-in component-model entry point accepting an explicit `ModelProfile`.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    patch: SolinaPatch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.engine.Sound {
+    render_model(t, patch, profile).hosted
+}
