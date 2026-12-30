@@ -1,0 +1,69 @@
+{
+  "engine": "cr78",
+  "revision": "rev1",
+  "hardware_target": "Roland CR-78 CompuRhythm (1978, VG-11 / VG-11A Voice Generator PCB, GL-9 Logic PCB)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Roland CR-78 recordings or VG-11 internal scope traces exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 10.0,
+    "probe_node": "vg11_sum_bus_out (1.0 Retake sample = 10.0 V at VG-11 summing output)",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_cr78_rev1_vg11_voices",
+      "script": "references/hardware/offline/cr78_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 96000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "bridged_t_10_resonator_voice_bank",
+        "bass_drum_convergence_1x_2x_4x",
+        "bass_drum_accent_opamp_rail_saturation",
+        "bjt_vca_and_metallic_voice_decays"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "cr78_cal_tuned_bridged_t_voices",
+      "checksum": null,
+      "unit_id": "TBD_ROLAND_CR78_UNIT",
+      "revision": "VG-11 / VG-11A",
+      "tuning": "Factory service manual VR7=62.5ms calibration",
+      "patch_settings": "Isolated triggers for BD, SD, RS, Low Conga, Low Bongo, High Bongo, Clave at normal and accented velocity",
+      "stimulus": "Direct GL-9 trigger pulses + external trigger sweep",
+      "controller_timing": "Single hits separated by 1.5 s",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "20 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "cr78_val_metallic_noise_and_guiro",
+      "checksum": null,
+      "unit_id": "TBD_ROLAND_CR78_UNIT",
+      "revision": "VG-11 / VG-11A",
+      "tuning": "Factory service manual calibration",
+      "patch_settings": "Cowbell, Metal Beat, Cymbal, Closed/Open Hi-Hat, Tambourine, Guiro Short/Long, Maracas + Classic Rock/Bossa patterns",
+      "stimulus": "Isolated hits + metallic beat slider sweep + short/long guiro priority trigger",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "20 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

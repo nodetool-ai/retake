@@ -1,0 +1,305 @@
+namespace retake.instruments.cr78
+
+// Comprehensive circuit-level & musical verification suite for Roland CR-78 CompuRhythm.
+// Every test name includes both `cr78` and `circuit` so both
+// `blood test instruments --release -k cr78` and `-k circuit` execute all tests.
+
+/// Streaming Goertzel single-bin DFT (zero heap allocation).
+@derive(Copy)
+priv struct Goertzel {
+    coeff: f64 = 0.0,
+    cos_w: f64 = 0.0,
+    sin_w: f64 = 0.0,
+    q1: f64 = 0.0,
+    q2: f64 = 0.0,
+    n: u64 = 0,
+}
+
+priv fn Goertzel.new(target_hz: f64, sample_rate: f64) -> Goertzel {
+    let w = retake.instruments.TAU * target_hz / sample_rate
+    let cw = w.cos()
+    let sw = w.sin()
+    Goertzel { coeff: 2.0 * cw, cos_w: cw, sin_w: sw }
+}
+
+@inline
+priv fn Goertzel.push(mut g: Goertzel, x: f64) {
+    let q0 = g.coeff * g.q1 - g.q2 + x
+    g.q2 = g.q1
+    g.q1 = q0
+    g.n += 1
+}
+
+priv fn Goertzel.amplitude(g: Goertzel) -> f64 {
+    if g.n == 0 { return 0.0 }
+    let re = g.q1 - g.q2 * g.cos_w
+    let im = g.q2 * g.sin_w
+    (2.0 * (re * re + im * im).sqrt()) / g.n.to_f64()
+}
+
+priv fn make_trig(seed: u64, gain: f64 = 0.9) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: "cr78",
+        gate: 0.25,
+        hz: [],
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+    }
+}
+
+priv fn sound_stats(s: retake.engine.Sound) -> (f64, f64, f64, f64) {
+    let n = s.frames()
+    let peak: f64 = 0.0
+    let sq_all: f64 = 0.0
+    let sq_early: f64 = 0.0
+    let sq_late: f64 = 0.0
+    let early_end = std.num.min(n, 1440u64) // first 30 ms
+    let late_start = if n > 960 { n - 960 } else { n / 2 } // last 20 ms
+    for i in 0..n {
+        let l = s.samples[i * 2].to_f64()
+        let r = s.samples[i * 2 + 1].to_f64()
+        assert l.is_finite() && r.is_finite()
+        let a = std.f64.max(l.abs(), r.abs())
+        if a > peak { peak = a }
+        let e = 0.5 * (l * l + r * r)
+        sq_all += e
+        if i < early_end { sq_early += e }
+        if i >= late_start { sq_late += e }
+    }
+    let rms_all = if n == 0 { 0.0 } else { (sq_all / n.to_f64()).sqrt() }
+    let rms_early = if early_end == 0 { 0.0 } else { (sq_early / early_end.to_f64()).sqrt() }
+    let late_cnt = if n > late_start { n - late_start } else { 1 }
+    let rms_late = (sq_late / late_cnt.to_f64()).sqrt()
+    (rms_all, peak, rms_early, rms_late)
+}
+
+/// Measures positive-going zero-crossing frequency & peak of a BridgedTResonator at sample rate `sr`.
+priv fn measure_bt_ringdown(
+    mut res: BridgedTResonator,
+    sr: f64,
+    dur_sec: f64,
+    trig_tau_sec: f64,
+    v_trig_pk: f64,
+) -> (f64, f64, u64) {
+    let h = 1.0 / sr
+    let n_total = (dur_sec * sr).to_u64()
+    let start_idx = std.num.max(8u64, ((5.0 * trig_tau_sec + 0.002) * sr).to_u64())
+    let prev_y: f64 = 0.0
+    let first_t: f64 = -1.0
+    let last_t: f64 = -1.0
+    let zc_cnt: u64 = 0
+    let peak_v: f64 = 0.0
+
+    for i in 0..n_total {
+        let t = i.to_f64() * h
+        let vt = if t < 6.0 * trig_tau_sec { v_trig_pk * (-t / trig_tau_sec).exp() } else { 0.0 }
+        let y = res.step(vt, h)
+        assert y.is_finite()
+        if y.abs() > peak_v { peak_v = y.abs() }
+        if i > start_idx && prev_y <= 0.0 && y > 0.0 && zc_cnt < 12 {
+            let frac = -prev_y / (y - prev_y)
+            let t_zc = (i.to_f64() - 1.0 + frac) * h
+            if first_t < 0.0 {
+                first_t = t_zc
+            } else {
+                last_t = t_zc
+                zc_cnt += 1
+            }
+        }
+        prev_y = y
+    }
+    let f_meas = if zc_cnt >= 1 && last_t > first_t { zc_cnt.to_f64() / (last_t - first_t) } else { 0.0 }
+    (f_meas, peak_v, res.stats.failures)
+}
+
+// ============================================================================
+// 1. Bridged-T Resonator Voice Bank vs Offline Python Reference (`cr78_ref.py`)
+// ============================================================================
+
+test "cr78 circuit bridged t resonator frequencies and offline ref agreement" {
+    let sr_2x = 2.0 * retake.instruments.RATE // 96 kHz
+
+    // Cross-checked directly against `references/hardware/offline/cr78_ref.py` output:
+    // (c_f, r1_ohm, r2_ohm, r_in_ohm, dur_sec, expected_f0_hz_from_offline_ref)
+    let cs: [f64; 10] = [47.0e-9, 22.0e-9, 4.7e-9, 15.0e-9, 22.0e-9, 15.0e-9, 10.0e-9, 2.2e-9, 2.2e-9, 4.7e-9]
+    let r1s: [f64; 10] = [2200.0, 1100.0, 390.0, 1500.0, 680.0, 470.0, 470.0, 390.0, 680.0, 1000.0]
+    let r2s: [f64; 10] = [1.33e6, 1.20e6, 1.00e6, 330.0e3, 2.20e6, 2.20e6, 1.80e6, 2.20e6, 560.0e3, 560.0e3]
+    let rins: [f64; 10] = [100.0e3, 150.0e3, 470.0e3, 180.0e3, 220.0e3, 270.0e3, 330.0e3, 680.0e3, 470.0e3, 330.0e3]
+    let durs: [f64; 10] = [0.30, 0.18, 0.06, 0.06, 0.22, 0.18, 0.14, 0.06, 0.06, 0.06]
+    let ref_f0: [f64; 10] = [62.742, 199.373, 1712.924, 475.870, 187.428, 330.471, 547.610, 2465.125, 3687.156, 1428.871]
+
+    for k in 0..10u64 {
+        let res = BridgedTResonator.new(cs[k], cs[k], r1s[k], r2s[k], rins[k])
+        let f_th = res.theoretical_f0_hz()
+        let (f_meas, peak_v, fails) = measure_bt_ringdown(mut res, sr_2x, durs[k], 0.00012, 12.0)
+        assert fails == 0
+        assert peak_v > 4.0 && peak_v < 14.5
+        // Match offline Python `cr78_ref.py` measured frequency to within 0.25%
+        let err_ref_pct = 100.0 * (f_meas - ref_f0[k]).abs() / ref_f0[k]
+        assert err_ref_pct < 0.25
+        // Match closed-form analytical Bridged-T formula to within 1.0%
+        let err_th_pct = 100.0 * (f_meas - f_th).abs() / f_th
+        assert err_th_pct < 1.0
+    }
+}
+
+// ============================================================================
+// 2. Bass Drum Step-Size Convergence & Accent Op-Amp Rail Saturation
+// ============================================================================
+
+test "cr78 circuit bass drum accent rail saturation and step convergence" {
+    // A) Step-size convergence: 1x vs 2x vs 4x on Bass Drum bridged-T
+    let r1x = BridgedTResonator.new(47.0e-9, 47.0e-9, 2200.0, 1.33e6, 100.0e3)
+    let r2x = BridgedTResonator.new(47.0e-9, 47.0e-9, 2200.0, 1.33e6, 100.0e3)
+    let r4x = BridgedTResonator.new(47.0e-9, 47.0e-9, 2200.0, 1.33e6, 100.0e3)
+    let (f1x, _, fail1) = measure_bt_ringdown(mut r1x, retake.instruments.RATE, 0.22, 0.00012, 12.0)
+    let (f2x, pk2x, fail2) = measure_bt_ringdown(mut r2x, 2.0 * retake.instruments.RATE, 0.22, 0.00012, 12.0)
+    let (f4x, _, fail4) = measure_bt_ringdown(mut r4x, 4.0 * retake.instruments.RATE, 0.22, 0.00012, 12.0)
+    assert fail1 == 0 && fail2 == 0 && fail4 == 0
+    assert (f2x - f4x).abs() / f4x < 0.0025
+    assert (f1x - f2x).abs() / f2x < 0.005
+    assert pk2x > 6.5 && pk2x < 8.0
+
+    // B) Hard accent overdrive (R_in = 10 kOhm, V_trig = 15 V, tau = 0.6 ms):
+    //    Op-amp clamps smoothly near +-13.5..15.0 V with zero solver failures and natural pitch chirp.
+    let r_acc = BridgedTResonator.new(47.0e-9, 47.0e-9, 2200.0, 1.33e6, 10.0e3)
+    let (f_acc, pk_acc, fail_acc) = measure_bt_ringdown(mut r_acc, 2.0 * retake.instruments.RATE, 0.16, 0.0006, 15.0)
+    assert fail_acc == 0
+    assert pk_acc > 12.5 && pk_acc <= 15.0
+    assert f_acc > f2x // classic analog bridged-T accent pitch chirp
+}
+
+// ============================================================================
+// 3. 2SC945 BJT Envelope VCA Decay Ordering & Collector Saturation
+// ============================================================================
+
+test "cr78 circuit bjt env vca decay ordering and saturation" {
+    let h = retake.instruments.INV_RATE
+    // Verify monotonic decay ordering matching CR-78 voice RC time constants:
+    // Maracas (18 ms) < Closed HH (24 ms) < Cowbell/Metal (56 ms) < Tamb (72 ms) < Open HH (180 ms) < Cymbal (330 ms)
+    let r_decs: [f64; 6] = [180.0e3, 240.0e3, 560.0e3, 720.0e3, 1.80e6, 3.30e6]
+    let mid_pks: [f64; 6] = [0.0; 6]
+    for k in 0..6u64 {
+        let vca = BjtEnvVca.new(r_decs[k], 0.10e-6, 12.0)
+        vca.trigger(1.0)
+        let pk_early: f64 = 0.0
+        let pk_mid: f64 = 0.0
+        for i in 0..9600u64 { // 200 ms
+            let sig = 3.0 * (retake.instruments.TAU * 1000.0 * i.to_f64() * h).sin()
+            let y = vca.step(sig, h)
+            assert y.is_finite()
+            if i < 480 && y.abs() > pk_early { pk_early = y.abs() }
+            if i >= 1680 && i < 2160 && y.abs() > pk_mid { pk_mid = y.abs() } // 35..45 ms window (all 6 still above 0.58 V V_be)
+        }
+        assert pk_early > 2.5 && pk_early < 3.2
+        mid_pks[k] = pk_mid
+    }
+    // Strictly increasing remaining amplitude at 35..45 ms with increasing R_dec
+    for k in 1..6u64 {
+        assert mid_pks[k] > mid_pks[k - 1]
+    }
+    // Collector saturation under huge input stays bounded strictly below +-8.0 V
+    let v_sat = BjtEnvVca.new(560.0e3, 0.10e-6, 12.0)
+    v_sat.trigger(1.0)
+    let y_hot = v_sat.step(50.0, h)
+    assert y_hot > 7.5 && y_hot <= 8.0
+}
+
+// ============================================================================
+// 4. Full 16-Voice Bank Finite Output, Decay Envelopes & Parameter Response
+// ============================================================================
+
+test "cr78 circuit full 16 voice bank finite output and decay envelopes" {
+    let voices: [Voice; 16] = [
+        .BassDrum, .Snare, .Rimshot, .LowConga,
+        .LowBongo, .HighBongo, .Clave, .Cowbell,
+        .MetalBeat, .Cymbal, .HiHatClosed, .HiHatOpen,
+        .Tambourine, .GuiroShort, .GuiroLong, .Maracas,
+    ]
+    let t = make_trig(42, 0.92)
+    for k in 0..16u64 {
+        let s = play_preset(t, voices[k])
+        assert s.frames() > 2000
+        let (rms_all, peak, rms_early, rms_late) = sound_stats(s)
+        assert peak > 0.04 && peak <= 0.70
+        assert rms_all > 0.002
+        // Every voice decays cleanly from attack transient to tail
+        assert rms_early > rms_late * 2.0
+    }
+
+    // Parameter response: BD decay trim (short vs long) & tuning (+7 semitones)
+    let p_short = VoicePatch { decay: 0.15, ..preset_bass_drum() }
+    let p_long = VoicePatch { decay: 0.85, ..preset_bass_drum() }
+    let s_short = bass_drum(t, p_short)
+    let s_long = bass_drum(t, p_long)
+    assert s_long.frames() > s_short.frames() * 2
+
+    // Hi-Hat Closed < Hi-Hat Open < Cymbal duration & tail sustain
+    let hhc = play_preset(t, .HiHatClosed)
+    let hho = play_preset(t, .HiHatOpen)
+    let cy = play_preset(t, .Cymbal)
+    assert hhc.frames() < hho.frames() && hho.frames() < cy.frames()
+}
+
+// ============================================================================
+// 5. Spectral & Musical Character: Cowbell, Metal Beat, Tambourine, Guiro
+// ============================================================================
+
+test "cr78 circuit metallic beat tambourine guiro and cowbell spectral character" {
+    let t = make_trig(78, 0.95)
+    let sr = retake.instruments.RATE
+
+    // A) Cowbell: dual 540 Hz + 800 Hz square oscillators dominate over low-end 180 Hz
+    let cb = play_preset(t, .Cowbell)
+    let g_lo = Goertzel.new(180.0, sr)
+    let g_540 = Goertzel.new(540.0, sr)
+    let g_800 = Goertzel.new(800.0, sr)
+    let n_cb = std.num.min(cb.frames(), 4800u64)
+    for i in 0..n_cb {
+        let x = cb.samples[i * 2].to_f64()
+        g_lo.push(x); g_540.push(x); g_800.push(x)
+    }
+    assert g_540.amplitude() > g_lo.amplitude() * 3.0
+    assert g_800.amplitude() > g_lo.amplitude() * 3.0
+
+    // B) Metal Beat & Tambourine: strong high-frequency metallic energy vs low-end
+    let mb = play_preset(t, .MetalBeat)
+    let tb = play_preset(t, .Tambourine)
+    let mb_lo = Goertzel.new(250.0, sr)
+    let mb_hi = Goertzel.new(3700.0, sr)
+    let tb_lo = Goertzel.new(250.0, sr)
+    let tb_hi = Goertzel.new(7200.0, sr)
+    let n_mt = std.num.min(std.num.min(mb.frames(), tb.frames()), 4800u64)
+    for i in 0..n_mt {
+        let xm = mb.samples[i * 2].to_f64()
+        let xt = tb.samples[i * 2].to_f64()
+        mb_lo.push(xm); mb_hi.push(xm)
+        tb_lo.push(xt); tb_hi.push(xt)
+    }
+    assert mb_hi.amplitude() > mb_lo.amplitude() * 4.0
+    assert tb_hi.amplitude() > tb_lo.amplitude() * 4.0
+
+    // C) Guiro Short vs Long: Long sustains much longer & has periodic ridge scrape modulation
+    let gu_s = play_preset(t, .GuiroShort)
+    let gu_l = play_preset(t, .GuiroLong)
+    assert gu_l.frames() > gu_s.frames() * 2
+    // Compare energy in 200..320 ms window (short is mostly decayed, long is still scraping)
+    let sq_s: f64 = 0.0
+    let sq_l: f64 = 0.0
+    let w_start: u64 = 9600  // 200 ms
+    let w_end: u64 = 15360   // 320 ms
+    for i in w_start..w_end {
+        if i < gu_s.frames() {
+            let xs = gu_s.samples[i * 2].to_f64()
+            sq_s += xs * xs
+        }
+        if i < gu_l.frames() {
+            let xl = gu_l.samples[i * 2].to_f64()
+            sq_l += xl * xl
+        }
+    }
+    assert sq_l > sq_s * 6.0
+}

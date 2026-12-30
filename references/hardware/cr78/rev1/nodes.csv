@@ -1,0 +1,11 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vpos_15v,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,VG-11 +15V regulated analog rail,none,N/A,Circuit-derived
+vneg_15v,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,VG-11 -15V regulated analog rail,none,N/A,Circuit-derived
+trig_pulse_in,AGND,V,0.0 V quiescent,100-680 kOhm,1 kOhm (GL-9 + diode),0.0 to +15.0 Vpk (0.12-0.6 ms pulse),Voice trigger input after 1S1588 steering diode,none,N/A,Circuit-derived
+bt_inv_node_vm,AGND,V,0.0 V (virtual GND),R_in || R2,op-amp feedback,-0.02 to +0.02 V linear (larger in rail clip),uPC4558C inverting input pin,none (internal bench),N/A,Circuit-derived
+bt_center_node_vt,AGND,V,0.0 V,R1 || C1 || C2,R1,-1.0 to +1.0 Vpk,Bridged-T junction of C1 / C2 / R1,none (internal bench),N/A,Circuit-derived
+bt_opamp_out_vo,AGND,V,0.0 V,N/A,<100 Ohm,-13.5 to +13.5 Vpk (soft rail clamp),uPC4558C resonator output pin,pitch (Hz) / level,0.1 unit/V (10 V = 1.0 raw),Circuit-derived
+noise_avalanche_out,AGND,V,0.0 V (AC-coupled),N/A,~4.7 kOhm,-3.0 to +3.0 Vpk broadband,Reverse-biased 2SC945 noise amp output,none (internal),N/A,Approximation
+metal_osc_bus,AGND,V,0.0 V (AC-coupled),N/A,~10 kOhm,-4.0 to +4.0 Vpk summed squares,3-osc metallic diode/resistor summing bus,none (internal),N/A,Approximation
+vca_env_cap,AGND,V,0.0 V quiescent,diode-charged,R_dec,0.0 to +12.0 Vpk (V_be_on ~= 0.58 V),2SC945 VCA envelope timing capacitor,level (norm),N/A,Circuit-derived
+vg11_sum_bus_out,AGND,V,0.0 V (AC-coupled),passive mix R,~1 kOhm,-10.0 to +10.0 Vpk nominal,VG-11 master voice summing amp output,raw Sound,1.0 Retake sample = 10.0 V,Circuit-derived

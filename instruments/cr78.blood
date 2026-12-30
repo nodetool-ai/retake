@@ -1,0 +1,907 @@
+namespace retake.instruments.cr78
+
+// Component-level circuit model of the Roland CR-78 CompuRhythm (1978, VG-11 Voice Board).
+//
+// Target Hardware: Roland CR-78 CompuRhythm (June 20, 1979 Service Notes, VG-11 / VG-11A
+// Voice Generator PCB, +-15 V regulated analog voice rails, uPC4558C dual op-amps,
+// 2SC945 / 2SA733 BJTs, 1S1588 / 1N4148 steering diodes).
+//
+// Provenance (per references/hardware/cr78/rev1/sources.md):
+// - Active Bridged-T resonators (BD, SD body, RS hi/lo, Low Conga, Low/High Bongo,
+//   Clave, Metal Beat BP, Guiro woody BP): Circuit-derived (exact 3-node KCL with
+//   trapezoidal CapCompanion C1/C2, R1/R2/R_in, uPC4558C +-13.5 V rail clamping).
+// - 2SC945 NPN BJT envelope-gated VCA stages: Circuit-derived / Approximation.
+// - 3-oscillator Metallic Square Cluster (312.5/540/795 Hz), Cowbell Dual Oscillators
+//   (540/800 Hz), Avalanche White Noise, and Guiro scrape sweep: Approximation.
+// - Hardware specimen validation: unverified (no physical CR-78 recordings in repo).
+
+/// Regulated VG-11 analog supply rails (Volts).
+pub const VCC_RAIL: f64 = 15.0
+pub const VEE_RAIL: f64 = -15.0
+/// uPC4558C nominal rail saturation swing on +-15 V supply (Volts).
+pub const OPAMP_VSAT: f64 = 13.5
+/// uPC4558C effective open-loop gain used in nodal KCL.
+pub const OPAMP_AOL: f64 = 2000.0
+/// Documented boundary conversion: 1.0 raw sample = 10.0 V at VG-11 summing bus.
+pub const VOLTS_PER_UNIT: f64 = 10.0
+
+// --- Voice Enumeration & Per-Voice Patch ---
+
+@derive(Copy, std.Eq)
+pub enum Voice {
+    BassDrum,
+    Snare,
+    Rimshot,
+    LowConga,
+    LowBongo,
+    HighBongo,
+    Clave,
+    Cowbell,
+    MetalBeat,
+    Cymbal,
+    HiHatClosed,
+    HiHatOpen,
+    Tambourine,
+    GuiroShort,
+    GuiroLong,
+    Maracas,
+}
+
+/// Per-voice shaping & calibration parameters for the Roland CR-78 voice bank.
+@derive(Copy)
+pub struct VoicePatch {
+    /// Pitch offset in semitones (-12 .. +12), scales bridged-T R1 / oscillator frequencies.
+    pub tune: f64 = 0.0,
+    /// Decay trim [0 .. 1] (0.5 = nominal June 1979 service manual value, e.g. BD VR7 = 62.5 ms).
+    pub decay: f64 = 0.50,
+    /// Tone / brightness / snare-noise balance [0 .. 1].
+    pub tone: f64 = 0.50,
+    /// GL-9 Accent rail drive [0 .. 1] (modulates trigger pulse voltage toward +15 V rail).
+    pub accent: f64 = 0.40,
+    /// Stereo pan (-1 .. +1).
+    pub pan: f64 = 0.0,
+    /// Hosted output level scaling [0 .. 1].
+    pub level: f64 = 0.48,
+}
+
+// --- Factory Presets ---
+
+pub fn preset_bass_drum() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.45, accent: 0.40, pan: 0.0, level: 0.52 } }
+pub fn preset_bass_drum_accent() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.62, tone: 0.55, accent: 0.95, pan: 0.0, level: 0.55 } }
+pub fn preset_snare() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.55, accent: 0.45, pan: 0.0, level: 0.48 } }
+pub fn preset_snare_crisp() -> VoicePatch { VoicePatch { tune: 1.5, decay: 0.42, tone: 0.78, accent: 0.60, pan: 0.0, level: 0.48 } }
+pub fn preset_rimshot() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.55, accent: 0.50, pan: -0.15, level: 0.46 } }
+pub fn preset_low_conga() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.45, accent: 0.45, pan: 0.22, level: 0.48 } }
+pub fn preset_low_bongo() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.50, accent: 0.45, pan: -0.25, level: 0.46 } }
+pub fn preset_high_bongo() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.55, accent: 0.45, pan: -0.35, level: 0.44 } }
+pub fn preset_clave() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.60, accent: 0.50, pan: 0.30, level: 0.42 } }
+pub fn preset_cowbell() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.55, accent: 0.55, pan: 0.25, level: 0.44 } }
+pub fn preset_metal_beat() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.60, accent: 0.50, pan: 0.18, level: 0.40 } }
+pub fn preset_cymbal() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.55, accent: 0.45, pan: 0.32, level: 0.38 } }
+pub fn preset_hihat_closed() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.60, accent: 0.45, pan: -0.24, level: 0.38 } }
+pub fn preset_hihat_open() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.62, accent: 0.50, pan: -0.24, level: 0.38 } }
+pub fn preset_tambourine() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.65, accent: 0.50, pan: -0.30, level: 0.40 } }
+pub fn preset_guiro_short() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.55, accent: 0.50, pan: 0.28, level: 0.44 } }
+pub fn preset_guiro_long() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.55, accent: 0.50, pan: 0.28, level: 0.44 } }
+pub fn preset_maracas() -> VoicePatch { VoicePatch { tune: 0.0, decay: 0.50, tone: 0.60, accent: 0.45, pan: -0.36, level: 0.38 } }
+
+// ============================================================================
+// 1. Physical 3-Node Active Bridged-T Resonator (uPC4558C on +-15 V Rails)
+// ============================================================================
+
+/// 3-node nonlinear active Bridged-T damped oscillator matching VG-11 topology:
+///   Node 0: v_m (uPC4558C inverting input)
+///   Node 1: v_t (bridged-T center junction of C1, C2, R1)
+///   Node 2: v_o (uPC4558C output, rail-clamped at +-13.5 V)
+/// Analytical properties for C1 = C2 = C:
+///   f0  = 1 / (2 * pi * C * sqrt(R1 * R2))
+///   Q   = 0.5 * sqrt(R2 / R1)
+///   tau = C * R2
+@derive(Copy)
+pub struct BridgedTResonator {
+    pub c1: retake.instruments.circuit.CapCompanion,
+    pub c2: retake.instruments.circuit.CapCompanion,
+    pub r1: f64,
+    pub r2: f64,
+    pub r_in: f64,
+    pub v_sat: f64 = OPAMP_VSAT,
+    pub a_ol: f64 = OPAMP_AOL,
+    pub v_m: f64 = 0.0,
+    pub v_t: f64 = 0.0,
+    pub v_o: f64 = 0.0,
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+}
+
+pub fn BridgedTResonator.new(
+    c1_f: f64,
+    c2_f: f64,
+    r1_ohm: f64,
+    r2_ohm: f64,
+    r_in_ohm: f64,
+) -> BridgedTResonator {
+    BridgedTResonator {
+        c1: retake.instruments.circuit.CapCompanion.new(c1_f, 0.0),
+        c2: retake.instruments.circuit.CapCompanion.new(c2_f, 0.0),
+        r1: std.f64.max(r1_ohm, 10.0),
+        r2: std.f64.max(r2_ohm, 100.0),
+        r_in: std.f64.max(r_in_ohm, 100.0),
+    }
+}
+
+/// Analytical resonant frequency f0 (Hz) of the bridged-T network.
+pub fn BridgedTResonator.theoretical_f0_hz(r: BridgedTResonator) -> f64 {
+    1.0 / (retake.instruments.TAU * (r.c1.c * r.c2.c * r.r1 * r.r2).sqrt())
+}
+
+/// Analytical quality factor Q of the bridged-T network.
+pub fn BridgedTResonator.theoretical_q(r: BridgedTResonator) -> f64 {
+    (r.c1.c * r.c2.c * r.r1 * r.r2).sqrt() / ((r.c1.c + r.c2.c) * r.r1)
+}
+
+/// Analytical 1/e envelope decay time constant tau (seconds).
+pub fn BridgedTResonator.theoretical_tau_sec(r: BridgedTResonator) -> f64 {
+    (2.0 * r.c1.c * r.c2.c * r.r2) / (r.c1.c + r.c2.c)
+}
+
+/// Evaluates the 3-node KCL + op-amp residual and exact analytic Jacobian.
+priv fn bridged_t_eval(
+    r: BridgedTResonator,
+    vm: f64,
+    vt: f64,
+    vo: f64,
+    v_trig: f64,
+    g_c1: f64,
+    i_eq1: f64,
+    g_c2: f64,
+    i_eq2: f64,
+) -> (retake.instruments.circuit.NodeVec, retake.instruments.circuit.Jacobian, f64) {
+    let g_in = 1.0 / r.r_in
+    let g1 = 1.0 / r.r1
+    let g2 = 1.0 / r.r2
+
+    let i_c1 = g_c1 * (vm - vt) + i_eq1
+    let i_c2 = g_c2 * (vt - vo) + i_eq2
+
+    let f0 = (vm - v_trig) * g_in + (vm - vo) * g2 + i_c1
+    let f1 = vt * g1 - i_c1 + i_c2
+
+    let inv_vsat = 1.0 / r.v_sat
+    let u = (r.a_ol * inv_vsat) * vm
+    let (th, s2) = retake.instruments.circuit.tanh_sech2(u)
+    // Small physical rail-saturation slope (1e-4 * A_ol) keeps Jacobian globally invertible
+    // even under extreme accent rail overdrive while preserving +-13.5 V clamping.
+    let f2 = vo + r.v_sat * th + 1.0e-4 * r.a_ol * vm
+
+    let res = retake.instruments.circuit.NodeVec {
+        n: 3,
+        v: [f0, f1, f2, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+    let jac = retake.instruments.circuit.Jacobian.zero(3)
+    jac.set(0, 0, g_in + g2 + g_c1)
+    jac.set(0, 1, -g_c1)
+    jac.set(0, 2, -g2)
+
+    jac.set(1, 0, -g_c1)
+    jac.set(1, 1, g1 + g_c1 + g_c2)
+    jac.set(1, 2, -g_c2)
+
+    jac.set(2, 0, r.a_ol * (s2 + 1.0e-4))
+    jac.set(2, 1, 0.0)
+    jac.set(2, 2, 1.0)
+
+    // Separate current (1e-8 A) and voltage (1e-5 V) residual scaling
+    let n0 = f0.abs() / 1.0e-8
+    let n1 = f1.abs() / 1.0e-8
+    let n2 = f2.abs() / 1.0e-5
+    let norm = std.f64.max(std.f64.max(n0, n1), n2)
+    (res, jac, norm)
+}
+
+/// Executes one transient sub-step of duration `h` (seconds) with damped Newton-Raphson.
+/// Commits `CapCompanion` histories ONLY on convergence.
+priv fn BridgedTResonator.step_once(mut r: BridgedTResonator, v_trig: f64, h: f64) -> (bool, u64, u64, f64) {
+    let g_c1 = r.c1.conductance(h)
+    let i_eq1 = r.c1.history_current(h)
+    let g_c2 = r.c2.conductance(h)
+    let i_eq2 = r.c2.history_current(h)
+
+    let vm = r.v_m
+    let vt = r.v_t
+    let vo = r.v_o
+    let damped: u64 = 0
+    let max_iters: u64 = 12
+
+    let (res, jac, cur_err) = bridged_t_eval(r, vm, vt, vo, v_trig, g_c1, i_eq1, g_c2, i_eq2)
+    if !cur_err.is_finite() { return (false, 0, 0, cur_err) }
+    if cur_err <= 1.0 {
+        r.c1.commit(vm - vt, h)
+        r.c2.commit(vt - vo, h)
+        return (true, 0, 0, cur_err)
+    }
+
+    for iter in 1..=max_iters {
+        let rhs = retake.instruments.circuit.NodeVec {
+            n: 3,
+            v: [-res.v[0], -res.v[1], -res.v[2], 0.0, 0.0, 0.0, 0.0, 0.0],
+        }
+        let step_opt = retake.instruments.circuit.solve_linear(jac, rhs)
+        let .Some(dx) = step_opt else {
+            return (false, iter, damped, cur_err)
+        }
+
+        let alpha = 1.0
+        let accepted = false
+        for _ in 0..6u64 {
+            let nvm = vm + alpha * dx.v[0]
+            let nvt = vt + alpha * dx.v[1]
+            let nvo = vo + alpha * dx.v[2]
+            if nvm.is_finite() && nvt.is_finite() && nvo.is_finite() {
+                let (nres, njac, nerr) = bridged_t_eval(r, nvm, nvt, nvo, v_trig, g_c1, i_eq1, g_c2, i_eq2)
+                if nerr.is_finite() && (nerr < cur_err || nerr <= 1.0) {
+                    vm = nvm; vt = nvt; vo = nvo
+                    res = nres; jac = njac; cur_err = nerr
+                    accepted = true
+                    if alpha < 1.0 { damped += 1 }
+                    break
+                }
+            }
+            alpha *= 0.5
+        }
+        if !accepted {
+            return (false, iter, damped, cur_err)
+        }
+        if cur_err <= 1.0 {
+            r.v_m = retake.instruments.flush_denormal(vm)
+            r.v_t = retake.instruments.flush_denormal(vt)
+            r.v_o = retake.instruments.flush_denormal(vo)
+            r.c1.commit(vm - vt, h)
+            r.c2.commit(vt - vo, h)
+            return (true, iter, damped, cur_err)
+        }
+    }
+    (false, max_iters, damped, cur_err)
+}
+
+/// Advances the active Bridged-T resonator by `h` seconds with half-step retry policy.
+/// Returns op-amp output voltage `v_o` in Volts.
+pub fn BridgedTResonator.step(mut r: BridgedTResonator, v_trig: f64, h: f64) -> f64 {
+    let saved = r
+    r.stats.solves += 1
+    let (ok, iters, damped, err) = r.step_once(v_trig, h)
+    r.stats.total_iters += iters
+    r.stats.damped_steps += damped
+    if iters > r.stats.max_iters_used { r.stats.max_iters_used = iters }
+    if err.is_finite() {
+        r.stats.last_residual = err
+        if err > r.stats.max_residual { r.stats.max_residual = err }
+    } else {
+        r.stats.non_finite_rejects += 1
+    }
+    if ok { return r.v_o }
+
+    // Two half-step retry from saved converged state
+    let cur_stats = r.stats
+    r = saved
+    r.stats = cur_stats
+    r.stats.half_step_retries += 1
+    let (ok1, it1, d1, _) = r.step_once(v_trig, 0.5 * h)
+    r.stats.total_iters += it1
+    r.stats.damped_steps += d1
+    if it1 > r.stats.max_iters_used { r.stats.max_iters_used = it1 }
+    if ok1 {
+        let (ok2, it2, d2, err2) = r.step_once(v_trig, 0.5 * h)
+        r.stats.total_iters += it2
+        r.stats.damped_steps += d2
+        if it2 > r.stats.max_iters_used { r.stats.max_iters_used = it2 }
+        if ok2 {
+            if err2.is_finite() {
+                r.stats.last_residual = err2
+                if err2 > r.stats.max_residual { r.stats.max_residual = err2 }
+            }
+            return r.v_o
+        }
+    }
+    let fail_stats = r.stats
+    r = saved
+    r.stats = fail_stats
+    r.stats.failures += 1
+    r.v_o *= 0.995
+    r.v_o
+}
+
+// ============================================================================
+// 2. 2SC945 BJT Envelope-Gated VCA & Metallic Square Oscillator Bank
+// ============================================================================
+
+/// 2SC945 NPN transistor envelope-gated VCA (VG-11 noise & metallic voices).
+/// Models RC timing capacitor discharge, ~0.58 V BJT V_be turn-on knee, and
+/// smooth collector saturation at +-8.0 V.
+@derive(Copy)
+pub struct BjtEnvVca {
+    pub tau: f64 = 0.056,
+    pub v_peak: f64 = 12.0,
+    pub v_env: f64 = 0.0,
+}
+
+pub fn BjtEnvVca.new(r_dec_ohm: f64, c_env_f: f64, v_peak: f64 = 12.0) -> BjtEnvVca {
+    BjtEnvVca {
+        tau: std.f64.max(r_dec_ohm * c_env_f, 1.0e-4),
+        v_peak,
+        v_env: 0.0,
+    }
+}
+
+pub fn BjtEnvVca.trigger(mut v: BjtEnvVca, accent_scale: f64) {
+    v.v_env = v.v_peak * std.f64.clamp(accent_scale, 0.2, 1.25)
+}
+
+@inline
+pub fn BjtEnvVca.step(mut v: BjtEnvVca, v_sig: f64, h: f64) -> f64 {
+    v.v_env = retake.instruments.flush_denormal(v.v_env * (-h / v.tau).exp())
+    let v_eff = std.f64.max(0.0, v.v_env - 0.58)
+    let g_norm = v_eff / std.f64.max(v.v_peak - 0.58, 1.0)
+    let (th, _) = retake.instruments.circuit.tanh_sech2((v_sig * g_norm) / 8.0)
+    8.0 * th
+}
+
+/// 3-oscillator free-running metallic square-wave cluster (CR-78 VG-11 Metallic/CY/HH/TB).
+@derive(Copy)
+priv struct MetallicBank {
+    p0: f64 = 0.0,
+    p1: f64 = 0.0,
+    p2: f64 = 0.0,
+    f0: f64 = 312.5,
+    f1: f64 = 540.0,
+    f2: f64 = 795.0,
+}
+
+priv fn MetallicBank.new(mut rng: retake.engine.Rng, tune_ratio: f64) -> MetallicBank {
+    MetallicBank {
+        p0: rng.unit(),
+        p1: rng.unit(),
+        p2: rng.unit(),
+        f0: std.f64.clamp(312.5 * tune_ratio, 80.0, 12000.0),
+        f1: std.f64.clamp(540.0 * tune_ratio, 120.0, 14000.0),
+        f2: std.f64.clamp(795.0 * tune_ratio, 180.0, 16000.0),
+    }
+}
+
+@inline
+priv fn poly_square(p: f64, dt: f64) -> f64 {
+    let raw = if p < 0.5 { 1.0 } else { -1.0 }
+    raw + retake.instruments.poly_blep(p, dt)
+        - retake.instruments.poly_blep(retake.instruments.wrap_phase(p - 0.5), dt)
+}
+
+@inline
+priv fn MetallicBank.step(mut m: MetallicBank, dt_sec: f64) -> f64 {
+    let d0 = std.f64.clamp(m.f0 * dt_sec, 0.0, 0.45)
+    let d1 = std.f64.clamp(m.f1 * dt_sec, 0.0, 0.45)
+    let d2 = std.f64.clamp(m.f2 * dt_sec, 0.0, 0.45)
+    m.p0 = retake.instruments.wrap_phase(m.p0 + d0)
+    m.p1 = retake.instruments.wrap_phase(m.p1 + d1)
+    m.p2 = retake.instruments.wrap_phase(m.p2 + d2)
+    let s0 = poly_square(m.p0, d0)
+    let s1 = poly_square(m.p1, d1)
+    let s2 = poly_square(m.p2, d2)
+    // Diode-resistor summing bus + ring-like metallic intermodulation product
+    (s0 + s1 + s2) * 1.15 + (s0 * s1 * s2) * 0.55
+}
+
+// --- Shared Helpers ---
+
+priv fn pan_gains(pan: f64) -> (f64, f64) {
+    let p = std.f64.clamp(pan, -1.0, 1.0)
+    let ang = (p * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
+    (ang.cos() * 1.41421356, ang.sin() * 1.41421356)
+}
+
+/// Computes decay multiplier from normalized `decay` [0..1] (0.5 -> 1.0 nominal).
+priv fn decay_mult(decay: f64) -> f64 {
+    let d = std.f64.clamp(decay, 0.0, 1.0)
+    std.f64.pow(4.0, d - 0.5)
+}
+
+/// Computes tune ratio from semitone offset (-12..+12).
+priv fn tune_ratio(tune_semi: f64) -> f64 {
+    std.f64.exp2(std.f64.clamp(tune_semi, -12.0, 12.0) / 12.0)
+}
+
+/// Computes GL-9 trigger pulse amplitude (Volts) from trigger gain and accent control.
+priv fn trig_volts(gain: f64, accent: f64) -> f64 {
+    let g = std.f64.clamp(gain, 0.15, 1.25)
+    let a = std.f64.clamp(accent, 0.0, 1.0)
+    std.f64.clamp((8.5 + 6.5 * a) * g, 2.0, 15.0)
+}
+
+/// Scales R1 to achieve frequency shift `ratio` while keeping tau = C * R2 unchanged:
+/// Since f0 ~ 1 / sqrt(R1 * R2), scaling R2 by `d_mult` and R1 by `1 / (ratio^2 * d_mult)`
+/// gives exact independent tuning and decay control!
+priv fn tuned_r1_r2(r1_nom: f64, r2_nom: f64, f_ratio: f64, d_mult: f64) -> (f64, f64) {
+    let r2 = r2_nom * d_mult
+    let r1 = r1_nom / std.f64.max(f_ratio * f_ratio * d_mult, 0.05)
+    (std.f64.clamp(r1, 47.0, 220000.0), std.f64.clamp(r2, 22000.0, 10.0e6))
+}
+
+// ============================================================================
+// 3. CR-78 Voice Bank (16 Voices)
+// ============================================================================
+
+/// Generic single-resonator bridged-T percussion voice renderer (2x oversampled = 96 kHz).
+priv fn render_bridged_t_voice(
+    t: retake.engine.Trigger,
+    p: VoicePatch,
+    c_nom: f64,
+    r1_nom: f64,
+    r2_nom: f64,
+    r_in_nom: f64,
+    trig_tau_sec: f64,
+    lp_hz: f64,
+    click_gain: f64,
+) -> retake.engine.Sound {
+    let f_rat = tune_ratio(p.tune)
+    let d_mul = decay_mult(p.decay)
+    let (r1, r2) = tuned_r1_r2(r1_nom, r2_nom, f_rat, d_mul)
+    let res = BridgedTResonator.new(c_nom, c_nom, r1, r2, r_in_nom)
+    let f0 = res.theoretical_f0_hz()
+    let tau = res.theoretical_tau_sec()
+    let dur = std.f64.clamp(tau * 7.2 + 0.04, 0.08, 1.8)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let n_frames = out.frames()
+
+    let v_trig_pk = trig_volts(t.gain, p.accent)
+    let h_sub = 0.5 * retake.instruments.INV_RATE // 96 kHz (2x OS)
+    let decim = retake.instruments.Halfband2x {}
+    let lp = retake.instruments.OnePole.new(std.f64.clamp(lp_hz * std.f64.lerp(0.65, 1.45, p.tone), 220.0, 16000.0))
+    let pg = pan_gains(p.pan)
+
+    for i in 0..n_frames {
+        let t0 = i.to_f64() * retake.instruments.INV_RATE
+        let t1 = t0 + h_sub
+        let vt0 = if t0 < 6.0 * trig_tau_sec { v_trig_pk * (-t0 / trig_tau_sec).exp() } else { 0.0 }
+        let vt1 = if t1 < 6.0 * trig_tau_sec { v_trig_pk * (-t1 / trig_tau_sec).exp() } else { 0.0 }
+        let y0 = res.step(vt0, h_sub)
+        let y1 = res.step(vt1, h_sub)
+        let vo = decim.decimate(y0, y1)
+
+        // Subtle trigger-bleed click through steering diode + LP output buffer
+        let click = (vt0 / 15.0) * click_gain * (0.4 + 0.8 * p.tone)
+        let raw = lp.lp(vo / VOLTS_PER_UNIT + click) * p.level * 1.35
+        let yl = retake.instruments.soft_knee_limit(raw * pg.0, 0.54, 0.68)
+        let yr = retake.instruments.soft_knee_limit(raw * pg.1, 0.54, 0.68)
+        out.set(i, yl, yr)
+        out.trace("pitch", "Hz", i, f0)
+        out.trace("level", "", i, std.f64.min(1.0, vo.abs() / VOLTS_PER_UNIT))
+    }
+    out
+}
+
+/// 1. Bass Drum (BD): 47 nF bridged-T (f0 = 62.6 Hz, VR7 tau = 62.5 ms) + punchy trigger click.
+pub fn bass_drum(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    let r_in = std.f64.lerp(115000.0, 38000.0, std.f64.clamp(p.accent, 0.0, 1.0))
+    render_bridged_t_voice(t, p, 47.0e-9, 2200.0, 1.33e6, r_in, 0.00022, 650.0, 0.14)
+}
+
+/// 2. Snare Drum (SD): 22 nF bridged-T body (f0 = 199.1 Hz) + avalanche noise via HPF & 2SC945 VCA.
+pub fn snare(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    let rng = retake.engine.Rng.new(t.seed)
+    let f_rat = tune_ratio(p.tune)
+    let d_mul = decay_mult(p.decay)
+    let (r1, r2) = tuned_r1_r2(1100.0, 1.20e6, f_rat, d_mul)
+    let body = BridgedTResonator.new(22.0e-9, 22.0e-9, r1, r2, 150.0e3)
+    let f0 = body.theoretical_f0_hz()
+
+    let noise_vca = BjtEnvVca.new(420.0e3 * d_mul, 0.10e-6, 12.0)
+    noise_vca.trigger(0.7 + 0.5 * p.accent)
+
+    let dur = std.f64.clamp(std.f64.max(body.theoretical_tau_sec(), noise_vca.tau) * 7.2 + 0.05, 0.14, 1.2)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let n_frames = out.frames()
+
+    let hp_noise = retake.instruments.Biquad {}
+    hp_noise.set_highpass(std.f64.lerp(1350.0, 2900.0, p.tone), 0.72)
+    let lp_noise = retake.instruments.OnePole.new(9800.0)
+    let decim = retake.instruments.Halfband2x {}
+    let h_sub = 0.5 * retake.instruments.INV_RATE
+    let v_trig_pk = trig_volts(t.gain, p.accent)
+    let trig_tau = 0.00014
+    let pg = pan_gains(p.pan)
+
+    for i in 0..n_frames {
+        let t0 = i.to_f64() * retake.instruments.INV_RATE
+        let t1 = t0 + h_sub
+        let vt0 = if t0 < 6.0 * trig_tau { v_trig_pk * (-t0 / trig_tau).exp() } else { 0.0 }
+        let vt1 = if t1 < 6.0 * trig_tau { v_trig_pk * (-t1 / trig_tau).exp() } else { 0.0 }
+        let b_vo = decim.decimate(body.step(vt0, h_sub), body.step(vt1, h_sub))
+
+        let n_filt = lp_noise.lp(hp_noise.process(rng.noise() * 4.2))
+        let n_vo = noise_vca.step(n_filt, retake.instruments.INV_RATE)
+
+        let snare_mix = std.f64.lerp(0.35, 1.15, p.tone)
+        let raw = ((b_vo * 0.72 + n_vo * snare_mix) / VOLTS_PER_UNIT) * p.level * 1.45
+        let yl = retake.instruments.soft_knee_limit(raw * pg.0, 0.54, 0.68)
+        let yr = retake.instruments.soft_knee_limit(raw * pg.1, 0.54, 0.68)
+        out.set(i, yl, yr)
+        out.trace("pitch", "Hz", i, f0)
+        out.trace("level", "", i, std.f64.min(1.0, (b_vo.abs() + n_vo.abs()) / VOLTS_PER_UNIT))
+    }
+    out
+}
+
+/// 3. Rimshot (RS): Dual coupled bridged-T woody crack (1715 Hz + 477 Hz, R40 tuned).
+pub fn rimshot(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    let f_rat = tune_ratio(p.tune)
+    let d_mul = decay_mult(p.decay)
+    let (r1_hi, r2_hi) = tuned_r1_r2(390.0, 1.00e6, f_rat, d_mul)
+    let (r1_lo, r2_lo) = tuned_r1_r2(1500.0, 330.0e3, f_rat, d_mul)
+    let res_hi = BridgedTResonator.new(4.7e-9, 4.7e-9, r1_hi, r2_hi, 470.0e3)
+    let res_lo = BridgedTResonator.new(15.0e-9, 15.0e-9, r1_lo, r2_lo, 180.0e3)
+    let f0 = res_hi.theoretical_f0_hz()
+
+    let dur = std.f64.clamp(res_hi.theoretical_tau_sec() * 8.5 + 0.04, 0.07, 0.45)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let n_frames = out.frames()
+
+    let decim = retake.instruments.Halfband2x {}
+    let h_sub = 0.5 * retake.instruments.INV_RATE
+    let v_trig_pk = trig_volts(t.gain, p.accent)
+    let trig_tau = 0.00010
+    let pg = pan_gains(p.pan)
+
+    for i in 0..n_frames {
+        let t0 = i.to_f64() * retake.instruments.INV_RATE
+        let t1 = t0 + h_sub
+        let vt0 = if t0 < 6.0 * trig_tau { v_trig_pk * (-t0 / trig_tau).exp() } else { 0.0 }
+        let vt1 = if t1 < 6.0 * trig_tau { v_trig_pk * (-t1 / trig_tau).exp() } else { 0.0 }
+        let s0 = res_hi.step(vt0, h_sub) * (0.65 + 0.45 * p.tone) + res_lo.step(vt0, h_sub) * 0.55
+        let s1 = res_hi.step(vt1, h_sub) * (0.65 + 0.45 * p.tone) + res_lo.step(vt1, h_sub) * 0.55
+        let vo = decim.decimate(s0, s1)
+
+        let raw = (vo / VOLTS_PER_UNIT) * p.level * 1.25
+        let yl = retake.instruments.soft_knee_limit(raw * pg.0, 0.54, 0.68)
+        let yr = retake.instruments.soft_knee_limit(raw * pg.1, 0.54, 0.68)
+        out.set(i, yl, yr)
+        out.trace("pitch", "Hz", i, f0)
+        out.trace("level", "", i, std.f64.min(1.0, vo.abs() / VOLTS_PER_UNIT))
+    }
+    out
+}
+
+/// 4. Low Conga (LC): 22 nF high-Q bridged-T (f0 = 187.0 Hz, Q = 28.4, tau = 48.4 ms).
+pub fn low_conga(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    render_bridged_t_voice(t, p, 22.0e-9, 680.0, 2.20e6, 220.0e3, 0.00014, 1800.0, 0.05)
+}
+
+/// 5. Low Bongo (LB): 15 nF high-Q bridged-T (f0 = 330.0 Hz, Q = 34.2, tau = 33.0 ms).
+pub fn low_bongo(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    render_bridged_t_voice(t, p, 15.0e-9, 470.0, 2.20e6, 270.0e3, 0.00012, 2400.0, 0.06)
+}
+
+/// 6. High Bongo (HB): 10 nF high-Q bridged-T (f0 = 547.2 Hz, Q = 30.9, tau = 18.0 ms).
+pub fn high_bongo(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    render_bridged_t_voice(t, p, 10.0e-9, 470.0, 1.80e6, 330.0e3, 0.00010, 3200.0, 0.06)
+}
+
+/// 7. Clave (CL): 2.2 nF ultra-high-Q bridged-T (f0 = 2469.8 Hz, Q = 37.6, tau = 4.84 ms).
+pub fn clave(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    render_bridged_t_voice(t, p, 2.2e-9, 390.0, 2.20e6, 680.0e3, 0.00009, 7500.0, 0.04)
+}
+
+/// 8. Cowbell (CB): Dual R50/R58 square oscillators (540 Hz + 800 Hz) -> resonant BP -> 2SC945 VCA.
+pub fn cowbell(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    let rng = retake.engine.Rng.new(t.seed)
+    let f_rat = tune_ratio(p.tune)
+    let d_mul = decay_mult(p.decay)
+    let vca = BjtEnvVca.new(560.0e3 * d_mul, 0.10e-6, 12.0)
+    vca.trigger(0.75 + 0.45 * p.accent)
+
+    let dur = std.f64.clamp(vca.tau * 7.2 + 0.04, 0.12, 1.0)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let n_frames = out.frames()
+
+    let f1 = std.f64.clamp(540.0 * f_rat, 180.0, 8000.0)
+    let f2 = std.f64.clamp(800.0 * f_rat, 260.0, 12000.0)
+    let p1 = rng.unit()
+    let p2 = rng.unit()
+    let bp = retake.instruments.Biquad {}
+    bp.set_bandpass(std.f64.clamp(1150.0 * f_rat * std.f64.lerp(0.8, 1.3, p.tone), 400.0, 6000.0), 2.4)
+    let pg = pan_gains(p.pan)
+
+    for i in 0..n_frames {
+        let d1 = f1 * retake.instruments.INV_RATE
+        let d2 = f2 * retake.instruments.INV_RATE
+        p1 = retake.instruments.wrap_phase(p1 + d1)
+        p2 = retake.instruments.wrap_phase(p2 + d2)
+        let sq = (poly_square(p1, d1) + poly_square(p2, d2)) * 2.2
+        let filt = bp.process(sq) * 2.1
+        let vo = vca.step(filt, retake.instruments.INV_RATE)
+
+        let raw = (vo / VOLTS_PER_UNIT) * p.level * 1.45
+        let yl = retake.instruments.soft_knee_limit(raw * pg.0, 0.54, 0.68)
+        let yr = retake.instruments.soft_knee_limit(raw * pg.1, 0.54, 0.68)
+        out.set(i, yl, yr)
+        out.trace("pitch", "Hz", i, f1)
+        out.trace("level", "", i, std.f64.min(1.0, vo.abs() / VOLTS_PER_UNIT))
+    }
+    out
+}
+
+/// 9. Metallic Beat (MB): Signature CR-78 3-osc metallic cluster -> bridged-T metallic BP (3707 Hz) -> 2SC945 VCA.
+pub fn metal_beat(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    let rng = retake.engine.Rng.new(t.seed)
+    let f_rat = tune_ratio(p.tune)
+    let d_mul = decay_mult(p.decay)
+    let bank = MetallicBank.new(mut rng, f_rat)
+    let (r1, r2) = tuned_r1_r2(680.0, 560.0e3, f_rat, 1.0)
+    let bp_res = BridgedTResonator.new(2.2e-9, 2.2e-9, r1, r2, 330.0e3)
+    let vca = BjtEnvVca.new(560.0e3 * d_mul, 0.10e-6, 12.0)
+    vca.trigger(0.75 + 0.45 * p.accent)
+
+    let dur = std.f64.clamp(vca.tau * 7.2 + 0.04, 0.12, 1.0)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let n_frames = out.frames()
+
+    let hp = retake.instruments.Biquad {}
+    hp.set_highpass(std.f64.lerp(2200.0, 4200.0, p.tone), 0.72)
+    let decim = retake.instruments.Halfband2x {}
+    let h_sub = 0.5 * retake.instruments.INV_RATE
+    let pg = pan_gains(p.pan)
+
+    for i in 0..n_frames {
+        let m0 = bank.step(h_sub)
+        let m1 = bank.step(h_sub)
+        let r0 = bp_res.step(m0 * 2.4, h_sub)
+        let r1_s = bp_res.step(m1 * 2.4, h_sub)
+        let sig = hp.process(decim.decimate(r0, r1_s)) * 0.65
+        let vo = vca.step(sig, retake.instruments.INV_RATE)
+
+        let raw = (vo / VOLTS_PER_UNIT) * p.level * 1.65
+        let yl = retake.instruments.soft_knee_limit(raw * pg.0, 0.52, 0.66)
+        let yr = retake.instruments.soft_knee_limit(raw * pg.1, 0.52, 0.66)
+        out.set(i, yl, yr)
+        out.trace("level", "", i, std.f64.min(1.0, vo.abs() / VOLTS_PER_UNIT))
+    }
+    out
+}
+
+/// Shared metallic + avalanche noise cymbal/hi-hat renderer (2SC945 BJT VCA).
+priv fn render_metallic_noise(
+    t: retake.engine.Trigger,
+    p: VoicePatch,
+    r_dec_nom: f64,
+    hp_base_hz: f64,
+    bp_base_hz: f64,
+    metal_amt: f64,
+    noise_amt: f64,
+) -> retake.engine.Sound {
+    let rng = retake.engine.Rng.new(t.seed)
+    let f_rat = tune_ratio(p.tune)
+    let d_mul = decay_mult(p.decay)
+    let bank = MetallicBank.new(mut rng, f_rat)
+    let vca = BjtEnvVca.new(r_dec_nom * d_mul, 0.10e-6, 12.0)
+    vca.trigger(0.75 + 0.45 * p.accent)
+
+    let dur = std.f64.clamp(vca.tau * 6.8 + 0.05, 0.08, 2.4)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let n_frames = out.frames()
+
+    let hp1 = retake.instruments.Biquad {}
+    hp1.set_highpass(std.f64.clamp(hp_base_hz * std.f64.lerp(0.75, 1.30, p.tone), 1200.0, 11000.0), 0.72)
+    let bp = retake.instruments.Biquad {}
+    bp.set_bandpass(std.f64.clamp(bp_base_hz * f_rat, 1500.0, 10500.0), 1.45)
+    let lp_ceil = retake.instruments.OnePole.new(11200.0)
+    let pg = pan_gains(p.pan)
+
+    for i in 0..n_frames {
+        let m = bank.step(retake.instruments.INV_RATE)
+        let n = rng.noise() * 3.4
+        let src = m * metal_amt + n * noise_amt
+        let shaped = lp_ceil.lp(hp1.process(src) * 0.72 + bp.process(src) * 0.68)
+        let vo = vca.step(shaped, retake.instruments.INV_RATE)
+
+        let raw = (vo / VOLTS_PER_UNIT) * p.level * 1.55
+        let yl = retake.instruments.soft_knee_limit(raw * pg.0, 0.50, 0.64)
+        let yr = retake.instruments.soft_knee_limit(raw * pg.1, 0.50, 0.64)
+        out.set(i, yl, yr)
+        out.trace("level", "", i, std.f64.min(1.0, vo.abs() / VOLTS_PER_UNIT))
+    }
+    out
+}
+
+/// 10. Cymbal (CY): 3-osc metallic + noise through dual HP/BP into long 330 ms 2SC945 VCA.
+pub fn cymbal(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    render_metallic_noise(t, p, 3.30e6, 5400.0, 3800.0, 0.75, 0.85)
+}
+
+/// 11. Closed Hi-Hat (HHC): Crisp 24 ms 2SC945 VCA over high-passed metallic + noise.
+pub fn hihat_closed(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    render_metallic_noise(t, p, 240.0e3, 6800.0, 5400.0, 0.65, 0.90)
+}
+
+/// 12. Open Hi-Hat (HHO): 180 ms 2SC945 VCA over high-passed metallic + noise.
+pub fn hihat_open(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    render_metallic_noise(t, p, 1.80e6, 6400.0, 5200.0, 0.72, 0.88)
+}
+
+/// 13. Tambourine (TB): Metallic cluster + HP noise with ~75 Hz jingle-rattle amplitude modulation.
+pub fn tambourine(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    let rng = retake.engine.Rng.new(t.seed)
+    let f_rat = tune_ratio(p.tune)
+    let d_mul = decay_mult(p.decay)
+    let bank = MetallicBank.new(mut rng, f_rat * 1.18)
+    let vca = BjtEnvVca.new(720.0e3 * d_mul, 0.10e-6, 12.0)
+    vca.trigger(0.75 + 0.45 * p.accent)
+
+    let dur = std.f64.clamp(vca.tau * 7.2 + 0.04, 0.14, 1.1)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let n_frames = out.frames()
+
+    let hp = retake.instruments.Biquad {}
+    hp.set_highpass(std.f64.lerp(4800.0, 7200.0, p.tone), 0.75)
+    let bp = retake.instruments.Biquad {}
+    bp.set_bandpass(std.f64.clamp(7200.0 * f_rat, 3500.0, 10800.0), 2.8)
+    let lp_ceil = retake.instruments.OnePole.new(11200.0)
+    let jingle_phase: f64 = 0.0
+    let pg = pan_gains(p.pan)
+
+    for i in 0..n_frames {
+        jingle_phase = retake.instruments.wrap_phase(jingle_phase + 76.0 * retake.instruments.INV_RATE)
+        // Characteristic tambourine jingle shimmer modulation (~76 Hz pulse flutter)
+        let rattle = 0.62 + 0.38 * (retake.instruments.TAU * jingle_phase).sin()
+        let m = bank.step(retake.instruments.INV_RATE)
+        let n = rng.noise() * 3.6
+        let src = (m * 0.78 + n * 0.85) * rattle
+        let shaped = lp_ceil.lp(hp.process(src) * 0.65 + bp.process(src) * 0.95)
+        let vo = vca.step(shaped, retake.instruments.INV_RATE)
+
+        let raw = (vo / VOLTS_PER_UNIT) * p.level * 1.55
+        let yl = retake.instruments.soft_knee_limit(raw * pg.0, 0.50, 0.64)
+        let yr = retake.instruments.soft_knee_limit(raw * pg.1, 0.50, 0.64)
+        out.set(i, yl, yr)
+        out.trace("level", "", i, std.f64.min(1.0, vo.abs() / VOLTS_PER_UNIT))
+    }
+    out
+}
+
+/// Shared Guiro renderer (Short = 110 ms, Long = 330 ms): relaxation scrape osc -> woody bridged-T resonator.
+priv fn render_guiro(t: retake.engine.Trigger, p: VoicePatch, is_long: bool) -> retake.engine.Sound {
+    let rng = retake.engine.Rng.new(t.seed)
+    let f_rat = tune_ratio(p.tune)
+    let d_mul = decay_mult(p.decay)
+    let (r1, r2) = tuned_r1_r2(1000.0, 560.0e3, f_rat, 1.0)
+    let wood_res = BridgedTResonator.new(4.7e-9, 4.7e-9, r1, r2, 270.0e3)
+    let f0 = wood_res.theoretical_f0_hz()
+
+    let r_gate = if is_long { 3.30e6 } else { 1.10e6 }
+    let vca = BjtEnvVca.new(r_gate * d_mul, 0.10e-6, 12.0)
+    vca.trigger(0.80 + 0.40 * p.accent)
+
+    let dur = std.f64.clamp(vca.tau * 4.5 + 0.05, 0.12, 1.4)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let n_frames = out.frames()
+
+    let decim = retake.instruments.Halfband2x {}
+    let h_sub = 0.5 * retake.instruments.INV_RATE
+    let scrape_phase: f64 = 0.0
+    let base_rate = if is_long { 30.0 } else { 36.0 }
+    let hp_wood = retake.instruments.Biquad {}
+    hp_wood.set_highpass(750.0, 0.72)
+    let pg = pan_gains(p.pan)
+
+    for i in 0..n_frames {
+        let t_now = i.to_f64() * retake.instruments.INV_RATE
+        // Relaxation scrape frequency sweeps gently downward across the stroke
+        let sweep = 1.0 + 0.35 * (-t_now / std.f64.max(vca.tau * 0.65, 0.02)).exp()
+        let rate_hz = base_rate * sweep
+        let prev_p = scrape_phase
+        scrape_phase = retake.instruments.wrap_phase(scrape_phase + rate_hz * retake.instruments.INV_RATE)
+        // Sharp wooden ridge impact pulse on each tooth wrap + subtle scrape noise
+        let tooth = if scrape_phase < prev_p || scrape_phase < 0.09 { 11.0 } else { 0.0 }
+        let exc = tooth + rng.noise() * 1.4 * p.tone
+
+        let w0 = wood_res.step(exc, h_sub)
+        let w1 = wood_res.step(exc * 0.5, h_sub)
+        let w_filt = hp_wood.process(decim.decimate(w0, w1))
+        let vo = vca.step(w_filt * 0.95, retake.instruments.INV_RATE)
+
+        let raw = (vo / VOLTS_PER_UNIT) * p.level * 1.45
+        let yl = retake.instruments.soft_knee_limit(raw * pg.0, 0.52, 0.66)
+        let yr = retake.instruments.soft_knee_limit(raw * pg.1, 0.52, 0.66)
+        out.set(i, yl, yr)
+        out.trace("pitch", "Hz", i, f0)
+        out.trace("level", "", i, std.f64.min(1.0, vo.abs() / VOLTS_PER_UNIT))
+    }
+    out
+}
+
+/// 14. Guiro Short (GUS): ~110 ms woody relaxation-scraped bridged-T voice.
+pub fn guiro_short(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    render_guiro(t, p, false)
+}
+
+/// 15. Guiro Long (GUL): ~330 ms woody relaxation-scraped bridged-T voice.
+pub fn guiro_long(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    render_guiro(t, p, true)
+}
+
+/// 16. Maracas (MA): Pure avalanche white noise -> 2-pole HPF (4.8 kHz) -> fast 18 ms 2SC945 VCA.
+pub fn maracas(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    let rng = retake.engine.Rng.new(t.seed)
+    let d_mul = decay_mult(p.decay)
+    let vca = BjtEnvVca.new(180.0e3 * d_mul, 0.10e-6, 12.0)
+    vca.trigger(0.75 + 0.45 * p.accent)
+
+    let dur = std.f64.clamp(vca.tau * 7.5 + 0.03, 0.07, 0.45)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let n_frames = out.frames()
+
+    let hp = retake.instruments.Biquad {}
+    hp.set_highpass(std.f64.lerp(3600.0, 6200.0, p.tone), 0.72)
+    let lp_ceil = retake.instruments.OnePole.new(11500.0)
+    // Soft ~1.4 ms shaker attack rise (maraca seeds accelerating)
+    let atk_env: f64 = 0.0
+    let atk_coeff = 1.0 - (-retake.instruments.INV_RATE / 0.0014).exp()
+    let pg = pan_gains(p.pan)
+
+    for i in 0..n_frames {
+        atk_env += atk_coeff * (1.0 - atk_env)
+        let n = lp_ceil.lp(hp.process(rng.noise() * 4.2)) * atk_env
+        let vo = vca.step(n, retake.instruments.INV_RATE)
+
+        let raw = (vo / VOLTS_PER_UNIT) * p.level * 1.55
+        let yl = retake.instruments.soft_knee_limit(raw * pg.0, 0.50, 0.64)
+        let yr = retake.instruments.soft_knee_limit(raw * pg.1, 0.50, 0.64)
+        out.set(i, yl, yr)
+        out.trace("level", "", i, std.f64.min(1.0, vo.abs() / VOLTS_PER_UNIT))
+    }
+    out
+}
+
+// ============================================================================
+// 4. Unified Play Entry Points
+// ============================================================================
+
+/// Renders any Roland CR-78 voice with explicit `VoicePatch`.
+pub fn play(t: retake.engine.Trigger, voice: Voice, p: VoicePatch) -> retake.engine.Sound {
+    match voice {
+        .BassDrum => bass_drum(t, p),
+        .Snare => snare(t, p),
+        .Rimshot => rimshot(t, p),
+        .LowConga => low_conga(t, p),
+        .LowBongo => low_bongo(t, p),
+        .HighBongo => high_bongo(t, p),
+        .Clave => clave(t, p),
+        .Cowbell => cowbell(t, p),
+        .MetalBeat => metal_beat(t, p),
+        .Cymbal => cymbal(t, p),
+        .HiHatClosed => hihat_closed(t, p),
+        .HiHatOpen => hihat_open(t, p),
+        .Tambourine => tambourine(t, p),
+        .GuiroShort => guiro_short(t, p),
+        .GuiroLong => guiro_long(t, p),
+        .Maracas => maracas(t, p),
+    }
+}
+
+/// Renders any Roland CR-78 voice using its nominal June 1979 factory preset.
+pub fn play_preset(t: retake.engine.Trigger, voice: Voice) -> retake.engine.Sound {
+    let p = match voice {
+        .BassDrum => preset_bass_drum(),
+        .Snare => preset_snare(),
+        .Rimshot => preset_rimshot(),
+        .LowConga => preset_low_conga(),
+        .LowBongo => preset_low_bongo(),
+        .HighBongo => preset_high_bongo(),
+        .Clave => preset_clave(),
+        .Cowbell => preset_cowbell(),
+        .MetalBeat => preset_metal_beat(),
+        .Cymbal => preset_cymbal(),
+        .HiHatClosed => preset_hihat_closed(),
+        .HiHatOpen => preset_hihat_open(),
+        .Tambourine => preset_tambourine(),
+        .GuiroShort => preset_guiro_short(),
+        .GuiroLong => preset_guiro_long(),
+        .Maracas => preset_maracas(),
+    }
+    play(t, voice, p)
+}

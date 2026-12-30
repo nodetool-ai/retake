@@ -1,0 +1,23 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+PSU_RAIL_POS,Regulated +15V analog rail,+15.0 V,unverified,+-2%,26.85,Circuit-derived (S1),fixed,VG-11 voice board positive analog rail
+PSU_RAIL_NEG,Regulated -15V analog rail,-15.0 V,unverified,+-2%,26.85,Circuit-derived (S1),fixed,VG-11 voice board negative analog rail
+IC_OPAMP_VG11,uPC4558C / RC4558 dual op-amp,A_ol=2000 V_sat=+-13.5V,unverified,spec range,26.85,Circuit-derived (S1),fixed,Active bridged-T resonator and summing op-amps on VG-11
+Q_BJT_NPN,2SC945 NPN small-signal BJT,V_be_on=0.58V beta_F=200,unverified,BJT spread,26.85,Circuit-derived (S1),fixed,Envelope-gated VCA switching and avalanche noise amplification
+D_TRIG,1S1588 / 1N4148 silicon diode,I_s=2.52nA n=1.752,unverified,diode spread,26.85,Circuit-derived (S1),fixed,GL-9 trigger pulse steering diodes into VG-11 voice inputs
+BD_C1_C2,Polyester film capacitor (x2),47 nF (0.047 uF),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Bass Drum bridged-T frequency/decay capacitors (f0=62.6 Hz)
+BD_R1,Carbon film resistor,2.2 kOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Bass Drum bridged-T shunt tuning resistor
+BD_R2_VR7,Resistor + VR7 decay trimmer,1.33 MOhm (1M + VR7),unverified,+-10%,26.85,Circuit-derived (S1/S2),fixed,Bass Drum bridged-T feedback resistor (tau=62.5 ms per S1 VR7 spec)
+SD_C1_C2,Polyester film capacitor (x2),22 nF (0.022 uF),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Snare Drum body bridged-T capacitors (f0=199.1 Hz)
+SD_R1_R2,Resistors (shunt / feedback),1.1 kOhm / 1.2 MOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Snare body resonator (Q=16.5 tau=26.4 ms)
+RS_HI_NET,Bridged-T network (R40 trim),C=4.7 nF R1=390 Ohm R2=1.0 MOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Rimshot high woody crack resonator (f0=1714.7 Hz Q=25.3)
+RS_LO_NET,Secondary bridged-T resonator,C=15 nF R1=1.5 kOhm R2=330 kOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Rimshot low body resonance (f0=476.9 Hz Q=7.4)
+LC_NET,Low Conga bridged-T network,C=22 nF R1=680 Ohm R2=2.2 MOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Low Conga resonator (f0=187.0 Hz Q=28.4 tau=48.4 ms)
+LB_NET,Low Bongo bridged-T network,C=15 nF R1=470 Ohm R2=2.2 MOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Low Bongo resonator (f0=330.0 Hz Q=34.2 tau=33.0 ms)
+HB_NET,High Bongo bridged-T network,C=10 nF R1=470 Ohm R2=1.8 MOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,High Bongo resonator (f0=547.2 Hz Q=30.9 tau=18.0 ms)
+CL_NET,Clave bridged-T network,C=2.2 nF R1=390 Ohm R2=2.2 MOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Clave high-Q wood resonator (f0=2469.8 Hz Q=37.6 tau=4.84 ms)
+CB_OSC_R50_R58,Cowbell dual oscillators + VCA,f1=540 Hz f2=800 Hz R_dec=560k C=0.1uF,unverified,+-5%,26.85,Approximation (S1),fixed,Dual square oscillators (R50/R58 tuned) into BP + 2SC945 VCA (tau=56 ms)
+MB_OSC_BP,3-osc Metallic Beat + bridged-T BP,312.5/540/795 Hz C=2.2nF R1=680 R2=560k,unverified,+-10%,26.85,Circuit-derived / Approximation,fixed,Signature CR-78 metallic shimmer (BP f0=3707 Hz Q=14.3 + 56 ms VCA)
+CY_HH_VCA,Cymbal & Hi-Hat RC/BJT VCA,C_env=0.1uF R_hhc=240k R_hho=1.8M R_cy=3.3M,unverified,+-10%,26.85,Circuit-derived / Approximation,fixed,Shared 3-osc metallic + noise bank through HPF/BPF into 2SC945 VCA
+TB_VCA_NET,Tambourine jingle VCA + BPF,R_dec=720k C_env=0.1uF f_bp=7.2 kHz,unverified,+-10%,26.85,Approximation (S1),fixed,Metallic pulse + HP noise with ~75 Hz jingle rattle modulation (tau=72 ms)
+GU_WOOD_NET,Guiro scrape osc + woody bridged-T,30-36 Hz sweep C=4.7nF R1=1k R2=560k,unverified,+-10%,26.85,Circuit-derived / Approximation,fixed,Short (110 ms) & Long (330 ms) priority-gated guiro scrape resonator (f0=1431 Hz)
+MA_VCA_NET,Maracas HPF noise + fast BJT VCA,f_hp=4.8 kHz R_dec=180k C_env=0.1uF,unverified,+-10%,26.85,Approximation (S1),fixed,Avalanche white noise through 2-pole HPF into 18 ms 2SC945 VCA
