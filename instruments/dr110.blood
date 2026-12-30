@@ -1,0 +1,723 @@
+namespace retake.instruments.dr110
+
+// Boss DR-110 Dr. Rhythm Graphic (1983) — Component-Level Circuit Model
+// Target PCB: Rev 1 Audio / Voice PCB (2291084302-UP), +6.0 V single supply (V_ref = +3.0 V).
+//
+// Per-block provenance (see `references/hardware/dr110/rev1/sources.md`):
+// - Shared 4-oscillator CMOS metallic cluster (IC2 TC4069UBP: 1149.4, 819.7, 318.5, 465.1 Hz),
+//   Quad XOR ring modulator (IC3 HD14070BP), and 18-bit LFSR noise (IC4 HD14006BP, taps 13 & 18
+//   @ 80 kHz): Circuit-derived.
+// - Bridged-T active resonators (BD Q27, SD body, CP Q24 BPF, Cymbal/Hi-Hat Low & High Metal
+//   filters) solved with SI-unit trapezoidal `CapCompanion` + damped Newton-Raphson: Circuit-derived
+//   (BD initial trigger pitch-drop R_s shunt & single-BJT clip curve: Approximation).
+// - Hand Clap dual-trigger CPI (3x 10 ms -> C48/R108) / CPII (30 ms -> C49/R112 + C50/R_rev)
+//   multi-burst envelopes + D14/D15/C51/R114/R115 diode VCA: Circuit-derived.
+// - Hardware specimen validation: unverified (no physical DR-110 recordings in repository).
+
+// ============================================================================
+// Nominal Boss DR-110 Component Constants (SI Units: V, Ohm, F, Hz, s)
+// ============================================================================
+
+pub const VCC_RAIL: f64 = 6.0
+pub const V_REF: f64 = 3.0
+pub const V_SAT_AC: f64 = 2.4
+
+/// Nominal trigger pulse voltages (unaccented -> accented).
+pub const V_TRIG_NOM: f64 = 3.2
+pub const V_TRIG_ACCENT: f64 = 5.0
+
+/// Service Manual Checkpoints CP1..CP4 metallic oscillator frequencies (Hz).
+pub const METAL_OSC_F1: f64 = 1149.425
+pub const METAL_OSC_F2: f64 = 819.672
+pub const METAL_OSC_F3: f64 = 318.471
+pub const METAL_OSC_F4: f64 = 465.116
+pub const LFSR_CLOCK_HZ: f64 = 80000.0
+
+/// Bass Drum Bridged-T (f0 = 61.91 Hz, Q = 15.95, tau = 82.0 ms).
+pub const BD_C_NOM: f64 = 0.1e-6
+pub const BD_RP_NOM: f64 = 820.0e3
+pub const BD_RS_NOM: f64 = 820.0
+pub const BD_RIN_NOM: f64 = 47.0e3
+
+/// Snare Drum Bridged-T body (f0 = 205.96 Hz, Q = 11.96, tau = 18.5 ms) & C52 snappy decay.
+pub const SD_C_NOM: f64 = 33.0e-9
+pub const SD_RP_NOM: f64 = 560.0e3
+pub const SD_RS_NOM: f64 = 1.0e3
+pub const SD_RIN_NOM: f64 = 47.0e3
+pub const SD_C52_NOM: f64 = 1.0e-6
+pub const SD_R_DEC_NOM: f64 = 47.0e3
+
+/// Hand Clap dual-trigger envelopes (C48/R108, C49/R112, C50/R_rev) & Q24 resonant BPF (~950 Hz).
+pub const CP_BURST_SPACING_S: f64 = 0.010
+pub const CP_ECHO_TIME_S: f64 = 0.030
+pub const CP_C48_NOM: f64 = 0.22e-6
+pub const CP_R108_NOM: f64 = 47.0e3
+pub const CP_C49_NOM: f64 = 0.47e-6
+pub const CP_R112_NOM: f64 = 68.0e3
+pub const CP_C50_NOM: f64 = 2.2e-6
+pub const CP_R_REV_NOM: f64 = 68.0e3
+pub const CP_C_FILT_NOM: f64 = 10.0e-9
+pub const CP_RP_FILT_NOM: f64 = 110.0e3
+pub const CP_RS_FILT_NOM: f64 = 2.7e3
+pub const CP_RIN_FILT_NOM: f64 = 47.0e3
+
+/// Cymbal & Hi-Hat Dual Bridged-T Metal Filters (Low Metal ~3496 Hz, High Metal ~7176 Hz Q~6.09).
+pub const CY_LO_C_NOM: f64 = 2.2e-9
+pub const CY_LO_RP_NOM: f64 = 180.0e3
+pub const CY_LO_RS_NOM: f64 = 2.45e3
+pub const CY_LO_RIN_NOM: f64 = 82.0e3
+
+pub const CY_HI_C_NOM: f64 = 1.0e-9
+pub const CY_HI_RP_NOM: f64 = 270.0e3
+pub const CY_HI_RS_NOM: f64 = 1.85e3
+pub const CY_HI_RIN_NOM: f64 = 120.0e3
+
+/// Cymbal & Hi-Hat RC decay time constants (seconds).
+pub const CY_PING_TAU_NOM: f64 = 0.47e-6 * 100.0e3
+pub const CY_WASH_TAU_NOM: f64 = 2.2e-6 * 150.0e3
+pub const CH_DEC_TAU_NOM: f64 = 0.1e-6 * 120.0e3
+pub const OH_DEC_TAU_NOM: f64 = 1.0e-6 * 120.0e3
+
+// ============================================================================
+// Public Voice & Patch Definitions + Factory Presets
+// ============================================================================
+
+@derive(Copy, std.Eq)
+pub enum Voice {
+    BassDrum,
+    SnareDrum,
+    HandClap,
+    Cymbal,
+    ClosedHiHat,
+    OpenHiHat,
+}
+
+@derive(Copy)
+pub struct VoicePatch {
+    pub voice: Voice = .BassDrum,
+    /// Pitch trim in semitones (-12 .. +12), scales bridged-T capacitor / oscillator tuning.
+    pub tune: f64 = 0.0,
+    /// Decay scale multiplier (1.0 = stock factory capacitors; e.g. 4.7 = C52/C50 DIY mod).
+    pub decay_scale: f64 = 1.0,
+    /// Tone / filter brightness trim [0 .. 1] (0.5 = stock factory values).
+    pub tone: f64 = 0.50,
+    /// Snare snappy noise mix / cymbal metallic mix [0 .. 1] (0.5 = stock).
+    pub snappy: f64 = 0.50,
+    /// DR-110 Accent bus [0.0 = unaccented (3.2 V), 1.0 = full accent (5.0 V)].
+    pub accent: f64 = 0.0,
+    /// Stereo pan [-1 .. +1].
+    pub pan: f64 = 0.0,
+    /// Hosted output gain scaling.
+    pub level: f64 = 0.48,
+    /// Internal oversampling factor (2 or 4; default 4 = 192 kHz).
+    pub oversample: u64 = 4,
+}
+
+pub fn bd_classic() -> VoicePatch {
+    VoicePatch { voice: .BassDrum, tune: 0.0, decay_scale: 1.0, tone: 0.50, snappy: 0.50, accent: 0.0, level: 0.52 }
+}
+
+pub fn bd_accent() -> VoicePatch {
+    VoicePatch { voice: .BassDrum, tune: 0.0, decay_scale: 1.0, tone: 0.55, snappy: 0.50, accent: 1.0, level: 0.52 }
+}
+
+pub fn sd_classic() -> VoicePatch {
+    VoicePatch { voice: .SnareDrum, tune: 0.0, decay_scale: 1.0, tone: 0.50, snappy: 0.55, accent: 0.0, level: 0.42 }
+}
+
+/// Classic DIY DR-110 C52 modification (1.0 uF -> 4.7 uF) for longer snappy snare tail.
+pub fn sd_c52_mod() -> VoicePatch {
+    VoicePatch { voice: .SnareDrum, tune: 0.0, decay_scale: 4.7, tone: 0.55, snappy: 0.65, accent: 0.3, level: 0.42 }
+}
+
+pub fn cp_classic() -> VoicePatch {
+    VoicePatch { voice: .HandClap, tune: 0.0, decay_scale: 1.0, tone: 0.50, snappy: 0.50, accent: 0.0, level: 0.65 }
+}
+
+/// Classic DIY DR-110 C50 modification (2.2 uF -> 4.7 uF) for extended pseudo-reverb clap tail.
+pub fn cp_c50_reverb_mod() -> VoicePatch {
+    VoicePatch { voice: .HandClap, tune: 0.0, decay_scale: 2.136, tone: 0.50, snappy: 0.55, accent: 0.25, level: 0.65 }
+}
+
+pub fn cy_classic() -> VoicePatch {
+    VoicePatch { voice: .Cymbal, tune: 0.0, decay_scale: 1.0, tone: 0.50, snappy: 0.68, accent: 0.0, pan: 0.20, level: 0.68 }
+}
+
+pub fn ch_classic() -> VoicePatch {
+    VoicePatch { voice: .ClosedHiHat, tune: 0.0, decay_scale: 1.0, tone: 0.50, snappy: 0.68, accent: 0.0, pan: -0.18, level: 0.68 }
+}
+
+pub fn oh_classic() -> VoicePatch {
+    VoicePatch { voice: .OpenHiHat, tune: 0.0, decay_scale: 1.0, tone: 0.50, snappy: 0.68, accent: 0.0, pan: -0.18, level: 0.68 }
+}
+
+// ============================================================================
+// Component-Level Bridged-T Active Resonator (Trapezoidal + Damped Newton)
+// ============================================================================
+
+/// 2-node Bridged-T active resonator / bandpass filter in SI units:
+/// - Node 0: `v_m` (T-junction between C1, C2, R_s, and input R_in)
+/// - Node 1: `v_neg` (inverting input of active transistor/op-amp stage)
+/// - Active stage: `v_out = v_sat * tanh(-a_ol * v_neg / v_sat)`
+@derive(Copy)
+pub struct BridgedTResonator {
+    pub c1: retake.instruments.circuit.CapCompanion,
+    pub c2: retake.instruments.circuit.CapCompanion,
+    pub r_p: f64,
+    pub r_s: f64,
+    pub r_in: f64,
+    pub a_ol: f64 = 120.0,
+    pub v_sat: f64 = V_SAT_AC,
+    pub v_m: f64 = 0.0,
+    pub v_neg: f64 = 0.0,
+    pub v_out: f64 = 0.0,
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+}
+
+pub fn BridgedTResonator.new(
+    c_farad: f64,
+    r_p_ohm: f64,
+    r_s_ohm: f64,
+    r_in_ohm: f64,
+    a_ol: f64 = 120.0,
+) -> BridgedTResonator {
+    BridgedTResonator {
+        c1: retake.instruments.circuit.CapCompanion.new(c_farad, 0.0),
+        c2: retake.instruments.circuit.CapCompanion.new(c_farad, 0.0),
+        r_p: std.f64.max(r_p_ohm, 100.0),
+        r_s: std.f64.max(r_s_ohm, 10.0),
+        r_in: std.f64.max(r_in_ohm, 100.0),
+        a_ol: std.f64.max(a_ol, 10.0),
+    }
+}
+
+/// Analytic small-signal resonant frequency (Hz), quality factor Q, and envelope tau (s).
+pub fn BridgedTResonator.theory(r: BridgedTResonator) -> (f64, f64, f64) {
+    let r_s_eff = (r.r_s * r.r_in) / (r.r_s + r.r_in)
+    let c_eff = (r.c1.c * r.c2.c).sqrt()
+    let f0 = 1.0 / (retake.instruments.TAU * c_eff * (r.r_p * r_s_eff).sqrt())
+    let q = 0.5 * (r.r_p / r_s_eff).sqrt()
+    let tau = r.r_p * c_eff
+    (f0, q, tau)
+}
+
+@inline
+priv fn stage_out_iv(v_neg: f64, a_ol: f64, v_sat: f64) -> (f64, f64) {
+    let u = -a_ol * v_neg / v_sat
+    let (th, s2) = retake.instruments.circuit.tanh_sech2(u)
+    (v_sat * th, -a_ol * std.f64.max(1.0e-9, s2))
+}
+
+/// Advances the 2-node Bridged-T circuit by one sub-step `h` (seconds) with damped Newton-Raphson.
+/// Commits `CapCompanion` histories ONLY on convergence.
+pub fn BridgedTResonator.tick(
+    mut r: BridgedTResonator,
+    v_in: f64,
+    h: f64,
+    r_s_override: f64 = 0.0,
+) -> f64 {
+    let r_s_use = if r_s_override > 0.0 { r_s_override } else { r.r_s }
+    let g_s = 1.0 / r_s_use
+    let g_p = 1.0 / r.r_p
+    let g_in = 1.0 / r.r_in
+    let g_c1 = r.c1.conductance(h)
+    let i_eq1 = r.c1.history_current(h)
+    let g_c2 = r.c2.conductance(h)
+    let i_eq2 = r.c2.history_current(h)
+
+    let vm = r.v_m
+    let vn = r.v_neg
+    let i_tol = 1.0e-10
+    let converged = false
+    let iters: u64 = 0
+
+    r.stats.solves += 1
+
+    for it in 0..8u64 {
+        iters = it + 1
+        let (vo, dvo) = stage_out_iv(vn, r.a_ol, r.v_sat)
+        let ic1 = g_c1 * (vm - vn) + i_eq1
+        let ic2 = g_c2 * (vm - vo) + i_eq2
+        let f0 = ic1 + ic2 + vm * g_s + (vm - v_in) * g_in
+        let f1 = -ic1 + (vn - vo) * g_p
+        let norm = std.f64.max(f0.abs(), f1.abs())
+        if !norm.is_finite() {
+            r.stats.non_finite_rejects += 1
+            break
+        }
+        if norm <= i_tol {
+            converged = true
+            r.stats.last_residual = norm
+            if norm > r.stats.max_residual { r.stats.max_residual = norm }
+            break
+        }
+
+        let j = retake.instruments.circuit.Jacobian.zero(2)
+        j.set(0, 0, g_c1 + g_c2 + g_s + g_in)
+        j.set(0, 1, -g_c1 - g_c2 * dvo)
+        j.set(1, 0, -g_c1)
+        j.set(1, 1, g_c1 + (1.0 - dvo) * g_p)
+        let rhs = retake.instruments.circuit.NodeVec.from_2(-f0, -f1)
+        let dx_opt = retake.instruments.circuit.solve_linear(j, rhs)
+        let .Some(dx) = dx_opt else { break }
+
+        let alpha = 1.0
+        let accepted = false
+        for d_i in 0..6u64 {
+            let nvm = vm + alpha * dx.v[0]
+            let nvn = vn + alpha * dx.v[1]
+            let (nvo, _) = stage_out_iv(nvn, r.a_ol, r.v_sat)
+            let nic1 = g_c1 * (nvm - nvn) + i_eq1
+            let nic2 = g_c2 * (nvm - nvo) + i_eq2
+            let nf0 = nic1 + nic2 + nvm * g_s + (nvm - v_in) * g_in
+            let nf1 = -nic1 + (nvn - nvo) * g_p
+            let nnorm = std.f64.max(nf0.abs(), nf1.abs())
+            if nnorm.is_finite() && (nnorm < norm || nnorm <= i_tol) {
+                vm = nvm
+                vn = nvn
+                accepted = true
+                if d_i > 0 { r.stats.damped_steps += 1 }
+                if nnorm <= i_tol {
+                    converged = true
+                    r.stats.last_residual = nnorm
+                    if nnorm > r.stats.max_residual { r.stats.max_residual = nnorm }
+                }
+                break
+            }
+            alpha *= 0.5
+        }
+        if !accepted { break }
+        if converged { break }
+    }
+
+    r.stats.total_iters += iters
+    if iters > r.stats.max_iters_used { r.stats.max_iters_used = iters }
+
+    if converged && vm.is_finite() && vn.is_finite() {
+        let (vo, _) = stage_out_iv(vn, r.a_ol, r.v_sat)
+        r.v_m = retake.instruments.flush_denormal(vm)
+        r.v_neg = retake.instruments.flush_denormal(vn)
+        r.v_out = retake.instruments.flush_denormal(vo)
+        r.c1.commit(vm - vn, h)
+        r.c2.commit(vm - vo, h)
+    } else {
+        r.stats.failures += 1
+        r.v_out = retake.instruments.flush_denormal(r.v_out * 0.995)
+    }
+    r.v_out
+}
+
+// ============================================================================
+// Shared Metallic 4-Oscillator XOR Ring Modulator + 18-Bit LFSR Noise (IC2/3/4)
+// ============================================================================
+
+/// Boss DR-110 shared noise & metallic generator:
+/// - IC2 (TC4069UBP): 4 inharmonic CMOS square-wave oscillators (CP1..CP4)
+/// - IC3 (HD14070BP): Quad XOR digital ring-modulation network
+/// - IC4 (HD14006BP): 18-stage shift register LFSR (taps 13 & 18, ~80 kHz clock)
+@derive(Copy)
+pub struct MetallicNoiseSource {
+    pub f1: f64 = METAL_OSC_F1,
+    pub f2: f64 = METAL_OSC_F2,
+    pub f3: f64 = METAL_OSC_F3,
+    pub f4: f64 = METAL_OSC_F4,
+    pub p1: f64 = 0.11,
+    pub p2: f64 = 0.37,
+    pub p3: f64 = 0.63,
+    pub p4: f64 = 0.89,
+    pub lfsr: u32 = 0x1A2B3u32,
+    pub lfsr_acc: f64 = 0.0,
+    pub noise_bit: f64 = 1.0,
+}
+
+pub fn MetallicNoiseSource.new(seed: u64, tune_ratio: f64 = 1.0) -> MetallicNoiseSource {
+    let s = (seed & 0x3FFFFu64).to_u32()
+    let init_lfsr = if s == 0u32 { 0x15555u32 } else { s }
+    let r = std.f64.clamp(tune_ratio, 0.5, 2.0)
+    MetallicNoiseSource {
+        f1: METAL_OSC_F1 * r,
+        f2: METAL_OSC_F2 * r,
+        f3: METAL_OSC_F3 * r,
+        f4: METAL_OSC_F4 * r,
+        lfsr: init_lfsr,
+    }
+}
+
+@inline
+priv fn MetallicNoiseSource.clock_lfsr(mut s: MetallicNoiseSource) -> f64 {
+    let b18 = (s.lfsr >> 17u32) & 1u32
+    let b13 = (s.lfsr >> 12u32) & 1u32
+    let fb = b18 ^ b13
+    s.lfsr = ((s.lfsr << 1u32) | fb) & 0x3FFFFu32
+    if s.lfsr == 0u32 { s.lfsr = 1u32 }
+    s.noise_bit = if (s.lfsr & 1u32) != 0u32 { 1.0 } else { -1.0 }
+    s.noise_bit
+}
+
+/// Steps oscillators and 80 kHz LFSR by `dt` seconds.
+/// Returns `(metal_ring_v, white_noise_v)` normalized to `[-1.0, +1.0] V`.
+@inline
+pub fn MetallicNoiseSource.tick(mut s: MetallicNoiseSource, dt: f64) -> (f64, f64) {
+    s.p1 = retake.instruments.wrap_phase(s.p1 + s.f1 * dt)
+    s.p2 = retake.instruments.wrap_phase(s.p2 + s.f2 * dt)
+    s.p3 = retake.instruments.wrap_phase(s.p3 + s.f3 * dt)
+    s.p4 = retake.instruments.wrap_phase(s.p4 + s.f4 * dt)
+
+    let b1: u32 = if s.p1 < 0.5 { 1u32 } else { 0u32 }
+    let b2: u32 = if s.p2 < 0.5 { 1u32 } else { 0u32 }
+    let b3: u32 = if s.p3 < 0.5 { 1u32 } else { 0u32 }
+    let b4: u32 = if s.p4 < 0.5 { 1u32 } else { 0u32 }
+
+    let ring_a = b1 ^ b2
+    let ring_b = b3 ^ b4
+    let ring_all = ring_a ^ ring_b
+
+    let va: f64 = if ring_a != 0u32 { 1.0 } else { -1.0 }
+    let vb: f64 = if ring_b != 0u32 { 1.0 } else { -1.0 }
+    let vall: f64 = if ring_all != 0u32 { 1.0 } else { -1.0 }
+    let metal: f64 = 0.55 * vall + 0.25 * va + 0.20 * vb
+
+    s.lfsr_acc += LFSR_CLOCK_HZ * dt
+    while s.lfsr_acc >= 1.0 {
+        s.lfsr_acc -= 1.0
+        let _ = s.clock_lfsr()
+    }
+    (metal, s.noise_bit)
+}
+
+// ============================================================================
+// Oversampling Decimator Helper (2x or 4x via Retake Halfband2x)
+// ============================================================================
+
+@derive(Copy)
+priv struct Decimator {
+    os: u64 = 4,
+    hb1: retake.instruments.Halfband2x = retake.instruments.Halfband2x {},
+    hb2: retake.instruments.Halfband2x = retake.instruments.Halfband2x {},
+}
+
+priv fn Decimator.new(os: u64) -> Decimator {
+    let f: u64 = if os >= 4 { 4 } else if os >= 2 { 2 } else { 1 }
+    Decimator { os: f }
+}
+
+@inline
+priv fn Decimator.push4(mut d: Decimator, s0: f64, s1: f64, s2: f64, s3: f64) -> f64 {
+    let m0 = d.hb1.decimate(s0, s1)
+    let m1 = d.hb1.decimate(s2, s3)
+    d.hb2.decimate(m0, m1)
+}
+
+@inline
+priv fn Decimator.push2(mut d: Decimator, s0: f64, s1: f64) -> f64 {
+    d.hb1.decimate(s0, s1)
+}
+
+// ============================================================================
+// Voice Synthesis Engines (Returning Detailed CircuitOutput)
+// ============================================================================
+
+priv fn resolve_voice(t: retake.engine.Trigger, p: VoicePatch) -> Voice {
+    if t.sound == "bd" || t.sound == "kick" || t.sound == "dr110_bd" { return .BassDrum }
+    if t.sound == "sd" || t.sound == "snare" || t.sound == "dr110_sd" { return .SnareDrum }
+    if t.sound == "cp" || t.sound == "clap" || t.sound == "dr110_cp" { return .HandClap }
+    if t.sound == "cy" || t.sound == "cymbal" || t.sound == "dr110_cy" { return .Cymbal }
+    if t.sound == "ch" || t.sound == "hihat_closed" || t.sound == "dr110_ch" { return .ClosedHiHat }
+    if t.sound == "oh" || t.sound == "hihat_open" || t.sound == "dr110_oh" { return .OpenHiHat }
+    p.voice
+}
+
+priv fn dr110_provenance_blocks(v: Voice) -> Vec<retake.instruments.circuit.BlockTag> {
+    let blocks: Vec<retake.instruments.circuit.BlockTag> = []
+    match v {
+        .BassDrum => {
+            blocks.push(retake.instruments.circuit.BlockTag.new("bd_bridged_t_q27", .CircuitDerived, "C=0.1uF Rp=820k Rs=820R Rin=47k"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("bd_pitch_drop_shunt", .Approximation, "Initial Rs trigger pitch-drop transient"))
+        },
+        .SnareDrum => {
+            blocks.push(retake.instruments.circuit.BlockTag.new("sd_bridged_t_body", .CircuitDerived, "C=33nF Rp=560k Rs=1k Rin=47k"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("ic4_hd14006_lfsr", .CircuitDerived, "18-bit LFSR taps 13 & 18 @ 80 kHz"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("sd_c52_q12_vca", .CircuitDerived, "C52=1.0uF / R=47k snappy decay"))
+        },
+        .HandClap => {
+            blocks.push(retake.instruments.circuit.BlockTag.new("ic4_hd14006_lfsr", .CircuitDerived, "18-bit LFSR taps 13 & 18 @ 80 kHz"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("cp_cpi_cpii_envelopes", .CircuitDerived, "3x 10ms C48/R108 + C49/R112 + C50=2.2uF"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("cp_q24_bridged_t_bpf", .CircuitDerived, "C=10nF Rp=110k Rs=2.7k (~950 Hz)"))
+        },
+        .Cymbal => {
+            blocks.push(retake.instruments.circuit.BlockTag.new("ic2_ic3_metal_xor", .CircuitDerived, "4-osc CP1..CP4 + HD14070BP XOR"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("ic4_hd14006_lfsr", .CircuitDerived, "18-bit LFSR taps 13 & 18 @ 80 kHz"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("cy_dual_metal_bpf", .CircuitDerived, "Low 3.50 kHz + High 7.18 kHz Q=6.09"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("cy_c24_r38_vca", .CircuitDerived, "Ping 47 ms + C24/R38 wash 330 ms"))
+        },
+        .ClosedHiHat => {
+            blocks.push(retake.instruments.circuit.BlockTag.new("ic2_ic3_metal_xor", .CircuitDerived, "4-osc CP1..CP4 + HD14070BP XOR"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("ch_high_metal_bpf", .CircuitDerived, "High Metal 7.18 kHz Q=6.09"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("ch_rc_vca", .CircuitDerived, "0.1uF / 120k tau=12 ms"))
+        },
+        .OpenHiHat => {
+            blocks.push(retake.instruments.circuit.BlockTag.new("ic2_ic3_metal_xor", .CircuitDerived, "4-osc CP1..CP4 + HD14070BP XOR"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("oh_high_metal_bpf", .CircuitDerived, "High Metal 7.18 kHz Q=6.09"))
+            blocks.push(retake.instruments.circuit.BlockTag.new("oh_rc_vca", .CircuitDerived, "1.0uF / 120k tau=120 ms"))
+        },
+    }
+    blocks
+}
+
+/// Renders any Boss DR-110 voice returning complete `CircuitOutput` (raw 1.0 unit/V + hosted audio + solver stats).
+pub fn play_detailed(t: retake.engine.Trigger, p: VoicePatch) -> retake.instruments.circuit.CircuitOutput {
+    let voice = resolve_voice(t, p)
+    let dec = Decimator.new(p.oversample)
+    let os = dec.os
+    let sr_sub = retake.instruments.RATE * os.to_f64()
+    let h = 1.0 / sr_sub
+
+    let tune_r = std.f64.exp2(std.f64.clamp(p.tune, -12.0, 12.0) / 12.0)
+    let dec_sc = std.f64.clamp(p.decay_scale, 0.25, 6.0)
+    let acc = std.f64.clamp(p.accent, 0.0, 1.0)
+    let v_trig = std.f64.lerp(V_TRIG_NOM, V_TRIG_ACCENT, acc)
+    let vel = std.f64.clamp(t.gain, 0.10, 1.25)
+
+    // Voice duration sized to full physical capacitor discharge
+    let dur_sec: f64 = match voice {
+        .BassDrum => std.f64.clamp(0.42 * dec_sc, 0.20, 1.40),
+        .SnareDrum => std.f64.clamp(0.35 * std.f64.max(1.0, 0.5 + 0.5 * dec_sc), 0.18, 1.40),
+        .HandClap => std.f64.clamp(0.50 * std.f64.max(1.0, 0.5 + 0.5 * dec_sc), 0.25, 1.50),
+        .Cymbal => std.f64.clamp(0.95 * dec_sc, 0.35, 2.50),
+        .ClosedHiHat => std.f64.clamp(0.14 * dec_sc, 0.08, 0.50),
+        .OpenHiHat => std.f64.clamp(0.55 * dec_sc, 0.20, 1.80),
+    }
+
+    let raw = retake.engine.Sound.new_capped(dur_sec, t.max_frames)
+    let n_frames = raw.frames()
+    let agg_stats = retake.instruments.circuit.SolverStats {}
+
+    let tone_shift = std.f64.exp2((std.f64.clamp(p.tone, 0.0, 1.0) - 0.5) * 0.6)
+
+    // Initialize voice-specific physical circuit blocks
+    let bd_res = BridgedTResonator.new(BD_C_NOM / tune_r, BD_RP_NOM * dec_sc, BD_RS_NOM / dec_sc, BD_RIN_NOM, 200.0)
+    let sd_res = BridgedTResonator.new(SD_C_NOM / tune_r, SD_RP_NOM, SD_RS_NOM, SD_RIN_NOM, 200.0)
+    let cp_res = BridgedTResonator.new(CP_C_FILT_NOM / (tune_r * tone_shift), CP_RP_FILT_NOM, CP_RS_FILT_NOM, CP_RIN_FILT_NOM, 120.0)
+    let cy_lo = BridgedTResonator.new(CY_LO_C_NOM / (tune_r * tone_shift), CY_LO_RP_NOM, CY_LO_RS_NOM, CY_LO_RIN_NOM, 120.0)
+    let cy_hi = BridgedTResonator.new(CY_HI_C_NOM / (tune_r * tone_shift), CY_HI_RP_NOM, CY_HI_RS_NOM, CY_HI_RIN_NOM, 120.0)
+
+    let msrc = MetallicNoiseSource.new(t.seed ^ 0x1A2B3u64, tune_r)
+
+    // Envelope & passive RC filter states
+    let sd_tau_n = (SD_C52_NOM * dec_sc) * SD_R_DEC_NOM
+    let sd_env_n: f64 = 0.0
+    let sd_hp_s: f64 = 0.0
+    let sd_hp_a = (-retake.instruments.TAU * (1540.0 * tone_shift) * h).exp()
+
+    let cp_tau_b = CP_C48_NOM * CP_R108_NOM
+    let cp_tau_e = CP_C49_NOM * CP_R112_NOM
+    let cp_tau_r = (CP_C50_NOM * dec_sc) * CP_R_REV_NOM
+    let cp_env_b: f64 = 0.0
+    let cp_env_e: f64 = 0.0
+    let cp_env_r: f64 = 0.0
+    let cp_c51_lp: f64 = 0.0
+    let cp_c51_a = 1.0 - (-retake.instruments.TAU * (2800.0 * tone_shift) * h).exp()
+
+    let cy_env_ping: f64 = v_trig / V_TRIG_NOM
+    let cy_env_wash: f64 = v_trig / V_TRIG_NOM
+    let cy_tau_ping = CY_PING_TAU_NOM * dec_sc
+    let cy_tau_main: f64 = match voice {
+        .Cymbal => CY_WASH_TAU_NOM * dec_sc,
+        .ClosedHiHat => CH_DEC_TAU_NOM * dec_sc,
+        .OpenHiHat => OH_DEC_TAU_NOM * dec_sc,
+        _ => CY_WASH_TAU_NOM,
+    }
+    let metal_mix = std.f64.clamp(p.snappy, 0.0, 1.0)
+    let sub_buf: [f64; 4] = [0.0; 4]
+
+    for i in 0..n_frames {
+        let t_base = i.to_f64() * retake.instruments.INV_RATE
+        let trace_env: f64 = 0.0
+        let trace_hz: f64 = 0.0
+
+        for s in 0..os {
+            let t_now = t_base + s.to_f64() * h
+            let y_sub: f64 = 0.0
+
+            match voice {
+                .BassDrum => {
+                    let v_in = if t_now < 0.0018 { v_trig } else { 0.0 }
+                    let sweep = (-t_now / 0.008).exp()
+                    let rs_now = (BD_RS_NOM / dec_sc) / (1.0 + 3.2 * sweep)
+                    y_sub = bd_res.tick(v_in, h, rs_now)
+                    let (f0_b, _, _) = bd_res.theory()
+                    trace_hz = f0_b * (1.0 + 3.2 * sweep).sqrt()
+                    trace_env = y_sub.abs()
+                },
+                .SnareDrum => {
+                    let v_in = if t_now < 0.0018 { v_trig } else { 0.0 }
+                    let y_body = sd_res.tick(v_in, h)
+                    if t_now < 0.0015 {
+                        sd_env_n = std.f64.min(v_trig / V_TRIG_NOM, sd_env_n + h / 0.0005)
+                    } else {
+                        sd_env_n = retake.instruments.flush_denormal(sd_env_n * (-h / sd_tau_n).exp())
+                    }
+                    let (_, wn) = msrc.tick(h)
+                    sd_hp_s = retake.instruments.flush_denormal(sd_hp_a * sd_hp_s + (1.0 - sd_hp_a) * wn)
+                    let snappy_sig = (wn - sd_hp_s) * sd_env_n * 0.85 * (0.4 + 1.1 * p.snappy)
+                    y_sub = 0.60 * y_body + 0.55 * snappy_sig
+                    trace_env = sd_env_n
+                },
+                .HandClap => {
+                    let cpi = (t_now >= 0.0 && t_now < 0.0015)
+                        || (t_now >= CP_BURST_SPACING_S && t_now < CP_BURST_SPACING_S + 0.0015)
+                        || (t_now >= 2.0 * CP_BURST_SPACING_S && t_now < 2.0 * CP_BURST_SPACING_S + 0.0015)
+                    let cpii = t_now >= CP_ECHO_TIME_S && t_now < CP_ECHO_TIME_S + 0.0020
+                    let target_v = v_trig / V_TRIG_NOM
+                    if cpi {
+                        cp_env_b = std.f64.min(target_v, cp_env_b + target_v * (h / 0.0004))
+                    } else {
+                        cp_env_b = retake.instruments.flush_denormal(cp_env_b * (-h / cp_tau_b).exp())
+                    }
+                    if cpii {
+                        cp_env_e = std.f64.min(target_v, cp_env_e + target_v * (h / 0.0005))
+                        cp_env_r = std.f64.min(target_v, cp_env_r + target_v * (h / 0.0008))
+                    } else {
+                        cp_env_e = retake.instruments.flush_denormal(cp_env_e * (-h / cp_tau_e).exp())
+                        cp_env_r = retake.instruments.flush_denormal(cp_env_r * (-h / cp_tau_r).exp())
+                    }
+                    let (_, wn) = msrc.tick(h)
+                    cp_c51_lp = retake.instruments.flush_denormal(cp_c51_lp + cp_c51_a * (wn - cp_c51_lp))
+                    // D14 -> R115 primary burst path + D15 -> C51 -> R114 echo/reverb path (~0.48x)
+                    let v_vca = wn * cp_env_b * 1.15 + cp_c51_lp * (0.55 * cp_env_e + 0.45 * cp_env_r) * 0.52
+                    y_sub = cp_res.tick(v_vca, h)
+                    trace_env = cp_env_b + 0.5 * cp_env_e + 0.4 * cp_env_r
+                },
+                .Cymbal => {
+                    let (metal, wn) = msrc.tick(h)
+                    let mix_in = metal_mix * metal + (1.0 - metal_mix) * wn
+                    let y_lo = cy_lo.tick(mix_in, h)
+                    let y_hi = cy_hi.tick(mix_in, h)
+                    y_sub = 0.55 * y_hi * cy_env_ping + 0.50 * (0.65 * y_lo + 0.35 * y_hi) * cy_env_wash
+                    cy_env_ping = retake.instruments.flush_denormal(cy_env_ping * (-h / cy_tau_ping).exp())
+                    cy_env_wash = retake.instruments.flush_denormal(cy_env_wash * (-h / cy_tau_main).exp())
+                    trace_env = cy_env_wash
+                },
+                .ClosedHiHat => {
+                    let (metal, wn) = msrc.tick(h)
+                    let mix_in = metal_mix * metal + (1.0 - metal_mix) * wn
+                    let y_hi = cy_hi.tick(mix_in, h)
+                    y_sub = 0.75 * y_hi * cy_env_wash
+                    cy_env_wash = retake.instruments.flush_denormal(cy_env_wash * (-h / cy_tau_main).exp())
+                    trace_env = cy_env_wash
+                },
+                .OpenHiHat => {
+                    let (metal, wn) = msrc.tick(h)
+                    let mix_in = metal_mix * metal + (1.0 - metal_mix) * wn
+                    let y_hi = cy_hi.tick(mix_in, h)
+                    y_sub = 0.75 * y_hi * cy_env_wash
+                    // Support hi-hat choke if gate is shorter than open decay
+                    let choke_tau = if t.gate > 0.0 && t_now > t.gate { 0.008 } else { cy_tau_main }
+                    cy_env_wash = retake.instruments.flush_denormal(cy_env_wash * (-h / choke_tau).exp())
+                    trace_env = cy_env_wash
+                },
+            }
+            sub_buf[s] = y_sub
+        }
+
+        let y_out: f64 = if os == 4 {
+            dec.push4(sub_buf[0], sub_buf[1], sub_buf[2], sub_buf[3])
+        } else if os == 2 {
+            dec.push2(sub_buf[0], sub_buf[1])
+        } else {
+            sub_buf[0]
+        }
+
+        raw.set(i, y_out, y_out)
+        if voice == .BassDrum {
+            raw.trace("pitch", "Hz", i, trace_hz)
+        }
+        raw.trace("level", "", i, std.f64.min(1.0, trace_env * vel))
+    }
+
+    match voice {
+        .BassDrum => agg_stats.merge(bd_res.stats),
+        .SnareDrum => agg_stats.merge(sd_res.stats),
+        .HandClap => agg_stats.merge(cp_res.stats),
+        .Cymbal => { agg_stats.merge(cy_lo.stats); agg_stats.merge(cy_hi.stats) },
+        .ClosedHiHat => agg_stats.merge(cy_hi.stats),
+        .OpenHiHat => agg_stats.merge(cy_hi.stats),
+    }
+
+    let (hosted, lim) = retake.instruments.circuit.host_stage(
+        raw, p.level * vel, p.pan, 0.56, 0.68, true
+    )
+    hosted.traces = raw.traces.clone()
+
+    let prof = retake.instruments.circuit.ModelProfile {
+        oversample: os,
+        provenance: .CircuitDerived,
+        ..retake.instruments.circuit.ModelProfile {}
+    }
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim,
+        solver: agg_stats,
+        profile: prof,
+        blocks: dr110_provenance_blocks(voice),
+        volts_per_unit: 1.0,
+    }
+}
+
+// ============================================================================
+// Public Retake Entry Points (Trigger -> Sound)
+// ============================================================================
+
+pub fn play(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    play_detailed(t, p).hosted
+}
+
+pub fn bass_drum(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    play_detailed(t, VoicePatch { voice: .BassDrum, ..p }).hosted
+}
+
+pub fn bd(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    bass_drum(t, p)
+}
+
+pub fn snare_drum(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    play_detailed(t, VoicePatch { voice: .SnareDrum, ..p }).hosted
+}
+
+pub fn sd(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    snare_drum(t, p)
+}
+
+pub fn hand_clap(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    play_detailed(t, VoicePatch { voice: .HandClap, ..p }).hosted
+}
+
+pub fn cp(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    hand_clap(t, p)
+}
+
+pub fn cymbal(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    play_detailed(t, VoicePatch { voice: .Cymbal, ..p }).hosted
+}
+
+pub fn cy(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    cymbal(t, p)
+}
+
+pub fn closed_hihat(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    play_detailed(t, VoicePatch { voice: .ClosedHiHat, ..p }).hosted
+}
+
+pub fn ch(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    closed_hihat(t, p)
+}
+
+pub fn open_hihat(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    play_detailed(t, VoicePatch { voice: .OpenHiHat, ..p }).hosted
+}
+
+pub fn oh(t: retake.engine.Trigger, p: VoicePatch) -> retake.engine.Sound {
+    open_hihat(t, p)
+}

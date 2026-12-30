@@ -1,0 +1,16 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_6v,AGND,V,+6.0 V,N/A,<1 Ohm,+5.7 to +6.2 V,Regulator Q34 / RD6.8EB-2 output,none,N/A,Circuit-derived
+vref_3v,AGND,V,+3.0 V,N/A,<100 Ohm,+2.95 to +3.05 V,Analog mid-rail virtual ground,none,N/A,Circuit-derived
+cp1_cp4_metal,AGND,V,+3.0 V (0..6 V CMOS),high-Z CMOS,~1 kOhm,0.0 to +6.0 V square waves,Service Manual CP1..CP4 (IC2 TC4069UBP),none,N/A,Circuit-derived
+ic3_xor_metal,AGND,V,+3.0 V,high-Z CMOS,~1 kOhm,-1.0 to +1.0 V AC-coupled,IC3 HD14070BP XOR metallic sum,none,N/A,Circuit-derived
+ic4_lfsr_noise,AGND,V,+3.0 V,high-Z CMOS,~1 kOhm,-1.0 to +1.0 V AC-coupled,IC4 HD14006BP pin 13/18 LFSR output,none,N/A,Circuit-derived
+bd_bridged_t_out,V_REF,V,0.0 V AC (+3.0 V DC),47 kOhm (R_in),~1 kOhm,-1.10 to +1.10 Vpk (accented),Q27 Bass Drum bridged-T collector,pitch (Hz),1.0 unit/V,Circuit-derived
+sd_bridged_t_out,V_REF,V,0.0 V AC (+3.0 V DC),47 kOhm (R_in),~1 kOhm,-1.85 to +1.85 Vpk,Snare Drum shell bridged-T output,level,1.0 unit/V,Circuit-derived
+sd_noise_c52,AGND,V,0.0 V idle,47 kOhm,high-Z,0.0 to +5.0 V envelope,C52 (1.0 uF) snappy decay node,none,N/A,Circuit-derived
+cp_burst_cp10,AGND,V,0.0 V idle,47 kOhm (R108),Q15/Q16,3x 10 ms pulses (0..+5 V),Service Manual CP10 (C48 = 0.22 uF),none,N/A,Circuit-derived
+cp_echo_cp11,AGND,V,0.0 V idle,68 kOhm (R112),CPII,0.0 to +5.0 V (tau=32 ms),Service Manual CP11 (C49 = 0.47 uF),none,N/A,Circuit-derived
+cp_rev_cp12,AGND,V,0.0 V idle,68 kOhm,CPII,0.0 to +5.0 V (tau=150 ms),Service Manual CP12 (C50 = 2.2 uF),none,N/A,Circuit-derived
+cp_q24_bpf_out,V_REF,V,0.0 V AC (+3.0 V DC),47 kOhm,~2 kOhm,-0.35 to +0.35 Vpk,Q24 Hand Clap resonant bandpass (~950 Hz),level,1.0 unit/V,Circuit-derived
+cy_lo_metal_out,V_REF,V,0.0 V AC (+3.0 V DC),82 kOhm,~2 kOhm,-0.40 to +0.40 Vpk,Low Metal bridged-T BPF (~3.50 kHz),none,N/A,Circuit-derived
+cy_hi_metal_out,V_REF,V,0.0 V AC (+3.0 V DC),120 kOhm,~2 kOhm,-0.40 to +0.40 Vpk,High Metal bridged-T BPF (~7.18 kHz),none,N/A,Circuit-derived
+voice_mix_out,V_REF,V,0.0 V AC (AC-coupled),N/A,~1 kOhm,-2.4 to +2.4 Vpk,IC5 NJM4558DD master voice mix output,level / raw Sound,1.0 unit/V,Circuit-derived

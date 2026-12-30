@@ -1,0 +1,377 @@
+namespace retake.instruments.dr110
+
+// Comprehensive circuit & musical verification suite for Boss DR-110 (1983).
+// Every test name includes both `dr110` and `circuit` so both
+// `blood test instruments --release -k dr110` and `-k circuit` run all tests.
+
+/// Streaming Goertzel single-bin DFT state (zero allocation).
+@derive(Copy)
+priv struct Goertzel {
+    coeff: f64 = 0.0,
+    cos_w: f64 = 0.0,
+    sin_w: f64 = 0.0,
+    q1: f64 = 0.0,
+    q2: f64 = 0.0,
+    n: u64 = 0,
+}
+
+priv fn Goertzel.new(target_hz: f64, sample_rate: f64) -> Goertzel {
+    let w = retake.instruments.TAU * target_hz / sample_rate
+    let cw = w.cos()
+    let sw = w.sin()
+    Goertzel { coeff: 2.0 * cw, cos_w: cw, sin_w: sw }
+}
+
+@inline
+priv fn Goertzel.push(mut g: Goertzel, x: f64) {
+    let q0 = g.coeff * g.q1 - g.q2 + x
+    g.q2 = g.q1
+    g.q1 = q0
+    g.n += 1
+}
+
+priv fn Goertzel.amplitude(g: Goertzel) -> f64 {
+    if g.n == 0 { return 0.0 }
+    let re = g.q1 - g.q2 * g.cos_w
+    let im = g.q2 * g.sin_w
+    (2.0 * (re * re + im * im).sqrt()) / g.n.to_f64()
+}
+
+priv fn make_trig(sound: str, seed: u64 = 101, gain: f64 = 1.0, gate: f64 = 0.0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: sound.clone(),
+        gate,
+        hz: [],
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+    }
+}
+
+priv fn sound_rms_peak(s: retake.engine.Sound) -> (f64, f64) {
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let a = v.abs()
+        if a > peak { peak = a }
+        sq += v * v
+    }
+    let rms = if s.samples.is_empty() { 0.0 } else { (sq / s.samples.len().to_f64()).sqrt() }
+    (rms, peak)
+}
+
+/// Measures rising zero-crossing frequency (Hz) on left channel of `s` over `[start_s, end_s]`.
+priv fn measure_zc_hz(s: retake.engine.Sound, start_s: f64, end_s: f64) -> f64 {
+    let n = s.frames()
+    let i0 = std.num.max(1u64, (start_s * retake.instruments.RATE).to_u64())
+    let i1 = std.num.min(n, (end_s * retake.instruments.RATE).to_u64())
+    let first_t: f64 = -1.0
+    let last_t: f64 = -1.0
+    let count: u64 = 0
+    for i in i0..i1 {
+        let prev = s.samples[(i - 1) * 2].to_f64()
+        let cur = s.samples[i * 2].to_f64()
+        if prev <= 0.0 && cur > 0.0 {
+            let frac = -prev / (cur - prev)
+            let t = ((i - 1).to_f64() + frac) * retake.instruments.INV_RATE
+            if first_t < 0.0 {
+                first_t = t
+            } else {
+                last_t = t
+                count += 1
+            }
+        }
+    }
+    if count < 1 || last_t <= first_t { return 0.0 }
+    count.to_f64() / (last_t - first_t)
+}
+
+/// Measures `-20 dB` RMS envelope decay time (ms) from peak on left channel of `s`.
+priv fn measure_decay_20db_ms(s: retake.engine.Sound, win_s: f64) -> f64 {
+    let n = s.frames()
+    let win = std.num.max(1u64, (win_s * retake.instruments.RATE).to_u64())
+    let hop = std.num.max(1u64, win / 4)
+    let pk_v: f64 = 0.0
+    let pk_i: u64 = 0
+    let i: u64 = 0
+    while i + win <= n {
+        let sq: f64 = 0.0
+        for k in 0..win {
+            let v = s.samples[(i + k) * 2].to_f64()
+            sq += v * v
+        }
+        let rms = (sq / win.to_f64()).sqrt()
+        if rms > pk_v {
+            pk_v = rms
+            pk_i = i
+        }
+        i += hop
+    }
+    if pk_v <= 1.0e-12 { return 0.0 }
+    let thresh = pk_v * 0.1 // -20 dB
+    let j = pk_i + hop
+    while j + win <= n {
+        let sq: f64 = 0.0
+        for k in 0..win {
+            let v = s.samples[(j + k) * 2].to_f64()
+            sq += v * v
+        }
+        let rms = (sq / win.to_f64()).sqrt()
+        if rms <= thresh {
+            return (j - pk_i).to_f64() * retake.instruments.INV_RATE * 1000.0
+        }
+        j += hop
+    }
+    (n - pk_i).to_f64() * retake.instruments.INV_RATE * 1000.0
+}
+
+// ============================================================================
+// 1. Bridged-T Resonator Theory & Frequency Response
+// ============================================================================
+
+test "dr110 circuit bridged t resonator frequency q and decay vs theory" {
+    let fs = 4.0 * retake.instruments.RATE // 192 kHz
+    let h = 1.0 / fs
+
+    // Verify theoretical component formulas match offline dr110_ref.py
+    let bd_r = BridgedTResonator.new(BD_C_NOM, BD_RP_NOM, BD_RS_NOM, BD_RIN_NOM, 200.0)
+    let (bd_f0, bd_q, bd_tau) = bd_r.theory()
+    assert (bd_f0 - 61.91).abs() < 0.10
+    assert (bd_q - 15.95).abs() < 0.10
+    assert (bd_tau - 0.082).abs() < 0.001
+
+    let sd_r = BridgedTResonator.new(SD_C_NOM, SD_RP_NOM, SD_RS_NOM, SD_RIN_NOM, 200.0)
+    let (sd_f0, sd_q, _) = sd_r.theory()
+    assert (sd_f0 - 205.96).abs() < 0.20
+    assert (sd_q - 11.96).abs() < 0.10
+
+    let cp_r = BridgedTResonator.new(CP_C_FILT_NOM, CP_RP_FILT_NOM, CP_RS_FILT_NOM, CP_RIN_FILT_NOM, 120.0)
+    let (cp_f0, cp_q, _) = cp_r.theory()
+    assert (cp_f0 - 949.67).abs() < 0.50
+    assert (cp_q - 3.28).abs() < 0.10
+
+    let lo_r = BridgedTResonator.new(CY_LO_C_NOM, CY_LO_RP_NOM, CY_LO_RS_NOM, CY_LO_RIN_NOM, 120.0)
+    let (lo_f0, lo_q, _) = lo_r.theory()
+    assert (lo_f0 - 3496.0).abs() < 2.0
+    assert (lo_q - 4.35).abs() < 0.10
+
+    let hi_r = BridgedTResonator.new(CY_HI_C_NOM, CY_HI_RP_NOM, CY_HI_RS_NOM, CY_HI_RIN_NOM, 120.0)
+    let (hi_f0, hi_q, _) = hi_r.theory()
+    assert (hi_f0 - 7175.9).abs() < 2.0
+    assert (hi_q - 6.09).abs() < 0.10
+
+    // Verify Q24 bandpass filter rejects DC and peaks strongly at ~950 Hz vs 200 Hz / 4000 Hz
+    let freqs: [f64; 3] = [200.0, 950.0, 4000.0]
+    let gains: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let flt = BridgedTResonator.new(CP_C_FILT_NOM, CP_RP_FILT_NOM, CP_RS_FILT_NOM, CP_RIN_FILT_NOM, 120.0)
+        let g = Goertzel.new(freqs[k], fs)
+        for i in 0..9600u64 { // 50 ms
+            let x = 0.20 * (retake.instruments.TAU * freqs[k] * i.to_f64() * h).sin()
+            let y = flt.tick(x, h)
+            if i >= 3840 { g.push(y) }
+        }
+        assert flt.stats.failures == 0
+        gains[k] = g.amplitude()
+    }
+    assert gains[1] > gains[0] * 4.0
+    assert gains[1] > gains[2] * 4.0
+}
+
+// ============================================================================
+// 2. Shared Metallic 4-Oscillator XOR Ring Mod + 18-Bit LFSR Noise
+// ============================================================================
+
+test "dr110 circuit metallic 4-oscillator ring mod and 18-bit lfsr noise" {
+    let fs = 4.0 * retake.instruments.RATE
+    let h = 1.0 / fs
+    let src = MetallicNoiseSource.new(0x1A2B3u64, 1.0)
+
+    let mean_m: f64 = 0.0
+    let mean_n: f64 = 0.0
+    let flips_n: u64 = 0
+    let prev_n: f64 = 0.0
+    // Check XOR sum/difference sideband around f1 + f2 = 1969.1 Hz
+    let g_side = Goertzel.new(METAL_OSC_F1 + METAL_OSC_F2, fs)
+    let n_steps: u64 = 19200 // 100 ms
+    for i in 0..n_steps {
+        let (m, wn) = src.tick(h)
+        assert m.is_finite() && wn.is_finite()
+        assert m.abs() <= 1.0001 && wn.abs() <= 1.0001
+        mean_m += m
+        mean_n += wn
+        if i > 0 && wn != prev_n { flips_n += 1 }
+        prev_n = wn
+        g_side.push(m)
+    }
+    mean_m /= n_steps.to_f64()
+    mean_n /= n_steps.to_f64()
+    assert mean_m.abs() < 0.08
+    assert mean_n.abs() < 0.08
+    // 80 kHz LFSR over 100 ms = 8000 clocks -> ~4000 bit flips
+    assert flips_n > 3200 && flips_n < 4800
+    // XOR ring modulation produces clear sideband energy at f1 + f2
+    assert g_side.amplitude() > 0.05
+}
+
+// ============================================================================
+// 3. Bass Drum: Pitch Sweep, Body Pitch, Accent Scaling, Zero NaN
+// ============================================================================
+
+test "dr110 circuit bass drum pitch sweep decay accent and zero nan" {
+    let t = make_trig("bd", 101)
+    let out_nom = play_detailed(t, bd_classic())
+    let out_acc = play_detailed(t, bd_accent())
+
+    assert out_nom.is_clean()
+    assert out_acc.is_clean()
+    assert out_nom.solver.failures == 0
+    assert out_acc.solver.failures == 0
+
+    let (_, pk_nom) = sound_rms_peak(out_nom.raw)
+    let (_, pk_acc) = sound_rms_peak(out_acc.raw)
+    // Match offline ref: nominal ~0.71 V, accented ~1.10 V
+    assert pk_nom > 0.55 && pk_nom < 0.90
+    assert pk_acc > 0.90 && pk_acc < 1.35
+    assert pk_acc > pk_nom * 1.35
+
+    let f_early = measure_zc_hz(out_nom.raw, 0.001, 0.028)
+    let f_body = measure_zc_hz(out_nom.raw, 0.050, 0.250)
+    // Offline ref: early ~90.1 Hz, body ~61.53 Hz
+    assert f_body > 58.0 && f_body < 65.0
+    assert f_early > f_body * 1.25
+
+    let dec_ms = measure_decay_20db_ms(out_nom.raw, 0.020)
+    assert dec_ms > 25.0 && dec_ms < 120.0
+}
+
+// ============================================================================
+// 4. Snare Drum: Body Tone & C52 Snappy Noise Decay Mod
+// ============================================================================
+
+test "dr110 circuit snare drum body tone c52 noise decay and mod" {
+    let t = make_trig("sd", 202)
+    let out_nom = play_detailed(t, sd_classic())
+    let out_mod = play_detailed(t, sd_c52_mod())
+
+    assert out_nom.is_clean()
+    assert out_mod.is_clean()
+
+    let (rms_nom, pk_nom) = sound_rms_peak(out_nom.raw)
+    let (_, pk_mod) = sound_rms_peak(out_mod.raw)
+    assert rms_nom > 0.05 && pk_nom > 0.80 && pk_mod > 0.80
+
+    let dec_nom = measure_decay_20db_ms(out_nom.raw, 0.020)
+    let dec_mod = measure_decay_20db_ms(out_mod.raw, 0.020)
+    // Offline ref: stock C52=1uF ~90 ms, DIY mod C52=4.7uF ~325 ms
+    assert dec_nom > 50.0 && dec_nom < 140.0
+    assert dec_mod > dec_nom * 1.8
+}
+
+// ============================================================================
+// 5. Hand Clap: 10 ms Multi-Burst Spacing, Q24 Filter & C50 Reverb Mod
+// ============================================================================
+
+test "dr110 circuit hand clap multi burst 10ms spacing c50 reverb and q24 filter" {
+    let t = make_trig("cp", 303)
+    let out_nom = play_detailed(t, cp_classic())
+    let out_mod = play_detailed(t, cp_c50_reverb_mod())
+
+    assert out_nom.is_clean()
+    assert out_mod.is_clean()
+
+    let (_, pk_nom) = sound_rms_peak(out_nom.raw)
+    assert pk_nom > 0.15 && pk_nom < 0.80
+
+    // Measure the 4 multi-burst peaks (3 CPI @ 0, 10, 20 ms + 1 CPII @ 30 ms) from level trace
+    let found_level = false
+    let peak_ms: [f64; 4] = [0.0; 4]
+    let win_starts: [f64; 4] = [0.0, 9.0, 19.0, 29.0]
+    for tr in out_nom.raw.traces {
+        if tr.name == "level" {
+            found_level = true
+            let n_tr = tr.values.len()
+            let sr_tr = n_tr.to_f64() / (out_nom.raw.frames().to_f64() * retake.instruments.INV_RATE)
+            for b in 0..4u64 {
+                let i0 = (win_starts[b] * 0.001 * sr_tr).to_u64()
+                let i1 = std.num.min(n_tr, ((win_starts[b] + 6.0) * 0.001 * sr_tr).to_u64())
+                let best_v: f64 = -1.0
+                let best_i = i0
+                for k in i0..i1 {
+                    let v = tr.values[k].to_f64()
+                    if v > best_v { best_v = v; best_i = k }
+                }
+                peak_ms[b] = best_i.to_f64() * 1000.0 / sr_tr
+            }
+        }
+    }
+    assert found_level
+    for b in 0..3u64 {
+        let sp = peak_ms[b + 1] - peak_ms[b]
+        assert sp > 8.5 && sp < 11.5
+    }
+
+    // C50 reverb mod (2.2 uF -> 4.7 uF) extends -20 dB decay substantially
+    let dec_nom = measure_decay_20db_ms(out_nom.raw, 0.020)
+    let dec_mod = measure_decay_20db_ms(out_mod.raw, 0.020)
+    assert dec_nom > 100.0 && dec_nom < 240.0
+    assert dec_mod > dec_nom * 1.25
+}
+
+// ============================================================================
+// 6. Cymbal, Closed Hi-Hat & Open Hi-Hat Decay Separation & Choke
+// ============================================================================
+
+test "dr110 circuit cymbal and hi hats dual metal filters ch vs oh decay and choke" {
+    let out_ch = play_detailed(make_trig("ch", 404), ch_classic())
+    let out_oh = play_detailed(make_trig("oh", 404), oh_classic())
+    let out_oh_choked = play_detailed(make_trig("oh", 404, 1.0, 0.045), oh_classic())
+    let out_cy = play_detailed(make_trig("cy", 404), cy_classic())
+
+    assert out_ch.is_clean() && out_oh.is_clean() && out_oh_choked.is_clean() && out_cy.is_clean()
+
+    let dec_ch = measure_decay_20db_ms(out_ch.raw, 0.004)
+    let dec_oh = measure_decay_20db_ms(out_oh.raw, 0.004)
+    let dec_oh_chk = measure_decay_20db_ms(out_oh_choked.raw, 0.004)
+    let dec_cy = measure_decay_20db_ms(out_cy.raw, 0.004)
+
+    // Match offline ref ordering: CH (~27 ms) << OH (~241 ms) < CY (~501 ms)
+    assert dec_ch > 15.0 && dec_ch < 55.0
+    assert dec_oh > dec_ch * 4.0
+    assert dec_cy > dec_oh * 1.5
+    // Short gate chokes Open Hi-Hat cleanly
+    assert dec_oh_chk < dec_oh * 0.50
+}
+
+// ============================================================================
+// 7. All 6 Voices Dispatch, Convenience API & Provenance Tags
+// ============================================================================
+
+test "dr110 circuit all six voices play dispatch presets and offline ref agreement" {
+    let s_bd = bd(make_trig("bd", 1), bd_classic())
+    let s_sd = sd(make_trig("sd", 2), sd_classic())
+    let s_cp = cp(make_trig("cp", 3), cp_classic())
+    let s_cy = cy(make_trig("cy", 4), cy_classic())
+    let s_ch = ch(make_trig("ch", 5), ch_classic())
+    let s_oh = oh(make_trig("oh", 6), oh_classic())
+
+    let sounds = [s_bd, s_sd, s_cp, s_cy, s_ch, s_oh]
+    for k in 0..6u64 {
+        let (rms, pk) = sound_rms_peak(sounds[k])
+        assert rms > 0.005 && pk > 0.04 && pk <= 0.70
+    }
+
+    // Verify `play()` string dispatch overrides default patch voice
+    let via_play = play(make_trig("cp", 7), bd_classic())
+    let (rms_p, pk_p) = sound_rms_peak(via_play)
+    assert rms_p > 0.005 && pk_p > 0.04
+
+    // Verify provenance tags are populated on CircuitOutput
+    let det = play_detailed(make_trig("cy", 8), cy_classic())
+    assert det.blocks.len() == 4
+    assert det.volts_per_unit == 1.0
+}

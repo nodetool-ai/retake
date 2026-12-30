@@ -1,0 +1,64 @@
+{
+  "engine": "dr110",
+  "revision": "rev1",
+  "hardware_target": "Boss DR-110 Dr. Rhythm Graphic (1983, Audio PCB 2291084302-UP, +6.0 V single supply)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Boss DR-110 recordings or internal PCB checkpoint oscilloscope captures exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 1.0,
+    "probe_node": "voice_mix_out (1.0 Retake raw sample = 1.0 V AC-coupled at voice mixer output)",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_dr110_rev1_all_six_voices",
+      "script": "references/hardware/offline/dr110_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "bass_drum_bridged_t_nominal_and_accented",
+        "snare_drum_bridged_t_and_c52_noise_mod",
+        "hand_clap_cpi_cpii_10ms_bursts_and_c50_reverb_mod",
+        "cymbal_dual_metal_bridged_t_and_c24_wash",
+        "closed_and_open_hihat_high_metal_decay_separation"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "dr110_cal_all_six_voices_unaccented_accented",
+      "checksum": null,
+      "unit_id": "TBD_BOSS_DR110_UNIT",
+      "revision": "Rev 1 PCB 2291084302-UP",
+      "patch_settings": "BD, SD, CP, CY, CH, OH isolated hits at Balance=50% (unaccented and accented)",
+      "stimulus": "Internal step sequencer single-voice patterns at 120 BPM",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm unbalanced line input",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "dr110_val_checkpoints_cp1_cp12_and_choke",
+      "checksum": null,
+      "unit_id": "TBD_BOSS_DR110_UNIT",
+      "revision": "Rev 1 PCB 2291084302-UP",
+      "patch_settings": "Probe CP1..CP4 metallic oscillators, CP10..CP12 clap envelopes, and OH->CH choke transitions",
+      "stimulus": "Internal clock + alternating OH/CH 16th-note pattern",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized",
+      "load": "1 MOhm 10x oscilloscope probe + 10 kOhm audio out",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

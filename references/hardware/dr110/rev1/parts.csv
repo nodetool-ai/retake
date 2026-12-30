@@ -1,0 +1,25 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+PWR_REG,Q34 / RD6.8EB-2 Supply Regulator,+6.0 V rail / +3.0 V V_ref,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Single-supply battery/adapter rail; V_sat_ac ~ 2.4 Vpk around V_ref
+IC2,TC4069UBP Hex Unbuffered Inverter,4x CMOS oscillators (CP1..CP4),unverified,+-5%,26.85,Circuit-derived (S1),fixed,Metallic square-wave cluster: 1149.4 / 819.7 / 318.5 / 465.1 Hz
+IC3,HD14070BP Quad 2-Input XOR Gate,4-osc digital ring modulator,unverified,CMOS logic,26.85,Circuit-derived (S1),fixed,Generates inharmonic metallic sum/difference sidebands for CY/CH/OH
+IC4,HD14006BP 18-Bit Static Shift Register,LFSR taps 13 & 18 @ 80 kHz,unverified,+-10% clk,26.85,Circuit-derived (S1),fixed,Shared pseudo-white noise source for SD/CP/CY/CH/OH
+IC5,NJM4558DD Dual Operational Amplifier,Audio mixer & output buffer,unverified,standard,26.85,Circuit-derived (S1),fixed,Voice summing and headphone/line output stage
+Q27_BD,2SC2603-F / 2SC945-K NPN BJT,Bridged-T BD active stage,unverified,BJT spread,26.85,Circuit-derived (S1/S2),fixed,Bass Drum inverting bridged-T resonator core (A_ol ~ 200)
+C_BD1_2,Polyester film capacitor (x2),0.1 uF (100 nF),unverified,+-5%,26.85,Circuit-derived (S2),fixed,Bass Drum bridged-T capacitors (f0 ~ 61.9 Hz)
+R_BD_P_S,Carbon film resistors,Rp=820 kOhm Rs=820 Ohm Rin=47 kOhm,unverified,+-5%,26.85,Circuit-derived (S2),fixed,Bass Drum bridged-T feedback & shunt resistors (Q ~ 15.95, tau = 82 ms)
+Q_SD_BODY,2SC2603-F / 2SC945-K NPN BJT,Bridged-T SD body stage,unverified,BJT spread,26.85,Circuit-derived (S1/S2),fixed,Snare Drum shell body resonator (~206 Hz)
+C_SD1_2,Polyester film capacitor (x2),33 nF (0.033 uF),unverified,+-5%,26.85,Circuit-derived (S2),fixed,Snare Drum bridged-T capacitors
+R_SD_P_S,Carbon film resistors,Rp=560 kOhm Rs=1.0 kOhm Rin=47 kOhm,unverified,+-5%,26.85,Circuit-derived (S2),fixed,Snare Drum bridged-T resistors (Q ~ 11.96, tau = 18.5 ms)
+C52_SD,Electrolytic capacitor,1.0 uF (4.7 uF DIY mod),unverified,+-20%,26.85,Circuit-derived (S1),fixed,Snare Drum snappy noise VCA decay cap (R_dec = 47 kOhm, tau = 47 ms)
+Q12_VCA,2SC2603-F NPN BJT,Noise VCA transistor,unverified,BJT spread,26.85,Circuit-derived (S1),fixed,Gates LFSR white noise for Snare and Hand Clap paths
+Q15_Q16,2SC2603-F / 2SA1115-F BJTs,CPI/CPII trigger inverters,unverified,BJT spread,26.85,Circuit-derived (S1),fixed,Inverts CPU low-going CPI (3x 10 ms) & CPII (30 ms) clap triggers
+C48_R108,Cap + Resistor (CP10),0.22 uF / 47 kOhm,unverified,+-10%,26.85,Circuit-derived (S1),fixed,Hand Clap initial 3-burst envelope decay (tau = 10.34 ms)
+C49_R112,Cap + Resistor (CP11),0.47 uF / 68 kOhm,unverified,+-10%,26.85,Circuit-derived (S1),fixed,Hand Clap early echo envelope decay (tau = 31.96 ms)
+C50_RREV,Electrolytic cap + Resistor (CP12),2.2 uF (4.7 uF mod) / 68 kOhm,unverified,+-20%,26.85,Circuit-derived (S1),fixed,Hand Clap pseudo-reverb tail envelope (tau = 149.6 ms)
+D14_D15_D16,1SS133 Silicon Signal Diodes,I_s=2.52 nA n=1.752,unverified,standard,26.85,Circuit-derived (S1),fixed,Hand Clap dual-path envelope & audio VCA routing diodes
+C51_R114_R115,Cap + Scaling Resistors,C51=4.7 nF R114=22 kOhm R115=10 kOhm,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Echo path low-pass rolloff (~2.8 kHz) and ~0.48x amplitude ratio vs burst
+Q24_CP_FLT,2SC2603-F NPN BJT + Bridged-T,C=10 nF Rp=110 kOhm Rs=2.7 kOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Hand Clap resonant bandpass filter (f0 ~ 950 Hz, Q ~ 3.28)
+CY_LO_FLT,Bridged-T Low Metal Bandpass,C=2.2 nF Rp=180 kOhm Rs=2.45 kOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Cymbal body/wash bandpass filter (f0 ~ 3496 Hz, Q ~ 4.35)
+CY_HI_FLT,Bridged-T High Metal Bandpass,C=1.0 nF Rp=270 kOhm Rs=1.85 kOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Cymbal ping & Hi-Hat bandpass filter (f0 ~ 7176 Hz, Q ~ 6.09)
+C24_R38,Electrolytic cap + Resistor,2.2 uF / 150 kOhm,unverified,+-20%,26.85,Circuit-derived (S1),fixed,Cymbal long wash decay envelope (tau = 330 ms; ping tau = 47 ms)
+C_CH_OH,Hi-Hat VCA decay capacitors,CH=0.1 uF OH=1.0 uF (R=120 kOhm),unverified,+-20%,26.85,Circuit-derived (S1/S2),fixed,Closed Hi-Hat (tau = 12 ms) and Open Hi-Hat (tau = 120 ms) decay networks
