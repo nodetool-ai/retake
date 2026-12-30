@@ -1,0 +1,19 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+PSU_RAILS,Regulated dual analog supply,+15.0 V / -15.0 V,unverified,+-2%,26.85,Circuit-derived (S1),fixed,Main Voice Board analog rails (AGND = 0 V)
+IC_OPAMP,uPC4558C dual op-amp,V_clip = +-13.5 V,unverified,rail-limited,26.85,Circuit-derived (S1/S2),fixed,Active Bridged-T resonators and audio filter stages across Voice Board
+ACCENT_BUS,Common trigger/accent network,+4.0 V (min) to +14.0 V (max) 1 ms pulse,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Drives trigger pulse shapers and accent-sensitive VCA/resonator exciters
+Q45_NOISE,2SC828-R NPN BJT (avalanche),Reverse-biased E-B white noise,unverified,unit spread,26.85,Approximation (S1),fixed,Master white noise generator feeding SD snappy and CP/MA voices
+IC15_METAL,HD14584B / 40106 hex Schmitt trigger,205.3 / 304.4 / 369.6 / 522.7 / 540.0 / 800.0 Hz,unverified,+-5%,26.85,Circuit-derived (S1/S3),fixed,6 inharmonic square oscillators feeding CY/OH/CH; 540 & 800 Hz tap feeds CB
+BD_C161_C162,Polyester film capacitor (x2),15 nF (0.015 uF),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Bass Drum Bridged-T series feedback capacitors
+BD_R165_R167,Bridged-T shunt / bridge resistors,R1=10 kOhm / R2=3.6 MOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Sets BD nominal resonance f0 = 55.95 Hz; VR6 Decay pot adjusts positive feedback k_fb
+BD_VR5_C170,BD Tone passive RC low-pass,10 kOhm pot + 33 nF,unverified,+-10%,26.85,Circuit-derived (S1/S2),fixed,Shapes BD upper harmonics and click brightness (~250 Hz to ~4 kHz)
+SD_BT_LOW,Snare low-body Bridged-T,C=10 nF R1=10 kOhm R2=780 kOhm,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Lower snare shell resonator (f0 = 180.2 Hz)
+SD_BT_HIGH,Snare high-body Bridged-T,C=10 nF R1=5.6 kOhm R2=415 kOhm,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Upper snare shell resonator (f0 = 330.1 Hz); Tone pot blends high/low body
+SD_NOISE_HPF,Snare snappy HPF + swing VCA,f_hp=2.0 kHz tau=38 ms,unverified,+-10%,26.85,Approximation (S1/S3),fixed,High-passed avalanche noise gated by exponential RC envelope
+TOM_BT_L_M_H,LT/MT/HT Bridged-T resonators,80 Hz / 120 Hz / 165 Hz nominal,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Shared voice boards with Conga switch; includes pink-noise transient snap in Tom mode
+CONGA_BT_L_M_H,LC/MC/HC Bridged-T resonators,165 Hz / 250 Hz / 370 Hz nominal,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Higher-tuned tonal Bridged-T mode with noise snap switched out
+CL_RS_BT,Claves & Rimshot Bridged-T,CL=2500 Hz (high-Q); RS=460 Hz + 1700 Hz,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Shared RS/CL voice board; Rimshot sums dual resonators through diode limiter + HPF
+CP_SAW_BA662,Hand Clap 4-burst + BA662 OTA VCA,100 Hz saw (10 ms x 3) + 95 ms tail / 1.05 kHz BPF,unverified,+-10%,26.85,Circuit-derived / Approximation (S1/S3),fixed,Iconic 4-burst clap envelope driving BA662 OTA transconductance VCA
+MA_HPF_VCA,Maracas HPF + fast swing VCA,f_hp=5.5 kHz tau=14 ms,unverified,+-10%,26.85,Approximation (S1),fixed,Short high-passed avalanche noise shaker burst
+CB_BPF_VCA,Cowbell dual-decay VCA + active BPF,540+800 Hz -> tau=15/140 ms -> 2.64 kHz BPF (Q=2.5),unverified,+-5%,26.85,Circuit-derived / Approximation (S1/S3),fixed,Diode-OR dual-decay envelope shaping 540 & 800 Hz metallic square pair
+CY_OH_CH_FLT,Cymbal / OH / CH metallic filters & VCAs,CH/OH HPF 7 kHz + BPF 10 kHz; CY 3.4/7.1/10 kHz,unverified,+-10%,26.85,Approximation (S1/S3),fixed,6-oscillator nonlinear diode sum filtered into swing VCAs (CH tau=18 ms, OH 60-450 ms)

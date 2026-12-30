@@ -1,0 +1,15 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vpos_15v,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,Voice Board +15 V regulated rail,none,N/A,Circuit-derived
+vneg_15v,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,Voice Board -15 V regulated rail,none,N/A,Circuit-derived
+accent_trig_bus,AGND,V,0.0 V idle,N/A,~1 kOhm,+4.0 V (unaccented) to +14.0 V (accented),Common Accent trigger pulse bus (1 ms),none,N/A,Circuit-derived
+bd_bridged_t_mid,AGND,V,0.0 V,10 kOhm || C161/C162,~10 kOhm,-1.5 to +1.5 Vpk,BD Bridged-T capacitor midpoint (R165 top),none (internal bench),N/A,Circuit-derived
+bd_bridged_t_out,AGND,V,0.0 V,virtual ground,<200 Ohm,-13.5 to +13.5 Vpk (op-amp clip),BD uPC4558C Bridged-T resonator output,pitch (Hz),1.0 unit/V (raw ref),Circuit-derived
+bd_tone_out,AGND,V,0.0 V (AC-coupled),10 kOhm VR5,~1 kOhm,-4.0 to +4.0 Vpk nominal,BD passive RC Tone filter output,level,1.0 unit/V,Circuit-derived
+sd_body_low,AGND,V,0.0 V,10 kOhm || 10 nF,<200 Ohm,-3.5 to +3.5 Vpk,SD 180 Hz Bridged-T resonator output,pitch (Hz),1.0 unit/V,Circuit-derived
+sd_body_high,AGND,V,0.0 V,5.6 kOhm || 10 nF,<200 Ohm,-3.5 to +3.5 Vpk,SD 330 Hz Bridged-T resonator output,none (internal),1.0 unit/V,Circuit-derived
+sd_noise_vca,AGND,V,0.0 V (AC-coupled),22 kOhm,~2 kOhm,-2.5 to +2.5 Vpk,SD Snappy HPF + swing VCA output,none (internal),1.0 unit/V,Approximation
+metal_osc_1..6,AGND,V,+7.5 V (AC-coupled 0 V),N/A,~2 kOhm,0 to +15 V square (205.3..800.0 Hz),HD14584B / 40106 hex Schmitt outputs,none,N/A,Circuit-derived
+cb_vca_out,AGND,V,0.0 V (AC-coupled),47 kOhm,~1 kOhm,-3.0 to +3.0 Vpk,Cowbell 2.64 kHz BPF output after dual-decay VCA,level,1.0 unit/V,Circuit-derived / Approximation
+cp_saw_env,AGND,V,0.0 V idle,N/A,~2 kOhm,0 to +10 V (3 bursts @ 10 ms + 95 ms tail),Hand Clap 100 Hz sawtooth + reverb envelope sum,level,N/A,Circuit-derived
+cp_ba662_out,AGND,V,0.0 V (AC-coupled),BA662 OTA,~1 kOhm,-3.0 to +3.0 Vpk,Hand Clap BA662 OTA VCA output,level,1.0 unit/V,Circuit-derived / Approximation
+voice_mix_out_raw,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-4.0 to +4.0 Vpk nominal (pre-host),Individual voice output bus before Retake host limiter,level / raw Sound,1.0 Retake sample = 1.0 V at voice out,Circuit-derived

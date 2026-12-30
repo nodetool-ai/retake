@@ -1,0 +1,72 @@
+{
+  "engine": "tr808",
+  "revision": "rev1",
+  "hardware_target": "Roland TR-808 Rhythm Composer (Rev 1 Voice Board PCB, +/-15 V rails)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Roland TR-808 recordings or Voice Board scope traces exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 1.0,
+    "probe_node": "voice_mix_out_raw (1.0 Retake sample = 1.0 V at individual voice output)",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_tr808_rev1_voices",
+      "script": "references/hardware/offline/tr808_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "bd_bridged_t_convergence_2x_4x_8x",
+        "bd_decay_sweep_min_mid_max",
+        "bd_accent_4v_vs_14v_pitch_sweep",
+        "sd_dual_bridged_t_and_snappy_noise",
+        "metallic_6osc_bank_and_cowbell_bpf",
+        "hand_clap_4burst_100hz_saw_and_ba662",
+        "toms_congas_rimshot_claves_tuning"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "tr808_cal_bd_sd_toms_accent_sweeps",
+      "checksum": null,
+      "unit_id": "TBD_ROLAND_TR808_UNIT",
+      "revision": "Rev 1 Voice Board",
+      "tuning": "Factory trim after 30 min warm-up",
+      "patch_settings": "BD decay 0/5/10, tone 0/5/10, accent 0/5/10; SD tone & snappy 0/5/10; LT/MT/HT & LC/MC/HC tune 0/5/10",
+      "stimulus": "Internal sequencer trigger pulses (unaccented & accented)",
+      "controller_timing": "Single hits spaced 2.5 s apart for full T60 capture",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "tr808_val_heldout_metal_clap_perc",
+      "checksum": null,
+      "unit_id": "TBD_ROLAND_TR808_UNIT",
+      "revision": "Rev 1 Voice Board",
+      "tuning": "Factory trim",
+      "patch_settings": "CH, OH decay 0/5/10, CY tone & decay 0/5/10, CB, CP, MA, RS, CL (unaccented & accented)",
+      "stimulus": "Internal sequencer trigger pulses + 16-step pattern",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}
