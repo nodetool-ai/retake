@@ -107,6 +107,59 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_juno_pluck", "instruments/junox.blood", "play", false),
         binfo("rt_prophet_brass", "instruments/prophetx.blood", "play", false),
         binfo("rt_prophet_sync", "instruments/prophetx.blood", "play", true),
+        binfo("rt_sh101_acid_bass", "instruments/sh101.blood", "play", true),
+        binfo("rt_sh101_sub_lead", "instruments/sh101.blood", "play", true),
+        binfo("rt_sh101_electro_pluck", "instruments/sh101.blood", "play", true),
+        binfo("rt_sh101_pwm_arp", "instruments/sh101.blood", "play", true),
+        binfo("rt_sh101_self_osc_perc", "instruments/sh101.blood", "play", true),
+        binfo("rt_sh101_retro_square", "instruments/sh101.blood", "play", true),
+        binfo("rt_sh101_lfo_sh_blip", "instruments/sh101.blood", "play", true),
+        binfo("rt_sh101_warm_mono_lead", "instruments/sh101.blood", "play", true),
+        binfo("rt_tb303_acid_squelch", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_accent_scream", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_square_acid", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_deep_sub", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_rubber_slide", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_resonant_chirp", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_electro_pluck", "instruments/tb303.blood", "play", true),
+        binfo("rt_ms20_korg35_scream_bass", "instruments/ms20.blood", "play", true),
+        binfo("rt_ms20_korg35_industrial_lead", "instruments/ms20.blood", "play", true),
+        binfo("rt_ms20_ota_rev2_warm_bass", "instruments/ms20.blood", "play", true),
+        binfo("rt_ms20_ring_mod_clang", "instruments/ms20.blood", "play", true),
+        binfo("rt_ms20_hpf_sub_kick", "instruments/ms20.blood", "play", true),
+        binfo("rt_ms20_self_osc_siren", "instruments/ms20.blood", "play", true),
+        binfo("rt_ms20_korg35_brass_stab", "instruments/ms20.blood", "play", true),
+        binfo("rt_ms20_ota_rev2_acid_lead", "instruments/ms20.blood", "play", true),
+        binfo("rt_obxa_jump_brass", "instruments/obxa.blood", "play", false),
+        binfo("rt_obxa_wide_2pole_pad", "instruments/obxa.blood", "play", false),
+        binfo("rt_obxa_sync_lead", "instruments/obxa.blood", "play", true),
+        binfo("rt_obxa_funk_4pole_bass", "instruments/obxa.blood", "play", true),
+        binfo("rt_obxa_poly_strings", "instruments/obxa.blood", "play", false),
+        binfo("rt_obxa_punchy_stab", "instruments/obxa.blood", "play", false),
+        binfo("rt_obxa_xmod_bell", "instruments/obxa.blood", "play", false),
+        binfo("rt_jupiter8_lush_strings", "instruments/jupiter8.blood", "play", false),
+        binfo("rt_jupiter8_bright_arp_pluck", "instruments/jupiter8.blood", "play", false),
+        binfo("rt_jupiter8_xmod_bell_pad", "instruments/jupiter8.blood", "play", false),
+        binfo("rt_jupiter8_classic_brass", "instruments/jupiter8.blood", "play", false),
+        binfo("rt_jupiter8_sync_poly_lead", "instruments/jupiter8.blood", "play", false),
+        binfo("rt_jupiter8_warm_2pole_keys", "instruments/jupiter8.blood", "play", false),
+        binfo("rt_jupiter8_deep_bass", "instruments/jupiter8.blood", "play", true),
+        binfo("rt_solina_classic_ensemble_strings", "instruments/solina.blood", "play", false),
+        binfo("rt_solina_violin_viola_swell", "instruments/solina.blood", "play", false),
+        binfo("rt_solina_cello_contrabass", "instruments/solina.blood", "play", false),
+        binfo("rt_solina_brass_ensemble", "instruments/solina.blood", "play", false),
+        binfo("rt_solina_dry_formant_strings", "instruments/solina.blood", "play", false),
+        binfo("rt_solina_deep_shimmer_pad", "instruments/solina.blood", "play", false),
+        binfo("rt_solina_chamber_quartet", "instruments/solina.blood", "play", false),
+        binfo("rt_solina_space_choir_ensemble", "instruments/solina.blood", "play", false),
+        binfo("rt_odyssey_funk_4035_lead", "instruments/odyssey.blood", "play", true),
+        binfo("rt_odyssey_whiteface_4023_bass", "instruments/odyssey.blood", "play", true),
+        binfo("rt_odyssey_mk3_4075_sync", "instruments/odyssey.blood", "play", true),
+        binfo("rt_odyssey_ring_mod_sci_fi", "instruments/odyssey.blood", "play", true),
+        binfo("rt_odyssey_sh_stepped_arp", "instruments/odyssey.blood", "play", true),
+        binfo("rt_odyssey_duophonic_fifth", "instruments/odyssey.blood", "play", false),
+        binfo("rt_odyssey_mk1_4023_brass", "instruments/odyssey.blood", "play", true),
+        binfo("rt_odyssey_mk3_4075_sub_drone", "instruments/odyssey.blood", "play", true),
         binfo("rt_epiano", "instruments/dxxx.blood", "play", false),
         binfo("rt_fm_bell", "instruments/dxxx.blood", "play", false),
         binfo("rt_clav", "instruments/dxxx.blood", "play", false),
@@ -319,6 +372,59 @@ pub fn play_builtin_with_banks(
     if s == "rt_juno_pluck" { return .Some(junox.play(t, junox.synthwave_pluck())) }
     if s == "rt_prophet_brass" { return .Some(prophetx.play(t, prophetx.prophet_brass_78())) }
     if s == "rt_prophet_sync" { return .Some(prophetx.play(t, prophetx.sync_lead())) }
+    if s == "rt_sh101_acid_bass" { return .Some(sh101.play(t, sh101.acid_bass())) }
+    if s == "rt_sh101_sub_lead" { return .Some(sh101.play(t, sh101.sub_lead())) }
+    if s == "rt_sh101_electro_pluck" { return .Some(sh101.play(t, sh101.electro_pluck())) }
+    if s == "rt_sh101_pwm_arp" { return .Some(sh101.play(t, sh101.pwm_arp())) }
+    if s == "rt_sh101_self_osc_perc" { return .Some(sh101.play(t, sh101.self_osc_perc())) }
+    if s == "rt_sh101_retro_square" { return .Some(sh101.play(t, sh101.retro_square())) }
+    if s == "rt_sh101_lfo_sh_blip" { return .Some(sh101.play(t, sh101.lfo_sh_blip())) }
+    if s == "rt_sh101_warm_mono_lead" { return .Some(sh101.play(t, sh101.warm_mono_lead())) }
+    if s == "rt_tb303_acid_squelch" { return .Some(tb303.play(t, tb303.acid_squelch())) }
+    if s == "rt_tb303_accent_scream" { return .Some(tb303.play(t, tb303.accent_scream())) }
+    if s == "rt_tb303_square_acid" { return .Some(tb303.play(t, tb303.square_acid())) }
+    if s == "rt_tb303_deep_sub" { return .Some(tb303.play(t, tb303.deep_sub_303())) }
+    if s == "rt_tb303_rubber_slide" { return .Some(tb303.play(t, tb303.rubber_slide())) }
+    if s == "rt_tb303_resonant_chirp" { return .Some(tb303.play(t, tb303.resonant_chirp())) }
+    if s == "rt_tb303_electro_pluck" { return .Some(tb303.play(t, tb303.electro_pluck())) }
+    if s == "rt_ms20_korg35_scream_bass" { return .Some(ms20.play(t, ms20.korg35_scream_bass())) }
+    if s == "rt_ms20_korg35_industrial_lead" { return .Some(ms20.play(t, ms20.korg35_industrial_lead())) }
+    if s == "rt_ms20_ota_rev2_warm_bass" { return .Some(ms20.play(t, ms20.ota_rev2_warm_bass())) }
+    if s == "rt_ms20_ring_mod_clang" { return .Some(ms20.play(t, ms20.ring_mod_clang())) }
+    if s == "rt_ms20_hpf_sub_kick" { return .Some(ms20.play(t, ms20.hpf_sub_kick())) }
+    if s == "rt_ms20_self_osc_siren" { return .Some(ms20.play(t, ms20.self_osc_siren())) }
+    if s == "rt_ms20_korg35_brass_stab" { return .Some(ms20.play(t, ms20.korg35_brass_stab())) }
+    if s == "rt_ms20_ota_rev2_acid_lead" { return .Some(ms20.play(t, ms20.ota_rev2_acid_lead())) }
+    if s == "rt_obxa_jump_brass" { return .Some(obxa.play(t, obxa.jump_brass())) }
+    if s == "rt_obxa_wide_2pole_pad" { return .Some(obxa.play(t, obxa.wide_2pole_pad())) }
+    if s == "rt_obxa_sync_lead" { return .Some(obxa.play(t, obxa.sync_lead())) }
+    if s == "rt_obxa_funk_4pole_bass" { return .Some(obxa.play(t, obxa.funk_4pole_bass())) }
+    if s == "rt_obxa_poly_strings" { return .Some(obxa.play(t, obxa.poly_strings())) }
+    if s == "rt_obxa_punchy_stab" { return .Some(obxa.play(t, obxa.punchy_stab())) }
+    if s == "rt_obxa_xmod_bell" { return .Some(obxa.play(t, obxa.xmod_bell())) }
+    if s == "rt_jupiter8_lush_strings" { return .Some(jupiter8.play(t, jupiter8.lush_jp8_strings())) }
+    if s == "rt_jupiter8_bright_arp_pluck" { return .Some(jupiter8.play(t, jupiter8.bright_arp_pluck())) }
+    if s == "rt_jupiter8_xmod_bell_pad" { return .Some(jupiter8.play(t, jupiter8.xmod_bell_pad())) }
+    if s == "rt_jupiter8_classic_brass" { return .Some(jupiter8.play(t, jupiter8.classic_jp_brass())) }
+    if s == "rt_jupiter8_sync_poly_lead" { return .Some(jupiter8.play(t, jupiter8.sync_poly_lead())) }
+    if s == "rt_jupiter8_warm_2pole_keys" { return .Some(jupiter8.play(t, jupiter8.warm_2pole_keys())) }
+    if s == "rt_jupiter8_deep_bass" { return .Some(jupiter8.play(t, jupiter8.deep_jp_bass())) }
+    if s == "rt_solina_classic_ensemble_strings" { return .Some(solina.play(t, solina.classic_ensemble_strings())) }
+    if s == "rt_solina_violin_viola_swell" { return .Some(solina.play(t, solina.violin_viola_swell())) }
+    if s == "rt_solina_cello_contrabass" { return .Some(solina.play(t, solina.cello_contrabass())) }
+    if s == "rt_solina_brass_ensemble" { return .Some(solina.play(t, solina.brass_ensemble())) }
+    if s == "rt_solina_dry_formant_strings" { return .Some(solina.play(t, solina.dry_formant_strings())) }
+    if s == "rt_solina_deep_shimmer_pad" { return .Some(solina.play(t, solina.deep_shimmer_pad())) }
+    if s == "rt_solina_chamber_quartet" { return .Some(solina.play(t, solina.chamber_quartet())) }
+    if s == "rt_solina_space_choir_ensemble" { return .Some(solina.play(t, solina.space_choir_ensemble())) }
+    if s == "rt_odyssey_funk_4035_lead" { return .Some(odyssey.play(t, odyssey.funk_4035_lead())) }
+    if s == "rt_odyssey_whiteface_4023_bass" { return .Some(odyssey.play(t, odyssey.whiteface_4023_bass())) }
+    if s == "rt_odyssey_mk3_4075_sync" { return .Some(odyssey.play(t, odyssey.mk3_4075_sync())) }
+    if s == "rt_odyssey_ring_mod_sci_fi" { return .Some(odyssey.play(t, odyssey.ring_mod_sci_fi())) }
+    if s == "rt_odyssey_sh_stepped_arp" { return .Some(odyssey.play(t, odyssey.sh_stepped_arp())) }
+    if s == "rt_odyssey_duophonic_fifth" { return .Some(odyssey.play(t, odyssey.duophonic_fifth())) }
+    if s == "rt_odyssey_mk1_4023_brass" { return .Some(odyssey.play(t, odyssey.mk1_4023_brass())) }
+    if s == "rt_odyssey_mk3_4075_sub_drone" { return .Some(odyssey.play(t, odyssey.mk3_4075_sub_drone())) }
     if s == "rt_epiano" { return .Some(dxxx.play(t, dxxx.epiano1())) }
     if s == "rt_fm_bell" { return .Some(dxxx.play(t, dxxx.tubular_bells())) }
     if s == "rt_clav" { return .Some(dxxx.play(t, dxxx.clav1())) }

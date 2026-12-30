@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Master runner executing all 15 Retake offline hardware circuit/DSP reference scripts."""
+"""Master runner executing all 22 Retake offline hardware circuit/DSP reference scripts."""
 
 from __future__ import annotations
 
@@ -25,6 +25,13 @@ SCRIPTS = [
     ("linndrum_ref.py", "Linn Electronics LinnDrum (LM-2, 1982)"),
     ("dmx_ref.py", "Oberheim DMX (1981)"),
     ("drumtraks_ref.py", "Sequential Circuits Drumtraks (Model 400, 1984)"),
+    ("sh101_ref.py", "Roland SH-101 (CEM3340 + IR3109)"),
+    ("tb303_ref.py", "Roland TB-303 Bass Line (Rev 1 Diode Ladder)"),
+    ("ms20_ref.py", "Korg MS-20 Rev 1 (Korg35) & Rev 2 (LM13600 OTA)"),
+    ("obxa_ref.py", "Oberheim OB-Xa (CEM3340 + CEM3320 2/4-Pole)"),
+    ("jupiter8_ref.py", "Roland Jupiter-8 (JP-8 Rev 1 IR3109 + RC HPF)"),
+    ("solina_ref.py", "ARP/Eminent Solina String Ensemble (MK50240 + TDA1022 BBD)"),
+    ("odyssey_ref.py", "ARP Odyssey (Models 2800/2810/2820, 4023/4035/4075 VCFs)"),
 ]
 
 
