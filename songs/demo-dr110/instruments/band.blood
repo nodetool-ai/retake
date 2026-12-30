@@ -1,0 +1,35 @@
+namespace song.track_demo_dr110
+
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        [
+            info("dr110_cy", "dr110_cy", false),
+            info("dr110_bd_acc", "dr110_bd_acc", false),
+        ]
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "dr110_cy" { return dr110_cy(t) }
+        if t.sound == "dr110_bd_acc" { return dr110_bd_acc(t) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+priv fn info(sound: str, symbol: str, mono: bool) -> retake.engine.SoundInfo {
+    retake.engine.SoundInfo {
+        sound: sound.clone(),
+        file: "instruments/band.blood",
+        symbol: symbol.clone(),
+        mono,
+    }
+}
+
+priv fn dr110_cy(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.dr110.cy(t, retake.instruments.dr110.cy_classic())
+}
+
+priv fn dr110_bd_acc(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.dr110.bd(t, retake.instruments.dr110.bd_accent())
+}

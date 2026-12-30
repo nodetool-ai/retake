@@ -1,0 +1,75 @@
+namespace song.track_demo_sdsv
+
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        [
+            info("sdsv_ch", "sdsv_ch", false),
+            info("sdsv_oh", "sdsv_oh", false),
+            info("sdsv_cy", "sdsv_cy", false),
+            info("prophet_bass", "prophet_bass", true),
+        ]
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "sdsv_ch" { return sdsv_ch(t) }
+        if t.sound == "sdsv_oh" { return sdsv_oh(t) }
+        if t.sound == "sdsv_cy" { return sdsv_cy(t) }
+        if t.sound == "prophet_bass" { return prophet_bass(t) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+priv fn info(sound: str, symbol: str, mono: bool) -> retake.engine.SoundInfo {
+    retake.engine.SoundInfo {
+        sound: sound.clone(),
+        file: "instruments/band.blood",
+        symbol: symbol.clone(),
+        mono,
+    }
+}
+
+priv fn sdsv_ch(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.sdsv.hat_closed(t, retake.instruments.sdsv.hat_closed_patch())
+}
+
+priv fn sdsv_oh(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.sdsv.hat_open(t, retake.instruments.sdsv.hat_open_patch())
+}
+
+priv fn sdsv_cy(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.sdsv.cymbal(t, retake.instruments.sdsv.cymbal_crash_patch())
+}
+
+/// Punchy 1982 Prophet-5 Rev 3 (CEM3320) dual-saw + pulse analog bass.
+priv fn prophet_bass(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.prophetx.Patch {
+        filter_rev: 1,
+        vintage: 0.30,
+        osc_a_saw: true,
+        osc_a_pulse: true,
+        osc_a_pw: 0.42,
+        osc_a_freq: 0.0,
+        osc_b_saw: true,
+        osc_b_pulse: false,
+        osc_b_freq: 0.0,
+        osc_b_fine: 0.07,
+        mix_osc_a: 0.90,
+        mix_osc_b: 0.72,
+        filter_cutoff: 0.24,
+        filter_res: 0.26,
+        filter_env_amt: 0.56,
+        filter_kbd: 1,
+        filter_attack: 0.004,
+        filter_decay: 0.26,
+        filter_sustain: 0.18,
+        filter_release: 0.16,
+        amp_attack: 0.003,
+        amp_decay: 0.24,
+        amp_sustain: 0.78,
+        amp_release: 0.14,
+        output_gain: 0.42,
+    }
+    retake.instruments.prophetx.play(t, p)
+}
