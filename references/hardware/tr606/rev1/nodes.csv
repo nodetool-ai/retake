@@ -1,0 +1,13 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_15v,GND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,PCB 052H260 +15 V analog rail,none,N/A,Circuit-derived
+vref_7p5v,GND,V,+7.5 V (AGND = 0 V AC),N/A,<50 Ohm,+7.45 to +7.55 V,Buffered half-rail virtual ground,none,N/A,Circuit-derived
+vdd_5v,GND,V,+5.0 V,N/A,<1 Ohm,+4.9 to +5.1 V,uPD650C CPU and IC1 HD14584B supply,none,N/A,Circuit-derived
+trig_accent_bus,GND,V,0.0 V idle,high-Z CMOS,~1 kOhm,4.2 to 9.2 Vpk (1.0 ms pulse),Common trigger + Accent VR1 gate bus,none,N/A,Circuit-derived
+bd_bt_mid,V_REF,V,0.0 V AC,2.7 kOhm || C40/C41,~2.7 kOhm,-0.8 to +0.8 Vpk,BD Bridged-T midpoint between C40 C41 R127,none (internal bench),N/A,Circuit-derived
+bd_out,V_REF,V,0.0 V AC,N/A,<200 Ohm,-6.8 to +6.8 Vpk (3.56 V unacc / 6.88 V acc),IC10 BD Bridged-T op-amp output + click sum,pitch (Hz) / level,1.0 unit/V (raw),Circuit-derived
+sd_t1_t2_out,V_REF,V,0.0 V AC,N/A,<200 Ohm,-6.2 to +6.2 Vpk (3.48 V unacc / 6.17 V acc),SD dual Bridged-T T1 (185 Hz) + T2 (336 Hz) + noise sum,pitch (Hz) / level,1.0 unit/V (raw),Circuit-derived
+lt_out,V_REF,V,0.0 V AC,N/A,<200 Ohm,-5.5 to +5.5 Vpk (2.91 V unacc),Low Tom Bridged-T (102.8 Hz) + attack noise,pitch (Hz) / level,1.0 unit/V (raw),Circuit-derived
+ht_out,V_REF,V,0.0 V AC,N/A,<200 Ohm,-6.0 to +6.0 Vpk (3.68 V unacc),High Tom Bridged-T (170.3 Hz) + attack noise,pitch (Hz) / level,1.0 unit/V (raw),Circuit-derived
+ic1_metal_bus,V_REF,V,0.0 V AC (AC-coupled),6x summing R,~2 kOhm,-1.0 to +1.0 Vpk normalized cluster,Summed output of 6 HD14584B Schmitt oscillators,none (internal bench),N/A,Circuit-derived
+cy_out,V_REF,V,0.0 V AC,N/A,<500 Ohm,-3.5 to +3.5 Vpk (1.57 V unacc),Cymbal dual-BPF + dual-RC VCA output,level,1.0 unit/V (raw),Circuit-derived / Approximation
+hh_out,V_REF,V,0.0 V AC,N/A,<500 Ohm,-2.5 to +2.5 Vpk (0.81 V CH / 1.02 V OH),Shared CH/OH metallic filter + choke VCA output,level,1.0 unit/V (raw),Circuit-derived

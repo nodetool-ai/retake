@@ -1,0 +1,72 @@
+{
+  "engine": "tr606",
+  "revision": "rev1",
+  "hardware_target": "Roland TR-606 Drumatix (Rev 1, PCB 052H260 Voice Board, +15 V analog / +7.5 V V_REF / +5 V digital)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Roland TR-606 recordings or PCB 052H260 oscilloscope traces exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 1.0,
+    "probe_node": "voice_out_raw (1.0 Retake sample = 1.0 V at voice output bus)",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_tr606_rev1_voices",
+      "script": "references/hardware/offline/tr606_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "bd_bridged_t_convergence_2x_4x_8x",
+        "bd_accent_scaling_and_decay",
+        "sd_dual_bridged_t_and_snappy_hpf_noise",
+        "lt_and_ht_bridged_t_pitch_and_decay",
+        "ic1_6osc_schmitt_trigger_frequencies",
+        "cy_dual_bpf_and_dual_rc_decay",
+        "ch_oh_decay_and_ch_chokes_oh_attenuation"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "tr606_cal_single_voices_and_accent",
+      "checksum": null,
+      "unit_id": "TBD_TR606_UNIT",
+      "revision": "PCB 052H260 Rev 1",
+      "tuning": "Factory stock (no mods), 30 min warm-up",
+      "patch_settings": "Each of 7 voices (BD, SD, LT, HT, CY, CH, OH) soloed at max channel pot, Accent at 0%, 50%, 100%",
+      "stimulus": "Internal sequencer 1-bar isolated triggers at 120 BPM",
+      "controller_timing": "16-step pattern with 2-second tail silence between hits",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "tr606_val_heldout_choke_and_patterns",
+      "checksum": null,
+      "unit_id": "TBD_TR606_UNIT",
+      "revision": "PCB 052H260 Rev 1",
+      "tuning": "Factory stock",
+      "patch_settings": "OH -> CH choke at 16th-note intervals (60 ms, 125 ms), full-kit accented electro pattern",
+      "stimulus": "DIN-sync clocked internal patterns",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

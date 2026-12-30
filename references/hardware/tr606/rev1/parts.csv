@@ -1,0 +1,19 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+PSU_VCC,Regulated analog rail,+15.0 V (V_REF = +7.5 V),unverified,+-2%,26.85,Circuit-derived (S1),fixed,Single-ended +15 V voice rail with buffered +7.5 V virtual ground (+-7.5 V AC swing)
+PSU_VDD,Regulated digital rail,+5.0 V,unverified,+-2%,26.85,Circuit-derived (S1),fixed,Powers uPD650C CPU trigger matrix and IC1 HD14584B hex Schmitt-trigger bank
+IC10_BD,AN6551 / uPC4558 op-amp,V_rail = +-6.8 V (around V_REF),unverified,op-amp spread,26.85,Circuit-derived (S1),fixed,Bass Drum inverting Bridged-T resonator op-amp
+C40_C41,Polyester film capacitor (x2),47 nF (0.047 uF),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,BD Bridged-T twin series capacitors (f0 = 59.491 Hz)
+R126_BD,Carbon film resistor,1.2 MOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,BD Bridged-T feedback resistor (tau = 56.4 ms Q = 10.541)
+R127_BD,Carbon film resistor,2.7 kOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,BD Bridged-T shunt resistor to AGND (transiently lowered by pitch sweep)
+R123_BD,Carbon film resistor,1.0 MOhm,unverified,+-5%,26.85,Circuit-derived (S1),fixed,BD trigger pulse injection resistor into Bridged-T virtual ground
+C_SD1,Polyester film capacitor (x2),15 nF (0.015 uF),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,SD lower Bridged-T resonator T1 capacitors (f0 = 184.702 Hz)
+R_SD1_F_G,Carbon film resistors,R_f=1.0 MOhm / R_g=3.3 kOhm / R_in=1.2 MOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,SD lower Bridged-T T1 feedback/shunt/trigger network (Q = 8.70 tau = 15.0 ms)
+C_SD2,Polyester film capacitor (x2),10 nF (0.010 uF),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,SD upper Bridged-T resonator T2 capacitors (f0 = 335.976 Hz)
+R_SD2_F_G,Carbon film resistors,R_f=680 kOhm / R_g=3.3 kOhm / R_in=1.2 MOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,SD upper Bridged-T T2 feedback/shunt/trigger network (Q = 7.18 tau = 6.8 ms)
+Q_NOISE,2SC828 / 2SC945 NPN BJT,Reverse-biased E-B avalanche noise,unverified,unit-specific,26.85,Approximation (S1),fixed,Shared analog white noise source for SD snappy wire and LT/HT attack
+SD_HPF,2-pole RC high-pass filter,fc1=3.38 kHz / fc2=1.80 kHz (tau_vca=42 ms),unverified,+-10%,26.85,Circuit-derived (S1),fixed,Shapes white noise into characteristic snappy TR-606 snare burst
+C_LT,Polyester film capacitor (x2),33 nF (0.033 uF),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Low Tom Bridged-T capacitors (R_f=1.0 MOhm R_g=2.2 kOhm -> 102.824 Hz)
+C_HT,Polyester film capacitor (x2),22 nF (0.022 uF),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,High Tom Bridged-T capacitors (R_f=820 kOhm R_g=2.2 kOhm -> 170.325 Hz)
+IC1_OSC,HD14584B / CD40106 Hex Schmitt,6x RC (C=10 nF R=416.9k/333.8k/279.8k/246.1k/233.7k/165.0k),unverified,+-10% Vt spread,26.85,Circuit-derived (S1/S3),fixed,6 inharmonic square oscillators: 245.0 306.0 365.0 415.0 437.0 619.0 Hz
+CY_BPF,Dual resonant bandpass + HPF,fc1=3.4 kHz (Q=2.4) / fc2=7.2 kHz (Q=1.8) / HP=2.6 kHz,unverified,+-10%,26.85,Circuit-derived / Approximation,fixed,Cymbal dual-band metallic filter + dual-RC VCA (tau_fast=55 ms tau_slow=260 ms)
+HH_FILT_VCA,Shared Hi-Hat HPF/BPF + Choke VCA,HP=5.5 kHz / BP=8.2 kHz (Q=1.6) / tau_ch=18 ms / tau_oh=140 ms / tau_choke=4.5 ms,unverified,+-10%,26.85,Circuit-derived (S1),fixed,Shared CH/OH metallic filter and VCA cap with hardware CH-chokes-OH fast clamp

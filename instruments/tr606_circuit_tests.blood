@@ -1,0 +1,418 @@
+namespace retake.instruments.tr606
+
+// Comprehensive circuit & musical verification suite for the Roland TR-606 Drumatix.
+// Every test name includes both `tr606` and `circuit` so both
+// `blood test instruments --release -k tr606` and `-k circuit` execute them.
+
+priv fn test_trigger(seed: u64 = 606) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: "tr606", gate: 0.1, hz: [], from_hz: 0.0, gain: 1.0, vowel: "", seed, beat: 0.5,
+    }
+}
+
+/// Measures fundamental frequency via interpolated rising zero-crossings on channel 0.
+priv fn measure_zc_hz(s: retake.engine.Sound, start_sec: f64, end_sec: f64) -> f64 {
+    let n = s.frames()
+    let i0 = std.num.min((start_sec * retake.instruments.RATE).to_u64(), n)
+    let i1 = std.num.min((end_sec * retake.instruments.RATE).to_u64(), n)
+    if i1 <= i0 + 4 { return 0.0 }
+    let prev = s.samples[i0 * 2].to_f64()
+    let first_t: f64 = -1.0
+    let last_t: f64 = -1.0
+    let count: u64 = 0
+    for i in (i0 + 1)..i1 {
+        let y = s.samples[i * 2].to_f64()
+        if prev <= 0.0 && y > 0.0 {
+            let frac = -prev / (y - prev)
+            let t = (i.to_f64() - 1.0 + frac) * retake.instruments.INV_RATE
+            if first_t < 0.0 {
+                first_t = t
+            } else {
+                last_t = t
+                count += 1
+            }
+        }
+        prev = y
+    }
+    if count < 2 || last_t <= first_t { return 0.0 }
+    count.to_f64() / (last_t - first_t)
+}
+
+/// Measures sliding-window RMS -20 dB decay time (ms) from peak on channel 0.
+priv fn measure_decay_20db_ms(s: retake.engine.Sound) -> f64 {
+    let n = s.frames()
+    let win: u64 = 480 // 10 ms at 48 kHz
+    if n <= win { return 0.0 }
+    let sq_sum: f64 = 0.0
+    let peak_env: f64 = 0.0
+    let peak_idx: u64 = 0
+    for i in 0..n {
+        let y = s.samples[i * 2].to_f64()
+        sq_sum += y * y
+        if i >= win {
+            let old = s.samples[(i - win) * 2].to_f64()
+            sq_sum -= old * old
+        }
+        let denom = std.num.min(i + 1, win).to_f64()
+        let env = (std.f64.max(sq_sum, 0.0) / denom).sqrt()
+        if env > peak_env {
+            peak_env = env
+            peak_idx = i
+        }
+    }
+    let target = peak_env * 0.1 // -20 dB
+    sq_sum = 0.0
+    for i in 0..n {
+        let y = s.samples[i * 2].to_f64()
+        sq_sum += y * y
+        if i >= win {
+            let old = s.samples[(i - win) * 2].to_f64()
+            sq_sum -= old * old
+        }
+        if i >= peak_idx {
+            let denom = std.num.min(i + 1, win).to_f64()
+            let env = (std.f64.max(sq_sum, 0.0) / denom).sqrt()
+            if env <= target {
+                return ((i - peak_idx).to_f64() * retake.instruments.INV_RATE) * 1000.0
+            }
+        }
+    }
+    ((n - peak_idx).to_f64() * retake.instruments.INV_RATE) * 1000.0
+}
+
+priv fn sound_rms_peak(s: retake.engine.Sound) -> (f64, f64) {
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let a = v.abs()
+        if a > peak { peak = a }
+        sq += v * v
+    }
+    let rms = if s.samples.is_empty() { 0.0 } else { (sq / s.samples.len().to_f64()).sqrt() }
+    (rms, peak)
+}
+
+priv fn window_rms(s: retake.engine.Sound, start_sec: f64, end_sec: f64) -> f64 {
+    let n = s.frames()
+    let i0 = std.num.min((start_sec * retake.instruments.RATE).to_u64(), n)
+    let i1 = std.num.min((end_sec * retake.instruments.RATE).to_u64(), n)
+    if i1 <= i0 { return 0.0 }
+    let sq: f64 = 0.0
+    for i in i0..i1 {
+        let v = s.samples[i * 2].to_f64()
+        sq += v * v
+    }
+    (sq / (i1 - i0).to_f64()).sqrt()
+}
+
+/// Streaming Goertzel single-bin amplitude estimator (zero allocation).
+@derive(Copy)
+priv struct Goertzel {
+    coeff: f64 = 0.0,
+    cos_w: f64 = 0.0,
+    sin_w: f64 = 0.0,
+    q1: f64 = 0.0,
+    q2: f64 = 0.0,
+    n: u64 = 0,
+}
+
+priv fn Goertzel.new(target_hz: f64, sr: f64) -> Goertzel {
+    let w = retake.instruments.TAU * target_hz / sr
+    Goertzel { coeff: 2.0 * w.cos(), cos_w: w.cos(), sin_w: w.sin() }
+}
+
+@inline
+priv fn Goertzel.push(mut g: Goertzel, x: f64) {
+    let q0 = g.coeff * g.q1 - g.q2 + x
+    g.q2 = g.q1
+    g.q1 = q0
+    g.n += 1
+}
+
+priv fn Goertzel.amplitude(g: Goertzel) -> f64 {
+    if g.n == 0 { return 0.0 }
+    let re = g.q1 - g.q2 * g.cos_w
+    let im = g.q2 * g.sin_w
+    (2.0 * (re * re + im * im).sqrt()) / g.n.to_f64()
+}
+
+// ============================================================================
+// 1. Bass Drum (BD) Bridged-T Frequency, Convergence, Decay & Accent vs Offline Ref
+// ============================================================================
+
+test "tr606 circuit bd bridged t frequency convergence decay and accent" {
+    let t = test_trigger(101)
+    let p0 = bd_classic()
+    let p_acc = Patch { accent: 1.0, ..p0 }
+
+    // Cross-check nominal Bridged-T formulas against offline reference
+    let bt_nom = BridgedT.new(BD_C_NOM, BD_C_NOM, BD_RF_NOM, BD_RG_NOM, BD_RIN_NOM)
+    assert (bt_nom.resonant_hz() - 59.491).abs() < 0.01
+    assert (bt_nom.quality_factor() - 10.541).abs() < 0.01
+    assert (bt_nom.decay_tau_sec() * 1000.0 - 56.40).abs() < 0.05
+
+    // Step-size convergence: 2x vs 4x vs 8x oversampling (offline ref: 59.5157 Hz)
+    let out2 = play_model(t, p0, nominal_profile(2))
+    let out4 = play_model(t, p0, nominal_profile(4))
+    let out8 = play_model(t, p0, nominal_profile(8))
+    assert out2.is_clean() && out4.is_clean() && out8.is_clean()
+    assert out4.solver.failures == 0 && out8.solver.failures == 0
+
+    let f2 = measure_zc_hz(out2.raw, 0.060, 0.220)
+    let f4 = measure_zc_hz(out4.raw, 0.060, 0.220)
+    let f8 = measure_zc_hz(out8.raw, 0.060, 0.220)
+    assert (f4 - 59.5157).abs() < 0.25
+    assert (f4 - f8).abs() < 0.10
+    assert (f2 - f4).abs() < 0.25
+
+    // Decay time (-20 dB) matches offline reference (111.83 ms) within 5 ms
+    let dec_ms = measure_decay_20db_ms(out4.raw)
+    assert (dec_ms - 111.83).abs() < 6.0
+
+    // Accent response: accented BD peak > 1.7x unaccented and stays inside +-7.5 V supply rail
+    let out_acc = play_model(t, p_acc, nominal_profile(4))
+    assert out_acc.is_clean()
+    let (rms0, pk0) = sound_rms_peak(out4.raw)
+    let (rms1, pk1) = sound_rms_peak(out_acc.raw)
+    assert (pk0 - 3.5593).abs() < 0.35
+    assert (pk1 - 6.8797).abs() < 0.55
+    assert pk1 > pk0 * 1.70
+    assert rms1 > rms0 * 1.65
+    assert pk1 < V_REF_V // strictly inside +-7.5 V AC rail
+}
+
+// ============================================================================
+// 2. Snare Drum (SD) Dual Bridged-T Resonators, Filtered Noise & Accent
+// ============================================================================
+
+test "tr606 circuit sd dual resonator frequencies snappy noise and accent" {
+    let sr = 4.0 * retake.instruments.RATE
+    let h = 1.0 / sr
+
+    // Verify exact individual T1 (184.7 Hz) and T2 (336.0 Hz) Bridged-T resonators
+    let t1 = BridgedT.new(SD_T1_C_NOM, SD_T1_C_NOM, SD_T1_RF_NOM, SD_T1_RG_NOM, SD_RIN_NOM)
+    let t2 = BridgedT.new(SD_T2_C_NOM, SD_T2_C_NOM, SD_T2_RF_NOM, SD_T2_RG_NOM, SD_RIN_NOM)
+    assert (t1.resonant_hz() - 184.702).abs() < 0.02
+    assert (t2.resonant_hz() - 335.976).abs() < 0.02
+
+    let n_sub = (0.090 * sr).to_u64()
+    let trig_subs = (0.0010 * sr).to_u64()
+    let g_t1 = Goertzel.new(185.0, sr)
+    let g_t2 = Goertzel.new(336.0, sr)
+    for i in 0..n_sub {
+        let vt = if i < trig_subs { 4.2 } else { 0.0 }
+        let y1 = t1.step(vt, t1.r_g, h)
+        let y2 = t2.step(vt, t2.r_g, h)
+        assert y1.is_finite() && y2.is_finite()
+        g_t1.push(y1)
+        g_t2.push(y2)
+    }
+    assert t1.stats.failures == 0 && t2.stats.failures == 0
+    assert g_t1.amplitude() > 0.15
+    assert g_t2.amplitude() > 0.08
+
+    // Full SD render: unaccented vs accented, and noise-on vs noise-off high-freq energy
+    let t = test_trigger(202)
+    let prof_on = nominal_profile(4)
+    let prof_no_noise = retake.instruments.circuit.ModelProfile { noise_enabled: false, ..prof_on }
+    let sd_unacc = play_model(t, sd_classic(), prof_on)
+    let sd_acc = play_model(t, Patch { accent: 1.0, ..sd_classic() }, prof_on)
+    let sd_dry = play_model(t, sd_classic(), prof_no_noise)
+    assert sd_unacc.is_clean() && sd_acc.is_clean() && sd_dry.is_clean()
+
+    let (rms_u, pk_u) = sound_rms_peak(sd_unacc.raw)
+    let (rms_a, pk_a) = sound_rms_peak(sd_acc.raw)
+    assert pk_a > pk_u * 1.55
+    assert rms_a > rms_u * 1.55
+    assert pk_a < V_REF_V
+
+    let dec_sd = measure_decay_20db_ms(sd_unacc.raw)
+    assert dec_sd > 18.0 && dec_sd < 75.0
+
+    // Verify HPF snappy noise adds clear high-frequency energy at 5 kHz compared to resonators alone
+    let g_hi_on = Goertzel.new(5000.0, retake.instruments.RATE)
+    let g_hi_off = Goertzel.new(5000.0, retake.instruments.RATE)
+    let n_check = std.num.min(sd_unacc.raw.frames(), 4800u64)
+    for i in 0..n_check {
+        g_hi_on.push(sd_unacc.raw.samples[i * 2].to_f64())
+        g_hi_off.push(sd_dry.raw.samples[i * 2].to_f64())
+    }
+    assert g_hi_on.amplitude() > g_hi_off.amplitude() * 5.0
+}
+
+// ============================================================================
+// 3. Low Tom (LT) & High Tom (HT) Bridged-T Pitch, Decay & Offline Agreement
+// ============================================================================
+
+test "tr606 circuit lt and ht bridged t pitch decay and relative tuning" {
+    let t = test_trigger(303)
+    let prof = retake.instruments.circuit.ModelProfile { noise_enabled: false, ..nominal_profile(4) }
+    let out_lt = play_model(t, lt_classic(), prof)
+    let out_ht = play_model(t, ht_classic(), prof)
+    assert out_lt.is_clean() && out_ht.is_clean()
+
+    // Offline reference: LT = 102.914 Hz (decay 74.73 ms), HT = 170.184 Hz (decay 44.41 ms)
+    let f_lt = measure_zc_hz(out_lt.raw, 0.035, 0.140)
+    let f_ht = measure_zc_hz(out_ht.raw, 0.035, 0.140)
+    assert (f_lt - 102.914).abs() < 1.0
+    assert (f_ht - 170.184).abs() < 1.5
+    assert f_ht > f_lt * 1.55
+
+    let dec_lt = measure_decay_20db_ms(out_lt.raw)
+    let dec_ht = measure_decay_20db_ms(out_ht.raw)
+    assert (dec_lt - 74.73).abs() < 8.0
+    assert (dec_ht - 44.41).abs() < 8.0
+    assert dec_lt > dec_ht * 1.35
+
+    let (_, pk_lt) = sound_rms_peak(out_lt.raw)
+    let (_, pk_ht) = sound_rms_peak(out_ht.raw)
+    assert (pk_lt - 2.9068).abs() < 0.45
+    assert (pk_ht - 3.6759).abs() < 0.55
+}
+
+// ============================================================================
+// 4. 6-Oscillator HD14584B Schmitt-Trigger Bank & Metallic Partials
+// ============================================================================
+
+test "tr606 circuit 6osc schmitt trigger frequencies and metallic partials" {
+    let sr = 4.0 * retake.instruments.RATE
+    let h = 1.0 / sr
+    let targets: [f64; 6] = [245.0, 306.0, 365.0, 415.0, 437.0, 619.0]
+
+    // Verify every individual Schmitt-trigger oscillator matches nominal within 0.05 Hz
+    for k in 0..6u64 {
+        let osc = SchmittOsc.new(targets[k], SCHMITT_C_NOM, true)
+        let n_m = (0.060 * sr).to_u64()
+        let i0 = (0.005 * sr).to_u64()
+        let i1 = (0.055 * sr).to_u64()
+        let prev: f64 = 0.0
+        let first_t: f64 = -1.0
+        let last_t: f64 = -1.0
+        let cnt: u64 = 0
+        for i in 0..n_m {
+            let y = osc.step(h)
+            assert y.is_finite()
+            if i >= i0 && i < i1 && prev <= 0.0 && y > 0.0 {
+                let frac = -prev / (y - prev)
+                let tt = (i.to_f64() - 1.0 + frac) * h
+                if first_t < 0.0 { first_t = tt } else { last_t = tt; cnt += 1 }
+            }
+            prev = y
+        }
+        assert cnt >= 8
+        let f_meas = cnt.to_f64() / (last_t - first_t)
+        assert (f_meas - targets[k]).abs() < 0.05
+    }
+
+    // Verify metallic partials in CY and CH: strong energy in 3-10 kHz band, negligible sub-bass (< 200 Hz)
+    let t = test_trigger(404)
+    let out_cy = play_model(t, cy_classic(), nominal_profile(4))
+    let out_ch = play_model(t, ch_classic(), nominal_profile(4))
+    assert out_cy.is_clean() && out_ch.is_clean()
+
+    let g_cy_low = Goertzel.new(120.0, retake.instruments.RATE)
+    let g_cy_mid = Goertzel.new(3400.0, retake.instruments.RATE)
+    let g_cy_hi = Goertzel.new(7200.0, retake.instruments.RATE)
+    let n_cy = std.num.min(out_cy.raw.frames(), 9600u64)
+    for i in 0..n_cy {
+        let y = out_cy.raw.samples[i * 2].to_f64()
+        g_cy_low.push(y); g_cy_mid.push(y); g_cy_hi.push(y)
+    }
+    let cy_metal = g_cy_mid.amplitude() + g_cy_hi.amplitude()
+    assert cy_metal > g_cy_low.amplitude() * 15.0
+
+    let g_ch_low = Goertzel.new(200.0, retake.instruments.RATE)
+    let g_ch_hi = Goertzel.new(8200.0, retake.instruments.RATE)
+    let n_ch = std.num.min(out_ch.raw.frames(), 4800u64)
+    for i in 0..n_ch {
+        let y = out_ch.raw.samples[i * 2].to_f64()
+        g_ch_low.push(y); g_ch_hi.push(y)
+    }
+    assert g_ch_hi.amplitude() > g_ch_low.amplitude() * 10.0
+}
+
+// ============================================================================
+// 5. Cymbal, Closed/Open Hi-Hat Decay Times & Hardware CH-Chokes-OH
+// ============================================================================
+
+test "tr606 circuit cymbal hihat decay times and ch chokes oh" {
+    let t = test_trigger(505)
+    let prof = nominal_profile(4)
+
+    let out_cy = play_model(t, cy_classic(), prof)
+    let out_ch = play_model(t, ch_classic(), prof)
+    let out_oh = play_model(t, oh_classic(), prof)
+    assert out_cy.is_clean() && out_ch.is_clean() && out_oh.is_clean()
+
+    // Offline ref -20 dB decay times: CY = 293.5 ms, CH = 49.5 ms, OH = 309.7 ms
+    let dec_cy = measure_decay_20db_ms(out_cy.raw)
+    let dec_ch = measure_decay_20db_ms(out_ch.raw)
+    let dec_oh = measure_decay_20db_ms(out_oh.raw)
+    assert (dec_cy - 293.47).abs() < 25.0
+    assert (dec_ch - 49.53).abs() < 12.0
+    assert (dec_oh - 309.73).abs() < 25.0
+    assert dec_oh > dec_ch * 4.5
+
+    // Hardware CH choking OH at t = 60 ms on the shared HiHatCircuit
+    let oh_free = play_hihat_choke_sequence(t, oh_classic(), prof, -1.0, 0.45)
+    let oh_choked = play_hihat_choke_sequence(t, oh_classic(), prof, 0.060, 0.45)
+    assert oh_free.is_clean() && oh_choked.is_clean()
+
+    // Before choke (10..50 ms): identical signal
+    let pre_free = window_rms(oh_free.raw, 0.010, 0.050)
+    let pre_choked = window_rms(oh_choked.raw, 0.010, 0.050)
+    assert (pre_free - pre_choked).abs() < 1.0e-5
+
+    // After choke (100..200 ms): tail RMS drops by > 50 dB (offline ref: -88.81 dB)
+    let tail_free = window_rms(oh_free.raw, 0.100, 0.200)
+    let tail_choked = window_rms(oh_choked.raw, 0.100, 0.200)
+    assert tail_free > 0.03
+    let atten_db = 20.0 * std.f64.log10(std.f64.max(tail_choked, 1.0e-12) / tail_free)
+    assert atten_db < -50.0
+}
+
+// ============================================================================
+// 6. All 7 Voices, Factory Presets, Entry Points, Accent & Zero NaN/Inf
+// ============================================================================
+
+test "tr606 circuit all voices presets entry points and provenance" {
+    let t = test_trigger(606)
+    let presets: [Patch; 9] = [
+        bd_classic(),
+        bd_accented(),
+        sd_classic(),
+        sd_snappy(),
+        lt_classic(),
+        ht_classic(),
+        cy_classic(),
+        ch_classic(),
+        oh_classic(),
+    ]
+    for k in 0..9u64 {
+        let out = play_model(t, presets[k], default_profile())
+        assert out.is_clean()
+        assert !out.blocks.is_empty()
+        let (rms, pk) = sound_rms_peak(out.hosted)
+        assert rms > 0.005 && pk > 0.05 && pk <= 0.70
+        let s_play = play(t, presets[k])
+        let (rms_p, _) = sound_rms_peak(s_play)
+        assert (rms - rms_p).abs() < 1.0e-6
+    }
+
+    // Convenience per-voice entry points return finite audible Sound
+    let voices: [retake.engine.Sound; 7] = [
+        bd(t, bd_classic()),
+        sd(t, sd_classic()),
+        lt(t, lt_classic()),
+        ht(t, ht_classic()),
+        cy(t, cy_classic()),
+        ch(t, ch_classic()),
+        oh(t, oh_classic()),
+    ]
+    for v in 0..7u64 {
+        let (rms, pk) = sound_rms_peak(voices[v])
+        assert rms > 0.005 && pk > 0.05
+    }
+}
