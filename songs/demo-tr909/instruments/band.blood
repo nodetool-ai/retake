@@ -1,0 +1,32 @@
+namespace song.track_demo_tr909
+
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        let out: Vec<retake.engine.SoundInfo> = []
+        out.push(retake.engine.SoundInfo { sound: "tr909_ht", file: "instruments/band.blood", symbol: "tom_high", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "tr909_mt", file: "instruments/band.blood", symbol: "tom_mid", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "tr909_lt", file: "instruments/band.blood", symbol: "tom_low", mono: false })
+        out
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "tr909_ht" { return tom_high(t) }
+        if t.sound == "tr909_mt" { return tom_mid(t) }
+        if t.sound == "tr909_lt" { return tom_low(t) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+priv fn tom_high(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.tr909.ht(t, retake.instruments.tr909.VoicePatch { level: 0.48, ..retake.instruments.tr909.ht_classic() })
+}
+
+priv fn tom_mid(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.tr909.mt(t, retake.instruments.tr909.VoicePatch { level: 0.48, ..retake.instruments.tr909.mt_classic() })
+}
+
+priv fn tom_low(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.tr909.lt(t, retake.instruments.tr909.VoicePatch { level: 0.48, ..retake.instruments.tr909.lt_classic() })
+}

@@ -1,0 +1,44 @@
+namespace song.track_demo_linndrum
+
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        let out: Vec<retake.engine.SoundInfo> = []
+        out.push(retake.engine.SoundInfo { sound: "linn_sidestick", file: "instruments/band.blood", symbol: "sidestick_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "linn_cabasa", file: "instruments/band.blood", symbol: "cabasa_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "linn_tom_high", file: "instruments/band.blood", symbol: "tom_high_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "linn_tom_low", file: "instruments/band.blood", symbol: "tom_low_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "dx_fm_bass", file: "instruments/band.blood", symbol: "fm_bass_voice", mono: true })
+        out
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "linn_sidestick" { return sidestick_voice(t) }
+        if t.sound == "linn_cabasa" { return cabasa_voice(t) }
+        if t.sound == "linn_tom_high" { return tom_high_voice(t) }
+        if t.sound == "linn_tom_low" { return tom_low_voice(t) }
+        if t.sound == "dx_fm_bass" { return fm_bass_voice(t) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+priv fn sidestick_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.linndrum.sidestick(t, retake.instruments.linndrum.sidestick_patch())
+}
+
+priv fn cabasa_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.linndrum.cabasa(t, retake.instruments.linndrum.cabasa_patch())
+}
+
+priv fn tom_high_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.linndrum.tom_high(t, retake.instruments.linndrum.tom_high_patch())
+}
+
+priv fn tom_low_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.linndrum.tom_low(t, retake.instruments.linndrum.tom_low_patch())
+}
+
+priv fn fm_bass_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.dxxx.play(t, retake.instruments.dxxx.solid_fm_bass())
+}
