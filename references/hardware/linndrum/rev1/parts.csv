@@ -1,0 +1,23 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+U_PSU_5V,LM323K / 7805,+5.0 V digital rail,unverified,+-2%,26.85,Circuit-derived,fixed,Digital supply for Z80A, EPROMs, 74LS counters, and AM6070 logic inputs
+U_PSU_POS,LM7815,+15.0 V analog rail,unverified,+-2%,26.85,Circuit-derived,fixed,Positive analog rail for TL074/LF353, CEM3320 VCFs, and VCA/mixer bus
+U_PSU_NEG,LM7915,-15.0 V analog rail,unverified,+-2%,26.85,Circuit-derived,fixed,Negative analog rail for TL074/LF353, CEM3320 VCFs, and VCA/mixer bus
+U_ROM,2732 / 2764 EPROM,4 KB / 8 KB 8-bit mu-law,unverified,digital exact,26.85,Approximation (original clean tables),fixed,No copyrighted Linn factory ROMs shipped; clean procedural tables or user Vec<u8> ROM input
+U_CLK,CD4046 / 40106 VCO,14 kHz - 42 kHz (28 kHz nom),unverified,+-5%,26.85,Circuit-derived,fixed,Variable sample-rate clock oscillator per tunable voice (ZOH pitch tuning)
+U_CNT,74LS393 / CD4040,12/13-bit binary counter,unverified,digital exact,26.85,Digital reconstruction,fixed,EPROM address counter incremented on rising voice clock edges
+U_DAC,AMD AM6070,8-bit mu-255 companding DAC,unverified,+-0.5 LSB,26.85,Digital reconstruction / Circuit-derived,fixed,Exact 8-chord x 16-step piecewise-linear current DAC (mag = ((2M+33)<<C)-33, max 8031)
+U_IV,TL074 / LF353,Op-amp I-to-V converter,unverified,+-1%,26.85,Circuit-derived,fixed,Converts AM6070 staircase current output into +-2.0 Vpk ZOH voltage
+U_VCF_TC,Curtis CEM3320,4-pole OTA VCF IC,unverified,IC lot spread,26.85,Circuit-derived (external) / Approximation (internal),fixed,Dynamic 4-pole low-pass filter on Tom (Low/Mid/High) and Conga (Low/High) channels
+C_P1..C_P4,Polystyrene capacitor,300 pF,unverified,+-2.5%,26.85,Circuit-derived,fixed,4 CEM3320 integrating pole capacitors on Tom/Conga VCFs
+R_IN_VCF,Metal film resistor,100 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Audio summing resistor into CEM3320 Pin 1
+R_F1..R_F4,Metal film resistor,100 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,CEM3320 stage feedback resistors
+C_FILT_TC,Film capacitor,1.0 uF,unverified,+-5%,26.85,Circuit-derived,fixed,Tom/Conga CEM3320 dynamic cutoff RC decay envelope capacitor
+R_FILT_TC,Metal film + trim,68 kOhm nominal (20-180 kOhm),unverified,+-10%,26.85,Circuit-derived,fixed,Tom/Conga CEM3320 cutoff sweep decay resistor (tau = 68 ms nominal)
+U_LPF_SK,TL074 Sallen-Key,2-pole active Butterworth LPF,unverified,+-2%,26.85,Circuit-derived,fixed,Post-DAC reconstruction LPF (Bass 4.0 kHz, Snare/Clap/Cowbell 9.5 kHz, Hat/Cymbal 13.0 kHz)
+R_SK1..R_SK2,Metal film resistor,10 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Equal-R Sallen-Key reconstruction filter series resistors
+C_SK1..C_SK2,Film/ceramic capacitor,Derived for fc & Q=0.7071,unverified,+-5%,26.85,Circuit-derived,fixed,Sallen-Key Butterworth pole capacitors (e.g. 5.63 nF / 2.81 nF at 4 kHz)
+C_HH_DEC,Film/tantalum capacitor,2.2 uF,unverified,+-5%,26.85,Circuit-derived,fixed,Hi-Hat analog VCA decay envelope capacitor
+R_HH_OPEN,Metal film resistor,220 kOhm,unverified,+-5%,26.85,Circuit-derived,fixed,Open Hi-Hat RC decay resistor (tau = 484 ms)
+R_HH_CLSD,Pot + series resistor,10 kOhm - 82 kOhm (22 kOhm nom),unverified,+-10%,26.85,Circuit-derived,fixed,Closed Hi-Hat front-panel Decay slider resistance (tau = 48.4 ms nominal)
+R_HH_CHOK,Transistor clamp + R,1.0 kOhm,unverified,+-10%,26.85,Circuit-derived,fixed,Hardware Closed-over-Open Hi-Hat choke discharge path (tau = 2.2 ms)
+U_VCA,CA3080 / CEM3360 class,Analog OTA VCA,unverified,IC lot spread,26.85,Approximation,fixed,Soft-saturating differential-pair VCA controlling voice decay & Hi-Hat choke

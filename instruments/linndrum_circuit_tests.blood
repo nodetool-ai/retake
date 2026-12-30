@@ -1,0 +1,421 @@
+namespace retake.instruments.linndrum
+
+// Comprehensive circuit & musical verification suite for Linn Electronics LinnDrum (LM-2, 1982).
+// Every test name includes both `circuit` and `linndrum` so both
+// `blood test instruments --release -k circuit` and `-k linndrum` execute them.
+
+priv fn linn_trig(sound: str, seed: u64, gain: f64 = 0.9, max_frames: u64 = 0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: sound.clone(),
+        gate: 0.25,
+        hz: [],
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+        max_frames,
+    }
+}
+
+priv fn has_trace(s: retake.engine.Sound, name: str) -> bool {
+    for tr in s.traces {
+        if tr.name == name { return true }
+    }
+    false
+}
+
+priv fn dft_mag(samples: Vec<f64>, fs: f64, freq_hz: f64) -> f64 {
+    let n = samples.len()
+    if n == 0 { return 0.0 }
+    let nf = n.to_f64()
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let w_sum: f64 = 0.0
+    for i in 0..n {
+        let i_f = i.to_f64()
+        let w = 0.5 * (1.0 - (retake.instruments.TAU * i_f / nf).cos())
+        let ang = retake.instruments.TAU * freq_hz * i_f / fs
+        let xw = samples[i] * w
+        re += xw * ang.cos()
+        im -= xw * ang.sin()
+        w_sum += w
+    }
+    2.0 * (re * re + im * im).sqrt() / std.f64.max(w_sum, 1.0e-12)
+}
+
+priv fn ratio_db(num: f64, den: f64) -> f64 {
+    20.0 * std.f64.log10(std.f64.max(num, 1.0e-12) / std.f64.max(den, 1.0e-12))
+}
+
+priv fn rms_range(s: retake.engine.Sound, start_frame: u64, end_frame: u64) -> f64 {
+    let n = s.frames()
+    let a = std.num.min(start_frame, n)
+    let b = std.num.min(end_frame, n)
+    if b <= a { return 0.0 }
+    let sq: f64 = 0.0
+    for i in a..b {
+        let l = s.samples[i * 2].to_f64()
+        let r = s.samples[i * 2 + 1].to_f64()
+        sq += 0.5 * (l * l + r * r)
+    }
+    (sq / (b - a).to_f64()).sqrt()
+}
+
+priv fn assert_healthy_sound(s: retake.engine.Sound, min_rms: f64, max_peak: f64) {
+    assert s.frames() > 240
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let av = v.abs()
+        if av > peak { peak = av }
+        sq += v * v
+    }
+    let rms = (sq / s.samples.len().to_f64()).sqrt()
+    assert peak < max_peak
+    assert rms > min_rms
+}
+
+// ============================================================================
+// 1. AM6070 8-Bit Mu-Law DAC Monotonicity, Symmetry & Companding SNR vs Offline Ref
+// ============================================================================
+
+test "circuit linndrum: am6070 mulaw encode decode monotonicity symmetry and snr" {
+    // Verify strict monotonicity & odd symmetry across all 256 codes
+    for i in 0..127u64 {
+        let p0 = am6070_decode_linear((0x80u64 | i).to_u8())
+        let p1 = am6070_decode_linear((0x80u64 | (i + 1)).to_u8())
+        let n0 = am6070_decode_linear(i.to_u8())
+        let n1 = am6070_decode_linear((i + 1).to_u8())
+        assert p1 > p0
+        assert n1 < n0
+        assert p0 == -n0
+    }
+    assert am6070_decode_linear(0x80u8) == 0
+    assert am6070_decode_linear(0xFFu8) == 8031
+    assert am6070_decode_linear(0x7Fu8) == -8031
+    assert (am6070_decode_volts(0xFFu8) - NOMINAL_AUDIO_VOLTS).abs() < 1.0e-12
+
+    // Verify exact chord step doubling: 2, 4, 8, 16, 32, 64, 128, 256
+    for c in 0..8u64 {
+        let v0 = am6070_decode_linear((0x80u64 | (c << 4)).to_u8())
+        let v1 = am6070_decode_linear((0x80u64 | (c << 4) | 1u64).to_u8())
+        assert (v1 - v0) == (2u64 << c).to_i64()
+    }
+
+    // Spot codes matching `linndrum_ref.py`: 0x90 -> 33, 0xA0 -> 99, 0xC0 -> 495, 0xE0 -> 2079
+    assert am6070_decode_linear(0x90u8) == 33
+    assert am6070_decode_linear(0xA0u8) == 99
+    assert am6070_decode_linear(0xC0u8) == 495
+    assert am6070_decode_linear(0xE0u8) == 2079
+
+    // Encode monotonicity over 512-point ramp [-1, +1]
+    let prev_dec: i64 = -10000
+    for k in 0..512u64 {
+        let x = -1.0 + 2.0 * (k.to_f64() / 511.0)
+        let code = am6070_encode_unit(x)
+        let dec = am6070_decode_linear(code)
+        assert dec >= prev_dec
+        prev_dec = dec
+    }
+
+    // Companding SNR sweep matching `linndrum_ref.py` (0, -12, -24, -36 dBFS @ 1 kHz / 28 kHz)
+    let levels_db: [f64; 4] = [0.0, -12.0, -24.0, -36.0]
+    let ref_snr: [f64; 4] = [44.69, 37.50, 38.43, 35.95]
+    for lv in 0..4u64 {
+        let amp = std.f64.pow(10.0, levels_db[lv] / 20.0)
+        let sig_sq: f64 = 0.0
+        let err_sq: f64 = 0.0
+        for i in 0..2800u64 {
+            let x = amp * (retake.instruments.TAU * 1000.0 * i.to_f64() / NOMINAL_CLK_HZ).sin()
+            let code = am6070_encode_unit(x)
+            let xq = am6070_decode_linear(code).to_f64() / AM6070_MAX_LINEAR
+            sig_sq += x * x
+            let e = xq - x
+            err_sq += e * e
+        }
+        let snr_db = 10.0 * std.f64.log10(sig_sq / std.f64.max(err_sq, 1.0e-18))
+        assert (snr_db - ref_snr[lv]).abs() < 0.25
+    }
+}
+
+// ============================================================================
+// 2. Variable-Clock Pitch Shifting & ZOH Aliasing vs Offline Ref
+// ============================================================================
+
+test "circuit linndrum: variable clock zoh pitch shift and aliasing match offline ref" {
+    // Clean 3.5 kHz sine table stored at nominal 28 kHz (exact match to `linndrum_ref.py`)
+    let table_len: u64 = 2800
+    let rom = Vec.filled<u8>(table_len, 0x80u8)
+    for n in 0..table_len {
+        let x = 0.85 * (retake.instruments.TAU * 3500.0 * n.to_f64() / NOMINAL_CLK_HZ).sin()
+        rom[n] = am6070_encode_unit(x)
+    }
+
+    // 1. Direct 4x oversampled ZOH + Sallen-Key check at 14 kHz and 28 kHz clocks
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let n_tot: u64 = (0.060 * fs4).round().to_u64()
+    let n_skip: u64 = (0.020 * fs4).round().to_u64()
+    let n_meas: u64 = n_tot - n_skip
+
+    let clocks: [f64; 2] = [14000.0, 28000.0]
+    let ref_raw_img_db: [f64; 2] = [-16.90, -16.90]
+    let ref_flt_img_db: [f64; 2] = [-22.83, -34.32]
+
+    for c_i in 0..2u64 {
+        let f_clk = clocks[c_i]
+        let f_exp = 3500.0 * (f_clk / NOMINAL_CLK_HZ)
+        let f_img = (f_clk - f_exp).abs()
+        let lpf = SallenKeyLpf2.new(9500.0, 0.7071067811865476, R_SK_OHM)
+        let clk_ph: f64 = 0.0
+        let addr: u64 = 0
+        let v_hold = am6070_decode_volts(rom[0])
+        let raw_b = Vec.filled<f64>(n_meas, 0.0)
+        let flt_b = Vec.filled<f64>(n_meas, 0.0)
+
+        for i in 0..n_tot {
+            clk_ph += f_clk * dt4
+            while clk_ph >= 1.0 {
+                clk_ph -= 1.0
+                addr = (addr + 1) % table_len
+                v_hold = am6070_decode_volts(rom[addr])
+            }
+            let v_flt = lpf.step_dt(v_hold, dt4)
+            if i >= n_skip {
+                raw_b[i - n_skip] = v_hold
+                flt_b[i - n_skip] = v_flt
+            }
+        }
+        let a_f_raw = dft_mag(raw_b, fs4, f_exp)
+        let a_i_raw = dft_mag(raw_b, fs4, f_img)
+        let a_f_flt = dft_mag(flt_b, fs4, f_exp)
+        let a_i_flt = dft_mag(flt_b, fs4, f_img)
+
+        let img_raw_db = ratio_db(a_i_raw, a_f_raw)
+        let img_flt_db = ratio_db(a_i_flt, a_f_flt)
+        assert a_f_raw > 1.3
+        assert (img_raw_db - ref_raw_img_db[c_i]).abs() < 0.35
+        assert (img_flt_db - ref_flt_img_db[c_i]).abs() < 0.50
+    }
+
+    // 2. End-to-end `play_with_rom` check: tuning -12 semitones halves pitch & shifts clock trace
+    let p_nom = Patch { voice: .Snare, tune: 0.0, lpf_hz: 9500.0, ..snare_patch() }
+    let p_dn = Patch { voice: .Snare, tune: -12.0, lpf_hz: 9500.0, ..snare_patch() }
+    let o_nom = play_with_rom(linn_trig("rom_nom", 10, 0.9), p_nom, rom.clone(), nominal_profile())
+    let o_dn = play_with_rom(linn_trig("rom_dn", 10, 0.9), p_dn, rom.clone(), nominal_profile())
+    assert o_nom.is_clean() && o_dn.is_clean()
+    assert has_trace(o_nom.hosted, "clock")
+
+    let win: u64 = 2400
+    let bn = Vec.filled<f64>(win, 0.0)
+    let bd = Vec.filled<f64>(win, 0.0)
+    for i in 0..win {
+        bn[i] = o_nom.raw.samples[(i + 240) * 2].to_f64()
+        bd[i] = o_dn.raw.samples[(i + 240) * 2].to_f64()
+    }
+    // Nominal tune=0 peaks strongly at 3500 Hz; tune=-12 peaks strongly at 1750 Hz
+    assert dft_mag(bn, retake.instruments.RATE, 3500.0) > dft_mag(bn, retake.instruments.RATE, 1750.0) * 10.0
+    assert dft_mag(bd, retake.instruments.RATE, 1750.0) > dft_mag(bd, retake.instruments.RATE, 3500.0) * 10.0
+}
+
+// ============================================================================
+// 3. CEM3320 Dynamic 4-Pole VCF on Toms/Congas: Tracking & Step-Size Convergence
+// ============================================================================
+
+test "circuit linndrum: cem3320 tom conga filter tracking and convergence" {
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let dt8 = 0.5 * dt4
+
+    // A. 4x vs 8x step-size convergence (< 0.1 dB) matching `linndrum_ref.py`
+    let f4 = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 19, 4, 1200.0, 0.12, false,
+    )
+    let f8 = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 19, 8, 1200.0, 0.12, false,
+    )
+    let skip: u64 = 1920
+    let win: u64 = 1920
+    let b4 = Vec.filled<f64>(win, 0.0)
+    let b8 = Vec.filled<f64>(win, 0.0)
+    for n in 0..(skip + win) {
+        let t0 = n.to_f64() * dt4
+        let x0 = 0.40 * (retake.instruments.TAU * 300.0 * t0).sin()
+        let xh = 0.40 * (retake.instruments.TAU * 300.0 * (t0 + dt8)).sin()
+        let y4 = f4.step_dt(x0, 1200.0, 0.12, dt4)
+        let _ = f8.step_dt(x0, 1200.0, 0.12, dt8)
+        let y8 = f8.step_dt(xh, 1200.0, 0.12, dt8)
+        if n >= skip {
+            b4[n - skip] = y4
+            b8[n - skip] = y8
+        }
+    }
+    let db4 = ratio_db(dft_mag(b4, fs4, 300.0), 0.40)
+    let db8 = ratio_db(dft_mag(b8, fs4, 300.0), 0.40)
+    assert (db4 - db8).abs() < 0.1
+    assert f4.stats.failures == 0 && f8.stats.failures == 0
+
+    // B. Rendered Tom CEM3320 dynamic sweep: high sweep boosts early HF snap vs dark static cutoff
+    let p_dark = Patch { filter_cutoff_hz: 240.0, filter_sweep: 0.0, ..tom_mid_patch() }
+    let p_sweep = Patch { filter_cutoff_hz: 240.0, filter_sweep: 0.90, filter_decay: 0.45, ..tom_mid_patch() }
+    let od = play_model(linn_trig("tom_dark", 55, 0.9), p_dark, nominal_profile())
+    let os = play_model(linn_trig("tom_sweep", 55, 0.9), p_sweep, nominal_profile())
+    assert od.is_clean() && os.is_clean()
+    assert od.solver.failures == 0 && os.solver.failures == 0
+    assert has_trace(os.hosted, "cutoff")
+
+    // Early stick-attack HF energy (first 8 ms = 384 frames) is significantly brighter with sweep
+    let hf_dark: f64 = 0.0
+    let hf_sweep: f64 = 0.0
+    for i in 1..384u64 {
+        hf_dark += (od.raw.samples[i * 2].to_f64() - od.raw.samples[(i - 1) * 2].to_f64()).abs()
+        hf_sweep += (os.raw.samples[i * 2].to_f64() - os.raw.samples[(i - 1) * 2].to_f64()).abs()
+    }
+    assert hf_sweep > hf_dark * 1.5
+
+    // C. Dual-tone ROM (160 Hz body + 1800 Hz overtone) through Tom CEM3320 dynamic sweep:
+    // verifies the 1800 Hz overtone is bright early (0..25 ms) and rolls off strongly late (110..150 ms)
+    let dt_rom = Vec.filled<u8>(5600, 0x80u8)
+    for n in 0..5600u64 {
+        let t_s = n.to_f64() / NOMINAL_CLK_HZ
+        let x = 0.55 * (retake.instruments.TAU * 160.0 * t_s).sin()
+            + 0.35 * (retake.instruments.TAU * 1800.0 * t_s).sin()
+        dt_rom[n] = am6070_encode_unit(x)
+    }
+    let o_dyn = play_with_rom(linn_trig("tom_dyn", 56, 0.9), p_sweep, dt_rom, nominal_profile())
+    assert o_dyn.is_clean() && o_dyn.solver.failures == 0
+    let early_b = Vec.filled<f64>(1200, 0.0)
+    let late_b = Vec.filled<f64>(1200, 0.0)
+    for i in 0..1200u64 {
+        early_b[i] = o_dyn.raw.samples[(i + 96) * 2].to_f64()
+        late_b[i] = o_dyn.raw.samples[(i + 5280) * 2].to_f64()
+    }
+    let early_1800 = dft_mag(early_b, retake.instruments.RATE, 1800.0)
+    let late_1800 = dft_mag(late_b, retake.instruments.RATE, 1800.0)
+    assert ratio_db(early_1800, late_1800) > 12.0
+}
+
+// ============================================================================
+// 4. Hi-Hat RC Decay, Hardware Choke & Sallen-Key Reconstruction LPF
+// ============================================================================
+
+test "circuit linndrum: hihat rc decay hardware choke and sallen key lpf" {
+    // A. Direct RC choke physics matching `linndrum_ref.py` (C=2.2 uF, R_open=220k, R_choke=1k)
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let env_open = RcDecayEnv.new(C_HH_DEC_F, R_HH_OPEN_OHM)
+    let env_choked = RcDecayEnv.new(C_HH_DEC_F, R_HH_OPEN_OHM)
+    env_open.trigger(1.0)
+    env_choked.trigger(1.0)
+
+    let choke_idx: u64 = (0.050 * fs4).round().to_u64()
+    let check_idx: u64 = (0.065 * fs4).round().to_u64()
+    let vo_65: f64 = 0.0
+    let vk_65: f64 = 0.0
+    for i in 1..=(check_idx + 1) {
+        let vo = env_open.step_dt(dt4)
+        let r_eff = if i >= choke_idx { R_HH_CHOKE_OHM } else { R_HH_OPEN_OHM }
+        let vk = env_choked.step_dt_r(dt4, r_eff)
+        if i == check_idx {
+            vo_65 = vo
+            vk_65 = vk
+        }
+    }
+    let choke_db = ratio_db(vo_65, vk_65)
+    // Offline ref: open=0.87433, choked=0.000985, choke_attenuation_db=58.96 dB
+    assert (vo_65 - 0.87433).abs() < 0.005
+    assert (choke_db - 58.96).abs() < 0.5
+
+    // B. Rendered Open Hi-Hat vs Choked Open Hi-Hat (choked at 50 ms) vs Closed Hi-Hat
+    let p_open = hat_open_patch()
+    let p_choked = Patch { choke_at_s: 0.050, ..hat_open_patch() }
+    let p_closed = hat_closed_patch()
+
+    let o_open = play_model(linn_trig("hh_open", 71, 0.9), p_open, nominal_profile())
+    let o_choked = play_model(linn_trig("hh_choked", 71, 0.9), p_choked, nominal_profile())
+    let o_closed = play_model(linn_trig("hh_closed", 71, 0.9), p_closed, nominal_profile())
+    assert o_open.is_clean() && o_choked.is_clean() && o_closed.is_clean()
+
+    // Before choke (10..40 ms = 480..1920 frames), open and choked are identical in RMS
+    let pre_open = rms_range(o_open.raw, 480, 1920)
+    let pre_choked = rms_range(o_choked.raw, 480, 1920)
+    assert (pre_open - pre_choked).abs() < 1.0e-5
+
+    // After choke (70..140 ms = 3360..6720 frames), choked hat is silenced by > 35 dB
+    let post_open = rms_range(o_open.raw, 3360, 6720)
+    let post_choked = rms_range(o_choked.raw, 3360, 6720)
+    assert ratio_db(post_open, post_choked) > 35.0
+    // Unchoked open hat sustains much longer than closed hat
+    assert o_open.hosted.frames() > o_closed.hosted.frames() * 2
+
+    // C. Sallen-Key 2-pole Butterworth reconstruction LPF check (4 kHz Bass group vs offline ref)
+    let lpf = SallenKeyLpf2.new(4000.0, 0.7071067811865476, R_SK_OHM)
+    let n_w: u64 = (0.010 * fs4).round().to_u64()
+    let b_fc = Vec.filled<f64>(n_w, 0.0)
+    for i in 0..(2 * n_w) {
+        let x = (retake.instruments.TAU * 4000.0 * i.to_f64() * dt4).sin()
+        let y = lpf.step_dt(x, dt4)
+        if i >= n_w { b_fc[i - n_w] = y }
+    }
+    let g_fc_db = ratio_db(dft_mag(b_fc, fs4, 4000.0), 1.0)
+    // Offline ref: -3.023 dB at 4000 Hz
+    assert (g_fc_db - (-3.023)).abs() < 0.25
+}
+
+// ============================================================================
+// 5. All 16 LinnDrum Voices, Convenience Entry Points & Provenance Manifest
+// ============================================================================
+
+test "circuit linndrum: all 16 voices finite healthy entry points and provenance" {
+    let presets: [Patch; 16] = [
+        bass_patch(),
+        snare_patch(),
+        sidestick_patch(),
+        hat_closed_patch(),
+        hat_open_patch(),
+        tom_low_patch(),
+        tom_mid_patch(),
+        tom_high_patch(),
+        conga_low_patch(),
+        conga_high_patch(),
+        clap_patch(),
+        cabasa_patch(),
+        tambourine_patch(),
+        cowbell_patch(),
+        crash_patch(),
+        ride_patch(),
+    ]
+
+    for k in 0..16u64 {
+        let out = play_model(linn_trig("linn_all", 2000 + k, 0.9), presets[k], default_profile())
+        assert out.is_clean()
+        assert out.solver.failures == 0
+        assert out.volts_per_unit == NOMINAL_AUDIO_VOLTS
+        assert out.blocks.len() == 5
+        assert_healthy_sound(out.hosted, 0.002, 0.72)
+        assert has_trace(out.hosted, "clock")
+        assert has_trace(out.hosted, "cutoff")
+        assert has_trace(out.hosted, "level")
+    }
+
+    // All 16 per-voice convenience entry points
+    assert_healthy_sound(bass(linn_trig("bd", 1)), 0.002, 0.72)
+    assert_healthy_sound(snare(linn_trig("sd", 2)), 0.002, 0.72)
+    assert_healthy_sound(sidestick(linn_trig("ss", 3)), 0.002, 0.72)
+    assert_healthy_sound(hat_closed(linn_trig("ch", 4)), 0.002, 0.72)
+    assert_healthy_sound(hat_open(linn_trig("oh", 5)), 0.002, 0.72)
+    assert_healthy_sound(tom_low(linn_trig("lt", 6)), 0.002, 0.72)
+    assert_healthy_sound(tom_mid(linn_trig("mt", 7)), 0.002, 0.72)
+    assert_healthy_sound(tom_high(linn_trig("ht", 8)), 0.002, 0.72)
+    assert_healthy_sound(conga_low(linn_trig("lc", 9)), 0.002, 0.72)
+    assert_healthy_sound(conga_high(linn_trig("hc", 10)), 0.002, 0.72)
+    assert_healthy_sound(clap(linn_trig("cp", 11)), 0.002, 0.72)
+    assert_healthy_sound(cabasa(linn_trig("cb", 12)), 0.002, 0.72)
+    assert_healthy_sound(tambourine(linn_trig("tb", 13)), 0.002, 0.72)
+    assert_healthy_sound(cowbell(linn_trig("cw", 14)), 0.002, 0.72)
+    assert_healthy_sound(crash(linn_trig("cr", 15)), 0.002, 0.72)
+    assert_healthy_sound(ride(linn_trig("rd", 16)), 0.002, 0.72)
+}

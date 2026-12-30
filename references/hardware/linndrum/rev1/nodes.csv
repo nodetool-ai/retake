@@ -1,0 +1,12 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vdd_digital,DGND,V,+5.0 V,N/A,<0.2 Ohm,+4.85 to +5.15 V,Digital board +5 V rail,none,N/A,Circuit-derived
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,Analog board +15 V rail,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,Analog board -15 V rail,none,N/A,Circuit-derived
+voice_clk,DGND,Hz,0/+5 V CMOS,CMOS gate,<500 Ohm,14 kHz to 42 kHz,Variable clock VCO output to 74LS393 counter,clock (Hz),N/A,Circuit-derived
+eprom_data,DGND,u8,CMOS 8-bit,AM6070 pins,EPROM bus,0x00 to 0xFF,EPROM D0..D7 into AM6070 DAC,none,8-bit mu-255 code,Digital reconstruction
+dac_zoh_out,AGND,V,0.0 V nominal,100 kOhm,<100 Ohm,-2.0 to +2.0 Vpk,TL074 I-to-V output after AM6070 DAC (ZOH staircase),none,1.0 Retake sample = 2.0 Vpk,Circuit-derived
+tc_filt_env,AGND,V,0.0 V idle,>1 MOhm,20-180 kOhm,0.0 to +5.0 V,Tom/Conga CEM3320 filter decay capacitor C_FILT_TC,cutoff (Hz),exp cutoff sweep,Circuit-derived
+cem_vcf_out,AGND,V,0.0 V nominal,1 MOhm,~1 kOhm,-2.4 to +2.4 Vpk,CEM3320 Pin 10 4-pole LP output (Toms & Congas),none,0.5 unit/V,Circuit-derived
+lpf_sk_out,AGND,V,0.0 V nominal,10 kOhm,<100 Ohm,-2.0 to +2.0 Vpk,2-pole Sallen-Key reconstruction LPF output,cutoff (Hz),0.5 unit/V,Circuit-derived
+vca_env_cv,AGND,V,0.0 V idle,>1 MOhm,1-220 kOhm,0.0 to +5.0 V,VCA decay capacitor C_HH_DEC / voice envelope node,level (norm),0.2 unit/V,Circuit-derived
+voice_out_raw,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,Voice VCA output before stereo pan/mix & host stage,raw Sound output,1.0 Retake sample = 2.0 Vpk,Circuit-derived

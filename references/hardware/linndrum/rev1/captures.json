@@ -1,0 +1,65 @@
+{
+  "engine": "linndrum",
+  "revision": "rev1",
+  "hardware_target": "Linn Electronics LinnDrum (LM-2, 1982) Hybrid 8-Bit Mu-Law DAC + Analog Filter/VCA Drum Machine",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical LinnDrum LM-2 recordings or copyrighted Linn factory EPROM dumps exist in this repository. All entries below are deterministic offline reference simulation fixtures or planned hardware capture protocols.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "dac_zoh_out / voice_out_raw",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_linndrum_rev1_bench",
+      "script": "references/hardware/offline/linndrum_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Digital reconstruction + Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "am6070_mulaw_dac_transfer_and_snr",
+        "variable_clock_zoh_aliasing_14khz_to_42khz",
+        "cem3320_tom_conga_vcf_convergence_and_sweep",
+        "analog_vca_decay_hihat_choke_and_sallen_key_lpf"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "linndrum_cal_dac_and_clock_sweeps",
+      "checksum": null,
+      "unit_id": "TBD_LINNDRUM_LM2_1982",
+      "revision": "Rev 1 (1982 Linn Electronics LM-2)",
+      "patch_settings": "Custom test EPROM (1 kHz & 3.5 kHz mu-255 sine tables) across tuning pot min/center/max; individual voice outputs & main mix",
+      "stimulus": "Internal trigger + external clock sweep (14 kHz, 21 kHz, 28 kHz, 42 kHz)",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "linndrum_val_heldout_cem3320_and_choke",
+      "checksum": null,
+      "unit_id": "TBD_LINNDRUM_LM2_1982",
+      "revision": "Rev 1 (1982 Linn Electronics LM-2)",
+      "patch_settings": "Held-out Tom/Conga CEM3320 dynamic filter sweeps at intermediate tunings; Open Hi-Hat choked by Closed Hi-Hat at 50 ms",
+      "stimulus": "Programmed pattern triggers",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

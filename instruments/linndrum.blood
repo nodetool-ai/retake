@@ -1,0 +1,1013 @@
+namespace retake.instruments.linndrum
+
+// Component-level physical circuit model of the Linn Electronics LinnDrum (LM-2, 1982)
+// hybrid 8-bit mu-law DAC + analog filter/VCA drum machine.
+//
+// Hardware architecture (see `references/hardware/linndrum/rev1/`):
+// - Power rails: +5 V digital logic (LM323K/7805), +/-15 V regulated analog (7815/7915)
+// - Sample memory: 2732/2764 8-bit mu-law EPROMs addressed by 74LS393/CD4040 binary counters.
+//   IMPORTANT: Copyrighted Linn Electronics factory EPROMs are NOT shipped. Clean, original
+//   procedurally synthesized percussion tables (quantized via the exact AM6070 encoder at
+//   28 kHz nominal) — plus optional user ROM table input (`play_with_rom`) — drive the exact
+//   hardware DAC + variable-clock ZOH + analog filter/VCA signal chain.
+// - Variable-rate sample clock: CD4046 / 40106 VCO (14 kHz .. 42 kHz, 28 kHz nominal)
+//   producing authentic Zero-Order Hold (ZOH) pitch shifting and clock-image aliasing
+// - DAC: AMD AM6070 8-bit mu-255 companding current DAC (`mag = ((2*M + 33) << C) - 33`,
+//   max 8031) feeding a TL074/LF353 I-to-V stage (+/-2.0 V peak full-scale)
+// - Dynamic Tom / Conga VCF: Curtis CEM3320 4-pole low-pass VCF (`retake.instruments.prophetx.Cem3320Filter`,
+//   4 x 300 pF, 100 kOhm) swept by a trapezoidal RC decay envelope (`C_FILT_TC = 1.0 uF`)
+// - Post-DAC reconstruction filters: 2-pole Butterworth Sallen-Key active LPFs solved via
+//   exact trapezoidal `CapCompanion` KCL (Bass ~4 kHz, Snare/Clap/Cowbell ~9.5 kHz, Hat/Cymbal ~13 kHz)
+// - Output VCA & Hi-Hat choke: soft-saturating differential-pair OTA VCA (`diff_pair_iv`)
+//   with trapezoidal RC decay (`C_HH_DEC = 2.2 uF`) and hardware Closed-over-Open Hi-Hat
+//   transistor choke clamp (`R_HH_CHOKE = 1.0 kOhm`, tau = 2.2 ms).
+//
+// Boundary calibration: 1.0 Retake sample (raw pre-host) == NOMINAL_AUDIO_VOLTS (2.0 V peak).
+// Hardware validation status: unverified (see `references/hardware/linndrum/rev1/validation.md`).
+
+/// Volts corresponding to unity (1.0) raw Retake sample amplitude at DAC I-to-V / voice output.
+pub const NOMINAL_AUDIO_VOLTS: f64 = 2.0
+
+/// Exact AMD AM6070 / Bell mu-255 maximum 13-bit linear equivalent magnitude (`((2*15+33)<<7)-33`).
+pub const AM6070_MAX_LINEAR: f64 = 8031.0
+
+/// Nominal LinnDrum (LM-2) voice sample clock frequency (Hz).
+pub const NOMINAL_CLK_HZ: f64 = 28000.0
+pub const MIN_CLK_HZ: f64 = 12000.0
+pub const MAX_CLK_HZ: f64 = 48000.0
+
+/// Nominal component values (SI units) from `references/hardware/linndrum/rev1/parts.csv`.
+pub const C_FILT_TC_F: f64 = 1.0e-6
+pub const C_HH_DEC_F: f64 = 2.2e-6
+pub const R_HH_OPEN_OHM: f64 = 220000.0
+pub const R_HH_CHOKE_OHM: f64 = 1000.0
+pub const R_SK_OHM: f64 = 10000.0
+pub const VCA_V_LIN: f64 = 1.6
+
+/// Complete 16-voice LinnDrum (LM-2) percussion voice bank.
+@derive(Copy, std.Eq)
+pub enum VoiceKind {
+    Bass,
+    Snare,
+    Sidestick,
+    HatClosed,
+    HatOpen,
+    TomLow,
+    TomMid,
+    TomHigh,
+    CongaLow,
+    CongaHigh,
+    Clap,
+    Cabasa,
+    Tambourine,
+    Cowbell,
+    Crash,
+    Ride,
+}
+
+/// Returns true for voices routed through the Curtis CEM3320 dynamic 4-pole VCF (Toms & Congas).
+@inline
+pub fn VoiceKind.uses_cem3320(v: VoiceKind) -> bool {
+    v == .TomLow || v == .TomMid || v == .TomHigh || v == .CongaLow || v == .CongaHigh
+}
+
+/// Returns deterministic 0..15 voice slot index for per-voice component tolerance spread.
+@inline
+pub fn VoiceKind.slot_index(v: VoiceKind) -> u64 {
+    match v {
+        .Bass => 0,
+        .Snare => 1,
+        .Sidestick => 2,
+        .HatClosed => 3,
+        .HatOpen => 4,
+        .TomLow => 5,
+        .TomMid => 6,
+        .TomHigh => 7,
+        .CongaLow => 8,
+        .CongaHigh => 9,
+        .Clap => 10,
+        .Cabasa => 11,
+        .Tambourine => 12,
+        .Cowbell => 13,
+        .Crash => 14,
+        .Ride => 15,
+    }
+}
+
+/// Front-panel and internal calibration parameters for a LinnDrum (LM-2) voice channel.
+@derive(Copy)
+pub struct Patch {
+    /// Voice slot (16 authentic LM-2 voices).
+    pub voice: VoiceKind = .Snare,
+    /// Front-panel tuning knob in semitones (-12.0 .. +12.0); shifts variable clock rate directly.
+    pub tune: f64 = 0.0,
+    /// Nominal un-tuned EPROM clock frequency (Hz; ~28000 Hz standard LM-2).
+    pub clock_hz: f64 = NOMINAL_CLK_HZ,
+    /// Analog VCA / Hi-Hat decay slider [0 .. 1].
+    pub decay: f64 = 0.55,
+    /// CEM3320 resting low-pass cutoff (Hz) for Tom & Conga channels.
+    pub filter_cutoff_hz: f64 = 360.0,
+    /// CEM3320 dynamic RC envelope sweep depth [0 .. 1] (0 .. 4.0 octaves above filter_cutoff_hz).
+    pub filter_sweep: f64 = 0.78,
+    /// CEM3320 RC filter envelope decay [0 .. 1] (R_filt: 20 kOhm .. 180 kOhm -> 20 ms .. 180 ms).
+    pub filter_decay: f64 = 0.48,
+    /// CEM3320 Pin 8/9 resonance [0 .. 0.90] (subtle on stock LM-2 toms/congas).
+    pub resonance: f64 = 0.08,
+    /// 2-pole Sallen-Key reconstruction LPF cutoff (Hz) for non-CEM3320 voices.
+    pub lpf_hz: f64 = 9500.0,
+    /// Optional hardware choke time in seconds (>= 0.0 engages R_HH_CHOKE = 1.0 kOhm transistor clamp).
+    pub choke_at_s: f64 = -1.0,
+    /// Stereo pan [-1 .. +1].
+    pub pan: f64 = 0.0,
+    /// Host output level scaling.
+    pub level: f64 = 0.46,
+}
+
+// ============================================================================
+// Factory LinnDrum (LM-2) Presets (All 16 Voices + Iconic Variations)
+// ============================================================================
+
+pub fn bass_patch() -> Patch {
+    Patch {
+        voice: .Bass,
+        tune: 0.0,
+        decay: 0.62,
+        lpf_hz: 4000.0,
+        pan: 0.0,
+        level: 0.48,
+    }
+}
+
+pub fn snare_patch() -> Patch {
+    Patch {
+        voice: .Snare,
+        tune: 0.0,
+        decay: 0.58,
+        lpf_hz: 9500.0,
+        pan: 0.0,
+        level: 0.46,
+    }
+}
+
+pub fn snare_low_grit() -> Patch {
+    Patch {
+        voice: .Snare,
+        tune: -7.0,
+        decay: 0.64,
+        lpf_hz: 8500.0,
+        pan: 0.0,
+        level: 0.46,
+    }
+}
+
+pub fn sidestick_patch() -> Patch {
+    Patch {
+        voice: .Sidestick,
+        tune: 0.0,
+        decay: 0.40,
+        lpf_hz: 9500.0,
+        pan: -0.15,
+        level: 0.44,
+    }
+}
+
+pub fn hat_closed_patch() -> Patch {
+    Patch {
+        voice: .HatClosed,
+        tune: 0.0,
+        decay: 0.36,
+        lpf_hz: 13000.0,
+        pan: -0.22,
+        level: 0.38,
+    }
+}
+
+pub fn hat_open_patch() -> Patch {
+    Patch {
+        voice: .HatOpen,
+        tune: 0.0,
+        decay: 0.85,
+        lpf_hz: 13000.0,
+        pan: -0.22,
+        level: 0.38,
+    }
+}
+
+pub fn tom_low_patch() -> Patch {
+    Patch {
+        voice: .TomLow,
+        tune: 0.0,
+        decay: 0.72,
+        filter_cutoff_hz: 280.0,
+        filter_sweep: 0.82,
+        filter_decay: 0.54,
+        resonance: 0.08,
+        pan: 0.36,
+        level: 0.46,
+    }
+}
+
+pub fn tom_mid_patch() -> Patch {
+    Patch {
+        voice: .TomMid,
+        tune: 0.0,
+        decay: 0.66,
+        filter_cutoff_hz: 360.0,
+        filter_sweep: 0.80,
+        filter_decay: 0.48,
+        resonance: 0.08,
+        pan: 0.06,
+        level: 0.46,
+    }
+}
+
+pub fn tom_high_patch() -> Patch {
+    Patch {
+        voice: .TomHigh,
+        tune: 0.0,
+        decay: 0.60,
+        filter_cutoff_hz: 480.0,
+        filter_sweep: 0.78,
+        filter_decay: 0.44,
+        resonance: 0.08,
+        pan: -0.28,
+        level: 0.44,
+    }
+}
+
+pub fn conga_low_patch() -> Patch {
+    Patch {
+        voice: .CongaLow,
+        tune: 0.0,
+        decay: 0.58,
+        filter_cutoff_hz: 340.0,
+        filter_sweep: 0.76,
+        filter_decay: 0.42,
+        resonance: 0.10,
+        pan: 0.28,
+        level: 0.44,
+    }
+}
+
+pub fn conga_high_patch() -> Patch {
+    Patch {
+        voice: .CongaHigh,
+        tune: 0.0,
+        decay: 0.52,
+        filter_cutoff_hz: 460.0,
+        filter_sweep: 0.74,
+        filter_decay: 0.38,
+        resonance: 0.10,
+        pan: -0.24,
+        level: 0.44,
+    }
+}
+
+pub fn clap_patch() -> Patch {
+    Patch {
+        voice: .Clap,
+        tune: 0.0,
+        decay: 0.64,
+        lpf_hz: 9500.0,
+        pan: 0.14,
+        level: 0.44,
+    }
+}
+
+pub fn cabasa_patch() -> Patch {
+    Patch {
+        voice: .Cabasa,
+        tune: 0.0,
+        decay: 0.44,
+        lpf_hz: 13000.0,
+        pan: 0.30,
+        level: 0.36,
+    }
+}
+
+pub fn tambourine_patch() -> Patch {
+    Patch {
+        voice: .Tambourine,
+        tune: 0.0,
+        decay: 0.54,
+        lpf_hz: 13000.0,
+        pan: -0.32,
+        level: 0.36,
+    }
+}
+
+pub fn cowbell_patch() -> Patch {
+    Patch {
+        voice: .Cowbell,
+        tune: 0.0,
+        decay: 0.56,
+        lpf_hz: 9500.0,
+        pan: 0.20,
+        level: 0.42,
+    }
+}
+
+pub fn crash_patch() -> Patch {
+    Patch {
+        voice: .Crash,
+        tune: 0.0,
+        decay: 0.88,
+        lpf_hz: 13000.0,
+        pan: -0.38,
+        level: 0.38,
+    }
+}
+
+pub fn ride_patch() -> Patch {
+    Patch {
+        voice: .Ride,
+        tune: 0.0,
+        decay: 0.86,
+        lpf_hz: 13000.0,
+        pan: 0.38,
+        level: 0.38,
+    }
+}
+
+// ============================================================================
+// AMD AM6070 8-Bit Mu-255 Companding DAC (Exact Transfer Law)
+// ============================================================================
+
+/// Decodes a 7-bit AM6070 magnitude index `[0..127]` into its 13-bit linear equivalent `[0..8031]`.
+/// Formula (AMD AM6070 / Bell mu-255): `mag = ((2 * M + 33) << C) - 33`.
+@inline
+pub fn am6070_mag_linear(mag_idx: u64) -> i64 {
+    let idx = mag_idx & 0x7Fu64
+    let chord = (idx >> 4) & 0x07u64
+    let step = idx & 0x0Fu64
+    let shifted = (2u64 * step + 33u64) << chord
+    (shifted - 33u64).to_i64()
+}
+
+/// Decodes an 8-bit AM6070 mu-law byte into signed 13-bit linear integer `[-8031, +8031]`.
+/// Bit 7 = sign (`1` positive, `0` negative), bits 6..4 = chord `C`, bits 3..0 = step `M`.
+@inline
+pub fn am6070_decode_linear(code: u8) -> i64 {
+    let b = code.to_u64()
+    let mag = am6070_mag_linear(b & 0x7Fu64)
+    if (b & 0x80u64) != 0u64 { mag } else { -mag }
+}
+
+/// Decodes an 8-bit AM6070 mu-law byte to I-to-V output voltage in `[-v_fs, +v_fs]`.
+@inline
+pub fn am6070_decode_volts(code: u8, v_fs: f64 = NOMINAL_AUDIO_VOLTS) -> f64 {
+    (am6070_decode_linear(code).to_f64() / AM6070_MAX_LINEAR) * v_fs
+}
+
+/// Encodes a normalized sample `x` in `[-1.0, +1.0]` to the nearest 8-bit AM6070 mu-law code.
+/// Exact binary search over the 128 strictly increasing chord/step magnitudes guarantees
+/// monotonicity and minimum quantization error.
+pub fn am6070_encode_unit(x: f64) -> u8 {
+    let sign_bit: u64 = if x >= 0.0 { 0x80u64 } else { 0x00u64 }
+    let target = std.f64.clamp(x.abs(), 0.0, 1.0) * AM6070_MAX_LINEAR
+    let lo: u64 = 0
+    let hi: u64 = 127
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if am6070_mag_linear(mid).to_f64() < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let best = lo
+    if best > 0 {
+        let d_prev = (target - am6070_mag_linear(best - 1).to_f64()).abs()
+        let d_curr = (am6070_mag_linear(best).to_f64() - target).abs()
+        if d_prev < d_curr {
+            best -= 1
+        }
+    }
+    (sign_bit | best).to_u8()
+}
+
+// ============================================================================
+// Component-Level Analog Circuit Primitives (SI Units)
+// ============================================================================
+
+/// Default LinnDrum ModelProfile (4x oversampling = 192 kHz analog domain, vintage spread).
+pub fn default_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .ProphetRev3,
+        unit_seed: 0x4C494E4E4C4D3232u64, // "LINNLM22"
+        oversample: 4,
+        temp_kelvin: retake.instruments.circuit.T_NOMINAL,
+        tolerance_scale: 1.0,
+        noise_enabled: true,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+/// Clean nominal bench profile (zero component spread, no thermal noise floor).
+pub fn nominal_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        tolerance_scale: 0.0,
+        noise_enabled: false,
+        ..default_profile()
+    }
+}
+
+/// First-order RC decay envelope solved via exact trapezoidal `CapCompanion` KCL,
+/// with optional mid-note discharge resistance override for Closed-over-Open Hi-Hat choke.
+@derive(Copy)
+pub struct RcDecayEnv {
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub r_ohm: f64,
+    pub v: f64 = 0.0,
+}
+
+pub fn RcDecayEnv.new(c_farad: f64, r_ohm: f64) -> RcDecayEnv {
+    RcDecayEnv {
+        cap: retake.instruments.circuit.CapCompanion.new(c_farad, 0.0),
+        r_ohm: std.f64.max(r_ohm, 1.0),
+        v: 0.0,
+    }
+}
+
+/// Charges the decay capacitor to `v_peak` on voice trigger.
+pub fn RcDecayEnv.trigger(mut e: RcDecayEnv, v_peak: f64) {
+    e.v = v_peak
+    e.cap = retake.instruments.circuit.CapCompanion {
+        c: e.cap.c,
+        v_prev: v_peak,
+        i_prev: -v_peak / e.r_ohm,
+    }
+}
+
+/// Steps the RC discharge circuit by `dt` seconds using resistance `r_eff` (Ohms).
+@inline
+pub fn RcDecayEnv.step_dt_r(mut e: RcDecayEnv, dt: f64, r_eff: f64) -> f64 {
+    let g_c = e.cap.conductance(dt)
+    let i_eq = e.cap.history_current(dt) // i_C = g_c * v + i_eq
+    let g_r = 1.0 / std.f64.max(r_eff, 1.0)
+    // KCL: g_c * v + i_eq + g_r * v = 0 => v = -i_eq / (g_c + g_r)
+    let v_now = retake.instruments.flush_denormal(-i_eq / (g_c + g_r))
+    e.cap.commit(v_now, dt)
+    e.v = v_now
+    v_now
+}
+
+/// Steps the RC discharge circuit using its nominal resistance `e.r_ohm`.
+@inline
+pub fn RcDecayEnv.step_dt(mut e: RcDecayEnv, dt: f64) -> f64 {
+    e.step_dt_r(dt, e.r_ohm)
+}
+
+/// Unity-gain 2-pole Sallen-Key active reconstruction LPF (TL074) solved via exact
+/// 2-node trapezoidal `CapCompanion` KCL (zero heap allocation, Copy-safe).
+///
+/// Topology:
+///   `v_in --[R1]--> v_a --[R2]--> v_b (= v_out)`
+///   `C1` connected from `v_a` to `v_out` (`v_b`), `C2` connected from `v_b` to AGND.
+@derive(Copy)
+pub struct SallenKeyLpf2 {
+    pub r1: f64,
+    pub r2: f64,
+    pub c1: retake.instruments.circuit.CapCompanion,
+    pub c2: retake.instruments.circuit.CapCompanion,
+    pub v_a: f64 = 0.0,
+    pub v_b: f64 = 0.0,
+}
+
+/// Designs an equal-R unity-gain Butterworth (`q = 0.70710678`) Sallen-Key LPF for `fc_hz`.
+pub fn SallenKeyLpf2.new(fc_hz: f64, q: f64 = 0.7071067811865476, r_ohm: f64 = R_SK_OHM) -> SallenKeyLpf2 {
+    let fc = std.f64.clamp(fc_hz, 200.0, 22000.0)
+    let q_c = std.f64.clamp(q, 0.35, 4.0)
+    let r = std.f64.max(r_ohm, 100.0)
+    let w0 = retake.instruments.TAU * fc
+    let c2_f = 1.0 / (2.0 * q_c * w0 * r)
+    let c1_f = 4.0 * q_c * q_c * c2_f
+    SallenKeyLpf2 {
+        r1: r,
+        r2: r,
+        c1: retake.instruments.circuit.CapCompanion.new(c1_f, 0.0),
+        c2: retake.instruments.circuit.CapCompanion.new(c2_f, 0.0),
+        v_a: 0.0,
+        v_b: 0.0,
+    }
+}
+
+/// Steps the 2-pole Sallen-Key LPF by `dt` seconds via exact closed-form 2x2 KCL solve.
+@inline
+pub fn SallenKeyLpf2.step_dt(mut f: SallenKeyLpf2, v_in: f64, dt: f64) -> f64 {
+    let g1 = 1.0 / f.r1
+    let g2 = 1.0 / f.r2
+    let gc1 = f.c1.conductance(dt)
+    let ieq1 = f.c1.history_current(dt) // i_C1 = gc1 * (va - vb) + ieq1
+    let gc2 = f.c2.conductance(dt)
+    let ieq2 = f.c2.history_current(dt) // i_C2 = gc2 * vb + ieq2
+
+    // Node a: (g1 + g2 + gc1) * va - (g2 + gc1) * vb = g1 * v_in - ieq1
+    // Node b: -g2 * va + (g2 + gc2) * vb = -ieq2
+    let a00 = g1 + g2 + gc1
+    let a01 = -(g2 + gc1)
+    let a10 = -g2
+    let a11 = g2 + gc2
+    let b0 = g1 * v_in - ieq1
+    let b1 = -ieq2
+
+    let det = a00 * a11 - a01 * a10
+    let inv_det = 1.0 / std.f64.max(det, 1.0e-24)
+    let va = retake.instruments.flush_denormal((b0 * a11 - a01 * b1) * inv_det)
+    let vb = retake.instruments.flush_denormal((a00 * b1 - b0 * a10) * inv_det)
+    f.c1.commit(va - vb, dt)
+    f.c2.commit(vb, dt)
+    f.v_a = va
+    f.v_b = vb
+    vb
+}
+
+/// Soft-saturating analog OTA VCA (CA3080 / CEM3360 class) via `diff_pair_iv`.
+@inline
+pub fn analog_ota_vca(v_sig: f64, env_norm: f64, v_t: f64 = retake.instruments.circuit.VT_NOMINAL) -> f64 {
+    let g = std.f64.max(env_norm, 0.0)
+    if g <= 1.0e-12 { return 0.0 }
+    let v_diff = v_sig * (2.0 * v_t / VCA_V_LIN)
+    let dp = retake.instruments.circuit.diff_pair_iv(v_diff, 1.0, 1.0, v_t)
+    g * VCA_V_LIN * dp.i_diff
+}
+
+@inline
+priv fn knob_to_ohm(knob: f64, r_min: f64, r_max: f64) -> f64 {
+    let k = std.f64.clamp(knob, 0.0, 1.0)
+    r_min * std.f64.pow(r_max / r_min, k)
+}
+
+// ============================================================================
+// Clean Original Percussion Source Table Synthesizer (Zero Copyrighted ROMs)
+// ============================================================================
+
+/// Synthesizes a clean, original 8-bit AM6070 mu-law percussion table at `NOMINAL_CLK_HZ`
+/// (28 kHz) for the requested LinnDrum voice. Contains zero copyrighted Linn ROM data;
+/// quantized through `am6070_encode_unit` so the hardware DAC/ZOH path operates on authentic bytes.
+pub fn synthesize_voice_rom(voice: VoiceKind, seed: u64 = 0x4C494E4Eu64) -> Vec<u8> {
+    let fs = NOMINAL_CLK_HZ
+    let dt = 1.0 / fs
+    let rng = retake.engine.Rng.new(retake.instruments.mix_seed(seed, voice.slot_index() + 17))
+
+    let dur_s: f64 = match voice {
+        .Bass => 0.24,
+        .Snare => 0.24,
+        .Sidestick => 0.09,
+        .HatClosed => 0.55,
+        .HatOpen => 0.65,
+        .TomLow => 0.42,
+        .TomMid => 0.36,
+        .TomHigh => 0.30,
+        .CongaLow => 0.28,
+        .CongaHigh => 0.24,
+        .Clap => 0.28,
+        .Cabasa => 0.14,
+        .Tambourine => 0.26,
+        .Cowbell => 0.24,
+        .Crash => 0.95,
+        .Ride => 0.90,
+    }
+    let n = (dur_s * fs).round().to_u64()
+    let raw = Vec.filled<f64>(n, 0.0)
+
+    // Shared oscillator / filter state for procedural percussion synthesis
+    let ph0: f64 = 0.0
+    let ph1: f64 = 0.0
+    let ph2: f64 = 0.0
+    let lp1: f64 = 0.0
+    let hp1: f64 = 0.0
+    let prev_n: f64 = 0.0
+
+    for i in 0..n {
+        let t = i.to_f64() * dt
+        let w = rng.noise()
+        // Simple 1-pole HP/LP helpers for noise shaping
+        hp1 = 0.72 * (hp1 + w - prev_n)
+        prev_n = w
+        lp1 = lp1 + 0.18 * (w - lp1)
+
+        let y: f64 = match voice {
+            .Bass => {
+                // Punchy acoustic studio kick: beater thump + fast pitch drop 142 -> 50 Hz
+                let f = 50.0 + 92.0 * (-t / 0.022).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f * dt)
+                let body = (retake.instruments.TAU * ph0).sin() * (-t / 0.072).exp()
+                let thump = (retake.instruments.TAU * 210.0 * t).sin() * (-t / 0.008).exp() * 0.42
+                let click = (hp1 * 0.65 + w * 0.35) * (-t / 0.0028).exp() * 0.48
+                body + thump + click
+            }
+            .Snare => {
+                // Classic LM-2 snappy studio snare: dual drum shell modes + crisp snare wires
+                let f1 = 182.0 + 48.0 * (-t / 0.012).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f1 * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + 324.0 * dt)
+                let shell = ((retake.instruments.TAU * ph0).sin() * 0.68
+                    + (retake.instruments.TAU * ph1).sin() * 0.32) * (-t / 0.042).exp()
+                let snap = (hp1 * 0.72 + w * 0.28) * (-t / 0.068).exp() * 0.88
+                let attack = w * (-t / 0.003).exp() * 0.45
+                shell + snap + attack
+            }
+            .Sidestick => {
+                // Tight woody rim click
+                let m1 = (retake.instruments.TAU * 430.0 * t).sin() * (-t / 0.014).exp()
+                let m2 = (retake.instruments.TAU * 1190.0 * t).sin() * (-t / 0.009).exp() * 0.75
+                let m3 = (retake.instruments.TAU * 2480.0 * t).sin() * (-t / 0.0045).exp() * 0.50
+                let imp = hp1 * (-t / 0.0018).exp() * 0.55
+                m1 + m2 + m3 + imp
+            }
+            .HatClosed => {
+                // Metallic hi-hat shimmer (shared sustained texture shaped by analog VCA decay)
+                let p1 = (retake.instruments.TAU * 3140.0 * t).sin()
+                let p2 = (retake.instruments.TAU * 4620.0 * t).sin()
+                let p3 = (retake.instruments.TAU * 6890.0 * t).sin()
+                let p4 = (retake.instruments.TAU * 8740.0 * t).sin()
+                let metal = (p1 + p2 + p3 + p4) * 0.22
+                let sizzle = hp1 * 0.82 + metal * 0.55
+                sizzle * (0.28 + 0.72 * (-t / 0.16).exp())
+            }
+            .HatOpen => {
+                let p1 = (retake.instruments.TAU * 3140.0 * t).sin()
+                let p2 = (retake.instruments.TAU * 4620.0 * t).sin()
+                let p3 = (retake.instruments.TAU * 6890.0 * t).sin()
+                let p4 = (retake.instruments.TAU * 8740.0 * t).sin()
+                let metal = (p1 + p2 + p3 + p4) * 0.24
+                let sizzle = hp1 * 0.80 + metal * 0.58
+                sizzle * (0.32 + 0.68 * (-t / 0.26).exp())
+            }
+            .TomLow => {
+                let f = 72.0 + 48.0 * (-t / 0.026).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + (f * 1.59) * dt)
+                let body = (retake.instruments.TAU * ph0).sin() * (-t / 0.135).exp()
+                let over = (retake.instruments.TAU * ph1).sin() * (-t / 0.055).exp() * 0.42
+                let stick = (hp1 * 0.6 + w * 0.4) * (-t / 0.004).exp() * 0.46
+                body + over + stick
+            }
+            .TomMid => {
+                let f = 104.0 + 62.0 * (-t / 0.022).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + (f * 1.59) * dt)
+                let body = (retake.instruments.TAU * ph0).sin() * (-t / 0.115).exp()
+                let over = (retake.instruments.TAU * ph1).sin() * (-t / 0.048).exp() * 0.44
+                let stick = (hp1 * 0.6 + w * 0.4) * (-t / 0.0035).exp() * 0.48
+                body + over + stick
+            }
+            .TomHigh => {
+                let f = 152.0 + 82.0 * (-t / 0.018).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + (f * 1.59) * dt)
+                let body = (retake.instruments.TAU * ph0).sin() * (-t / 0.095).exp()
+                let over = (retake.instruments.TAU * ph1).sin() * (-t / 0.040).exp() * 0.46
+                let stick = (hp1 * 0.6 + w * 0.4) * (-t / 0.0032).exp() * 0.50
+                body + over + stick
+            }
+            .CongaLow => {
+                let f = 162.0 + 38.0 * (-t / 0.014).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + (f * 1.82) * dt)
+                let body = (retake.instruments.TAU * ph0).sin() * (-t / 0.088).exp()
+                let over = (retake.instruments.TAU * ph1).sin() * (-t / 0.024).exp() * 0.36
+                let slap = hp1 * (-t / 0.0045).exp() * 0.38
+                body + over + slap
+            }
+            .CongaHigh => {
+                let f = 238.0 + 46.0 * (-t / 0.012).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + (f * 1.82) * dt)
+                let body = (retake.instruments.TAU * ph0).sin() * (-t / 0.072).exp()
+                let over = (retake.instruments.TAU * ph1).sin() * (-t / 0.020).exp() * 0.38
+                let slap = hp1 * (-t / 0.004).exp() * 0.42
+                body + over + slap
+            }
+            .Clap => {
+                // Multi-tap studio handclap: 4 staggered micro-bursts + room tail
+                let b0 = (-t / 0.0045).exp()
+                let b1 = if t >= 0.0105 { (-(t - 0.0105) / 0.0045).exp() } else { 0.0 }
+                let b2 = if t >= 0.0215 { (-(t - 0.0215) / 0.0045).exp() } else { 0.0 }
+                let tail = if t >= 0.0310 { (-(t - 0.0310) / 0.055).exp() * 0.85 } else { 0.0 }
+                let env = b0 * 0.85 + b1 * 0.90 + b2 * 0.95 + tail
+                let bp = (hp1 * 0.65 - lp1 * 0.45) + (retake.instruments.TAU * 1150.0 * t).sin() * 0.14
+                bp * env
+            }
+            .Cabasa => {
+                // Granular beaded shaker burst
+                let grain = 0.55 + 0.45 * (retake.instruments.TAU * 135.0 * t).sin()
+                let env = (1.0 - (-t / 0.008).exp()) * (-t / 0.036).exp()
+                hp1 * grain * env
+            }
+            .Tambourine => {
+                // Bright jingle shimmer + shaken envelope
+                let j1 = (retake.instruments.TAU * 3580.0 * t).sin()
+                let j2 = (retake.instruments.TAU * 5410.0 * t).sin()
+                let j3 = (retake.instruments.TAU * 7920.0 * t).sin()
+                let j4 = (retake.instruments.TAU * 9640.0 * t).sin()
+                let jingles = (j1 + j2 + j3 + j4) * 0.28 + hp1 * 0.65
+                let env = (1.0 - (-t / 0.006).exp()) * (-t / 0.072).exp()
+                jingles * env
+            }
+            .Cowbell => {
+                // Classic dual-mode metallic cowbell (545 Hz + 815 Hz + 1340 Hz)
+                let m1 = (retake.instruments.TAU * 545.0 * t).sin()
+                let m2 = (retake.instruments.TAU * 815.0 * t).sin() * 0.82
+                let m3 = (retake.instruments.TAU * 1340.0 * t).sin() * 0.38
+                let strike = hp1 * (-t / 0.0025).exp() * 0.40
+                (m1 + m2 + m3) * (-t / 0.068).exp() + strike
+            }
+            .Crash => {
+                // Lush bronze crash cymbal (inharmonic partials + broadband sizzle)
+                let c1 = (retake.instruments.TAU * 1480.0 * t).sin()
+                let c2 = (retake.instruments.TAU * 2390.0 * t).sin()
+                let c3 = (retake.instruments.TAU * 3770.0 * t).sin()
+                let c4 = (retake.instruments.TAU * 5620.0 * t).sin()
+                let c5 = (retake.instruments.TAU * 8140.0 * t).sin()
+                let metal = (c1 + c2 + c3 + c4 + c5) * 0.20 + hp1 * 0.72
+                let env = (0.35 * (-t / 0.065).exp() + 0.65 * (-t / 0.36).exp())
+                metal * env
+            }
+            .Ride => {
+                // Articulate ride ping + bronze wash
+                ph2 = retake.instruments.wrap_phase(ph2 + 2860.0 * dt)
+                let ping = ((retake.instruments.TAU * ph2).sin() * 0.70
+                    + (retake.instruments.TAU * 4320.0 * t).sin() * 0.45) * (-t / 0.085).exp()
+                let wash = ((retake.instruments.TAU * 5910.0 * t).sin() * 0.25
+                    + (retake.instruments.TAU * 7680.0 * t).sin() * 0.20
+                    + hp1 * 0.55) * (-t / 0.34).exp()
+                ping + wash
+            }
+        }
+        raw[i] = y
+    }
+
+    // Peak-normalize to 0.96 full-scale and quantize via exact AM6070 8-bit mu-law encoder
+    let peak: f64 = 1.0e-9
+    for i in 0..n {
+        let a = raw[i].abs()
+        if a > peak { peak = a }
+    }
+    let scale = 0.96 / peak
+    let rom = Vec.filled<u8>(n, 0x80u8)
+    for i in 0..n {
+        rom[i] = am6070_encode_unit(raw[i] * scale)
+    }
+    rom
+}
+
+/// Builds the truthful per-block provenance manifest for a LinnDrum render.
+pub fn block_tags(voice: VoiceKind, custom_rom: bool) -> Vec<retake.instruments.circuit.BlockTag> {
+    let tags: Vec<retake.instruments.circuit.BlockTag> = [
+        retake.instruments.circuit.BlockTag.new(
+            "eprom_table",
+            if custom_rom { .DigitalReconstruction } else { .Approximation },
+            if custom_rom {
+                "User-supplied 8-bit mu-law EPROM table stepped by 74LS393/CD4040 counter"
+            } else {
+                "Clean original synthesized percussion table quantized to AM6070 8-bit mu-law (no copyrighted Linn ROMs)"
+            },
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "variable_clock_zoh",
+            .CircuitDerived,
+            "Variable sample-rate clock VCO (14-42 kHz) + Zero-Order Hold staircase at oversampled analog rate",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "am6070_mulaw_dac",
+            .DigitalReconstruction,
+            "Exact AMD AM6070 8-bit mu-255 piecewise-linear companding DAC (256 codes, +-8031 -> +-2.0 Vpk)",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "analog_vca_decay_choke",
+            .CircuitDerived,
+            "Trapezoidal CapCompanion RC decay & Hi-Hat hardware choke (R_choke=1 kOhm) + diff-pair OTA VCA",
+        ),
+    ]
+    if voice.uses_cem3320() {
+        tags.push(retake.instruments.circuit.BlockTag.new(
+            "cem3320_dynamic_vcf",
+            .CircuitDerived,
+            "Curtis CEM3320 4-pole dynamic VCF (4x 300 pF, 100 kOhm) swept by RC decay envelope (Tom/Conga)",
+        ))
+    } else {
+        tags.push(retake.instruments.circuit.BlockTag.new(
+            "sallen_key_reconstruction_lpf",
+            .CircuitDerived,
+            "2-pole Butterworth Sallen-Key active reconstruction LPF solved via exact trapezoidal CapCompanion KCL",
+        ))
+    }
+    tags
+}
+
+// ============================================================================
+// Full Voice Render (`play_with_rom`, `play_model`, `play`)
+// ============================================================================
+
+/// Renders a LinnDrum (LM-2) voice through the full AM6070 + variable-clock ZOH +
+/// CEM3320/Sallen-Key + analog VCA/choke circuit chain using a caller-supplied 8-bit
+/// mu-law `rom` table (or synthesized clean table when called via `play_model`).
+pub fn play_with_rom(
+    t: retake.engine.Trigger,
+    p: Patch,
+    rom: Vec<u8>,
+    profile: retake.instruments.circuit.ModelProfile,
+    custom_rom: bool = true,
+) -> retake.instruments.circuit.CircuitOutput {
+    let vel = std.f64.clamp(t.gain, 0.10, 1.20)
+    let v_t = retake.instruments.circuit.thermal_voltage(profile.temp_kelvin)
+    let sc = std.f64.clamp(profile.tolerance_scale, 0.0, 2.0)
+    let us = profile.unit_seed
+    let slot = p.voice.slot_index()
+
+    // Variable sample-rate clock VCO (shifted by front-panel `tune` semitones + vintage spread)
+    let clk_spread = retake.instruments.circuit.component_spread(us, slot, 10, 0.015, sc)
+    let f_clk = std.f64.clamp(
+        p.clock_hz * std.f64.exp2(p.tune / 12.0) * clk_spread,
+        MIN_CLK_HZ,
+        MAX_CLK_HZ,
+    )
+
+    // Component-tolerance-adjusted RC capacitors
+    let c_filt = C_FILT_TC_F * retake.instruments.circuit.component_spread(us, slot, 11, 0.05, sc)
+    let c_vca = C_HH_DEC_F * retake.instruments.circuit.component_spread(us, slot, 12, 0.05, sc)
+    let r_filt = knob_to_ohm(p.filter_decay, 20000.0, 180000.0)
+
+    // Voice VCA decay resistance (Hi-Hat Closed/Open have distinct RC decay curves)
+    let r_vca: f64 = match p.voice {
+        .HatClosed => knob_to_ohm(p.decay, 10000.0, 82000.0),
+        .HatOpen => knob_to_ohm(p.decay, 90000.0, 320000.0),
+        .Crash => knob_to_ohm(p.decay, 180000.0, 560000.0),
+        .Ride => knob_to_ohm(p.decay, 160000.0, 520000.0),
+        _ => knob_to_ohm(p.decay, 55000.0, 380000.0),
+    }
+
+    let rom_len = rom.len()
+    let rom_dur_s = if rom_len > 0 { rom_len.to_f64() / f_clk } else { 0.1 }
+    let tau_vca = c_vca * r_vca
+    let dur_base = match p.voice {
+        .HatClosed => std.f64.min(tau_vca * 6.0 + 0.03, 0.65),
+        .HatOpen => std.f64.min(tau_vca * 5.0 + 0.04, 1.80),
+        _ => std.f64.max(rom_dur_s + 0.035, 0.08),
+    }
+    let dur_s = std.f64.clamp(dur_base, 0.08, 2.2)
+    let raw = retake.engine.Sound.new_capped(dur_s, t.max_frames)
+    let n_frames = raw.frames()
+
+    // Initialize RC envelopes
+    let filt_env = RcDecayEnv.new(c_filt, r_filt)
+    let vca_env = RcDecayEnv.new(c_vca, r_vca)
+    filt_env.trigger(1.0)
+    vca_env.trigger(vel)
+
+    // Oversampled analog domain (default 4x = 192 kHz)
+    let rates = retake.instruments.circuit.RateConverter.new(profile.oversample)
+    let os_fac = rates.factor
+    let dt_os = rates.step_dt(retake.instruments.RATE)
+    let dt_host = retake.instruments.INV_RATE
+
+    // Filter stage: CEM3320 for Toms & Congas, 2-pole Sallen-Key LPF for all other voices
+    let use_cem = p.voice.uses_cem3320()
+    let sweep_oct = std.f64.clamp(p.filter_sweep, 0.0, 1.0) * 4.0
+    let init_fc = std.f64.clamp(p.filter_cutoff_hz * std.f64.exp2(sweep_oct), 80.0, 16000.0)
+    let res01 = std.f64.clamp(p.resonance, 0.0, 0.90)
+    let vcf_params = retake.instruments.prophetx.Cem3320Params.for_voice(profile, slot, 1.0)
+    let cem_vcf = retake.instruments.prophetx.Cem3320Filter.new(
+        vcf_params,
+        retake.instruments.mix_seed(us, slot + 31),
+        os_fac,
+        init_fc,
+        res01,
+        profile.noise_enabled,
+    )
+    let lpf_spread = retake.instruments.circuit.component_spread(us, slot, 13, 0.03, sc)
+    let sk_fc = std.f64.clamp(p.lpf_hz * lpf_spread, 500.0, 20000.0)
+    let sk_lpf = SallenKeyLpf2.new(sk_fc, 0.7071067811865476, R_SK_OHM)
+
+    // Variable-clock binary counter + AM6070 ZOH latch state
+    let clk_phase: f64 = 0.0
+    let addr: u64 = 0
+    let v_dac: f64 = if rom_len > 0 { am6070_decode_volts(rom[0]) } else { 0.0 }
+    let loop_hat = p.voice == .HatOpen || p.voice == .HatClosed
+    let noise_rng = retake.engine.Rng.new(retake.instruments.mix_seed(t.seed, 0x4C494E01u64))
+
+    for i in 0..n_frames {
+        let out_buf: [f64; 8] = [0.0; 8]
+        let fc_trace: f64 = sk_fc
+        let env_trace: f64 = vca_env.v
+
+        for s in 0..os_fac {
+            let t_s = i.to_f64() * dt_host + s.to_f64() * dt_os
+
+            // 1. Variable-rate clock VCO -> binary address counter -> AM6070 ZOH latch
+            clk_phase += f_clk * dt_os
+            while clk_phase >= 1.0 {
+                clk_phase -= 1.0
+                if rom_len > 0 {
+                    if addr + 1 < rom_len {
+                        addr += 1
+                        v_dac = am6070_decode_volts(rom[addr])
+                    } else if loop_hat && rom_len > 512 {
+                        // Hardware Hi-Hat loops sustain portion of EPROM while VCA decays
+                        addr = rom_len / 3
+                        v_dac = am6070_decode_volts(rom[addr])
+                    } else {
+                        v_dac = 0.0
+                    }
+                }
+            }
+
+            // 2. Post-DAC analog filter (CEM3320 dynamic VCF on Toms/Congas; Sallen-Key LPF otherwise)
+            let v_th = if profile.noise_enabled { noise_rng.noise() * 4.0e-5 } else { 0.0 }
+            let v_filt = if use_cem {
+                let ef = filt_env.step_dt(dt_os)
+                let fc_inst = std.f64.clamp(
+                    p.filter_cutoff_hz * std.f64.exp2(sweep_oct * ef),
+                    80.0,
+                    16000.0,
+                )
+                fc_trace = fc_inst
+                cem_vcf.step_dt(v_dac + v_th, fc_inst, res01, dt_os)
+            } else {
+                sk_lpf.step_dt(v_dac + v_th, dt_os)
+            }
+
+            // 3. Analog VCA RC decay envelope (with hardware choke clamp when t_s >= choke_at_s)
+            let r_eff = if p.choke_at_s >= 0.0 && t_s >= p.choke_at_s {
+                R_HH_CHOKE_OHM
+            } else {
+                vca_env.r_ohm
+            }
+            let ev = vca_env.step_dt_r(dt_os, r_eff)
+            env_trace = ev
+
+            // For non-hat voices, keep VCA wide open during ROM body and gently gate the noise floor
+            let vca_ctrl = if loop_hat || p.choke_at_s >= 0.0 {
+                ev
+            } else {
+                vel * (0.35 + 0.65 * (ev / std.f64.max(vel, 1.0e-6)))
+            }
+            out_buf[s] = analog_ota_vca(v_filt, vca_ctrl, v_t)
+        }
+
+        let v_host = rates.decimate_from(out_buf)
+        let sample_raw = v_host / NOMINAL_AUDIO_VOLTS
+        raw.set(i, sample_raw, sample_raw)
+        raw.trace("clock", "Hz", i, f_clk)
+        raw.trace("cutoff", "Hz", i, fc_trace)
+        raw.trace("level", "", i, std.f64.clamp(env_trace, 0.0, 1.2))
+    }
+
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw,
+        p.level,
+        p.pan,
+        0.54,
+        0.66,
+        profile.host_limit,
+    )
+    hosted.traces = raw.traces.clone()
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: cem_vcf.stats,
+        profile,
+        blocks: block_tags(p.voice, custom_rom),
+        volts_per_unit: NOMINAL_AUDIO_VOLTS,
+    }
+}
+
+/// Renders a LinnDrum (LM-2) voice with its clean original synthesized 8-bit mu-law table
+/// and full component-level circuit diagnostics.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let rom = synthesize_voice_rom(p.voice, profile.unit_seed)
+    play_with_rom(t, p, rom, profile, false)
+}
+
+/// Standard Retake entry point returning hosted stereo `Sound`.
+pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    play_model(t, p, default_profile()).hosted
+}
+
+// --- Convenience Per-Voice Entry Points (All 16 LinnDrum LM-2 Voices) ---
+
+pub fn bass(t: retake.engine.Trigger, p: Patch = bass_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn snare(t: retake.engine.Trigger, p: Patch = snare_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn sidestick(t: retake.engine.Trigger, p: Patch = sidestick_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn hat_closed(t: retake.engine.Trigger, p: Patch = hat_closed_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn hat_open(t: retake.engine.Trigger, p: Patch = hat_open_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tom_low(t: retake.engine.Trigger, p: Patch = tom_low_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tom_mid(t: retake.engine.Trigger, p: Patch = tom_mid_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tom_high(t: retake.engine.Trigger, p: Patch = tom_high_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn conga_low(t: retake.engine.Trigger, p: Patch = conga_low_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn conga_high(t: retake.engine.Trigger, p: Patch = conga_high_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn clap(t: retake.engine.Trigger, p: Patch = clap_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn cabasa(t: retake.engine.Trigger, p: Patch = cabasa_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tambourine(t: retake.engine.Trigger, p: Patch = tambourine_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn cowbell(t: retake.engine.Trigger, p: Patch = cowbell_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn crash(t: retake.engine.Trigger, p: Patch = crash_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn ride(t: retake.engine.Trigger, p: Patch = ride_patch()) -> retake.engine.Sound { play(t, p) }
