@@ -1,0 +1,65 @@
+{
+  "engine": "sdsv",
+  "revision": "rev1",
+  "hardware_target": "Simmons SDS-V (1981) Analog Drum Synthesizer (Bass, Snare, Tom, Cymbal/Hi-Hat modules)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Simmons SDS-V recordings exist in this repository. All entries below are deterministic offline reference simulation fixtures or planned hardware capture protocols.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "vcf_in_sum / module_out_raw",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_sdsv_rev1_bench",
+      "script": "references/hardware/offline/sdsv_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "vco_pitch_bend_rc_and_bjt_shaper",
+        "cem3320_drum_vcf_convergence_and_sweep",
+        "click_transient_cr_differentiator",
+        "dual_ota_vca_tone_noise_balance"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "sdsv_cal_module_sweeps",
+      "checksum": null,
+      "unit_id": "TBD_SIMMONS_SDSV_1981",
+      "revision": "Rev 1 (1981 Musicaid / Simmons)",
+      "patch_settings": "Bass, Snare, Tom 1-3, Cymbal/Hi-Hat modules; isolated Tone, isolated Noise+VCF, isolated Click, and full mix",
+      "stimulus": "Calibrated 2.5 ms +10 V / +5 V / +2 V trigger pulses into pad inputs",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "sdsv_val_heldout_velocity_and_res",
+      "checksum": null,
+      "unit_id": "TBD_SIMMONS_SDSV_1981",
+      "revision": "Rev 1 (1981 Musicaid / Simmons)",
+      "patch_settings": "Held-out intermediate velocity (+6.5 V trigger), held-out CEM3320 resonance (70%), snare/tom/hat dynamic fills",
+      "stimulus": "Multi-velocity pulse train",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

@@ -1,0 +1,691 @@
+namespace retake.instruments.sdsv
+
+// Component-level physical circuit model of the Simmons SDS-V (1981) analog drum synthesizer.
+//
+// Hardware architecture (see `references/hardware/sdsv/rev1/`):
+// - Power rails: +/-15 V regulated analog supply (7815 / 7915)
+// - Trigger conditioner: piezo pad peak detector -> velocity CV + 2.5 ms trigger pulse
+// - Tone VCO: triangle-core integrator with exponential 1 V/oct pitch-bend RC decay envelope
+//   (`C_BEND = 1.0 uF`) and BJT differential-pair triangle-to-sine waveshaper (`diff_pair_iv`)
+// - Noise generator: reverse-biased BJT avalanche white noise + 3-pole RC pinking network
+// - Cymbal / Hi-Hat metallic source: 6 inharmonic PolyBLEP square-wave oscillators
+// - Filter: Curtis CEM3320 4-pole low-pass VCF (`retake.instruments.prophetx.Cem3320Filter`,
+//   4 x 300 pF, 100 kOhm, Pin 8/9 resonance OTA, zero artificial bass compensation) driven by
+//   an RC filter-sweep envelope (`C_FILT = 1.0 uF`)
+// - Click transient: passive CR differentiator (`C_CLK = 10 nF`, `R_CLK = 22 kOhm`, tau = 220 us)
+//   with soft diode clamping and resonant polycarbonate-pad band shaping
+// - Output stage: dual OTA VCAs (CA3080 / CEM3330 class via `diff_pair_iv`) controlled by
+//   independent Tone and Noise RC decay envelopes (`C_DEC = 2.2 uF`)
+//
+// Boundary calibration: 1.0 Retake sample (raw pre-host) == NOMINAL_AUDIO_VOLTS (2.0 V peak).
+// Hardware validation status: unverified (see `references/hardware/sdsv/rev1/validation.md`).
+
+/// Volts corresponding to unity (1.0) raw Retake sample amplitude at module output / VCF input.
+pub const NOMINAL_AUDIO_VOLTS: f64 = 2.0
+
+/// Nominal component values (SI units) from `references/hardware/sdsv/rev1/parts.csv`.
+pub const C_BEND_F: f64 = 1.0e-6
+pub const C_FILT_F: f64 = 1.0e-6
+pub const C_TONE_DEC_F: f64 = 2.2e-6
+pub const C_NOISE_DEC_F: f64 = 2.2e-6
+pub const C_CLK_F: f64 = 10.0e-9
+pub const R_CLK_OHM: f64 = 22000.0
+pub const VCA_V_LIN: f64 = 0.85
+
+/// SDS-V voice card module type.
+@derive(Copy, std.Eq)
+pub enum ModuleKind {
+    Bass,
+    Snare,
+    Tom,
+    HatClosed,
+    HatOpen,
+    Cymbal,
+}
+
+/// Front-panel parameters for a Simmons SDS-V drum module.
+@derive(Copy)
+pub struct Patch {
+    /// Voice card topology (Bass, Snare, Tom, HatClosed, HatOpen, Cymbal).
+    pub module: ModuleKind = .Tom,
+    /// Base VCO frequency in Hz (overridden by Trigger.hz[0] when present).
+    pub pitch_hz: f64 = 110.0,
+    /// Pitch trim in semitones (-12 .. +12).
+    pub tune: f64 = 0.0,
+    /// Pitch bend sweep depth in octaves (-2.0 .. +4.0; positive sweeps down from high to base).
+    pub bend_oct: f64 = 2.0,
+    /// Pitch bend RC decay time [0 .. 1] (R_bend: 10 kOhm .. 220 kOhm -> 10 ms .. 220 ms).
+    pub bend_decay: f64 = 0.32,
+    /// Tone VCA RC decay time [0 .. 1] (R_tone: 15 kOhm .. 470 kOhm -> 33 ms .. 1.03 s).
+    pub tone_decay: f64 = 0.42,
+    /// Noise / metallic VCA RC decay time [0 .. 1] (R_noise: 10 kOhm .. 470 kOhm -> 22 ms .. 1.03 s).
+    pub noise_decay: f64 = 0.34,
+    /// Tone-to-Noise/VCF balance [0 .. 1] (0.0 = 100% Tone VCO, 1.0 = 100% CEM3320 Filtered Noise).
+    pub balance: f64 = 0.28,
+    /// Noise spectral color [0 .. 1] (0.0 = white, 1.0 = pink).
+    pub noise_color: f64 = 0.35,
+    /// CEM3320 base cutoff frequency (Hz).
+    pub cutoff_hz: f64 = 750.0,
+    /// CEM3320 filter envelope sweep depth [0 .. 1] (0 .. 4.5 octaves above cutoff_hz).
+    pub filter_sweep: f64 = 0.65,
+    /// Filter sweep RC decay time [0 .. 1] (R_filt: 8 kOhm .. 330 kOhm -> 8 ms .. 330 ms).
+    pub filter_decay: f64 = 0.28,
+    /// CEM3320 Pin 8/9 resonance [0 .. 1].
+    pub resonance: f64 = 0.42,
+    /// CR differentiator click transient level [0 .. 1].
+    pub click: f64 = 0.55,
+    /// Stereo pan [-1 .. +1].
+    pub pan: f64 = 0.0,
+    /// Host output level scaling.
+    pub level: f64 = 0.44,
+}
+
+// ============================================================================
+// Factory SDS-V Presets
+// ============================================================================
+
+pub fn bass_80s() -> Patch {
+    Patch {
+        module: .Bass,
+        pitch_hz: 52.0,
+        bend_oct: 2.2,
+        bend_decay: 0.22,
+        tone_decay: 0.44,
+        noise_decay: 0.16,
+        balance: 0.12,
+        noise_color: 0.55,
+        cutoff_hz: 420.0,
+        filter_sweep: 0.50,
+        filter_decay: 0.18,
+        resonance: 0.35,
+        click: 0.62,
+        pan: 0.0,
+        level: 0.46,
+    }
+}
+
+pub fn bass_punch() -> Patch {
+    Patch {
+        module: .Bass,
+        pitch_hz: 58.0,
+        bend_oct: 1.8,
+        bend_decay: 0.14,
+        tone_decay: 0.32,
+        noise_decay: 0.10,
+        balance: 0.08,
+        noise_color: 0.60,
+        cutoff_hz: 520.0,
+        filter_sweep: 0.45,
+        filter_decay: 0.14,
+        resonance: 0.28,
+        click: 0.78,
+        pan: 0.0,
+        level: 0.46,
+    }
+}
+
+pub fn snare_classic() -> Patch {
+    Patch {
+        module: .Snare,
+        pitch_hz: 175.0,
+        bend_oct: 1.15,
+        bend_decay: 0.16,
+        tone_decay: 0.24,
+        noise_decay: 0.38,
+        balance: 0.64,
+        noise_color: 0.22,
+        cutoff_hz: 1100.0,
+        filter_sweep: 0.72,
+        filter_decay: 0.26,
+        resonance: 0.52,
+        click: 0.68,
+        pan: 0.0,
+        level: 0.42,
+    }
+}
+
+pub fn snare_gated() -> Patch {
+    Patch {
+        module: .Snare,
+        pitch_hz: 190.0,
+        bend_oct: 1.35,
+        bend_decay: 0.12,
+        tone_decay: 0.18,
+        noise_decay: 0.28,
+        balance: 0.72,
+        noise_color: 0.15,
+        cutoff_hz: 1450.0,
+        filter_sweep: 0.80,
+        filter_decay: 0.22,
+        resonance: 0.62,
+        click: 0.80,
+        pan: 0.0,
+        level: 0.42,
+    }
+}
+
+pub fn tom_low() -> Patch {
+    Patch {
+        module: .Tom,
+        pitch_hz: 78.0,
+        bend_oct: 2.3,
+        bend_decay: 0.34,
+        tone_decay: 0.52,
+        noise_decay: 0.26,
+        balance: 0.22,
+        noise_color: 0.40,
+        cutoff_hz: 620.0,
+        filter_sweep: 0.65,
+        filter_decay: 0.28,
+        resonance: 0.45,
+        click: 0.55,
+        pan: 0.32,
+        level: 0.44,
+    }
+}
+
+pub fn tom_mid() -> Patch {
+    Patch {
+        module: .Tom,
+        pitch_hz: 118.0,
+        bend_oct: 2.4,
+        bend_decay: 0.30,
+        tone_decay: 0.46,
+        noise_decay: 0.24,
+        balance: 0.24,
+        noise_color: 0.35,
+        cutoff_hz: 820.0,
+        filter_sweep: 0.68,
+        filter_decay: 0.26,
+        resonance: 0.48,
+        click: 0.58,
+        pan: -0.10,
+        level: 0.44,
+    }
+}
+
+pub fn tom_high() -> Patch {
+    Patch {
+        module: .Tom,
+        pitch_hz: 172.0,
+        bend_oct: 2.5,
+        bend_decay: 0.26,
+        tone_decay: 0.38,
+        noise_decay: 0.22,
+        balance: 0.26,
+        noise_color: 0.30,
+        cutoff_hz: 1050.0,
+        filter_sweep: 0.70,
+        filter_decay: 0.24,
+        resonance: 0.50,
+        click: 0.62,
+        pan: -0.35,
+        level: 0.42,
+    }
+}
+
+pub fn hat_closed_patch() -> Patch {
+    Patch {
+        module: .HatClosed,
+        pitch_hz: 320.0,
+        bend_oct: 0.0,
+        bend_decay: 0.05,
+        tone_decay: 0.08,
+        noise_decay: 0.09,
+        balance: 0.92,
+        noise_color: 0.05,
+        cutoff_hz: 4200.0,
+        filter_sweep: 0.45,
+        filter_decay: 0.08,
+        resonance: 0.48,
+        click: 0.52,
+        pan: -0.22,
+        level: 0.34,
+    }
+}
+
+pub fn hat_open_patch() -> Patch {
+    Patch {
+        module: .HatOpen,
+        pitch_hz: 320.0,
+        bend_oct: 0.0,
+        bend_decay: 0.05,
+        tone_decay: 0.48,
+        noise_decay: 0.54,
+        balance: 0.92,
+        noise_color: 0.08,
+        cutoff_hz: 3800.0,
+        filter_sweep: 0.40,
+        filter_decay: 0.35,
+        resonance: 0.45,
+        click: 0.45,
+        pan: -0.22,
+        level: 0.34,
+    }
+}
+
+pub fn cymbal_crash_patch() -> Patch {
+    Patch {
+        module: .Cymbal,
+        pitch_hz: 260.0,
+        bend_oct: 0.0,
+        bend_decay: 0.05,
+        tone_decay: 0.75,
+        noise_decay: 0.82,
+        balance: 0.95,
+        noise_color: 0.12,
+        cutoff_hz: 3400.0,
+        filter_sweep: 0.52,
+        filter_decay: 0.55,
+        resonance: 0.42,
+        click: 0.40,
+        pan: 0.28,
+        level: 0.34,
+    }
+}
+
+// ============================================================================
+// Component-Level Circuit Primitives (SI Units)
+// ============================================================================
+
+/// Default SDS-V ModelProfile (4x oversampling, vintage component spread, noise enabled).
+pub fn default_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .ProphetRev3,
+        unit_seed: 0x5344535631393831u64, // "SDSV1981"
+        oversample: 4,
+        temp_kelvin: retake.instruments.circuit.T_NOMINAL,
+        tolerance_scale: 1.0,
+        noise_enabled: true,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+/// Clean nominal bench profile (zero component spread, no thermal noise floor).
+pub fn nominal_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        tolerance_scale: 0.0,
+        noise_enabled: false,
+        ..default_profile()
+    }
+}
+
+/// First-order RC decay envelope solved via exact trapezoidal `CapCompanion` KCL.
+/// Models `C` discharging through resistor `R` to AGND: `i_C + v/R = 0`.
+@derive(Copy)
+pub struct RcDecayEnv {
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub r_ohm: f64,
+    pub v: f64 = 0.0,
+}
+
+pub fn RcDecayEnv.new(c_farad: f64, r_ohm: f64) -> RcDecayEnv {
+    RcDecayEnv {
+        cap: retake.instruments.circuit.CapCompanion.new(c_farad, 0.0),
+        r_ohm: std.f64.max(r_ohm, 1.0),
+        v: 0.0,
+    }
+}
+
+/// Charges the envelope capacitor instantaneously to `v_peak` (trigger pulse peak).
+pub fn RcDecayEnv.trigger(mut e: RcDecayEnv, v_peak: f64) {
+    e.v = v_peak
+    e.cap = retake.instruments.circuit.CapCompanion {
+        c: e.cap.c,
+        v_prev: v_peak,
+        i_prev: -v_peak / e.r_ohm,
+    }
+}
+
+/// Steps the RC discharge circuit by `dt` seconds via exact trapezoidal KCL.
+@inline
+pub fn RcDecayEnv.step_dt(mut e: RcDecayEnv, dt: f64) -> f64 {
+    let g_c = e.cap.conductance(dt)
+    let i_eq = e.cap.history_current(dt) // i_C = g_c * v + i_eq
+    let g_r = 1.0 / e.r_ohm
+    // KCL: g_c * v + i_eq + g_r * v = 0 => v = -i_eq / (g_c + g_r)
+    let v_now = retake.instruments.flush_denormal(-i_eq / (g_c + g_r))
+    e.cap.commit(v_now, dt)
+    e.v = v_now
+    v_now
+}
+
+/// Passive CR high-pass differentiator for the Simmons SDS-V Click transient
+/// (`C_CLK = 10 nF` in series with trigger pulse, `R_CLK = 22 kOhm` to AGND, tau = 220 us).
+@derive(Copy)
+pub struct ClickDifferentiator {
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub r_ohm: f64,
+    pub v_out: f64 = 0.0,
+}
+
+pub fn ClickDifferentiator.new(c_farad: f64 = C_CLK_F, r_ohm: f64 = R_CLK_OHM) -> ClickDifferentiator {
+    ClickDifferentiator {
+        cap: retake.instruments.circuit.CapCompanion.new(c_farad, 0.0),
+        r_ohm: std.f64.max(r_ohm, 1.0),
+        v_out: 0.0,
+    }
+}
+
+/// Steps the CR differentiator with trigger voltage `v_trig` over `dt` seconds.
+@inline
+pub fn ClickDifferentiator.step_dt(mut c: ClickDifferentiator, v_trig: f64, dt: f64) -> f64 {
+    let g_c = c.cap.conductance(dt)
+    let i_eq = c.cap.history_current(dt) // i_C = g_c * (v_trig - v_out) + i_eq
+    let g_r = 1.0 / c.r_ohm
+    // KCL at v_out: i_C = g_r * v_out => (g_c + g_r) * v_out = g_c * v_trig + i_eq
+    let v_now = retake.instruments.flush_denormal((g_c * v_trig + i_eq) / (g_c + g_r))
+    c.cap.commit(v_trig - v_now, dt)
+    c.v_out = v_now
+    v_now
+}
+
+/// Triangle-core VCO with BJT differential-pair triangle-to-sine waveshaper (`diff_pair_iv`).
+@derive(Copy)
+pub struct SdsvVco {
+    pub phase: f64 = 0.0,
+    pub v_t: f64 = retake.instruments.circuit.VT_NOMINAL,
+    /// Drive ratio into BJT differential pair (`1.45` -> classic ~1.3% THD rounded sine).
+    pub shaper_drive: f64 = 1.45,
+}
+
+pub fn SdsvVco.new(v_t: f64 = retake.instruments.circuit.VT_NOMINAL) -> SdsvVco {
+    SdsvVco { phase: 0.0, v_t, shaper_drive: 1.45 }
+}
+
+/// Advances the triangle-core VCO by `dt` seconds at instantaneous frequency `freq_hz`
+/// and returns shaped tone voltage (Volts, ~2.0 V peak).
+@inline
+pub fn SdsvVco.step_dt(mut o: SdsvVco, freq_hz: f64, dt: f64) -> f64 {
+    let f = std.f64.clamp(freq_hz, 15.0, 18000.0)
+    o.phase = retake.instruments.wrap_phase(o.phase + f * dt)
+    let tri = 1.0 - 4.0 * (o.phase - 0.5).abs() // [-1, +1]
+    let v_diff = tri * (2.0 * o.v_t * o.shaper_drive)
+    let dp = retake.instruments.circuit.diff_pair_iv(v_diff, 1.0, 1.0, o.v_t)
+    let norm = 1.0 / o.shaper_drive.tanh()
+    NOMINAL_AUDIO_VOLTS * dp.i_diff * norm
+}
+
+/// Reverse-biased BJT avalanche white noise + 3-pole RC pinking network.
+@derive(Copy)
+pub struct SdsvNoiseGen {
+    pub rng: retake.engine.Rng,
+    pub b0: f64 = 0.0,
+    pub b1: f64 = 0.0,
+    pub b2: f64 = 0.0,
+}
+
+pub fn SdsvNoiseGen.new(seed: u64) -> SdsvNoiseGen {
+    SdsvNoiseGen { rng: retake.engine.Rng.new(seed) }
+}
+
+/// Generates one noise sample in Volts (`color = 0` white, `color = 1` pink).
+@inline
+pub fn SdsvNoiseGen.next_v(mut n: SdsvNoiseGen, color: f64) -> f64 {
+    let w = n.rng.noise()
+    // 3-pole RC pinking approximation calibrated for 48 kHz host rate
+    n.b0 = retake.instruments.flush_denormal(0.99765 * n.b0 + w * 0.0990460)
+    n.b1 = retake.instruments.flush_denormal(0.96300 * n.b1 + w * 0.2965164)
+    n.b2 = retake.instruments.flush_denormal(0.57000 * n.b2 + w * 1.0526913)
+    let pink = (n.b0 + n.b1 + n.b2 + w * 0.1848) * 0.28
+    let c = std.f64.clamp(color, 0.0, 1.0)
+    NOMINAL_AUDIO_VOLTS * std.f64.lerp(w, pink, c)
+}
+
+/// Soft-saturating CA3080 / CEM3330 OTA VCA using `diff_pair_iv` with resistive input divider.
+@inline
+pub fn ota_vca(v_sig: f64, ctrl_norm: f64, v_t: f64 = retake.instruments.circuit.VT_NOMINAL) -> f64 {
+    let g = std.f64.max(ctrl_norm, 0.0)
+    if g <= 1.0e-12 { return 0.0 }
+    // Resistive input attenuator maps +/-VCA_V_LIN to +/-2*V_T at the OTA BJT differential pair
+    let v_diff = v_sig * (2.0 * v_t / VCA_V_LIN)
+    let dp = retake.instruments.circuit.diff_pair_iv(v_diff, 1.0, 1.0, v_t)
+    g * VCA_V_LIN * dp.i_diff
+}
+
+/// Maps normalized knob [0..1] exponentially onto resistance `[r_min, r_max]` (Ohms).
+@inline
+priv fn knob_to_ohm(knob: f64, r_min: f64, r_max: f64) -> f64 {
+    let k = std.f64.clamp(knob, 0.0, 1.0)
+    r_min * std.f64.pow(r_max / r_min, k)
+}
+
+/// Builds the truthful per-block provenance manifest for an SDS-V render.
+pub fn block_tags(module: ModuleKind) -> Vec<retake.instruments.circuit.BlockTag> {
+    let tags: Vec<retake.instruments.circuit.BlockTag> = [
+        retake.instruments.circuit.BlockTag.new(
+            "rc_envelopes",
+            .CircuitDerived,
+            "Pitch-bend, filter-sweep, and dual VCA decay RC networks solved via CapCompanion KCL (unverified on hardware)",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "cem3320_vcf",
+            .CircuitDerived,
+            "Curtis CEM3320 4-pole OTA VCF (4x 300 pF, 100 kOhm, Pin 8/9 resonance; internal OTA cells Approximation)",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "click_differentiator",
+            .CircuitDerived,
+            "Passive CR differentiator (10 nF, 22 kOhm, tau = 220 us) + band-shaping approximation",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "tone_vco",
+            .Approximation,
+            "Exponential triangle-core VCO with BJT diff-pair sine shaper",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "noise_and_vca",
+            .Approximation,
+            "Avalanche white/pink noise bus + CA3080/CEM3330 OTA dual VCA",
+        ),
+    ]
+    if module == .HatClosed || module == .HatOpen || module == .Cymbal {
+        tags.push(retake.instruments.circuit.BlockTag.new(
+            "cymbal_metallic_cluster",
+            .Approximation,
+            "6-oscillator inharmonic CMOS square-wave metallic cluster feeding CEM3320 VCF",
+        ))
+    }
+    tags
+}
+
+// ============================================================================
+// Full Module Render (`play_model` and `play`)
+// ============================================================================
+
+/// Renders a Simmons SDS-V drum hit with full component-level circuit diagnostics,
+/// keeping raw hardware output strictly separate from Retake host processing.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let vel = std.f64.clamp(t.gain, 0.10, 1.20)
+    let v_t = retake.instruments.circuit.thermal_voltage(profile.temp_kelvin)
+    let sc = std.f64.clamp(profile.tolerance_scale, 0.0, 2.0)
+    let us = profile.unit_seed
+    let voice_idx: u64 = match p.module {
+        .Bass => 0,
+        .Snare => 1,
+        .Tom => 2,
+        .HatClosed => 3,
+        .HatOpen => 4,
+        .Cymbal => 5,
+    }
+
+    // Component-tolerance-adjusted RC values
+    let c_bend = C_BEND_F * retake.instruments.circuit.component_spread(us, voice_idx, 1, 0.05, sc)
+    let c_filt = C_FILT_F * retake.instruments.circuit.component_spread(us, voice_idx, 2, 0.05, sc)
+    let c_tone = C_TONE_DEC_F * retake.instruments.circuit.component_spread(us, voice_idx, 3, 0.05, sc)
+    let c_noise = C_NOISE_DEC_F * retake.instruments.circuit.component_spread(us, voice_idx, 4, 0.05, sc)
+    let c_clk = C_CLK_F * retake.instruments.circuit.component_spread(us, voice_idx, 5, 0.05, sc)
+
+    let r_bend = knob_to_ohm(p.bend_decay, 10000.0, 220000.0)
+    let r_filt = knob_to_ohm(p.filter_decay, 8000.0, 330000.0)
+    let r_tone = knob_to_ohm(p.tone_decay, 15000.0, 470000.0)
+    let r_noise = knob_to_ohm(p.noise_decay, 10000.0, 470000.0)
+
+    let tau_tone = c_tone * r_tone
+    let tau_noise = c_noise * r_noise
+    let is_metallic = p.module == .HatClosed || p.module == .HatOpen || p.module == .Cymbal
+    let max_tau = std.f64.max(tau_tone, tau_noise)
+    // 6.5 * tau gives ~-56 dB tail decay
+    let dur_sec = std.f64.clamp(max_tau * 6.5 + 0.06, 0.08, 3.2)
+    let raw = retake.engine.Sound.new_capped(dur_sec, t.max_frames)
+    let n_frames = raw.frames()
+
+    // Base frequency (Trigger.hz[0] overrides patch pitch_hz when supplied)
+    let f0_raw = if t.hz.is_empty() { p.pitch_hz } else { t.hz[0] }
+    let tune_ratio = std.f64.exp2(p.tune / 12.0)
+    let f_base = std.f64.clamp(f0_raw * tune_ratio, 22.0, 2000.0)
+
+    // Initialize RC envelopes & trigger them
+    let bend_env = RcDecayEnv.new(c_bend, r_bend)
+    let filt_env = RcDecayEnv.new(c_filt, r_filt)
+    let tone_env = RcDecayEnv.new(c_tone, r_tone)
+    let noise_env = RcDecayEnv.new(c_noise, r_noise)
+    bend_env.trigger(1.0)
+    filt_env.trigger(0.70 + 0.30 * vel)
+    tone_env.trigger(vel)
+    noise_env.trigger(vel)
+
+    // Click differentiator + resonant polycarbonate-pad shaping bandpass
+    let click_diff = ClickDifferentiator.new(c_clk, R_CLK_OHM)
+    let click_bp = retake.instruments.Biquad {}
+    let click_hz = match p.module {
+        .Bass => 1850.0,
+        .Snare => 3200.0,
+        .Tom => 2600.0,
+        _ => 4800.0,
+    }
+    click_bp.set_bandpass(click_hz, 1.35)
+
+    // Tone VCO & Noise Generator
+    let vco = SdsvVco.new(v_t)
+    let noise_gen = SdsvNoiseGen.new(retake.instruments.mix_seed(t.seed, 0x5D5001u64))
+
+    // Cymbal / Hi-Hat 6-oscillator inharmonic metallic square cluster
+    let metal_rng = retake.engine.Rng.new(retake.instruments.mix_seed(t.seed, 0x5D5002u64))
+    let m_freqs: [f64; 6] = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0]
+    let m_phase: [f64; 6] = [
+        metal_rng.unit(), metal_rng.unit(), metal_rng.unit(),
+        metal_rng.unit(), metal_rng.unit(), metal_rng.unit(),
+    ]
+    let metal_hp = retake.instruments.Biquad {}
+    let hp_hz = if p.module == .Cymbal { 2200.0 } else { 4200.0 }
+    metal_hp.set_highpass(hp_hz, 0.72)
+
+    // Curtis CEM3320 4-pole low-pass VCF (reusing Retake's coupled nodal solver)
+    let vcf_params = retake.instruments.prophetx.Cem3320Params.for_voice(profile, voice_idx, 1.0)
+    let sweep_oct = std.f64.clamp(p.filter_sweep, 0.0, 1.0) * 4.5
+    let init_fc = std.f64.clamp(p.cutoff_hz * std.f64.exp2(sweep_oct * filt_env.v), 40.0, 16000.0)
+    let res01 = std.f64.clamp(p.resonance, 0.0, 0.96)
+    let vcf = retake.instruments.prophetx.Cem3320Filter.new(
+        vcf_params,
+        retake.instruments.mix_seed(us, voice_idx + 77),
+        profile.oversample,
+        init_fc,
+        res01,
+        profile.noise_enabled,
+    )
+
+    let dt_host = retake.instruments.INV_RATE
+    let bal = std.f64.clamp(p.balance, 0.0, 1.0)
+    let click_lvl = std.f64.clamp(p.click, 0.0, 1.0)
+    let trig_v_peak = 10.0 * vel
+
+    for i in 0..n_frames {
+        let t_s = i.to_f64() * dt_host
+
+        // 1. Advance RC envelopes
+        let e_bend = if i == 0 { bend_env.v } else { bend_env.step_dt(dt_host) }
+        let e_filt = if i == 0 { filt_env.v } else { filt_env.step_dt(dt_host) }
+        let e_tone = if i == 0 { tone_env.v } else { tone_env.step_dt(dt_host) }
+        let e_noise = if i == 0 { noise_env.v } else { noise_env.step_dt(dt_host) }
+
+        // 2. Pitch-bent Tone VCO
+        let f_inst = std.f64.clamp(f_base * std.f64.exp2(p.bend_oct * e_bend), 18.0, 14000.0)
+        let v_tone_raw = if is_metallic { 0.0 } else { vco.step_dt(f_inst, dt_host) }
+        let v_tone_vca = ota_vca(v_tone_raw, e_tone * (1.0 - bal), v_t)
+
+        // 3. Noise / Metallic source -> CEM3320 4-pole VCF -> Noise OTA VCA
+        let v_noise_src = noise_gen.next_v(p.noise_color)
+        let v_vcf_in = if is_metallic {
+            let metal: f64 = 0.0
+            for m in 0..6u64 {
+                let dt_m = std.f64.clamp(m_freqs[m] * tune_ratio * dt_host, 0.0, 0.45)
+                m_phase[m] = retake.instruments.wrap_phase(m_phase[m] + dt_m)
+                let pm = m_phase[m]
+                let raw_sq = if pm < 0.5 { 1.0 } else { -1.0 }
+                let bl_sq = raw_sq
+                    + retake.instruments.poly_blep(pm, dt_m)
+                    - retake.instruments.poly_blep(retake.instruments.wrap_phase(pm - 0.5), dt_m)
+                metal += bl_sq * 0.22
+            }
+            let m_hp = metal_hp.process(metal * NOMINAL_AUDIO_VOLTS)
+            m_hp * 0.55 + v_noise_src * 0.55
+        } else {
+            v_noise_src
+        }
+
+        let fc_inst = std.f64.clamp(p.cutoff_hz * std.f64.exp2(sweep_oct * e_filt), 40.0, 16000.0)
+        let v_vcf_out = vcf.tick(v_vcf_in / NOMINAL_AUDIO_VOLTS, fc_inst, res01) * NOMINAL_AUDIO_VOLTS
+        let v_noise_vca = ota_vca(v_vcf_out, e_noise * bal, v_t)
+
+        // 4. CR Differentiator Click Transient (+10 V * vel pulse, 40 us rise, 2.5 ms width)
+        let v_trig = if t_s < 40.0e-6 {
+            trig_v_peak * (t_s / 40.0e-6)
+        } else if t_s < 2.5e-3 {
+            trig_v_peak
+        } else {
+            0.0
+        }
+        let v_clk_raw = click_diff.step_dt(v_trig, dt_host)
+        // Soft diode clamp at ~1.4 V + resonant pad shaping
+        let (clk_t, _) = retake.instruments.circuit.tanh_sech2(v_clk_raw / 1.4)
+        let v_clk = click_bp.process(1.4 * clk_t) * click_lvl * 1.25
+
+        // 5. Module summing op-amp -> raw boundary (1.0 Retake sample == 2.0 V)
+        let v_sum = v_tone_vca + v_noise_vca + v_clk
+        let sample_raw = v_sum / NOMINAL_AUDIO_VOLTS
+        raw.set(i, sample_raw, sample_raw)
+        raw.trace("pitch", "Hz", i, f_inst)
+        raw.trace("cutoff", "Hz", i, fc_inst)
+        raw.trace("level", "", i, std.f64.min(1.0, std.f64.max(e_tone * (1.0 - bal), e_noise * bal)))
+    }
+
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw,
+        p.level,
+        p.pan,
+        0.52,
+        0.64,
+        profile.host_limit,
+    )
+    hosted.traces = raw.traces.clone()
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: vcf.stats,
+        profile,
+        blocks: block_tags(p.module),
+        volts_per_unit: NOMINAL_AUDIO_VOLTS,
+    }
+}
+
+/// Standard Retake entry point returning hosted stereo `Sound`.
+pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    play_model(t, p, default_profile()).hosted
+}
+
+// --- Convenience Drum Voice Entry Points (matching `drumx.blood` ergonomics) ---
+
+pub fn bass(t: retake.engine.Trigger, p: Patch = bass_80s()) -> retake.engine.Sound { play(t, p) }
+pub fn snare(t: retake.engine.Trigger, p: Patch = snare_classic()) -> retake.engine.Sound { play(t, p) }
+pub fn tom(t: retake.engine.Trigger, p: Patch = tom_mid()) -> retake.engine.Sound { play(t, p) }
+pub fn hat_closed(t: retake.engine.Trigger, p: Patch = hat_closed_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn hat_open(t: retake.engine.Trigger, p: Patch = hat_open_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn cymbal(t: retake.engine.Trigger, p: Patch = cymbal_crash_patch()) -> retake.engine.Sound { play(t, p) }

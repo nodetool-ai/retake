@@ -1,0 +1,389 @@
+namespace retake.instruments.sdsv
+
+// Comprehensive circuit & musical verification suite for Simmons SDS-V (1981).
+// Every test name includes both `circuit` and `sdsv` so both
+// `blood test instruments --release -k circuit` and `-k sdsv` execute them.
+
+priv fn sdsv_trig(sound: str, hz: Vec<f64>, seed: u64, gain: f64 = 0.9, max_frames: u64 = 0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: sound.clone(),
+        gate: 0.25,
+        hz: hz.clone(),
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+        max_frames,
+    }
+}
+
+priv fn has_trace(s: retake.engine.Sound, name: str) -> bool {
+    for tr in s.traces {
+        if tr.name == name { return true }
+    }
+    false
+}
+
+priv fn dft_mag(samples: Vec<f64>, fs: f64, freq_hz: f64) -> f64 {
+    let n = samples.len()
+    if n == 0 { return 0.0 }
+    let nf = n.to_f64()
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let w_sum: f64 = 0.0
+    for i in 0..n {
+        let i_f = i.to_f64()
+        let w = 0.5 * (1.0 - (retake.instruments.TAU * i_f / nf).cos())
+        let ang = retake.instruments.TAU * freq_hz * i_f / fs
+        let xw = samples[i] * w
+        re += xw * ang.cos()
+        im -= xw * ang.sin()
+        w_sum += w
+    }
+    2.0 * (re * re + im * im).sqrt() / std.f64.max(w_sum, 1.0e-12)
+}
+
+priv fn ratio_db(num: f64, den: f64) -> f64 {
+    20.0 * std.f64.log10(std.f64.max(num, 1.0e-12) / std.f64.max(den, 1.0e-12))
+}
+
+priv fn rms_range(s: retake.engine.Sound, start_frame: u64, end_frame: u64) -> f64 {
+    let n = s.frames()
+    let a = std.num.min(start_frame, n)
+    let b = std.num.min(end_frame, n)
+    if b <= a { return 0.0 }
+    let sq: f64 = 0.0
+    for i in a..b {
+        let l = s.samples[i * 2].to_f64()
+        let r = s.samples[i * 2 + 1].to_f64()
+        sq += 0.5 * (l * l + r * r)
+    }
+    (sq / (b - a).to_f64()).sqrt()
+}
+
+priv fn peak_range(s: retake.engine.Sound, start_frame: u64, end_frame: u64) -> f64 {
+    let n = s.frames()
+    let a = std.num.min(start_frame, n)
+    let b = std.num.min(end_frame, n)
+    let pk: f64 = 0.0
+    for i in a..b {
+        let l = s.samples[i * 2].to_f64().abs()
+        let r = s.samples[i * 2 + 1].to_f64().abs()
+        if l > pk { pk = l }
+        if r > pk { pk = r }
+    }
+    pk
+}
+
+priv fn assert_healthy_sound(s: retake.engine.Sound, min_rms: f64, max_peak: f64) {
+    assert s.frames() > 240
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let av = v.abs()
+        if av > peak { peak = av }
+        sq += v * v
+    }
+    let rms = (sq / s.samples.len().to_f64()).sqrt()
+    assert peak < max_peak
+    assert rms > min_rms
+}
+
+// ============================================================================
+// 1. VCO Pitch-Bend RC Envelope & BJT Sine Shaper vs Offline Ref
+// ============================================================================
+
+test "circuit sdsv: rc pitch bend envelope and bjt sine shaper match offline ref" {
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+
+    // Exact match to `sdsv_ref.py`: C = 1.0 uF, R = 47 kOhm (tau = 47 ms), 5 V peak, 0.5 oct/V, f_base = 80 Hz
+    let env = RcDecayEnv.new(1.0e-6, 47000.0)
+    env.trigger(5.0)
+    let f_base = 80.0
+    let tau = 0.047
+
+    let idx_10 = (0.010 * fs4).round().to_u64()
+    let idx_47 = (0.047 * fs4).round().to_u64()
+    let idx_188 = (0.188 * fs4).round().to_u64()
+    let f_0 = f_base * std.f64.exp2(env.v * 0.5)
+    let f_10: f64 = 0.0
+    let f_47: f64 = 0.0
+    let f_188: f64 = 0.0
+    let max_err: f64 = 0.0
+
+    for i in 1..=(idx_188 + 4) {
+        let v = env.step_dt(dt4)
+        let t_s = i.to_f64() * dt4
+        let v_exact = 5.0 * (-t_s / tau).exp()
+        let err = (v - v_exact).abs()
+        if err > max_err { max_err = err }
+        let f_inst = f_base * std.f64.exp2(v * 0.5)
+        if i == idx_10 { f_10 = f_inst }
+        if i == idx_47 { f_47 = f_inst }
+        if i == idx_188 { f_188 = f_inst }
+    }
+
+    assert max_err < 1.0e-4
+    // Cross-check against `sdsv_ref.py` trajectory: 452.548 -> 324.661 -> 151.338 -> 82.580 Hz
+    assert (f_0 - 452.548).abs() < 0.05
+    assert (f_10 - 324.661).abs() < 0.5
+    assert (f_47 - 151.338).abs() < 0.5
+    assert (f_188 - 82.580).abs() < 0.5
+    assert f_0 > f_10 && f_10 > f_47 && f_47 > f_188
+
+    // BJT differential-pair triangle-to-sine shaper steady-state harmonics at 80 Hz
+    let vco = SdsvVco.new()
+    let n_steady = (0.050 * fs4).round().to_u64() // exact 4 cycles of 80 Hz
+    let buf = Vec.filled<f64>(n_steady, 0.0)
+    for i in 0..n_steady {
+        buf[i] = vco.step_dt(80.0, dt4)
+    }
+    let h1 = dft_mag(buf, fs4, 80.0)
+    let h3 = dft_mag(buf, fs4, 240.0)
+    let h5 = dft_mag(buf, fs4, 400.0)
+    let h3_dbc = ratio_db(h3, h1)
+    let h5_dbc = ratio_db(h5, h1)
+    // Offline ref: H3 = -42.39 dBc, H5 = -39.48 dBc
+    assert (h3_dbc - (-42.39)).abs() < 1.0
+    assert (h5_dbc - (-39.48)).abs() < 1.0
+
+    // Rendered SDS-V Tom pitch-bend check: early zero-crossing rate >> late zero-crossing rate
+    let p_tom = Patch { balance: 0.0, click: 0.0, bend_oct: 2.5, bend_decay: 0.28, ..tom_mid() }
+    let out = play_model(sdsv_trig("sdsv_tom", [], 42, 0.9), p_tom, nominal_profile())
+    assert out.is_clean()
+    assert has_trace(out.hosted, "pitch")
+    let zc_early: u64 = 0
+    let zc_late: u64 = 0
+    for i in 1..960u64 {
+        let a = out.raw.samples[(i - 1) * 2].to_f64()
+        let b = out.raw.samples[i * 2].to_f64()
+        if (a <= 0.0 && b > 0.0) || (a >= 0.0 && b < 0.0) { zc_early += 1 }
+    }
+    let late_start: u64 = 4800
+    let late_end: u64 = 5760
+    for i in (late_start + 1)..late_end {
+        let a = out.raw.samples[(i - 1) * 2].to_f64()
+        let b = out.raw.samples[i * 2].to_f64()
+        if (a <= 0.0 && b > 0.0) || (a >= 0.0 && b < 0.0) { zc_late += 1 }
+    }
+    assert zc_early > zc_late * 2
+}
+
+// ============================================================================
+// 2. Click Transient CR Differentiator vs Offline Ref
+// ============================================================================
+
+test "circuit sdsv: click transient cr differentiator matches offline ref and boosts attack" {
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let clk = ClickDifferentiator.new(C_CLK_F, R_CLK_OHM)
+
+    let n_tot = (0.004 * fs4).round().to_u64()
+    let idx_1ms = (0.001 * fs4).round().to_u64()
+    let peak_pos: f64 = 0.0
+    let peak_us: f64 = 0.0
+    let v_1ms: f64 = 0.0
+
+    for i in 0..n_tot {
+        let t_s = i.to_f64() * dt4
+        let v_trig = if t_s < 40.0e-6 {
+            10.0 * (t_s / 40.0e-6)
+        } else if t_s < 2.5e-3 {
+            10.0
+        } else {
+            0.0
+        }
+        let y = clk.step_dt(v_trig, dt4)
+        assert y.is_finite()
+        if y > peak_pos {
+            peak_pos = y
+            peak_us = t_s * 1.0e6
+        }
+        if i == idx_1ms { v_1ms = y }
+    }
+
+    // Cross-check against `sdsv_ref.py`: peak_v = 9.0783 V, peak_time_us = 41.67 us, level_at_1ms_v = 0.11644 V
+    assert (peak_pos - 9.0783).abs() < 0.05
+    assert (peak_us - 41.67).abs() < 8.0
+    assert (v_1ms - 0.11644).abs() < 0.02
+
+    // Full module check: click=0.9 boosts early 0..3 ms attack peak & HF snap over click=0.0 without altering late tail
+    let p_no_clk = Patch { click: 0.0, balance: 0.0, ..bass_80s() }
+    let p_hi_clk = Patch { click: 0.9, balance: 0.0, ..bass_80s() }
+    let o0 = play_model(sdsv_trig("sdsv_bass", [], 101, 0.9), p_no_clk, nominal_profile())
+    let o1 = play_model(sdsv_trig("sdsv_bass", [], 101, 0.9), p_hi_clk, nominal_profile())
+    assert o0.is_clean() && o1.is_clean()
+
+    let pk0 = peak_range(o0.raw, 0, 144)
+    let pk1 = peak_range(o1.raw, 0, 144)
+    let hf0: f64 = 0.0
+    let hf1: f64 = 0.0
+    for i in 1..144u64 {
+        hf0 += (o0.raw.samples[i * 2].to_f64() - o0.raw.samples[(i - 1) * 2].to_f64()).abs()
+        hf1 += (o1.raw.samples[i * 2].to_f64() - o1.raw.samples[(i - 1) * 2].to_f64()).abs()
+    }
+    let late0 = rms_range(o0.raw, 4800, 9600) // 100..200 ms
+    let late1 = rms_range(o1.raw, 4800, 9600)
+    assert pk1 > pk0 * 1.15
+    assert hf1 > hf0 * 1.50
+    assert (late1 - late0).abs() < 0.01
+}
+
+// ============================================================================
+// 3. CEM3320 4-Pole VCF Cutoff, Resonance, Dynamic Sweep & Step-Size Convergence
+// ============================================================================
+
+test "circuit sdsv: cem3320 vcf cutoff resonance sweep and step-size convergence" {
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let dt8 = 0.5 * dt4
+
+    // A. Step-size convergence (4x vs 8x < 0.1 dB on passband probe)
+    let f4 = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 7, 4, 1500.0, 0.55, false,
+    )
+    let f8 = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 7, 8, 1500.0, 0.55, false,
+    )
+    let skip: u64 = 1920
+    let win: u64 = 1920
+    let b4 = Vec.filled<f64>(win, 0.0)
+    let b8 = Vec.filled<f64>(win, 0.0)
+    for n in 0..(skip + win) {
+        let t0 = n.to_f64() * dt4
+        let x0 = 0.05 * (retake.instruments.TAU * 400.0 * t0).sin()
+        let xh = 0.05 * (retake.instruments.TAU * 400.0 * (t0 + dt8)).sin()
+        let y4 = f4.step_dt(x0, 1500.0, 0.55, dt4)
+        let _ = f8.step_dt(x0, 1500.0, 0.55, dt8)
+        let y8 = f8.step_dt(xh, 1500.0, 0.55, dt8)
+        if n >= skip {
+            b4[n - skip] = y4
+            b8[n - skip] = y8
+        }
+    }
+    let db4 = ratio_db(dft_mag(b4, fs4, 400.0), 0.05)
+    let db8 = ratio_db(dft_mag(b8, fs4, 400.0), 0.05)
+    assert (db4 - db8).abs() < 0.1
+    assert f4.stats.failures == 0 && f8.stats.failures == 0
+
+    // B. Resonance boost at cutoff f = fc = 1200 Hz
+    let f_lo_res = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 9, 4, 1200.0, 0.0, false,
+    )
+    let f_hi_res = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 9, 4, 1200.0, 0.80, false,
+    )
+    let bl = Vec.filled<f64>(win, 0.0)
+    let bh = Vec.filled<f64>(win, 0.0)
+    for n in 0..(skip + win) {
+        let x = 0.02 * (retake.instruments.TAU * 1200.0 * n.to_f64() * dt4).sin()
+        let yl = f_lo_res.step_dt(x, 1200.0, 0.0, dt4)
+        let yh = f_hi_res.step_dt(x, 1200.0, 0.80, dt4)
+        if n >= skip {
+            bl[n - skip] = yl
+            bh[n - skip] = yh
+        }
+    }
+    let g_lo = ratio_db(dft_mag(bl, fs4, 1200.0), 0.02)
+    let g_hi = ratio_db(dft_mag(bh, fs4, 1200.0), 0.02)
+    assert g_hi > g_lo + 10.0
+
+    // C. Rendered SDS-V noise snare: higher cutoff increases overall HF brightness
+    let p_dark = Patch { balance: 1.0, click: 0.0, cutoff_hz: 320.0, filter_sweep: 0.0, resonance: 0.15, ..snare_classic() }
+    let p_bright = Patch { balance: 1.0, click: 0.0, cutoff_hz: 4500.0, filter_sweep: 0.0, resonance: 0.15, ..snare_classic() }
+    let od = play_model(sdsv_trig("sdsv_snare", [], 77, 0.9), p_dark, nominal_profile())
+    let ob = play_model(sdsv_trig("sdsv_snare", [], 77, 0.9), p_bright, nominal_profile())
+    assert od.is_clean() && ob.is_clean()
+    assert rms_range(ob.raw, 200, 4000) > rms_range(od.raw, 200, 4000) * 1.8
+}
+
+// ============================================================================
+// 4. Dual OTA VCA Tone / Noise Balance Verification
+// ============================================================================
+
+test "circuit sdsv: dual ota vca tone noise balance sweep" {
+    // Direct OTA VCA balance linearity matching `sdsv_ref.py`
+    let v_t = retake.instruments.circuit.VT_NOMINAL
+    let t_only = ota_vca(0.6, 1.0, v_t)
+    let n_only = ota_vca(0.6, 0.0, v_t)
+    assert t_only > 0.45 && t_only < 0.60
+    assert n_only == 0.0
+
+    // Rendered balance sweep: balance=0 is pure VCO tone; balance=1 is pure CEM3320 filtered noise
+    let p_tone = Patch { balance: 0.0, click: 0.0, bend_oct: 0.0, pitch_hz: 160.0, ..snare_classic() }
+    let p_mid = Patch { balance: 0.5, click: 0.0, bend_oct: 0.0, pitch_hz: 160.0, ..snare_classic() }
+    let p_noise = Patch { balance: 1.0, click: 0.0, bend_oct: 0.0, pitch_hz: 160.0, ..snare_classic() }
+
+    let ot = play_model(sdsv_trig("sdsv_bal", [], 202, 0.9), p_tone, nominal_profile())
+    let om = play_model(sdsv_trig("sdsv_bal", [], 202, 0.9), p_mid, nominal_profile())
+    let on = play_model(sdsv_trig("sdsv_bal", [], 202, 0.9), p_noise, nominal_profile())
+    assert ot.is_clean() && om.is_clean() && on.is_clean()
+
+    // Measure 160 Hz fundamental energy vs high-frequency diff energy (|x[i] - x[i-1]|)
+    let win: u64 = 2400
+    let bt = Vec.filled<f64>(win, 0.0)
+    let bn = Vec.filled<f64>(win, 0.0)
+    let hf_t: f64 = 0.0
+    let hf_m: f64 = 0.0
+    let hf_n: f64 = 0.0
+    for i in 1..win {
+        bt[i] = ot.raw.samples[i * 2].to_f64()
+        bn[i] = on.raw.samples[i * 2].to_f64()
+        hf_t += (ot.raw.samples[i * 2].to_f64() - ot.raw.samples[(i - 1) * 2].to_f64()).abs()
+        hf_m += (om.raw.samples[i * 2].to_f64() - om.raw.samples[(i - 1) * 2].to_f64()).abs()
+        hf_n += (on.raw.samples[i * 2].to_f64() - on.raw.samples[(i - 1) * 2].to_f64()).abs()
+    }
+    let f160_tone = dft_mag(bt, retake.instruments.RATE, 160.0)
+    let f160_noise = dft_mag(bn, retake.instruments.RATE, 160.0)
+    assert f160_tone > f160_noise * 4.0
+    assert hf_n > hf_m && hf_m > hf_t
+}
+
+// ============================================================================
+// 5. All SDS-V Modules, Factory Presets, Entry Points & Provenance Manifest
+// ============================================================================
+
+test "circuit sdsv: all modules bass snare toms hats cymbal finite healthy and provenance" {
+    let presets: [Patch; 10] = [
+        bass_80s(),
+        bass_punch(),
+        snare_classic(),
+        snare_gated(),
+        tom_low(),
+        tom_mid(),
+        tom_high(),
+        hat_closed_patch(),
+        hat_open_patch(),
+        cymbal_crash_patch(),
+    ]
+
+    for k in 0..10u64 {
+        let out = play_model(sdsv_trig("sdsv_all", [], 1000 + k, 0.9), presets[k], default_profile())
+        assert out.is_clean()
+        assert out.solver.failures == 0
+        assert out.volts_per_unit == NOMINAL_AUDIO_VOLTS
+        assert out.blocks.len() >= 5
+        assert_healthy_sound(out.hosted, 0.002, 0.72)
+        assert has_trace(out.hosted, "pitch")
+        assert has_trace(out.hosted, "cutoff")
+        assert has_trace(out.hosted, "level")
+    }
+
+    // Convenience drum entry points (matching drumx.blood ergonomics)
+    assert_healthy_sound(bass(sdsv_trig("bass", [], 11, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(snare(sdsv_trig("snare", [], 12, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(tom(sdsv_trig("tom", [], 13, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(hat_closed(sdsv_trig("ch", [], 14, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(hat_open(sdsv_trig("oh", [], 15, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(cymbal(sdsv_trig("cym", [], 16, 0.9)), 0.002, 0.72)
+
+    // Open hi-hat sustains significantly longer than closed hi-hat
+    let ch_s = hat_closed(sdsv_trig("ch_len", [], 21, 0.9))
+    let oh_s = hat_open(sdsv_trig("oh_len", [], 21, 0.9))
+    assert oh_s.frames() > ch_s.frames() * 2
+    assert peak_range(oh_s, 4000, 8000) > 0.01
+}

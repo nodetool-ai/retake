@@ -1,0 +1,15 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,Motherboard +15V rail,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,Motherboard -15V rail,none,N/A,Circuit-derived
+trig_peak_cv,AGND,V,0.0 V idle,~100 kOhm,<100 Ohm,0.0 to +10.0 Vpk,Piezo peak detector output,none,velocity scale,Circuit-derived
+bend_env_cv,AGND,V,0.0 V idle,>1 MOhm (TL072),10-220 kOhm,0.0 to +8.0 V,Pitch bend RC capacitor C_BEND,none,0.5 oct/V,Circuit-derived
+vco_tone_out,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,Sine-shaped triangle VCO output,pitch (Hz),0.5 unit/V,Approximation
+noise_bus,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,White/pink noise generator buffer out,none,0.5 unit/V,Approximation
+filt_env_cv,AGND,V,0.0 V idle,>1 MOhm (TL072),8-330 kOhm,0.0 to +10.0 V,Filter sweep RC capacitor C_FILT,cutoff (Hz),1 V/oct to CEM3320 Pin 12,Circuit-derived
+vcf_in_sum,AGND,V,0.0 V (virtual gnd),100 kOhm,virtual gnd,-2.0 to +2.0 Vpk,CEM3320 Pin 1 audio summing node,none,1.0 Retake sample = 2.0 Vpk,Circuit-derived
+vcf_pole1..4,AGND,V,0.0 V nominal,1 MOhm (IC internal),high-Z buffer,-2.4 to +2.4 Vpk,CEM3320 pole capacitors C_P1..C_P4,none,0.5 unit/V,Circuit-derived
+vcf_out,AGND,V,0.0 V nominal,1 MOhm,~1 kOhm,-2.4 to +2.4 Vpk,CEM3320 Pin 10 4-pole LP output,none,0.5 unit/V,Circuit-derived
+click_out,AGND,V,0.0 V idle,22 kOhm,<1 kOhm,-1.5 to +9.1 Vpk,CR differentiator C_CLK/R_CLK junction,none,scaled by click pot,Circuit-derived
+tone_vca_cv,AGND,V,0.0 V idle,>1 MOhm,15-470 kOhm,0.0 to +10.0 V,Tone VCA decay capacitor C_TONE_DEC,level (composite),0.1 unit/V,Circuit-derived
+noise_vca_cv,AGND,V,0.0 V idle,>1 MOhm,10-470 kOhm,0.0 to +10.0 V,Noise VCA decay capacitor C_NOISE_DEC,level (composite),0.1 unit/V,Circuit-derived
+module_out_raw,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,Module output summing op-amp before host stage,raw Sound output,1.0 Retake sample = 2.0 Vpk,Approximation

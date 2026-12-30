@@ -1,0 +1,23 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+U_PSU_POS,LM7815,+15.0 V regulator,unverified,+-2%,26.85,Circuit-derived,fixed,Main PSU positive analog rail distributed to all 7 voice slots
+U_PSU_NEG,LM7915,-15.0 V regulator,unverified,+-2%,26.85,Circuit-derived,fixed,Main PSU negative analog rail distributed to all 7 voice slots
+U_VCF,CEM3320,4-pole OTA VCF IC,unverified,IC lot spread,26.85,Circuit-derived (pinout) / Approximation (internal cells),fixed,Curtis 4-pole low-pass VCF filtering drum noise & cymbal metallic mix
+C_P1..C_P4,Polystyrene capacitor,300 pF,unverified,+-2.5%,26.85,Circuit-derived,fixed,4 CEM3320 integrating pole capacitors
+R_IN_VCF,Metal film resistor,100 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Noise/metallic audio summing resistor into CEM3320 Pin 1
+R_F1..R_F4,Metal film resistor,100 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,CEM3320 stage feedback resistors
+R_LEAK,Effective pole shunt,20 MOhm - 500 MOhm,unverified,est.,26.85,Approximation,fitted,Models finite capacitor/buffer DC leakage on pole nodes
+R_RES_IN,Pin 8/9 res OTA input,3.6 kOhm,unverified,datasheet nominal,26.85,Circuit-derived (S2 datasheet),fixed,CEM3320 resonance VCA input impedance
+C_BEND,Film/tantalum capacitor,1.0 uF,unverified,+-5%,26.85,Circuit-derived,fixed,Pitch-bend RC decay envelope capacitor
+R_BEND,Pot + series resistor,10 kOhm - 220 kOhm,unverified,+-10%,26.85,Circuit-derived,fixed,Pitch-bend RC decay time constant (47 kOhm nominal = 47 ms)
+C_FILT,Film/tantalum capacitor,1.0 uF,unverified,+-5%,26.85,Circuit-derived,fixed,Filter sweep RC decay envelope capacitor
+R_FILT,Pot + series resistor,8 kOhm - 330 kOhm,unverified,+-10%,26.85,Circuit-derived,fixed,Filter sweep RC decay time constant (33 kOhm nominal = 33 ms)
+C_TONE_DEC,Film/tantalum capacitor,2.2 uF,unverified,+-5%,26.85,Circuit-derived,fixed,Tone VCA decay envelope capacitor
+R_TONE_DEC,Pot + series resistor,15 kOhm - 470 kOhm,unverified,+-10%,26.85,Circuit-derived,fixed,Tone VCA decay time constant
+C_NOISE_DEC,Film/tantalum capacitor,2.2 uF,unverified,+-5%,26.85,Circuit-derived,fixed,Noise VCA decay envelope capacitor
+R_NOISE_DEC,Pot + series resistor,10 kOhm - 470 kOhm,unverified,+-10%,26.85,Circuit-derived,fixed,Noise VCA decay time constant
+C_CLK,Polyester capacitor,10 nF,unverified,+-5%,26.85,Circuit-derived,fixed,Click transient CR differentiator series capacitor
+R_CLK,Metal film resistor,22 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Click transient CR differentiator shunt resistor (tau = 220 us)
+Q_NOISE,BC184 / 2N3904 NPN,Reverse-biased E-B junction,unverified,device spread,26.85,Approximation,fixed,Avalanche white noise generator buffered by TL072
+Q_SHAPER,Matched NPN diff pair,2N3904 / CA3046 class,unverified,device spread,26.85,Approximation,fixed,Triangle-to-sine VCO waveshaper (soft tanh rounding)
+U_VCA,CEM3330 / CA3080,Dual OTA VCA IC,unverified,IC lot spread,26.85,Approximation,fixed,Independent Tone and Noise VCA stages with soft differential-pair limiting
+U_METAL,CD40106 / CMOS Schmitt,6x metallic oscillators,unverified,+-5%,26.85,Approximation,fixed,Cymbal / Hi-Hat card inharmonic metallic square-wave cluster
