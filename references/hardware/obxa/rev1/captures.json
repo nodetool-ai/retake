@@ -1,0 +1,70 @@
+{
+  "engine": "obxa",
+  "revision": "rev1",
+  "hardware_target": "Oberheim OB-Xa (Rev A/B Voice Card: 2x CEM3340, CEM3320 2/4-Pole VCF, 2x CEM3310, Motherboard Pan Pots)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Oberheim OB-Xa recordings exist in this repository. All entries below are planned hardware capture protocols or deterministic offline reference simulation fixtures. Never treat missing captures as a hardware pass.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "vcf_in_sum / stereo_bus_lr",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_obxa_rev1_bench",
+      "script": "references/hardware/offline/obxa_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "cem3320_2pole_vs_4pole_transfer_slopes",
+        "cem3320_resonance_peak_and_bass_retention",
+        "cem3320_large_signal_saturation_h1_h5",
+        "cem3320_step_size_convergence_2x_4x_8x",
+        "voice_card_8voice_trim_and_pan_spread"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "obxa_cal_2pole_4pole_sweep",
+      "checksum": null,
+      "unit_id": "TBD_OBERHEIM_OBXA_UNIT",
+      "revision": "Voice Card Rev A/B",
+      "tuning": "A4=440Hz, auto-tuned after 30 min warm-up",
+      "patch_settings": "Single voice, VCO 1 saw only, 2-pole vs 4-pole switch, 5 cutoffs x 5 resonances x 3 input drive levels",
+      "stimulus": "Direct VCF input sine sweep + steady 250 Hz sine",
+      "controller_timing": "Static CV holds, 3 s per step",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm balanced stereo line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "obxa_val_stereo_chords_sync_xmod",
+      "checksum": null,
+      "unit_id": "TBD_OBERHEIM_OBXA_UNIT",
+      "revision": "Voice Card Rev A/B",
+      "tuning": "A4=440Hz",
+      "patch_settings": "8-voice stereo pan-pot spread chord (Jump Brass 2-pole), hard sync lead (Filter EG -> VCO 2), 4-pole funk bass, X-Mod bell",
+      "stimulus": "Played diagnostic MIDI sequences recorded in stereo L/R",
+      "controller_timing": "Gate 0.5 s / 1.5 s, repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm balanced stereo line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

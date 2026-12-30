@@ -1,0 +1,1258 @@
+namespace retake.instruments.obxa
+
+// Component-level physical circuit model of the Oberheim OB-Xa (1980-1983)
+// polyphonic analog synthesizer (Rev A/B Voice Card).
+//
+// Hardware architecture (see `references/hardware/obxa/rev1/`):
+// - Power rails: +/-15.0 V regulated analog rails, +5.0 V digital logic
+// - Dual CEM3340 VCOs per voice card:
+//   - Sawtooth & Pulse (PWM) waveforms with fractional-sample PolyBLEP,
+//     finite core reset droop (1.5 us), and 22 kHz flyback bandwidth
+//   - VCO 1 -> VCO 2 exact fractional-sample Hard Sync with reset recovery
+//   - Filter EG -> VCO 2 pitch sweep (classic OB-Xa sync lead modulation)
+//   - Cross-modulation (X-Mod: VCO 2 -> VCO 1 FM & optional filter FM)
+// - Switchable 2-pole (12 dB/oct, SEM-inspired) / 4-pole (24 dB/oct) CEM3320 VCF:
+//   - Coupled nodal KCL + trapezoidal `CapCompanion` + damped Newton-Raphson solver
+//   - 4x 300 pF polystyrene pole caps, 100 kOhm summing/feedback resistors, 500 MOhm leak
+//   - 2-pole mode: Stages 0-1 active with positive bandpass feedback (v0 - v1) via Pin 8 OTA
+//     -> -12 dB/oct rolloff, unity DC passband retention under resonance, onset at k_2 ~= 2.0
+//   - 4-pole mode: Stages 0-3 active with negative feedback (-v3) via Pin 8 OTA
+//     -> -24 dB/oct rolloff, natural 1/(1+k) passband drop, onset at k_4 ~= 4.0
+// - Dual CEM3310 exponential RC ADSR envelopes (Filter & Volume):
+//   - 5.0 V peak, 6.65 V attack charge rail (1.33x Curtis curve), partial-charge retrigger
+// - Voice OTA VCA (CEM3360/CA3280 class, 8.5 V linear headroom) + Motherboard
+//   Per-Voice Pan-Pot Stereo Summing Bus (`voice_pan_spread`)
+// - Deterministic per-voice component tolerances keyed strictly by `(unit_seed, voice_idx, comp_id)`
+//
+// Boundary calibration: 1.0 Retake sample (raw pre-host) == NOMINAL_AUDIO_VOLTS (2.0 V peak).
+// Hardware validation status: unverified (see `references/hardware/obxa/rev1/validation.md`).
+
+/// Volts corresponding to unity (1.0) raw Retake sample amplitude at VCF input & stereo bus.
+pub const NOMINAL_AUDIO_VOLTS: f64 = 2.0
+
+/// Default OB-Xa specimen seed (`"OBXAREV1"` in ASCII).
+pub const OBXA_DEFAULT_UNIT_SEED: u64 = 0x4F42584152455631u64
+
+/// Component IDs for deterministic unit/voice trims (independent of note event seed).
+pub const COMP_VCF_CAP_BASE: u64 = 100
+pub const COMP_VCF_RF_BASE: u64 = 110
+pub const COMP_VCF_OFFSET_BASE: u64 = 120
+pub const COMP_VCF_CUTOFF_TRIM: u64 = 130
+pub const COMP_VCF_RES_TRIM: u64 = 131
+pub const COMP_VCF_THERMAL_STREAM: u64 = 140
+pub const COMP_VCO1_TUNE: u64 = 200
+pub const COMP_VCO2_TUNE: u64 = 201
+pub const COMP_VCO1_PW: u64 = 202
+pub const COMP_VCO2_PW: u64 = 203
+pub const COMP_DRIFT_RATE: u64 = 204
+pub const COMP_EG_FILT_CAP: u64 = 210
+pub const COMP_EG_AMP_CAP: u64 = 211
+pub const COMP_VCA_GAIN: u64 = 220
+pub const COMP_VOICE_PAN: u64 = 221
+pub const COMP_NOISE_AUDIO_STREAM: u64 = 230
+pub const COMP_EVENT_OSC_PHASE: u64 = 240
+
+/// Front-panel & voice-card parameters for the Oberheim OB-Xa.
+@derive(Copy)
+pub struct ObxaPatch {
+    /// Filter slope mode: `2` = 12 dB/oct (2-pole SEM-inspired), `4` = 24 dB/oct (4-pole Curtis).
+    pub filter_poles: i64 = 2,
+    /// Per-voice analog component tolerance & thermal drift depth [0.0 .. 1.0].
+    pub vintage: f64 = 0.40,
+    /// Motherboard per-voice pan-pot stereo spread [0.0 = mono center .. 1.0 = full OB-Xa wide].
+    pub voice_pan_spread: f64 = 0.72,
+    /// Portamento / glide amount [0.0 .. 1.0].
+    pub glide: f64 = 0.0,
+
+    // --- VCO 1 (CEM3340, Hard Sync Master) ---
+    pub osc1_semi: f64 = 0.0,
+    pub osc1_saw: bool = true,
+    pub osc1_pulse: bool = false,
+    pub osc1_pw: f64 = 0.50,
+
+    // --- VCO 2 (CEM3340, Hard Sync Slave & X-Mod Source) ---
+    pub osc2_semi: f64 = 0.0,
+    pub osc2_fine: f64 = 0.09,
+    pub osc2_saw: bool = true,
+    pub osc2_pulse: bool = false,
+    pub osc2_pw: f64 = 0.50,
+    /// Hard-sync VCO 2 to VCO 1 reset edges.
+    pub osc2_sync: bool = false,
+    /// Filter Envelope -> VCO 2 pitch sweep in semitones (classic OB-Xa sync sweep).
+    pub fenv_to_osc2: f64 = 0.0,
+
+    // --- Voice Mixer ---
+    pub osc1_level: f64 = 0.90,
+    pub osc2_level: f64 = 0.85,
+    pub noise_level: f64 = 0.0,
+
+    // --- Cross-Modulation (X-Mod: VCO 2 -> VCO 1 FM & Filter) ---
+    pub xmod: f64 = 0.0,
+    pub xmod_to_filter: bool = false,
+
+    // --- Shared Modulation LFO ---
+    pub lfo_rate: f64 = 0.35,
+    pub lfo_depth: f64 = 0.0,
+    pub lfo_to_freq1: bool = false,
+    pub lfo_to_freq2: bool = false,
+    pub lfo_to_pw1: bool = false,
+    pub lfo_to_pw2: bool = false,
+    pub lfo_to_filter: bool = false,
+
+    // --- Switchable CEM3320 VCF ---
+    pub filter_cutoff: f64 = 0.48,
+    pub filter_res: f64 = 0.20,
+    pub filter_env_amt: f64 = 0.45,
+    /// Keyboard tracking: 0 = Off, 1 = Half, 2 = Full.
+    pub filter_kbd: i64 = 1,
+
+    // --- CEM3310 Filter Envelope ---
+    pub filter_attack: f64 = 0.04,
+    pub filter_decay: f64 = 0.36,
+    pub filter_sustain: f64 = 0.42,
+    pub filter_release: f64 = 0.28,
+
+    // --- CEM3310 Volume (Amp) Envelope ---
+    pub amp_attack: f64 = 0.015,
+    pub amp_decay: f64 = 0.32,
+    pub amp_sustain: f64 = 0.85,
+    pub amp_release: f64 = 0.28,
+
+    // --- Master Output Level ---
+    pub output_gain: f64 = 0.36,
+}
+
+/// Default circuit profile for Oberheim OB-Xa (4x oversampled, vintage spread enabled).
+pub fn default_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .ProphetRev3,
+        unit_seed: OBXA_DEFAULT_UNIT_SEED,
+        model_version: 1,
+        trim_id: 0,
+        oversample: 4,
+        temp_kelvin: 300.15,
+        tolerance_scale: 1.0,
+        noise_enabled: true,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+/// Clean nominal bench profile (zero tolerance spread, zero thermal/audio noise).
+pub fn nominal_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        tolerance_scale: 0.0,
+        noise_enabled: false,
+        ..default_profile()
+    }
+}
+
+// ============================================================================
+// Iconic Oberheim OB-Xa Presets
+// ============================================================================
+
+/// 1. Iconic 1984 "Jump" OB-Xa 2-pole sawtooth brass (wide stereo voice pan, bright punch).
+pub fn jump_brass() -> ObxaPatch {
+    ObxaPatch {
+        filter_poles: 2,
+        vintage: 0.45,
+        voice_pan_spread: 0.82,
+        osc1_saw: true, osc1_pulse: false, osc1_semi: 0.0,
+        osc2_saw: true, osc2_pulse: false, osc2_semi: 0.0, osc2_fine: 0.11,
+        osc1_level: 0.92, osc2_level: 0.88, noise_level: 0.0,
+        filter_cutoff: 0.50, filter_res: 0.16, filter_env_amt: 0.48, filter_kbd: 1,
+        filter_attack: 0.025, filter_decay: 0.34, filter_sustain: 0.56, filter_release: 0.24,
+        amp_attack: 0.012, amp_decay: 0.28, amp_sustain: 0.90, amp_release: 0.22,
+        output_gain: 0.36,
+    }
+}
+
+/// 2. Lush, airy Oberheim 2-pole wide stereo pad with slow PWM movement.
+pub fn wide_2pole_pad() -> ObxaPatch {
+    ObxaPatch {
+        filter_poles: 2,
+        vintage: 0.55,
+        voice_pan_spread: 0.95,
+        osc1_saw: true, osc1_pulse: true, osc1_pw: 0.44,
+        osc2_saw: true, osc2_pulse: false, osc2_fine: 0.15,
+        osc1_level: 0.80, osc2_level: 0.80, noise_level: 0.02,
+        lfo_rate: 0.28, lfo_depth: 0.34, lfo_to_pw1: true, lfo_to_filter: true,
+        filter_cutoff: 0.42, filter_res: 0.24, filter_env_amt: 0.32, filter_kbd: 1,
+        filter_attack: 0.44, filter_decay: 0.58, filter_sustain: 0.72, filter_release: 0.52,
+        amp_attack: 0.38, amp_decay: 0.48, amp_sustain: 0.88, amp_release: 0.50,
+        output_gain: 0.35,
+    }
+}
+
+/// 3. Aggressive OB-Xa hard-sync lead (VCO 2 synced to VCO 1, Filter EG sweeping VCO 2 pitch).
+pub fn sync_lead() -> ObxaPatch {
+    ObxaPatch {
+        filter_poles: 4,
+        vintage: 0.30,
+        voice_pan_spread: 0.20,
+        glide: 0.14,
+        osc1_saw: true, osc1_pulse: false, osc1_semi: 0.0,
+        osc2_saw: true, osc2_pulse: true, osc2_pw: 0.42, osc2_semi: 7.0, osc2_fine: 0.0,
+        osc2_sync: true,
+        fenv_to_osc2: 24.0,
+        osc1_level: 0.28, osc2_level: 0.96,
+        filter_cutoff: 0.64, filter_res: 0.32, filter_env_amt: 0.34, filter_kbd: 2,
+        filter_attack: 0.015, filter_decay: 0.36, filter_sustain: 0.20, filter_release: 0.22,
+        amp_attack: 0.008, amp_decay: 0.24, amp_sustain: 0.90, amp_release: 0.20,
+        output_gain: 0.38,
+    }
+}
+
+/// 4. Tight, punchy 4-pole (24 dB/oct) OB-Xa funk synth bass.
+pub fn funk_4pole_bass() -> ObxaPatch {
+    ObxaPatch {
+        filter_poles: 4,
+        vintage: 0.24,
+        voice_pan_spread: 0.10,
+        osc1_semi: -12.0, osc1_saw: true, osc1_pulse: false,
+        osc2_semi: -12.0, osc2_fine: 0.07, osc2_saw: false, osc2_pulse: true, osc2_pw: 0.32,
+        osc1_level: 0.92, osc2_level: 0.86,
+        filter_cutoff: 0.22, filter_res: 0.38, filter_env_amt: 0.66, filter_kbd: 1,
+        filter_attack: 0.004, filter_decay: 0.24, filter_sustain: 0.14, filter_release: 0.16,
+        amp_attack: 0.004, amp_decay: 0.26, amp_sustain: 0.74, amp_release: 0.16,
+        output_gain: 0.40,
+    }
+}
+
+/// 5. Classic 80s Oberheim polyphonic string ensemble (2-pole, detuned saws + PWM chorus feel).
+pub fn poly_strings() -> ObxaPatch {
+    ObxaPatch {
+        filter_poles: 2,
+        vintage: 0.58,
+        voice_pan_spread: 0.90,
+        osc1_saw: true, osc1_pulse: true, osc1_pw: 0.38,
+        osc2_saw: true, osc2_pulse: false, osc2_fine: 0.17,
+        osc1_level: 0.78, osc2_level: 0.82,
+        lfo_rate: 0.42, lfo_depth: 0.26, lfo_to_pw1: true, lfo_to_freq2: true,
+        filter_cutoff: 0.54, filter_res: 0.14, filter_env_amt: 0.22, filter_kbd: 1,
+        filter_attack: 0.36, filter_decay: 0.50, filter_sustain: 0.80, filter_release: 0.46,
+        amp_attack: 0.32, amp_decay: 0.44, amp_sustain: 0.92, amp_release: 0.44,
+        output_gain: 0.34,
+    }
+}
+
+/// 6. Snappy 80s synth-pop 4-pole chord stab.
+pub fn punchy_stab() -> ObxaPatch {
+    ObxaPatch {
+        filter_poles: 4,
+        vintage: 0.36,
+        voice_pan_spread: 0.65,
+        osc1_saw: true, osc1_pulse: true, osc1_pw: 0.40,
+        osc2_semi: 12.0, osc2_fine: 0.08, osc2_saw: true, osc2_pulse: false,
+        osc1_level: 0.88, osc2_level: 0.64, noise_level: 0.03,
+        filter_cutoff: 0.24, filter_res: 0.34, filter_env_amt: 0.70, filter_kbd: 2,
+        filter_attack: 0.004, filter_decay: 0.22, filter_sustain: 0.10, filter_release: 0.20,
+        amp_attack: 0.004, amp_decay: 0.26, amp_sustain: 0.14, amp_release: 0.22,
+        output_gain: 0.38,
+    }
+}
+
+/// 7. Metallic X-Mod bell/chime (VCO 2 cross-modulating VCO 1 & 2-pole resonant filter).
+pub fn xmod_bell() -> ObxaPatch {
+    ObxaPatch {
+        filter_poles: 2,
+        vintage: 0.28,
+        voice_pan_spread: 0.60,
+        osc1_saw: false, osc1_pulse: true, osc1_pw: 0.50,
+        osc2_semi: 19.0, osc2_fine: 0.03, osc2_saw: true, osc2_pulse: false,
+        osc1_level: 0.82, osc2_level: 0.20,
+        xmod: 0.56, xmod_to_filter: true,
+        filter_cutoff: 0.46, filter_res: 0.52, filter_env_amt: 0.42, filter_kbd: 2,
+        filter_attack: 0.004, filter_decay: 0.48, filter_sustain: 0.10, filter_release: 0.44,
+        amp_attack: 0.004, amp_decay: 0.54, amp_sustain: 0.12, amp_release: 0.46,
+        output_gain: 0.36,
+    }
+}
+
+// ============================================================================
+// CEM3320 Switchable 2-Pole (12 dB/oct) / 4-Pole (24 dB/oct) Filter Circuit
+// ============================================================================
+
+/// 4-capacitor reactive state for the OB-Xa CEM3320 filter (Copy-safe, zero heap allocation).
+@derive(Copy)
+pub struct ObxaCapState {
+    pub c0: retake.instruments.circuit.CapCompanion,
+    pub c1: retake.instruments.circuit.CapCompanion,
+    pub c2: retake.instruments.circuit.CapCompanion,
+    pub c3: retake.instruments.circuit.CapCompanion,
+}
+
+priv fn ObxaCapState.new(
+    c0_f: f64, c1_f: f64, c2_f: f64, c3_f: f64,
+    v0_dc: f64, v1_dc: f64, v2_dc: f64, v3_dc: f64,
+) -> ObxaCapState {
+    ObxaCapState {
+        c0: retake.instruments.circuit.CapCompanion.new(c0_f, v0_dc),
+        c1: retake.instruments.circuit.CapCompanion.new(c1_f, v1_dc),
+        c2: retake.instruments.circuit.CapCompanion.new(c2_f, v2_dc),
+        c3: retake.instruments.circuit.CapCompanion.new(c3_f, v3_dc),
+    }
+}
+
+/// Physical SI-unit parameters for one OB-Xa voice-card CEM3320 VCF.
+@derive(Copy)
+pub struct ObxaCem3320Params {
+    /// Active pole topology: `2` = 12 dB/oct (2-pole SEM-inspired), `4` = 24 dB/oct (4-pole).
+    pub poles: i64 = 2,
+    pub v_rail: f64 = 15.0,
+    pub r_in: f64 = 100000.0,
+    pub r_f0: f64 = 100000.0,
+    pub r_f1: f64 = 100000.0,
+    pub r_f2: f64 = 100000.0,
+    pub r_f3: f64 = 100000.0,
+    /// Matched polystyrene pole capacitors (300 pF nominal).
+    pub c_p0: f64 = 300.0e-12,
+    pub c_p1: f64 = 300.0e-12,
+    pub c_p2: f64 = 300.0e-12,
+    pub c_p3: f64 = 300.0e-12,
+    /// Effective pole buffer leakage resistance (Ohms).
+    pub r_leak: f64 = 500.0e6,
+    /// Current-mode gain-cell linear compliance current (Amps; ~4 V across 100 kOhm).
+    pub i_comp: f64 = 40.0e-6,
+    /// Subtle even-order gain-cell asymmetry.
+    pub cell_asym: f64 = 0.010,
+    /// Per-stage input offset voltages (Volts).
+    pub v_off0: f64 = 0.0005,
+    pub v_off1: f64 = -0.0004,
+    pub v_off2: f64 = 0.0006,
+    pub v_off3: f64 = -0.0005,
+    /// Quiescent summing-node bias current (Amps).
+    pub i_bias: f64 = 50.0e-9,
+    /// Pin 8 resonance OTA resistive attenuation ratio into BJT diff pair (2*V_T).
+    pub res_atten: f64 = 0.015,
+    pub res_v_off: f64 = 0.0004,
+    pub v_t: f64 = retake.instruments.circuit.VT_NOMINAL,
+    /// Maximum small-signal resonance gain at `res01 = 1.0` (2-pole onset ~2.0, 4-pole onset ~4.0).
+    pub k_res_max_2p: f64 = 2.28,
+    pub k_res_max_4p: f64 = 4.52,
+    /// Output buffer compliance ceiling (Volts on +/-15 V rails).
+    pub v_buf_limit: f64 = 10.5,
+}
+
+pub fn ObxaCem3320Params.nominal(poles: i64 = 2) -> ObxaCem3320Params {
+    let p_mode: i64 = if poles == 4 { 4 } else { 2 }
+    ObxaCem3320Params { poles: p_mode, ..ObxaCem3320Params {} }
+}
+
+/// Derives per-voice CEM3320 parameters deterministically from `ModelProfile` and `voice_idx`.
+pub fn ObxaCem3320Params.for_voice(
+    poles: i64,
+    profile: retake.instruments.circuit.ModelProfile,
+    voice_idx: u64,
+    vintage_scale: f64,
+) -> ObxaCem3320Params {
+    let p_mode: i64 = if poles == 4 { 4 } else { 2 }
+    let sc = std.f64.clamp(profile.tolerance_scale * vintage_scale, 0.0, 2.0)
+    let us = profile.unit_seed
+    let base = ObxaCem3320Params {
+        poles: p_mode,
+        v_t: retake.instruments.circuit.thermal_voltage(profile.temp_kelvin),
+        ..ObxaCem3320Params {}
+    }
+    if sc <= 0.0 { return base }
+    ObxaCem3320Params {
+        c_p0: base.c_p0 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 0, 0.020, sc),
+        c_p1: base.c_p1 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 1, 0.020, sc),
+        c_p2: base.c_p2 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 2, 0.020, sc),
+        c_p3: base.c_p3 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 3, 0.020, sc),
+        r_f0: base.r_f0 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_RF_BASE + 0, 0.010, sc),
+        r_f1: base.r_f1 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_RF_BASE + 1, 0.010, sc),
+        r_f2: base.r_f2 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_RF_BASE + 2, 0.010, sc),
+        r_f3: base.r_f3 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_RF_BASE + 3, 0.010, sc),
+        v_off0: base.v_off0 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 0, 0.0005, sc),
+        v_off1: base.v_off1 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 1, 0.0005, sc),
+        v_off2: base.v_off2 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 2, 0.0005, sc),
+        v_off3: base.v_off3 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 3, 0.0005, sc),
+        ..base
+    }
+}
+
+/// Computes CEM3320 current-gain ratio `A_i = 2*pi*f_c * R_f_nom * C_p_nom`.
+@inline
+pub fn ObxaCem3320Params.control_gain(p: ObxaCem3320Params, cutoff_hz: f64) -> f64 {
+    let fc = std.f64.clamp(cutoff_hz, 12.0, 26000.0)
+    retake.instruments.TAU * fc * 100000.0 * 300.0e-12
+}
+
+/// Maps normalized resonance `[0..1]` to small-signal loop gain `k_res` for the active pole mode.
+@inline
+pub fn ObxaCem3320Params.k_res(p: ObxaCem3320Params, res01: f64) -> f64 {
+    let r = std.f64.clamp(res01, 0.0, 1.0)
+    if p.poles == 2 {
+        p.k_res_max_2p * std.f64.pow(r, 0.90)
+    } else {
+        p.k_res_max_4p * std.f64.pow(r, 0.92)
+    }
+}
+
+@inline
+priv fn cem3320_cell_current(p: ObxaCem3320Params, i_sum: f64, ai: f64) -> (f64, f64) {
+    let inv_ic = 1.0 / p.i_comp
+    let (t, s2) = retake.instruments.circuit.tanh_sech2(i_sum * inv_ic)
+    let d = std.f64.max(1.0e-12, s2)
+    let asym = p.cell_asym * t * t
+    let dasym = 2.0 * p.cell_asym * t * d
+    (ai * p.i_comp * (t + asym), ai * (d + dasym))
+}
+
+@inline
+priv fn buffer_compliance(v_ac: f64, v_lim: f64) -> f64 {
+    if v_ac.abs() > v_lim * 0.85 {
+        let (t, _) = retake.instruments.circuit.tanh_sech2(v_ac / v_lim)
+        v_lim * t
+    } else {
+        v_ac
+    }
+}
+
+/// Evaluates the coupled 2-pole (2x2 KCL) residual & analytic Jacobian for OB-Xa 12 dB/oct mode.
+/// Positive bandpass feedback `(v0 - v1)` through Pin 8 resonance OTA yields:
+///   `H_2p(s) = 1 / ((s/wc)^2 + (2 - k2)*(s/wc) + 1)` with unity DC passband retention.
+@inline
+priv fn cem3320_eval_2pole(
+    p: ObxaCem3320Params,
+    caps: ObxaCapState,
+    xv: retake.instruments.circuit.NodeVec,
+    v_in: f64,
+    ai: f64,
+    k_res: f64,
+    dt: f64,
+    is_dc: bool,
+) -> retake.instruments.circuit.ResidualEval {
+    let v0 = xv.v[0]
+    let v1 = xv.v[1]
+    if !v0.is_finite() || !v1.is_finite() {
+        return retake.instruments.circuit.ResidualEval {
+            res: retake.instruments.circuit.NodeVec.zero(2),
+            jac: retake.instruments.circuit.Jacobian.zero(2),
+            ok: false,
+        }
+    }
+
+    let gl = 1.0 / p.r_leak
+    let two_vt = 2.0 * p.v_t
+    let g_res_base = k_res / p.r_in
+    let i_tail_res = g_res_base * (two_vt / p.res_atten)
+    let dp_res = retake.instruments.circuit.diff_pair_iv(
+        p.res_atten * (v0 - v1) + p.res_v_off, i_tail_res, 1.0, p.v_t,
+    )
+    let i_res = dp_res.i_diff
+    let di_res = dp_res.g_diff * p.res_atten
+
+    // Stage 0: input + positive bandpass resonance feedback `(v0 - v1)`
+    let i_sum0 = (v_in / p.r_in) - ((v0 - p.v_off0) / p.r_f0) + i_res - p.i_bias
+    let (i0, g0) = cem3320_cell_current(p, i_sum0, ai)
+
+    // Stage 1: integrates Stage 0 output
+    let i_sum1 = ((v0 - v1 + p.v_off1) / p.r_f1) - p.i_bias
+    let (i1, g1) = cem3320_cell_current(p, i_sum1, ai)
+
+    let cv0 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c0.eval(v0, dt) }
+    let cv1 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c1.eval(v1, dt) }
+
+    let res = retake.instruments.circuit.NodeVec.from_2(
+        cv0.i + gl * v0 - i0,
+        cv1.i + gl * v1 - i1,
+    )
+
+    let jm = retake.instruments.circuit.Jacobian.zero(2)
+    // d(i0)/dv0 = g0 * (-1/r_f0 + di_res), d(i0)/dv1 = g0 * (-di_res)
+    jm.set(0, 0, cv0.g + gl + g0 * (1.0 / p.r_f0 - di_res))
+    jm.set(0, 1, g0 * di_res)
+    let gm1 = g1 / p.r_f1
+    jm.set(1, 0, -gm1)
+    jm.set(1, 1, cv1.g + gl + gm1)
+
+    retake.instruments.circuit.ResidualEval { res, jac: jm, ok: true }
+}
+
+/// Evaluates the coupled 4-pole (4x4 KCL) residual & analytic Jacobian for OB-Xa 24 dB/oct mode.
+@inline
+priv fn cem3320_eval_4pole(
+    p: ObxaCem3320Params,
+    caps: ObxaCapState,
+    xv: retake.instruments.circuit.NodeVec,
+    v_in: f64,
+    ai: f64,
+    k_res: f64,
+    dt: f64,
+    is_dc: bool,
+) -> retake.instruments.circuit.ResidualEval {
+    let v0 = xv.v[0]; let v1 = xv.v[1]; let v2 = xv.v[2]; let v3 = xv.v[3]
+    if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() || !v3.is_finite() {
+        return retake.instruments.circuit.ResidualEval {
+            res: retake.instruments.circuit.NodeVec.zero(4),
+            jac: retake.instruments.circuit.Jacobian.zero(4),
+            ok: false,
+        }
+    }
+
+    let gl = 1.0 / p.r_leak
+    let two_vt = 2.0 * p.v_t
+    let g_res_base = k_res / p.r_in
+    let i_tail_res = g_res_base * (two_vt / p.res_atten)
+    let dp_res = retake.instruments.circuit.diff_pair_iv(
+        p.res_atten * v3 + p.res_v_off, i_tail_res, 1.0, p.v_t,
+    )
+    let i_res = dp_res.i_diff
+    let di_res_dv3 = dp_res.g_diff * p.res_atten
+
+    let i_sum0 = (v_in / p.r_in) - ((v0 - p.v_off0) / p.r_f0) - i_res - p.i_bias
+    let (i0, g0) = cem3320_cell_current(p, i_sum0, ai)
+
+    let i_sum1 = ((v0 - v1 + p.v_off1) / p.r_f1) - p.i_bias
+    let (i1, g1) = cem3320_cell_current(p, i_sum1, ai)
+
+    let i_sum2 = ((v1 - v2 + p.v_off2) / p.r_f2) - p.i_bias
+    let (i2, g2) = cem3320_cell_current(p, i_sum2, ai)
+
+    let i_sum3 = ((v2 - v3 + p.v_off3) / p.r_f3) - p.i_bias
+    let (i3, g3) = cem3320_cell_current(p, i_sum3, ai)
+
+    let cv0 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c0.eval(v0, dt) }
+    let cv1 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c1.eval(v1, dt) }
+    let cv2 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c2.eval(v2, dt) }
+    let cv3 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c3.eval(v3, dt) }
+
+    let res = retake.instruments.circuit.NodeVec.from_4(
+        cv0.i + gl * v0 - i0,
+        cv1.i + gl * v1 - i1,
+        cv2.i + gl * v2 - i2,
+        cv3.i + gl * v3 - i3,
+    )
+
+    let jm = retake.instruments.circuit.Jacobian.zero(4)
+    jm.set(0, 0, cv0.g + gl + g0 / p.r_f0)
+    jm.set(0, 3, g0 * di_res_dv3)
+    let gm1 = g1 / p.r_f1
+    jm.set(1, 0, -gm1)
+    jm.set(1, 1, cv1.g + gl + gm1)
+    let gm2 = g2 / p.r_f2
+    jm.set(2, 1, -gm2)
+    jm.set(2, 2, cv2.g + gl + gm2)
+    let gm3 = g3 / p.r_f3
+    jm.set(3, 2, -gm3)
+    jm.set(3, 3, cv3.g + gl + gm3)
+
+    retake.instruments.circuit.ResidualEval { res, jac: jm, ok: true }
+}
+
+/// Oversampled OB-Xa switchable 2-pole / 4-pole CEM3320 filter.
+@derive(Copy)
+pub struct ObxaCem3320Filter {
+    pub params: ObxaCem3320Params,
+    pub caps: ObxaCapState,
+    pub v_dc: retake.instruments.circuit.NodeVec,
+    pub v_prev_in: f64 = 0.0,
+    pub thermal_noise_v: f64 = 2.0e-5,
+    pub noise_enabled: bool = true,
+    pub rng: retake.engine.Rng,
+    pub rates: retake.instruments.circuit.RateConverter,
+    pub guard: retake.instruments.circuit.SafeOutputGuard,
+    pub stats: retake.instruments.circuit.SolverStats,
+}
+
+pub fn ObxaCem3320Filter.new(
+    params: ObxaCem3320Params,
+    noise_seed: u64,
+    os_factor: u64,
+    init_cutoff_hz: f64,
+    init_res01: f64,
+    noise_enabled: bool = true,
+) -> ObxaCem3320Filter {
+    let n_nodes: u64 = if params.poles == 2 { 2 } else { 4 }
+    let caps0 = ObxaCapState.new(params.c_p0, params.c_p1, params.c_p2, params.c_p3, 0.0, 0.0, 0.0, 0.0)
+    let flt = ObxaCem3320Filter {
+        params,
+        caps: caps0,
+        v_dc: retake.instruments.circuit.NodeVec.zero(n_nodes),
+        noise_enabled,
+        rng: retake.engine.Rng.new(noise_seed),
+        rates: retake.instruments.circuit.RateConverter.new(os_factor),
+        guard: retake.instruments.circuit.SafeOutputGuard.new(retake.instruments.circuit.NodeVec.zero(n_nodes)),
+        stats: retake.instruments.circuit.SolverStats {},
+    }
+    flt.solve_dc(0.0, init_cutoff_hz, init_res01)
+    flt
+}
+
+/// Solves exact DC operating point (`G_C = 0, i_C = 0`) and initializes reactive capacitors.
+pub fn ObxaCem3320Filter.solve_dc(
+    mut f: ObxaCem3320Filter,
+    v_in_dc: f64,
+    cutoff_hz: f64,
+    res01: f64,
+) -> retake.instruments.circuit.NodeVec {
+    let p = f.params
+    let ai = p.control_gain(cutoff_hz)
+    let k_res = p.k_res(res01)
+    let dummy_caps = f.caps
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        v_scale: 1.0, i_scale: 1.0e-6, tol: 1.0e-10, step_tol: 1.0e-10, max_step_v: 2.0,
+    }
+    let dc = if p.poles == 2 {
+        retake.instruments.circuit.solve_dc_op(
+            retake.instruments.circuit.NodeVec.from_2(v_in_dc, v_in_dc),
+            cfg,
+            { xv => cem3320_eval_2pole(p, dummy_caps, xv, v_in_dc, ai, k_res, 1.0, true) },
+        )
+    } else {
+        retake.instruments.circuit.solve_dc_op(
+            retake.instruments.circuit.NodeVec.from_4(v_in_dc, v_in_dc, v_in_dc, v_in_dc),
+            cfg,
+            { xv => cem3320_eval_4pole(p, dummy_caps, xv, v_in_dc, ai, k_res, 1.0, true) },
+        )
+    }
+    f.v_dc = dc.x
+    if p.poles == 2 {
+        f.caps = ObxaCapState.new(
+            p.c_p0, p.c_p1, p.c_p2, p.c_p3,
+            dc.x.v[0], dc.x.v[1], 0.0, 0.0,
+        )
+    } else {
+        f.caps = ObxaCapState.new(
+            p.c_p0, p.c_p1, p.c_p2, p.c_p3,
+            dc.x.v[0], dc.x.v[1], dc.x.v[2], dc.x.v[3],
+        )
+    }
+    f.guard = retake.instruments.circuit.SafeOutputGuard.new(dc.x)
+    f.v_prev_in = v_in_dc
+    dc.x
+}
+
+/// Steps the coupled 2-pole or 4-pole CEM3320 directly by `dt` seconds (Volts in -> AC Volts out).
+pub fn ObxaCem3320Filter.step_dt(
+    mut f: ObxaCem3320Filter,
+    v_in: f64,
+    cutoff_hz: f64,
+    res01: f64,
+    dt: f64,
+) -> f64 {
+    let p = f.params
+    let ai = p.control_gain(cutoff_hz)
+    let k_res = p.k_res(res01)
+    let v0_in = f.v_prev_in
+    let gc_nom = f.caps.c0.conductance(dt)
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        max_iters: 8,
+        v_scale: 1.0,
+        i_scale: std.f64.max(1.0e-6, gc_nom),
+        tol: 1.0e-8,
+        step_tol: 1.0e-7,
+        max_step_v: 4.0,
+    }
+
+    if p.poles == 2 {
+        let x_pred = retake.instruments.circuit.NodeVec.from_2(f.caps.c0.v_prev, f.caps.c1.v_prev)
+        let step = retake.instruments.circuit.solve_transient_step(
+            f.caps,
+            x_pred,
+            dt,
+            v_in,
+            cfg,
+            mut f.stats,
+            mut f.guard,
+            { cap_s, xv, h_dt, frac =>
+                let vin_f = v0_in + (v_in - v0_in) * frac
+                cem3320_eval_2pole(p, cap_s, xv, vin_f, ai, k_res, h_dt, false)
+            },
+            { cap_s, xv, h_dt =>
+                let ns = cap_s
+                ns.c0.commit(xv.v[0], h_dt)
+                ns.c1.commit(xv.v[1], h_dt)
+                ns
+            },
+            { cap_s => cap_s },
+        )
+        f.caps = step.state
+        f.v_prev_in = v_in
+        return buffer_compliance(step.x.v[1] - f.v_dc.v[1], p.v_buf_limit) * step.fade_gain
+    }
+
+    let x_pred = retake.instruments.circuit.NodeVec.from_4(
+        f.caps.c0.v_prev, f.caps.c1.v_prev, f.caps.c2.v_prev, f.caps.c3.v_prev,
+    )
+    let step = retake.instruments.circuit.solve_transient_step(
+        f.caps,
+        x_pred,
+        dt,
+        v_in,
+        cfg,
+        mut f.stats,
+        mut f.guard,
+        { cap_s, xv, h_dt, frac =>
+            let vin_f = v0_in + (v_in - v0_in) * frac
+            cem3320_eval_4pole(p, cap_s, xv, vin_f, ai, k_res, h_dt, false)
+        },
+        { cap_s, xv, h_dt =>
+            let ns = cap_s
+            ns.c0.commit(xv.v[0], h_dt)
+            ns.c1.commit(xv.v[1], h_dt)
+            ns.c2.commit(xv.v[2], h_dt)
+            ns.c3.commit(xv.v[3], h_dt)
+            ns
+        },
+        { cap_s => cap_s },
+    )
+    f.caps = step.state
+    f.v_prev_in = v_in
+    buffer_compliance(step.x.v[3] - f.v_dc.v[3], p.v_buf_limit) * step.fade_gain
+}
+
+/// Processes one host-rate sample (48 kHz) in Retake audio units via `RateConverter`.
+pub fn ObxaCem3320Filter.tick(mut f: ObxaCem3320Filter, x_in: f64, cutoff_hz: f64, res01: f64) -> f64 {
+    let v_in = x_in * NOMINAL_AUDIO_VOLTS
+    let fac = f.rates.factor
+    let dt = f.rates.step_dt(retake.instruments.RATE)
+    let up = f.rates.upsample_into(v_in)
+    let out_buf: [f64; 8] = [0.0; 8]
+    for s in 0..fac {
+        let th = if f.noise_enabled { f.rng.noise() * f.thermal_noise_v } else { 0.0 }
+        out_buf[s] = f.step_dt(up[s] + th, cutoff_hz, res01, dt)
+    }
+    f.rates.decimate_from(out_buf) / NOMINAL_AUDIO_VOLTS
+}
+
+// ============================================================================
+// Dual CEM3340 VCO Pair (VCO 1 Master -> VCO 2 Hard Sync Slave + PWM)
+// ============================================================================
+
+@derive(Copy)
+pub struct ObxaVcoPair {
+    pub phase_1: f64 = 0.0,
+    pub phase_2: f64 = 0.0,
+    prev_saw_1: f64 = -1.0,
+    prev_pulse_1: f64 = 1.0,
+    blep_saw_1: f64 = 0.0,
+    blep_pulse_1: f64 = 0.0,
+    prev_saw_2: f64 = -1.0,
+    prev_pulse_2: f64 = 1.0,
+    blep_saw_2: f64 = 0.0,
+    blep_pulse_2: f64 = 0.0,
+    t_reset_s: f64 = 1.5e-6,
+    sync_recover: f64 = 0.0,
+    sync_decay: f64 = 0.5,
+    flyback_1: retake.instruments.OnePole,
+    flyback_2: retake.instruments.OnePole,
+}
+
+pub fn ObxaVcoPair.new(p1: f64, p2: f64) -> ObxaVcoPair {
+    let a = retake.instruments.wrap_phase(p1)
+    let b = retake.instruments.wrap_phase(p2)
+    let tau_rec = 1.5e-5
+    ObxaVcoPair {
+        phase_1: a,
+        phase_2: b,
+        prev_saw_1: 2.0 * a - 1.0,
+        prev_pulse_1: if a < 0.5 { 1.0 } else { -1.0 },
+        prev_saw_2: 2.0 * b - 1.0,
+        prev_pulse_2: if b < 0.5 { 1.0 } else { -1.0 },
+        t_reset_s: 1.5e-6,
+        sync_recover: 0.0,
+        sync_decay: (-retake.instruments.INV_RATE / tau_rec).exp(),
+        flyback_1: retake.instruments.OnePole.new(22000.0),
+        flyback_2: retake.instruments.OnePole.new(22000.0),
+    }
+}
+
+/// Advances both CEM3340 VCOs by one 48 kHz sample.
+/// Returns `(vco1_audio, vco2_audio, vco2_xmod_signal)`.
+@inline
+pub fn ObxaVcoPair.tick(
+    mut v: ObxaVcoPair,
+    freq_1: f64, freq_2: f64,
+    v1_saw: bool, v1_pulse: bool, pw1_in: f64,
+    v2_saw: bool, v2_pulse: bool, pw2_in: f64,
+    sync_2: bool,
+) -> (f64, f64, f64) {
+    let pw1 = std.f64.clamp(pw1_in, 0.04, 0.96)
+    let pw2 = std.f64.clamp(pw2_in, 0.04, 0.96)
+    let dt1 = std.f64.clamp(freq_1 * retake.instruments.INV_RATE, 0.0, 0.48)
+    let dt2 = std.f64.clamp(freq_2 * retake.instruments.INV_RATE, 0.0, 0.48)
+
+    // 1. Advance VCO 1 (Hard Sync master)
+    let old_1 = v.phase_1
+    let new_1 = old_1 + dt1
+    let v1_wrapped = false
+    let sync_frac: f64 = 0.0
+    let c1_saw: f64 = 0.0
+    let c1_pulse: f64 = 0.0
+
+    if old_1 < pw1 && new_1 >= pw1 && dt1 > 1.0e-12 {
+        let f = std.f64.clamp((pw1 - old_1) / dt1, 0.0, 1.0)
+        let omf = 1.0 - f
+        v.blep_pulse_1 += -1.0 * omf * omf
+        c1_pulse += 1.0 * f * f
+    }
+    if new_1 >= 1.0 {
+        v1_wrapped = true
+        sync_frac = if dt1 > 1.0e-12 { std.f64.clamp((1.0 - old_1) / dt1, 0.0, 1.0) } else { 0.0 }
+        v.phase_1 = new_1 - new_1.floor()
+        let omf = 1.0 - sync_frac
+        v.blep_saw_1 += -1.0 * omf * omf
+        c1_saw += 1.0 * sync_frac * sync_frac
+        v.blep_pulse_1 += 1.0 * omf * omf
+        c1_pulse -= 1.0 * sync_frac * sync_frac
+        if v.phase_1 >= pw1 && dt1 > 1.0e-12 {
+            let f2 = std.f64.clamp((1.0 + pw1 - old_1) / dt1, 0.0, 1.0)
+            let omf2 = 1.0 - f2
+            v.blep_pulse_1 += -1.0 * omf2 * omf2
+            c1_pulse += 1.0 * f2 * f2
+        }
+    } else {
+        v.phase_1 = new_1
+    }
+
+    let raw_saw_1 = v.prev_saw_1 + v.blep_saw_1
+    let raw_pulse_1 = v.prev_pulse_1 + v.blep_pulse_1
+    v.prev_saw_1 = 2.0 * v.phase_1 - 1.0
+    v.prev_pulse_1 = if v.phase_1 < pw1 { 1.0 } else { -1.0 }
+    v.blep_saw_1 = c1_saw
+    v.blep_pulse_1 = c1_pulse
+
+    // 2. Advance VCO 2 (Hard Sync slave to VCO 1)
+    let old_2 = v.phase_2
+    let c2_saw: f64 = 0.0
+    let c2_pulse: f64 = 0.0
+
+    if sync_2 && v1_wrapped {
+        v.sync_recover = 0.032
+        let p_unw = old_2 + sync_frac * dt2
+        if dt2 > 1.0e-12 {
+            if old_2 < pw2 && p_unw >= pw2 {
+                let f = std.f64.clamp((pw2 - old_2) / dt2, 0.0, sync_frac)
+                let omf = 1.0 - f
+                v.blep_pulse_2 += -1.0 * omf * omf
+                c2_pulse += 1.0 * f * f
+            }
+            if p_unw >= 1.0 {
+                let fw = std.f64.clamp((1.0 - old_2) / dt2, 0.0, sync_frac)
+                let omf = 1.0 - fw
+                v.blep_saw_2 += -1.0 * omf * omf
+                c2_saw += 1.0 * fw * fw
+                v.blep_pulse_2 += 1.0 * omf * omf
+                c2_pulse -= 1.0 * fw * fw
+            }
+        }
+        let p_before = p_unw - p_unw.floor()
+        let saw_step = -1.0 - (2.0 * p_before - 1.0)
+        let omf_s = 1.0 - sync_frac
+        v.blep_saw_2 += 0.5 * saw_step * omf_s * omf_s
+        c2_saw -= 0.5 * saw_step * sync_frac * sync_frac
+
+        let pulse_before: f64 = if p_before < pw2 { 1.0 } else { -1.0 }
+        let pulse_step: f64 = 1.0 - pulse_before
+        if pulse_step.abs() > 0.01 {
+            v.blep_pulse_2 += 0.5 * pulse_step * omf_s * omf_s
+            c2_pulse -= 0.5 * pulse_step * sync_frac * sync_frac
+        }
+        let p_after = (1.0 - sync_frac) * dt2
+        if p_after >= pw2 && dt2 > 1.0e-12 {
+            let f2 = std.f64.clamp(sync_frac + pw2 / dt2, sync_frac, 1.0)
+            let omf2 = 1.0 - f2
+            v.blep_pulse_2 += -1.0 * omf2 * omf2
+            c2_pulse += 1.0 * f2 * f2
+        }
+        v.phase_2 = p_after - p_after.floor()
+    } else {
+        v.sync_recover = retake.instruments.flush_denormal(v.sync_recover * v.sync_decay)
+        let new_2 = old_2 + dt2
+        if old_2 < pw2 && new_2 >= pw2 && dt2 > 1.0e-12 {
+            let f = std.f64.clamp((pw2 - old_2) / dt2, 0.0, 1.0)
+            let omf = 1.0 - f
+            v.blep_pulse_2 += -1.0 * omf * omf
+            c2_pulse += 1.0 * f * f
+        }
+        if new_2 >= 1.0 {
+            let fw = if dt2 > 1.0e-12 { std.f64.clamp((1.0 - old_2) / dt2, 0.0, 1.0) } else { 0.0 }
+            v.phase_2 = new_2 - new_2.floor()
+            let omf = 1.0 - fw
+            v.blep_saw_2 += -1.0 * omf * omf
+            c2_saw += 1.0 * fw * fw
+            v.blep_pulse_2 += 1.0 * omf * omf
+            c2_pulse -= 1.0 * fw * fw
+            if v.phase_2 >= pw2 && dt2 > 1.0e-12 {
+                let f2 = std.f64.clamp((1.0 + pw2 - old_2) / dt2, 0.0, 1.0)
+                let omf2 = 1.0 - f2
+                v.blep_pulse_2 += -1.0 * omf2 * omf2
+                c2_pulse += 1.0 * f2 * f2
+            }
+        } else {
+            v.phase_2 = new_2
+        }
+    }
+
+    let raw_saw_2 = v.prev_saw_2 + v.blep_saw_2
+    let raw_pulse_2 = v.prev_pulse_2 + v.blep_pulse_2
+    v.prev_saw_2 = 2.0 * v.phase_2 - 1.0
+    v.prev_pulse_2 = if v.phase_2 < pw2 { 1.0 } else { -1.0 }
+    v.blep_saw_2 = c2_saw
+    v.blep_pulse_2 = c2_pulse
+
+    let dc_p1 = raw_pulse_1 - (2.0 * pw1 - 1.0) * 0.65
+    let dc_p2 = raw_pulse_2 - (2.0 * pw2 - 1.0) * 0.65
+
+    let mix_1: f64 = 0.0
+    let cnt_1: i64 = 0
+    if v1_saw { mix_1 += raw_saw_1; cnt_1 += 1 }
+    if v1_pulse { mix_1 += dc_p1; cnt_1 += 1 }
+    if cnt_1 == 2 { mix_1 *= 0.72 }
+
+    let mix_2: f64 = 0.0
+    let cnt_2: i64 = 0
+    if v2_saw { mix_2 += raw_saw_2; cnt_2 += 1 }
+    if v2_pulse { mix_2 += dc_p2; cnt_2 += 1 }
+    if cnt_2 == 2 { mix_2 *= 0.72 }
+
+    // CEM3340 finite reset pulse droop & 22 kHz flyback LP
+    let droop_1 = 1.0 - std.f64.min(0.18, std.f64.max(0.0, freq_1) * v.t_reset_s)
+    let droop_2 = 1.0 - std.f64.min(0.18, std.f64.max(0.0, freq_2) * v.t_reset_s)
+    let out_1 = v.flyback_1.lp(mix_1 * droop_1)
+    let out_2 = v.flyback_2.lp(mix_2 * droop_2 - v.sync_recover)
+    let xmod_sig = if cnt_2 > 0 { out_2 } else { raw_saw_2 * droop_2 }
+    (out_1, out_2, xmod_sig)
+}
+
+// ============================================================================
+// CEM3310 Exponential RC ADSR Envelope Generator
+// ============================================================================
+
+priv fn norm_to_time(n: f64, min_s: f64, max_s: f64) -> f64 {
+    min_s * std.f64.pow(max_s / min_s, std.f64.clamp(n, 0.0, 1.0))
+}
+
+/// CEM3310 timing-capacitor ADSR (5.0 V peak, 6.65 V attack charge rail = 1.33x,
+/// exponential RC decay/release, partial-charge retrigger).
+@derive(Copy)
+pub struct ObxaEnv {
+    /// 0 = Attack, 1 = Decay, 2 = Sustain, 3 = Release, 4 = Idle
+    pub stage: i64 = 0,
+    /// Timing capacitor voltage in Volts (`0.0 .. v_peak`).
+    pub v_cap: f64 = 0.0,
+    pub v_peak: f64 = 5.0,
+    pub v_charge: f64 = 6.65,
+    pub v_sustain: f64 = 4.0,
+    pub att_alpha: f64 = 0.1,
+    pub dec_alpha: f64 = 0.01,
+    pub rel_alpha: f64 = 0.01,
+}
+
+pub fn ObxaEnv.new(att: f64, dec: f64, sus: f64, rel: f64, cap_trim: f64) -> ObxaEnv {
+    let sc = std.f64.clamp(cap_trim, 0.5, 1.8)
+    let v_peak = 5.0
+    let r_chg = 1.33
+    let k_att = -(1.0 - 1.0 / r_chg).ln()
+    let a_sec = norm_to_time(att, 0.0006, 8.0) * sc
+    let d_sec = norm_to_time(dec, 0.0025, 12.0) * sc
+    let r_sec = norm_to_time(rel, 0.0025, 14.0) * sc
+    let tau_a = std.f64.max(1.0e-5, a_sec / k_att)
+    let tau_d = std.f64.max(1.0e-5, d_sec / 4.60517)
+    let tau_r = std.f64.max(1.0e-5, r_sec / 4.60517)
+    let dt = retake.instruments.INV_RATE
+    ObxaEnv {
+        stage: 0,
+        v_cap: 0.0,
+        v_peak,
+        v_charge: v_peak * r_chg,
+        v_sustain: v_peak * std.f64.clamp(sus, 0.0, 1.0),
+        att_alpha: 1.0 - (-dt / tau_a).exp(),
+        dec_alpha: 1.0 - (-dt / tau_d).exp(),
+        rel_alpha: 1.0 - (-dt / tau_r).exp(),
+    }
+}
+
+pub fn ObxaEnv.retrigger(mut e: ObxaEnv) {
+    e.stage = 0
+}
+
+@inline
+pub fn ObxaEnv.tick(mut e: ObxaEnv, gate_open: bool) -> (f64, f64) {
+    if !gate_open && e.stage < 3 { e.stage = 3 }
+    if e.stage == 0 {
+        e.v_cap += e.att_alpha * (e.v_charge - e.v_cap)
+        if e.v_cap >= e.v_peak {
+            e.v_cap = e.v_peak
+            e.stage = 1
+        }
+    } else if e.stage == 1 {
+        e.v_cap += e.dec_alpha * (e.v_sustain - e.v_cap)
+        if (e.v_cap - e.v_sustain).abs() < 5.0e-4 {
+            e.v_cap = e.v_sustain
+            e.stage = 2
+        }
+    } else if e.stage == 2 {
+        e.v_cap = e.v_sustain
+    } else if e.stage == 3 {
+        e.v_cap += e.rel_alpha * (0.0 - e.v_cap)
+        if e.v_cap < 5.0e-4 {
+            e.v_cap = 0.0
+            e.stage = 4
+        }
+    } else {
+        e.v_cap = 0.0
+    }
+    (e.v_cap / e.v_peak, e.v_cap)
+}
+
+// ============================================================================
+// Motherboard Per-Voice Pan-Pot Stereo Layout
+// ============================================================================
+
+/// Returns the deterministic OB-Xa voice-card pan position in `[-1.0, +1.0]`
+/// for voice card `voice_idx`, scaled by `voice_pan_spread` with optional trimmer tolerance.
+pub fn voice_pan_position(
+    voice_idx: u64,
+    spread: f64,
+    unit_seed: u64,
+    trim_scale: f64,
+) -> f64 {
+    let sp = std.f64.clamp(spread, 0.0, 1.0)
+    if sp <= 1.0e-6 { return 0.0 }
+    // Classic alternating 8-voice OB-Xa motherboard pan-pot distribution
+    let layout: [f64; 8] = [-0.85, 0.85, -0.55, 0.55, -0.25, 0.25, -0.70, 0.70]
+    let base_pan = layout[voice_idx % 8] * sp
+    let pot_tol = retake.instruments.circuit.component_offset(unit_seed, voice_idx, COMP_VOICE_PAN, 0.04, trim_scale)
+    std.f64.clamp(base_pan + pot_tol * sp, -1.0, 1.0)
+}
+
+// ============================================================================
+// Full OB-Xa Polyphonic Voice-Card Renderer
+// ============================================================================
+
+/// Renders one note or polyphonic chord through the component-level Oberheim OB-Xa engine,
+/// returning raw hardware stereo bus audio, hosted Retake audio, limiter & solver diagnostics,
+/// and truthful per-block provenance tags.
+pub fn play_model_output(
+    t: retake.engine.Trigger,
+    p: ObxaPatch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let poles_mode: i64 = if p.filter_poles == 4 { 4 } else { 2 }
+    let rel_sec = std.f64.min(norm_to_time(p.amp_release, 0.0025, 14.0), 3.0)
+    let raw = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
+    let n_frames = raw.frames()
+
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_voices = pitches.len()
+    let norm = 1.0 / (n_voices.to_f64()).sqrt()
+    let bus_load = 1.0 / (1.0 + 0.018 * n_voices.to_f64())
+
+    let vint = std.f64.clamp(p.vintage, 0.0, 1.0)
+    let trim_scale = std.f64.clamp(profile.tolerance_scale * vint, 0.0, 2.0)
+    let lfo_hz = 0.12 * std.f64.pow(180.0, std.f64.clamp(p.lfo_rate, 0.0, 1.0))
+    let base_cut_hz = 20.0 * std.f64.pow(1000.0, std.f64.clamp(p.filter_cutoff, 0.0, 1.0))
+    let kbd_fac = if p.filter_kbd == 2 { 1.0 } else if p.filter_kbd == 1 { 0.5 } else { 0.0 }
+    let glide_sec = if p.glide > 0.001 { 0.004 * std.f64.pow(450.0, p.glide) } else if t.from_hz > 0.0 { 0.08 } else { 0.0 }
+    let glide_coeff = if glide_sec > 0.0 { 1.0 - (-1.0 / (glide_sec * retake.instruments.RATE)).exp() } else { 1.0 }
+    let from_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { 0.0 }
+
+    let agg_solver = retake.instruments.circuit.SolverStats {}
+    let us = profile.unit_seed
+    let os_fac = if profile.oversample == 0 { 4u64 } else { profile.oversample }
+
+    for k in 0..n_voices {
+        // Fixed per-voice component tolerances keyed strictly by (unit_seed, voice_idx, comp_id)
+        let cal_v1 = retake.instruments.circuit.component_offset(us, k, COMP_VCO1_TUNE, 0.11, trim_scale)
+        let cal_v2 = retake.instruments.circuit.component_offset(us, k, COMP_VCO2_TUNE, 0.13, trim_scale)
+        let cal_pw1 = retake.instruments.circuit.component_offset(us, k, COMP_VCO1_PW, 0.018, trim_scale)
+        let cal_pw2 = retake.instruments.circuit.component_offset(us, k, COMP_VCO2_PW, 0.018, trim_scale)
+        let cal_cut = retake.instruments.circuit.component_offset(us, k, COMP_VCF_CUTOFF_TRIM, 1.15, trim_scale)
+        let cal_res = retake.instruments.circuit.component_offset(us, k, COMP_VCF_RES_TRIM, 0.035, trim_scale)
+        let cal_fe = retake.instruments.circuit.component_spread(us, k, COMP_EG_FILT_CAP, 0.08, trim_scale)
+        let cal_ae = retake.instruments.circuit.component_spread(us, k, COMP_EG_AMP_CAP, 0.07, trim_scale)
+        let vca_trim = retake.instruments.circuit.component_spread(us, k, COMP_VCA_GAIN, 0.04, trim_scale)
+
+        // Slow per-voice thermal pitch drift (fixed per voice card)
+        let drift_rng = retake.engine.Rng.new(retake.instruments.circuit.unit_component_seed(us, k, COMP_DRIFT_RATE))
+        let drift_rate = 0.06 + drift_rng.unit() * 0.11
+        let drift_phase = drift_rng.unit()
+
+        // OB-Xa motherboard hardware pan pot (mono center for single-voice unless spread > 0;
+        // for chords, voices alternate across the stereo field)
+        let pan = if n_voices == 1 {
+            0.0
+        } else {
+            voice_pan_position(k, p.voice_pan_spread, us, trim_scale)
+        }
+        let angle = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
+        let pan_l = angle.cos() * 1.4142135623730951
+        let pan_r = angle.sin() * 1.4142135623730951
+
+        // Independent RNG streams for voice noise & VCF thermal floor
+        let audio_noise_rng = retake.engine.Rng.new(
+            retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_NOISE_AUDIO_STREAM + k),
+        )
+        let noise_lp = retake.instruments.OnePole.new(10500.0)
+
+        let ev_rng = retake.engine.Rng.new(
+            retake.instruments.circuit.event_component_seed(t.seed, k, COMP_EVENT_OSC_PHASE),
+        )
+        let init_p1 = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { k.to_f64() * 0.137 }
+        let init_p2 = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { k.to_f64() * 0.097 }
+
+        let target_m = retake.instruments.hz_to_midi(pitches[k])
+        let cur_m = if k == 0 && t.from_hz > 0.0 { from_midi } else { target_m }
+        let vco = ObxaVcoPair.new(init_p1, init_p2)
+        let filt_env = ObxaEnv.new(p.filter_attack, p.filter_decay, p.filter_sustain, p.filter_release, cal_fe)
+        let amp_env = ObxaEnv.new(p.amp_attack, p.amp_decay, p.amp_sustain, p.amp_release, cal_ae)
+        let res_eff = std.f64.clamp(p.filter_res + cal_res, 0.0, 1.0)
+
+        let thermal_seed = retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_VCF_THERMAL_STREAM + k)
+        let init_cut = std.f64.clamp(base_cut_hz * std.f64.exp2(cal_cut / 12.0), 18.0, 20000.0)
+        let flt = ObxaCem3320Filter.new(
+            ObxaCem3320Params.for_voice(poles_mode, profile, k, vint),
+            thermal_seed, os_fac, init_cut, res_eff, profile.noise_enabled,
+        )
+
+        let dc_ac = retake.instruments.DcBlocker.new(10.0)
+        let xmod_slew = retake.instruments.OnePole.new(22000.0)
+        let v_vca_lin = 8.5
+        let prev_v2_xmod: f64 = 0.0
+        let lfo_phase: f64 = 0.0
+
+        for i in 0..n_frames {
+            let s = i.to_f64() * retake.instruments.INV_RATE
+            let gate_open = s < t.gate
+            cur_m += glide_coeff * (target_m - cur_m)
+
+            drift_phase = retake.instruments.wrap_phase(drift_phase + drift_rate * retake.instruments.INV_RATE)
+            let thermal_semi = if trim_scale > 1.0e-4 {
+                (retake.instruments.TAU * drift_phase).sin() * 0.020 * trim_scale
+            } else {
+                0.0
+            }
+
+            lfo_phase = retake.instruments.wrap_phase(lfo_phase + lfo_hz * retake.instruments.INV_RATE)
+            let lfo_tri = if lfo_phase < 0.5 { 4.0 * lfo_phase - 1.0 } else { 3.0 - 4.0 * lfo_phase }
+            let lfo_sig = lfo_tri * p.lfo_depth
+
+            let (fe_norm, _) = filt_env.tick(gate_open)
+            let (ae_norm, _) = amp_env.tick(gate_open)
+
+            let xmod_sig = xmod_slew.lp(prev_v2_xmod * p.xmod)
+
+            // VCO 1 frequency (master; receives X-Mod from VCO 2 and LFO)
+            let lfo_f1 = if p.lfo_to_freq1 { lfo_sig * 5.0 } else { 0.0 }
+            let xm_f1 = xmod_sig * 24.0
+            let note_1 = std.f64.clamp(cur_m + p.osc1_semi + cal_v1 + thermal_semi + lfo_f1 + xm_f1, -24.0, 148.0)
+            let freq_1 = retake.instruments.midi_to_hz(note_1)
+
+            // VCO 2 frequency (sync slave; receives Filter EG sweep `fenv_to_osc2` and LFO)
+            let lfo_f2 = if p.lfo_to_freq2 { lfo_sig * 5.0 } else { 0.0 }
+            let fe_v2 = p.fenv_to_osc2 * fe_norm
+            let note_2 = std.f64.clamp(
+                cur_m + p.osc2_semi + p.osc2_fine + cal_v2 + thermal_semi * 1.15 + lfo_f2 + fe_v2,
+                -24.0, 148.0,
+            )
+            let freq_2 = retake.instruments.midi_to_hz(note_2)
+
+            let pw1 = std.f64.clamp(p.osc1_pw + cal_pw1 + (if p.lfo_to_pw1 { lfo_sig * 0.36 } else { 0.0 }), 0.04, 0.96)
+            let pw2 = std.f64.clamp(p.osc2_pw + cal_pw2 + (if p.lfo_to_pw2 { lfo_sig * 0.36 } else { 0.0 }), 0.04, 0.96)
+
+            let (osc1, osc2, v2_mod) = vco.tick(
+                freq_1, freq_2,
+                p.osc1_saw, p.osc1_pulse, pw1,
+                p.osc2_saw, p.osc2_pulse, pw2,
+                p.osc2_sync,
+            )
+            prev_v2_xmod = v2_mod
+
+            let n_raw = if profile.noise_enabled && p.noise_level > 1.0e-5 {
+                noise_lp.lp(audio_noise_rng.noise())
+            } else {
+                0.0
+            }
+
+            // Resistive voice mixer summing node into CEM3320 Pin 1 (+-11 V op-amp ceiling = +-5.5 units)
+            let mix_sum = osc1 * p.osc1_level + osc2 * p.osc2_level + n_raw * p.noise_level * 0.85
+            let (t_mix, _) = retake.instruments.circuit.tanh_sech2((mix_sum * 0.72) / 5.5)
+            let mix_out = 5.5 * t_mix
+
+            // CEM3320 Pin 12 cutoff CV (1 V/oct)
+            let kbd_semi = (cur_m - 60.0) * kbd_fac
+            let env_semi = p.filter_env_amt * fe_norm * 84.0
+            let lfo_f = if p.lfo_to_filter { lfo_sig * 24.0 } else { 0.0 }
+            let xm_f = if p.xmod_to_filter { xmod_sig * 36.0 } else { 0.0 }
+            let cutoff_hz = std.f64.clamp(
+                base_cut_hz * std.f64.exp2((kbd_semi + env_semi + lfo_f + xm_f + cal_cut) / 12.0),
+                18.0, 20000.0,
+            )
+
+            // Switchable 2-pole / 4-pole CEM3320 circuit solver
+            let flt_unit = flt.tick(mix_out, cutoff_hz, res_eff)
+
+            // AC coupling + CEM3360/CA3280-class OTA VCA
+            let flt_ac_v = dc_ac.process(flt_unit) * NOMINAL_AUDIO_VOLTS
+            let (t_vca, _) = retake.instruments.circuit.tanh_sech2(flt_ac_v / v_vca_lin)
+            let vca_v = v_vca_lin * t_vca * ae_norm * vca_trim
+            let voice_bus = (vca_v / NOMINAL_AUDIO_VOLTS) * bus_load * norm
+
+            // Hardware OB-Xa stereo summing bus via motherboard per-voice pan pots
+            let idx = i * 2
+            raw.samples[idx] = raw.samples[idx] + (voice_bus * pan_l).to_f32()
+            raw.samples[idx + 1] = raw.samples[idx + 1] + (voice_bus * pan_r).to_f32()
+
+            if n_voices == 1 {
+                raw.trace("pitch", "Hz", i, freq_1)
+            } else {
+                raw.trace_note(k, "pitch", "Hz", i, freq_1)
+            }
+            if k == 0 {
+                raw.trace("level", "", i, ae_norm * t.gain)
+                raw.trace("cutoff", "Hz", i, cutoff_hz)
+                if p.xmod != 0.0 {
+                    raw.trace("xmod", "", i, xmod_sig)
+                }
+            }
+        }
+
+        agg_solver.merge(flt.stats)
+    }
+
+    let host_gain = p.output_gain * t.gain
+    let (hosted, lim) = retake.instruments.circuit.host_stage(
+        raw, host_gain, 0.0, 0.48, 0.64, profile.host_limit,
+    )
+    hosted.traces = raw.traces.clone()
+
+    let vcf_note = if poles_mode == 2 {
+        "CEM3320 2-pole (12 dB/oct, 2x300pF, Pin 8 bandpass fb; hardware-validated: unverified)"
+    } else {
+        "CEM3320 4-pole (24 dB/oct, 4x300pF, Pin 8 inverting fb; hardware-validated: unverified)"
+    }
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim,
+        solver: agg_solver,
+        profile,
+        blocks: [
+            retake.instruments.circuit.BlockTag.new("vco", .CircuitDerived, "Dual CEM3340 VCOs with VCO1->VCO2 hard sync, Filter EG->VCO2 & X-Mod"),
+            retake.instruments.circuit.BlockTag.new("vcf", .CircuitDerived, vcf_note),
+            retake.instruments.circuit.BlockTag.new("envelope", .CircuitDerived, "Dual CEM3310 5V RC timing-capacitor ADSRs (1.33x charge knee)"),
+            retake.instruments.circuit.BlockTag.new("vca_pan_bus", .CircuitDerived, "CEM3360-class VCA + OB-Xa motherboard per-voice stereo pan-pot bus"),
+            retake.instruments.circuit.BlockTag.new("host_stage", .Approximation, "Retake host gain & soft-knee safety limiter"),
+        ],
+        volts_per_unit: NOMINAL_AUDIO_VOLTS,
+    }
+}
+
+/// Opt-in Retake entry point returning hosted stereo `Sound` for a custom `ModelProfile`.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    patch: ObxaPatch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.engine.Sound {
+    play_model_output(t, patch, profile).hosted
+}
+
+/// Standard Retake entry point rendering the Oberheim OB-Xa with its default circuit profile.
+pub fn play(t: retake.engine.Trigger, patch: ObxaPatch) -> retake.engine.Sound {
+    play_model(t, patch, default_profile())
+}

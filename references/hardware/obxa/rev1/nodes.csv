@@ -1,0 +1,14 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,Voice Card +15 V rail / CEM3320 Pin 14,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,Voice Card -15 V rail / CEM3320 Pin 3,none,N/A,Circuit-derived
+vco1_out,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-5.0 to +5.0 Vpk,CEM3340 VCO 1 saw/pulse mixer out,pitch (Hz),0.5 unit/V (1.0 unit = 2.0 Vpk at VCF in),Approximation
+vco2_out,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-5.0 to +5.0 Vpk,CEM3340 VCO 2 saw/pulse mixer out (sync slave),xmod (when routed),0.5 unit/V (1.0 unit = 2.0 Vpk at VCF in),Approximation
+vcf_in_sum,AGND,V,0.0 V (virtual ground),100 kOhm,virtual gnd,-2.0 to +2.0 Vpk (nominal),CEM3320 Pin 1 audio summing node,none,1.0 Retake sample = 2.0 Vpk at VCF input,Circuit-derived
+vcf_cv_cutoff,AGND,V,0.0 to +10.0 V,~100 kOhm,<100 Ohm,0.0 to +10.0 V (1 V/oct),CEM3320 Pin 12 exponential cutoff CV,cutoff (Hz),1 V/oct mapped to Hz,Circuit-derived
+vcf_pole1,AGND,V,0.0 V nominal,high-Z buffer,high-Z,-4.0 to +4.0 Vpk,CEM3320 Stage 1 capacitor C_P0 (300 pF),none (bench),0.5 unit/V,Circuit-derived
+vcf_pole2_out,AGND,V,0.0 V nominal,high-Z buffer,~1 kOhm,-4.0 to +4.0 Vpk,CEM3320 Stage 2 output (active tap in 2-pole 12 dB/oct mode),none (raw pre-VCA in 2p),0.5 unit/V,Circuit-derived
+vcf_pole3,AGND,V,0.0 V nominal,high-Z buffer,high-Z,-4.0 to +4.0 Vpk,CEM3320 Stage 3 capacitor C_P2 (300 pF),none (bench),0.5 unit/V,Circuit-derived
+vcf_pole4_out,AGND,V,0.0 V nominal,high-Z buffer,~1 kOhm,-4.0 to +4.0 Vpk,CEM3320 Pin 10 Stage 4 output (active tap in 4-pole 24 dB/oct mode),none (raw pre-VCA in 4p),0.5 unit/V,Circuit-derived
+eg_filt_cv,AGND,V,0.0 to +5.0 V,~47 kOhm,<100 Ohm,0.0 to +5.0 V,CEM3310 Filter EG output,none,0.2 unit/V,Circuit-derived
+eg_amp_cv,AGND,V,0.0 to +5.0 V,~47 kOhm,<100 Ohm,0.0 to +5.0 V,CEM3310 Volume EG output,level,0.2 unit/V,Circuit-derived
+stereo_bus_lr,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,Motherboard Left/Right stereo summing buses after voice pan pots,raw Sound output,1.0 Retake sample = 2.0 Vpk,Circuit-derived

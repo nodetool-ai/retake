@@ -1,0 +1,13 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+U_VCF,CEM3320,Switchable 2/4-pole OTA VCF IC,unverified,IC lot spread,27.0,Circuit-derived (pinout/topology) / Approximation (internal cells),fixed,Curtis 4-stage filter IC per OB-Xa voice card; V_T = 25.865 mV at 300.15 K
+U_SW_POLE,CD4053,Triple 2-channel analog CMOS mux,unverified,R_on ~120 Ohm,27.0,Circuit-derived,fixed,Switches CEM3320 between 2-pole (12 dB/oct bandpass fb) and 4-pole (24 dB/oct inverting fb)
+C_P0..C_P3,Polystyrene capacitor,300 pF,unverified,+-2.0%,27.0,Circuit-derived,fixed,4 matched filter integrating capacitors per voice card
+R_IN,Metal film resistor,100 kOhm,unverified,+-1.0%,27.0,Circuit-derived,fixed,Audio summing input resistor into CEM3320 Pin 1 virtual ground
+R_F0..R_F3,Metal film resistor,100 kOhm,unverified,+-1.0%,27.0,Circuit-derived,fixed,Per-stage feedback resistors setting omega_c = A_i / (R_f * C_p)
+R_LEAK,Effective pole shunt,500 MOhm,unverified,est.,27.0,Approximation,fitted,Effective pole buffer leakage resistance preserving Q tracking down to 20 Hz
+I_COMP_CELL,CEM3320 internal gain cell,40 uA,unverified,macro-model,27.0,Approximation,fitted,Current-mode compliance (~4 V across 100 kOhm) with 1% even-order asymmetry
+R_RES_ATTEN,Pin 8 resonance divider,0.015 ratio,unverified,macro-model,27.0,Approximation,fitted,Scales feedback voltage into Pin 8 BJT differential pair (2*V_T limiting)
+U_VCO1_VCO2,CEM3340,Dual VCO ICs per voice card,unverified,IC lot spread,27.0,Circuit-derived (routing) / Approximation (PolyBLEP core),fixed,Saw/Pulse/PWM, VCO 1 -> VCO 2 hard sync, Filter EG -> VCO 2 pitch, X-Mod FM
+U_EG_F_A,CEM3310,Dual ADSR EG ICs per voice card,unverified,+-8% timing cap,27.0,Circuit-derived (RC charge) / Approximation (pot taper),fixed,5.0 V peak, 6.65 V attack rail (1.33x), partial-charge retrigger
+U_VCA,CEM3360 / CA3280-class,Voice OTA VCA,unverified,+-4% gain trim,27.0,Approximation,fixed,Linearized OTA VCA (8.5 V headroom) feeding voice pan pot
+VR_PAN_0..7,Motherboard pan trimpots,10 kOhm linear,unverified,+-4% taper,27.0,Circuit-derived,fixed,Per-voice hardware pan pots feeding OB-Xa stereo Left/Right summing buses
