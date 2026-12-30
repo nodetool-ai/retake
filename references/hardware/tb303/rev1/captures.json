@@ -1,0 +1,72 @@
+{
+  "engine": "tb303",
+  "revision": "rev1",
+  "hardware_target": "Roland TB-303 Bass Line (Rev 1 Voice PCB 052-279A, +12V / +5.333V rails)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Roland TB-303 recordings or internal PCB scope traces exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 1.0,
+    "probe_node": "vca_ba662_out (1.0 Retake sample = 1.0 V at BA662A VCA output)",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_tb303_rev1_diode_ladder_accent_slide",
+      "script": "references/hardware/offline/tb303_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "diode_ladder_dc_operating_point",
+        "small_signal_poles_c18_18nf_vs_equal_33nf",
+        "ladder_step_size_convergence_2x_4x_8x",
+        "resonance_and_hpf_bass_sweep",
+        "large_signal_diode_saturation_sweep",
+        "accent_c13_wow_stacking_3_notes",
+        "rc_slide_60ms_trajectory"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "tb303_cal_vco_and_diode_ladder",
+      "checksum": null,
+      "unit_id": "TBD_TB303_REV1_UNIT",
+      "revision": "Rev 1 PCB 052-279A",
+      "tuning": "A2=110Hz after 30 min warm-up",
+      "patch_settings": "Saw & Square waveforms; Cutoff 0/25/50/75/100%; Resonance 0/50/85/100%; EnvMod 0%",
+      "stimulus": "Direct sequencer notes (C1, C2, C3) + swept sine into C16 test point",
+      "controller_timing": "Static knob holds, 3 repeats per setting",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "tb303_val_accent_stack_and_slide_patterns",
+      "checksum": null,
+      "unit_id": "TBD_TB303_REV1_UNIT",
+      "revision": "Rev 1 PCB 052-279A",
+      "tuning": "A2=110Hz",
+      "patch_settings": "Normal vs Accented 16th-note runs (1, 2, 3 consecutive accents), 1-octave & 2-octave slides, Resonance 25/75/100%",
+      "stimulus": "135 BPM acid bassline patterns with slide + accent combinations",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

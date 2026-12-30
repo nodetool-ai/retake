@@ -1,0 +1,1051 @@
+namespace retake.instruments.tb303
+
+// Component-level circuit model of the Roland TB-303 Bass Line (Rev 1 PCB 052-279A):
+// - Asymmetric sawtooth core (Q24-Q28) + single-transistor square shaper (Q8 2SC945)
+// - RC-network pitch slide (IC12 CMOS switch, C35 = 0.22 uF, R_slide = 272.7 kOhm, tau = 60 ms)
+// - Oversampled coupled 4-pole diode ladder filter (Q12-Q19) with half-sized first capacitor
+//   C18 = 18 nF vs C19 = C24 = C26 = 33 nF (18 dB/oct transition character), trapezoidal
+//   high-pass feedback coupling (C17/C20, f_hp = 150 Hz), solved via damped 4x4 Newton-Raphson
+//   with zero-delay instantaneous feedback and half-step retry
+// - Coupled accent / decay / env-mod circuit: C42 (1.0 uF) main EG, D27/Q23 fixed-fast decay
+//   on accent, C13 (1.0 uF) "wow" sweep capacitor stacking on consecutive accented notes,
+//   and ganged VR4B resonance-dependent accent boost
+// - BA662A OTA VCA (IC15B) differential-pair soft saturation
+//
+// Provenance (per references/hardware/tb303/rev1/sources.md):
+// - Diode ladder (C18/C19/C24/C26, Q12-Q19, HPF feedback): Circuit-derived
+// - Pitch slide RC network (C35, R92/IC12): Circuit-derived
+// - Coupled accent/decay/env-mod (C42, D27/Q23, C13, VR4B): Circuit-derived / Approximation
+// - VCO sawtooth + Q8 square shaper & BA662A OTA VCA: Approximation
+// - Hardware specimen validation: unverified
+
+// ============================================================================
+// Physical Circuit Constants (SI Units: Ohms, Farads, Volts, Amps, Seconds)
+// ============================================================================
+
+/// Regulated TB-303 analog supply rails (Volts).
+pub const VPOS_RAIL: f64 = 12.0
+pub const VREF_5V333: f64 = 5.333
+
+/// Diode ladder capacitors (Farads): half-sized C18 (18 nF) vs C19/C24/C26 (33 nF).
+pub const C18_NOM: f64 = 18.0e-9
+pub const C19_NOM: f64 = 33.0e-9
+pub const C24_NOM: f64 = 33.0e-9
+pub const C26_NOM: f64 = 33.0e-9
+
+/// Differential output buffer load (1 MOhm) and restoring gain (A_diff = 9/2 = 4.5 V/V).
+pub const R_LADDER_OUT_LOAD_NOM: f64 = 1.0e6
+pub const A_LADDER_DIFF_NOM: f64 = 4.5
+
+/// Normalized 180-degree phase frequency ratio omega_pi / omega_0 for C18=18nF, C19/C24/C26=33nF.
+pub const OMEGA_PI_RATIO_NOM: f64 = 2.119609
+
+/// High-pass feedback coupling network corner frequency (Hz), shunt resistance (Ohms), and cap (Farads).
+pub const F_HP_FB_NOM: f64 = 150.0
+pub const R_HP_FB_NOM: f64 = 10000.0
+pub const C_HP_FB_NOM: f64 = 1.0610329539459689e-7
+
+/// RC pitch slide network (C35 = 0.22 uF, R_slide = 272.727 kOhm => tau = 60.0 ms).
+pub const C35_SLIDE_NOM: f64 = 0.22e-6
+pub const R_SLIDE_NOM: f64 = 272727.272727
+
+/// Envelope & accent wow capacitors (Farads).
+pub const C42_ENV_NOM: f64 = 1.0e-6
+pub const C13_ACC_NOM: f64 = 1.0e-6
+
+/// Nominal peak VCO voltage entering the diode ladder after C16 (Volts).
+pub const V_VCO_IN_NOM: f64 = 0.22
+
+/// Nominal BA662A VCA soft-clipping scale voltage (Volts).
+pub const V_BA662_CLIP_NOM: f64 = 1.8
+
+// ============================================================================
+// Patch Parameters & Iconic Factory Presets
+// ============================================================================
+
+/// Front-panel and articulation parameters for the Roland TB-303 Bass Line.
+@derive(Copy)
+pub struct Tb303Patch {
+    /// Waveform switch SW1: 0 = Sawtooth (Q24-Q28), 1 = Square (Q8 transistor shaper)
+    pub wave: i64 = 0,
+    /// Coarse/fine tuning offset in semitones (-12.0 .. +12.0)
+    pub tuning: f64 = 0.0,
+    /// Base filter cutoff frequency in Hz (60.0 .. 5000.0)
+    pub cutoff: f64 = 380.0,
+    /// Dual-ganged resonance pot VR4A/VR4B (0.0 .. 1.0)
+    pub resonance: f64 = 0.65,
+    /// Envelope modulation depth VR3 (0.0 .. 1.0)
+    pub env_mod: f64 = 0.65,
+    /// Normal-note filter decay time in seconds VR5 (0.18 .. 2.2)
+    pub decay: f64 = 0.45,
+    /// Accent depth VR6 (0.0 .. 1.0)
+    pub accent: f64 = 0.65,
+    /// True for an accented step (forces fast decay via D27/Q23, charges C13, boosts VCA)
+    pub accented: bool = false,
+    /// Pre-existing C13 wow-capacitor charge from prior consecutive accented steps (0.0 .. 1.0)
+    pub accent_stack: f64 = 0.0,
+    /// Pitch slide switch (glides from t.from_hz via C35/R92 RC network)
+    pub slide_on: bool = false,
+    /// RC slide time constant tau = R92 * C35 in seconds (nominal 0.060 s)
+    pub slide_tau: f64 = 0.060,
+    /// Pre-filter VCO input drive scale (1.0 = nominal)
+    pub drive: f64 = 1.0,
+    /// Output gain before Retake host safety limiter
+    pub output_gain: f64 = 0.65,
+}
+
+/// Classic squelching sawtooth acid bassline.
+pub fn acid_squelch() -> Tb303Patch {
+    Tb303Patch {
+        wave: 0,
+        cutoff: 320.0,
+        resonance: 0.78,
+        env_mod: 0.76,
+        decay: 0.34,
+        accent: 0.70,
+        accented: false,
+        drive: 1.15,
+        output_gain: 0.68,
+    }
+}
+
+/// High-resonance accented scream with C13 wow stacking engaged.
+pub fn accent_scream() -> Tb303Patch {
+    Tb303Patch {
+        wave: 0,
+        cutoff: 440.0,
+        resonance: 0.92,
+        env_mod: 0.85,
+        decay: 0.75,
+        accent: 0.95,
+        accented: true,
+        accent_stack: 0.45,
+        drive: 1.35,
+        output_gain: 0.62,
+    }
+}
+
+/// Hollow, woody Q8 transistor-shaped square acid bass.
+pub fn square_acid() -> Tb303Patch {
+    Tb303Patch {
+        wave: 1,
+        cutoff: 360.0,
+        resonance: 0.74,
+        env_mod: 0.70,
+        decay: 0.38,
+        accent: 0.65,
+        accented: false,
+        drive: 1.10,
+        output_gain: 0.68,
+    }
+}
+
+/// Deep sub-heavy 303 bass leveraging HPF feedback to preserve low-end weight.
+pub fn deep_sub_303() -> Tb303Patch {
+    Tb303Patch {
+        wave: 1,
+        cutoff: 170.0,
+        resonance: 0.42,
+        env_mod: 0.35,
+        decay: 0.55,
+        accent: 0.40,
+        accented: false,
+        drive: 1.00,
+        output_gain: 0.75,
+    }
+}
+
+/// Rubbery gliding 303 line with authentic 60 ms RC pitch slide.
+pub fn rubber_slide() -> Tb303Patch {
+    Tb303Patch {
+        wave: 0,
+        cutoff: 290.0,
+        resonance: 0.84,
+        env_mod: 0.80,
+        decay: 0.48,
+        accent: 0.75,
+        accented: false,
+        slide_on: true,
+        slide_tau: 0.060,
+        drive: 1.20,
+        output_gain: 0.66,
+    }
+}
+
+/// Snappy high-resonance accented chirp.
+pub fn resonant_chirp() -> Tb303Patch {
+    Tb303Patch {
+        wave: 0,
+        cutoff: 520.0,
+        resonance: 0.94,
+        env_mod: 0.92,
+        decay: 0.22,
+        accent: 0.88,
+        accented: true,
+        accent_stack: 0.20,
+        drive: 1.25,
+        output_gain: 0.62,
+    }
+}
+
+/// Tight electro square pluck with snappy decay and crisp BA662 punch.
+pub fn electro_pluck() -> Tb303Patch {
+    Tb303Patch {
+        wave: 1,
+        cutoff: 480.0,
+        resonance: 0.56,
+        env_mod: 0.62,
+        decay: 0.20,
+        accent: 0.55,
+        accented: true,
+        drive: 1.05,
+        output_gain: 0.70,
+    }
+}
+
+// ============================================================================
+// Block 1: RC-Network Pitch Slide (IC12, C35 = 0.22 uF, R_slide = 272.7 kOhm)
+// ============================================================================
+
+/// Physical first-order RC glide on 1 V/oct pitch CV (`v_cv = midi / 12.0`).
+@derive(Copy)
+pub struct Tb303SlideRc {
+    pub r_slide: f64 = R_SLIDE_NOM,
+    pub c_slide: f64 = C35_SLIDE_NOM,
+    /// Current capacitor voltage on C35 (Volts, 1 V/oct = midi / 12.0).
+    pub v_cv: f64 = 3.0,
+}
+
+pub fn Tb303SlideRc.new(start_hz: f64, tau_sec: f64 = 0.060) -> Tb303SlideRc {
+    let tau = std.f64.clamp(tau_sec, 0.001, 1.0)
+    let midi = retake.instruments.hz_to_midi(std.f64.max(start_hz, 8.0))
+    Tb303SlideRc {
+        r_slide: tau / C35_SLIDE_NOM,
+        c_slide: C35_SLIDE_NOM,
+        v_cv: midi / 12.0,
+    }
+}
+
+@inline
+pub fn Tb303SlideRc.tau_sec(s: Tb303SlideRc) -> f64 {
+    s.r_slide * s.c_slide
+}
+
+/// Advances C35 voltage by step `dt` (seconds) toward target frequency `target_hz` (Hz).
+/// Returns current instantaneous frequency in Hz.
+@inline
+pub fn Tb303SlideRc.tick(mut s: Tb303SlideRc, target_hz: f64, slide_active: bool, dt: f64) -> f64 {
+    let target_cv = retake.instruments.hz_to_midi(std.f64.max(target_hz, 8.0)) / 12.0
+    if !slide_active {
+        s.v_cv = target_cv
+    } else {
+        let tau = std.f64.max(s.r_slide * s.c_slide, 1.0e-5)
+        let alpha = 1.0 - (-dt / tau).exp()
+        s.v_cv = retake.instruments.flush_denormal(s.v_cv + alpha * (target_cv - s.v_cv))
+    }
+    retake.instruments.midi_to_hz(s.v_cv * 12.0)
+}
+
+// ============================================================================
+// Block 2: Asymmetric Sawtooth VCO (Q24-Q28) & Q8 Transistor Square Shaper
+// ============================================================================
+
+/// TB-303 sawtooth-core VCO (Q24-Q28) and Q8 single-transistor square-wave shaper.
+@derive(Copy)
+pub struct Tb303Vco {
+    pub phase: f64 = 0.0,
+    /// Output amplitude scaling at C16 / filter input (Volts peak).
+    pub v_peak: f64 = V_VCO_IN_NOM,
+    /// AC-coupling HPF state for C16 (0.01 uF into filter input).
+    pub c16_hp_state: f64 = 0.0,
+    /// Gentle bandwidth-limiting pole (Q28 JFET + Q8 collector capacitance).
+    pub lp_state: f64 = 0.0,
+}
+
+pub fn Tb303Vco.new(init_phase: f64, trim_scale: f64 = 1.0) -> Tb303Vco {
+    Tb303Vco {
+        phase: retake.instruments.wrap_phase(init_phase),
+        v_peak: V_VCO_IN_NOM * trim_scale,
+    }
+}
+
+/// Generates one oversampled VCO output sample in Volts (`wave`: 0 = Saw, 1 = Square).
+@inline
+pub fn Tb303Vco.tick(mut o: Tb303Vco, freq_hz: f64, wave: i64, dt_sec: f64) -> f64 {
+    let f = std.f64.clamp(freq_hz, 8.0, 18000.0)
+    let dt = std.f64.clamp(f * dt_sec, 1.0e-8, 0.46)
+    let t = o.phase
+
+    // Band-limited core sawtooth (rising ramp with PolyBLEP at reset)
+    let saw_raw = 2.0 * t - 1.0 - retake.instruments.poly_blep(t, dt)
+    // Q24-Q28 subtle exponential discharge sag & JFET follower 2nd-harmonic curvature
+    let saw_asym = saw_raw + 0.065 * (saw_raw * saw_raw - 0.3333333333)
+
+    let shaped: f64 = if wave == 0 {
+        saw_asym
+    } else {
+        // Q8 2SC945 transistor square shaper driven by the sawtooth:
+        // Pitch-mildly-dependent asymmetric pulse width (~44-47% duty) + BJT saturation droop
+        let pw = std.f64.clamp(0.465 - 0.025 * std.f64.min(f / 440.0, 1.0), 0.41, 0.48)
+        let sq_raw = if t < pw { 1.0 } else { -1.0 }
+        let sq_blep = sq_raw
+            + retake.instruments.poly_blep(t, dt)
+            - retake.instruments.poly_blep(retake.instruments.wrap_phase(t - pw), dt)
+        // Asymmetric BJT conduction droop on the positive half-cycle (hollow woody 303 square)
+        let droop = if t < pw { 1.0 - 0.16 * (t / pw) } else { 1.0 }
+        let (th_q8, _) = retake.instruments.circuit.tanh_sech2(1.25 * (sq_blep * droop - 0.06))
+        th_q8 * 1.08
+    }
+
+    o.phase += dt
+    if o.phase >= 1.0 { o.phase -= 1.0 }
+
+    // C16 (0.01 uF) AC coupling HPF (~12 Hz)
+    let a_hp = (-retake.instruments.TAU * 12.0 * dt_sec).exp()
+    o.c16_hp_state = retake.instruments.flush_denormal(a_hp * o.c16_hp_state + (1.0 - a_hp) * shaped)
+    let ac = shaped - o.c16_hp_state
+
+    // Mild transistor/JFET bandwidth rolloff (~16 kHz)
+    let a_lp = 1.0 - (-retake.instruments.TAU * 16000.0 * dt_sec).exp()
+    o.lp_state = retake.instruments.flush_denormal(o.lp_state + a_lp * (ac - o.lp_state))
+    o.lp_state * o.v_peak
+}
+
+// ============================================================================
+// Block 3: Coupled Accent / Decay / Env-Mod Circuit (C42, D27/Q23, C13, VR4B)
+// ============================================================================
+
+/// Outputs of one step of the coupled TB-303 envelope & accent circuit.
+@derive(Copy)
+pub struct Tb303EnvOut {
+    /// Main filter envelope capacitor voltage (C42, normalized [0, 1]).
+    pub v_c42: f64 = 0.0,
+    /// Accent wow capacitor voltage (C13, Volts-normalized [0, ~1.8]).
+    pub v_c13: f64 = 0.0,
+    /// Combined filter cutoff modulation signal (octaves above base cutoff).
+    pub filter_mod_oct: f64 = 0.0,
+    /// VCA control envelope (includes BA662 accent current boost).
+    pub vca_env: f64 = 0.0,
+}
+
+/// Coupled TB-303 main envelope (C42), fixed-fast accent decay (D27/Q23),
+/// accent wow storage capacitor (C13), resonance-accent coupling (VR4B), and VCA EG.
+@derive(Copy)
+pub struct Tb303Envelope {
+    /// Main filter EG capacitor C42 voltage [0, 1].
+    pub v_c42: f64 = 0.0,
+    /// Accent wow sweep capacitor C13 voltage (stacks across consecutive accented triggers).
+    pub v_c13: f64 = 0.0,
+    /// VCA gate envelope state [0, 1].
+    pub v_vca: f64 = 0.0,
+    /// Attack timer inside current trigger (seconds).
+    pub trig_elapsed: f64 = 0.0,
+    /// Previous gate state for rising-edge trigger detection.
+    pub prev_gate: bool = false,
+}
+
+pub fn Tb303Envelope.new(initial_c13_stack: f64 = 0.0) -> Tb303Envelope {
+    Tb303Envelope {
+        v_c13: std.f64.clamp(initial_c13_stack, 0.0, 1.2),
+    }
+}
+
+/// Advances the coupled TB-303 envelope & accent circuit by `dt` seconds.
+/// - On accented notes, D27/Q23 shunts VR5 to a fixed fast decay (~180 ms).
+/// - On accented notes, C13 charges through VR6 (accent) * VR4B (resonance-coupled gain)
+///   and discharges slowly (~160 ms), naturally stacking charge on consecutive accents.
+/// - BA662 VCA receives gate envelope + accent current punch.
+@inline
+pub fn Tb303Envelope.tick(
+    mut e: Tb303Envelope,
+    gate_open: bool,
+    accented: bool,
+    decay_sec: f64,
+    env_mod: f64,
+    accent_amt: f64,
+    resonance: f64,
+    dt: f64,
+) -> Tb303EnvOut {
+    if gate_open && !e.prev_gate {
+        e.trig_elapsed = 0.0
+    }
+    e.prev_gate = gate_open
+
+    // 1. Main filter envelope C42 (1.0 uF): ~3 ms fast attack pulse, then exponential decay.
+    //    On accented notes, D27/Q23 forces fixed fast decay (tau = 0.180 s) regardless of VR5.
+    let tau_att = 0.003
+    let tau_dec = if accented {
+        0.180
+    } else {
+        std.f64.clamp(decay_sec, 0.180, 2.5)
+    }
+
+    if gate_open && e.trig_elapsed < 0.004 {
+        let a_att = 1.0 - (-dt / tau_att).exp()
+        e.v_c42 = e.v_c42 + a_att * (1.0 - e.v_c42)
+    } else {
+        let a_dec = (-dt / tau_dec).exp()
+        e.v_c42 = retake.instruments.flush_denormal(e.v_c42 * a_dec)
+    }
+    if gate_open {
+        e.trig_elapsed += dt
+    }
+
+    // 2. Accent wow capacitor C13 (1.0 uF):
+    //    Ganged VR4B pot increases accent sweep depth as resonance rises.
+    let acc = std.f64.clamp(accent_amt, 0.0, 1.0)
+    let res = std.f64.clamp(resonance, 0.0, 1.0)
+    let vr4b_gain = 1.0 + 0.65 * res
+    let c13_drive = if accented && gate_open { e.v_c42 * acc * vr4b_gain } else { 0.0 }
+
+    let tau_c13_chg = 0.045
+    let tau_c13_dis = 0.160
+    if c13_drive > e.v_c13 {
+        let a_chg = 1.0 - (-dt / tau_c13_chg).exp()
+        e.v_c13 = e.v_c13 + a_chg * (c13_drive - e.v_c13)
+    } else {
+        let a_dis = (-dt / tau_c13_dis).exp()
+        e.v_c13 = retake.instruments.flush_denormal(e.v_c13 * a_dis)
+    }
+
+    // 3. VCA envelope (fast 3 ms attack, ~15 ms release on gate-off, + accent current boost)
+    if gate_open {
+        let a_va = 1.0 - (-dt / 0.003).exp()
+        e.v_vca = e.v_vca + a_va * (1.0 - e.v_vca)
+    } else {
+        let a_vr = (-dt / 0.015).exp()
+        e.v_vca = retake.instruments.flush_denormal(e.v_vca * a_vr)
+    }
+    let vca_boost = if accented { 1.0 + 0.45 * acc * e.v_c42 } else { 1.0 }
+    let vca_env = e.v_vca * vca_boost
+
+    // 4. Filter cutoff modulation (octaves):
+    //    VR3 (env_mod) pulls base floor slightly down while sweeping C42 upward,
+    //    and C13 adds the signature resonant accent "wow" sweep.
+    let em = std.f64.clamp(env_mod, 0.0, 1.0)
+    let base_pull = -0.35 * em
+    let main_sweep = e.v_c42 * (0.65 + 4.35 * em)
+    let acc_sweep = e.v_c13 * 2.60
+    let filter_mod_oct = base_pull + main_sweep + acc_sweep
+
+    Tb303EnvOut {
+        v_c42: e.v_c42,
+        v_c13: e.v_c13,
+        filter_mod_oct,
+        vca_env,
+    }
+}
+
+// ============================================================================
+// Block 4: Coupled 4-Pole Diode Ladder Filter (Q12-Q19, C18=18nF, C19/24/26=33nF)
+// ============================================================================
+
+/// DC operating point result for the TB-303 diode ladder.
+@derive(Copy)
+pub struct DiodeLadderDc {
+    pub v_c18: f64 = 0.0,
+    pub v_c19: f64 = 0.0,
+    pub v_c24: f64 = 0.0,
+    pub v_c26: f64 = 0.0,
+    pub v_out: f64 = 0.0,
+    pub i_ctrl: f64 = 0.0,
+    pub converged: bool = false,
+    pub iters: u64 = 0,
+}
+
+/// Coupled 4-stage TB-303 diode ladder filter with physical capacitor states (C18=18nF,
+/// C19=C24=C26=33nF), trapezoidal 150 Hz feedback HPF, and damped 4x4 Newton-Raphson solver.
+@derive(Copy)
+pub struct Tb303DiodeLadder {
+    pub c1: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion { c: C18_NOM, v_prev: 0.0, i_prev: 0.0 },
+    pub c2: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion { c: C19_NOM, v_prev: 0.0, i_prev: 0.0 },
+    pub c3: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion { c: C24_NOM, v_prev: 0.0, i_prev: 0.0 },
+    pub c4: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion { c: C26_NOM, v_prev: 0.0, i_prev: 0.0 },
+    /// Feedback HPF coupling capacitor companion (C17/C20, f_hp = 150 Hz into R_HP_FB_NOM).
+    pub c_hp_fb: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion {
+        c: C_HP_FB_NOM, v_prev: 0.0, i_prev: 0.0,
+    },
+    pub r_hp_fb: f64 = R_HP_FB_NOM,
+    /// Physical differential voltages across C18, C19, C24, C26 (Volts).
+    pub v1: f64 = 0.0,
+    pub v2: f64 = 0.0,
+    pub v3: f64 = 0.0,
+    pub v4: f64 = 0.0,
+    /// Thermal voltage V_T = k_B * T / q (Volts).
+    pub vt: f64 = retake.instruments.circuit.VT_NOMINAL,
+    /// Differential output load conductance 1 / R_out_load (Siemens).
+    pub g_out_load: f64 = 1.0e-6,
+    /// Differential output amplifier gain (V/V).
+    pub a_diff: f64 = A_LADDER_DIFF_NOM,
+    /// Small-signal omega_pi / omega_0 ratio for cutoff calibration.
+    pub omega_pi_ratio: f64 = OMEGA_PI_RATIO_NOM,
+    /// Cumulative solver diagnostics.
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+    /// Independent thermal noise RNG stream.
+    pub rng: retake.engine.Rng = retake.engine.Rng { state: 1 },
+}
+
+/// Constructs a TB-303 diode ladder from a shared `ModelProfile`.
+pub fn Tb303DiodeLadder.from_profile(
+    profile: retake.instruments.circuit.ModelProfile,
+    voice_idx: u64,
+    event_seed: u64,
+) -> Tb303DiodeLadder {
+    let vt = retake.instruments.circuit.thermal_voltage(profile.temp_kelvin)
+    let u = profile.unit_seed
+    let s = profile.tolerance_scale
+    let c1 = C18_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 401, 0.03, s)
+    let c2 = C19_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 402, 0.03, s)
+    let c3 = C24_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 403, 0.03, s)
+    let c4 = C26_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 404, 0.03, s)
+    let r_out = R_LADDER_OUT_LOAD_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 405, 0.02, s)
+    let c_hp = (1.0 / (retake.instruments.TAU * F_HP_FB_NOM * R_HP_FB_NOM))
+        * retake.instruments.circuit.component_spread(u, voice_idx, 406, 0.05, s)
+    let th_seed = retake.instruments.circuit.noise_stream_seed(u, event_seed, 500 + voice_idx)
+    Tb303DiodeLadder {
+        c1: retake.instruments.circuit.CapCompanion.new(c1, 0.0),
+        c2: retake.instruments.circuit.CapCompanion.new(c2, 0.0),
+        c3: retake.instruments.circuit.CapCompanion.new(c3, 0.0),
+        c4: retake.instruments.circuit.CapCompanion.new(c4, 0.0),
+        c_hp_fb: retake.instruments.circuit.CapCompanion.new(c_hp, 0.0),
+        r_hp_fb: R_HP_FB_NOM,
+        vt,
+        g_out_load: 1.0 / r_out,
+        a_diff: A_LADDER_DIFF_NOM,
+        omega_pi_ratio: OMEGA_PI_RATIO_NOM,
+        rng: retake.engine.Rng.new(th_seed),
+    }
+}
+
+/// Maps panel resonance [0, 1] to unbuffered diode-ladder feedback gain k_fb in [0, 41.8].
+@inline
+pub fn tb303_res_to_kfb(resonance: f64) -> f64 {
+    let r = std.f64.clamp(resonance, 0.0, 1.0)
+    41.8 * (r * (0.30 + 0.70 * r))
+}
+
+/// Maps cutoff frequency `cutoff_hz` (Hz) at step `dt` (seconds) to standing ladder
+/// control current `I_ctrl` (Amps) using bilinear pre-warping.
+@inline
+pub fn Tb303DiodeLadder.cutoff_to_ictrl(l: Tb303DiodeLadder, cutoff_hz: f64, dt: f64) -> f64 {
+    let f_max = 0.44 / dt
+    let fc = std.f64.clamp(cutoff_hz, 15.0, std.f64.min(20000.0, f_max))
+    let omega_pre = (2.0 / dt) * (retake.instruments.PI * fc * dt).tan()
+    let omega0 = omega_pre / l.omega_pi_ratio
+    std.f64.clamp(8.0 * l.vt * l.c2.c * omega0, 1.0e-7, 20.0e-3)
+}
+
+/// Solves the exact DC operating point of the 4-stage diode ladder (all capacitors open,
+/// AC-coupled feedback = 0 at DC) for DC input voltage `v_in_dc` and cutoff `cutoff_hz`.
+pub fn Tb303DiodeLadder.solve_dc_bias(l: Tb303DiodeLadder, v_in_dc: f64, cutoff_hz: f64) -> DiodeLadderDc {
+    let omega0 = (retake.instruments.TAU * std.f64.clamp(cutoff_hz, 15.0, 20000.0)) / l.omega_pi_ratio
+    let i_ctrl = std.f64.clamp(8.0 * l.vt * l.c2.c * omega0, 1.0e-7, 20.0e-3)
+    let i_half = 0.5 * i_ctrl
+    let inv_2vt = 1.0 / (2.0 * l.vt)
+    let inv_4vt = 1.0 / (4.0 * l.vt)
+    let i_tol = std.f64.max(i_ctrl, 1.0e-6) * 1.0e-10
+
+    let v1: f64 = 0.0; let v2: f64 = 0.0; let v3: f64 = 0.0; let v4: f64 = 0.0
+    for iter in 0..32u64 {
+        let (t0, s0) = retake.instruments.circuit.tanh_sech2((v_in_dc - v1) * inv_2vt)
+        let (t1, s1) = retake.instruments.circuit.tanh_sech2((v1 - v2) * inv_4vt)
+        let (t2, s2) = retake.instruments.circuit.tanh_sech2((v2 - v3) * inv_4vt)
+        let (t3, s3) = retake.instruments.circuit.tanh_sech2((v3 - v4) * inv_4vt)
+        let (t4, s4) = retake.instruments.circuit.tanh_sech2(v4 * inv_4vt)
+
+        let f0 = -(i_half * t0 - i_half * t1)
+        let f1 = -(i_half * t1 - i_half * t2)
+        let f2 = -(i_half * t2 - i_half * t3)
+        let f3 = l.g_out_load * v4 - (i_half * t3 - i_half * t4)
+
+        let norm = std.f64.max(std.f64.max(f0.abs(), f1.abs()), std.f64.max(f2.abs(), f3.abs()))
+        if norm <= i_tol {
+            return DiodeLadderDc {
+                v_c18: v1, v_c19: v2, v_c24: v3, v_c26: v4,
+                v_out: v4 * l.a_diff, i_ctrl, converged: true, iters: iter,
+            }
+        }
+
+        let g0 = i_half * inv_2vt * s0
+        let g1 = i_half * inv_4vt * s1
+        let g2 = i_half * inv_4vt * s2
+        let g3 = i_half * inv_4vt * s3
+        let g4 = i_half * inv_4vt * s4
+
+        let jac = retake.instruments.circuit.Jacobian.zero(4)
+        jac.set(0, 0, g0 + g1);  jac.set(0, 1, -g1)
+        jac.set(1, 0, -g1);      jac.set(1, 1, g1 + g2);  jac.set(1, 2, -g2)
+        jac.set(2, 1, -g2);      jac.set(2, 2, g2 + g3);  jac.set(2, 3, -g3)
+        jac.set(3, 2, -g3);      jac.set(3, 3, l.g_out_load + g3 + g4)
+        let rhs = retake.instruments.circuit.NodeVec.from_4(-f0, -f1, -f2, -f3)
+        let .Some(dx) = retake.instruments.circuit.solve_linear(jac, rhs) else {
+            return DiodeLadderDc { converged: false, iters: iter + 1, i_ctrl }
+        }
+        v1 += dx.v[0]; v2 += dx.v[1]; v3 += dx.v[2]; v4 += dx.v[3]
+    }
+    DiodeLadderDc {
+        v_c18: v1, v_c19: v2, v_c24: v3, v_c26: v4,
+        v_out: v4 * l.a_diff, i_ctrl, converged: false, iters: 32,
+    }
+}
+
+/// Evaluates the 4 diode-ladder KCL residuals and analytic conductance terms.
+@inline
+priv fn diode_ladder_eval(
+    l: Tb303DiodeLadder,
+    v1: f64, v2: f64, v3: f64, v4: f64,
+    v_in: f64, i_half: f64, k_fb: f64,
+    alpha_hp: f64, beta_hp: f64,
+    gc1: f64, ieq1: f64,
+    gc2: f64, ieq2: f64,
+    gc3: f64, ieq3: f64,
+    gc4: f64, ieq4: f64,
+) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
+    let inv_2vt = 1.0 / (2.0 * l.vt)
+    let inv_4vt = 1.0 / (4.0 * l.vt)
+    let v_fb = alpha_hp * v4 + beta_hp
+
+    let (t0, s0) = retake.instruments.circuit.tanh_sech2((v_in - k_fb * v_fb - v1) * inv_2vt)
+    let (t1, s1) = retake.instruments.circuit.tanh_sech2((v1 - v2) * inv_4vt)
+    let (t2, s2) = retake.instruments.circuit.tanh_sech2((v2 - v3) * inv_4vt)
+    let (t3, s3) = retake.instruments.circuit.tanh_sech2((v3 - v4) * inv_4vt)
+    let (t4, s4) = retake.instruments.circuit.tanh_sech2(v4 * inv_4vt)
+
+    let i0 = i_half * t0
+    let i1 = i_half * t1
+    let i2 = i_half * t2
+    let i3 = i_half * t3
+    let i4 = i_half * t4
+
+    let f0 = gc1 * v1 + ieq1 - (i0 - i1)
+    let f1 = gc2 * v2 + ieq2 - (i1 - i2)
+    let f2 = gc3 * v3 + ieq3 - (i2 - i3)
+    let f3 = (gc4 + l.g_out_load) * v4 + ieq4 - (i3 - i4)
+
+    let g0 = i_half * inv_2vt * s0
+    let g1 = i_half * inv_4vt * s1
+    let g2 = i_half * inv_4vt * s2
+    let g3 = i_half * inv_4vt * s3
+    let g4 = i_half * inv_4vt * s4
+    (f0, f1, f2, f3, g0, g1, g2, g3, g4)
+}
+
+/// Solves one trapezoidal step `h` of the coupled 4-stage diode ladder via damped
+/// Newton-Raphson using `circuit.Jacobian` + `circuit.solve_linear`.
+/// Commits capacitor and feedback-HPF companion histories ONLY on convergence.
+priv fn Tb303DiodeLadder.step_single(
+    mut l: Tb303DiodeLadder,
+    v_in: f64,
+    i_ctrl: f64,
+    k_fb: f64,
+    h: f64,
+) -> (bool, u64, u64, f64) {
+    let gc1 = l.c1.conductance(h); let ieq1 = l.c1.history_current(h)
+    let gc2 = l.c2.conductance(h); let ieq2 = l.c2.history_current(h)
+    let gc3 = l.c3.conductance(h); let ieq3 = l.c3.history_current(h)
+    let gc4 = l.c4.conductance(h); let ieq4 = l.c4.history_current(h)
+
+    // Exact trapezoidal companion for feedback HPF: v_fb = alpha_hp * v4 + beta_hp
+    let gc_hp = l.c_hp_fb.conductance(h)
+    let g_rhp = 1.0 / l.r_hp_fb
+    let denom_hp = gc_hp + g_rhp
+    let alpha_hp = gc_hp / denom_hp
+    let beta_hp = l.c_hp_fb.history_current(h) / denom_hp
+
+    let i_half = 0.5 * i_ctrl
+    let i_scale = std.f64.max(i_ctrl, 1.0e-6)
+    let i_tol = 1.0e-9 * i_scale
+    let v_tol = 1.0e-9 * l.vt
+    let v1 = l.v1; let v2 = l.v2; let v3 = l.v3; let v4 = l.v4
+    let damped_cnt: u64 = 0
+    let max_iters: u64 = 8
+
+    for iter in 0..max_iters {
+        let (f0, f1, f2, f3, g0, g1, g2, g3, g4) = diode_ladder_eval(
+            l, v1, v2, v3, v4, v_in, i_half, k_fb, alpha_hp, beta_hp,
+            gc1, ieq1, gc2, ieq2, gc3, ieq3, gc4, ieq4
+        )
+        let res_norm = std.f64.max(
+            std.f64.max(f0.abs(), f1.abs()),
+            std.f64.max(f2.abs(), f3.abs())
+        )
+        if !res_norm.is_finite() {
+            return (false, iter + 1, damped_cnt, res_norm)
+        }
+        if res_norm <= i_tol {
+            l.v1 = retake.instruments.flush_denormal(v1)
+            l.v2 = retake.instruments.flush_denormal(v2)
+            l.v3 = retake.instruments.flush_denormal(v3)
+            l.v4 = retake.instruments.flush_denormal(v4)
+            l.c1.commit(l.v1, h)
+            l.c2.commit(l.v2, h)
+            l.c3.commit(l.v3, h)
+            l.c4.commit(l.v4, h)
+            let v_fb_new = alpha_hp * l.v4 + beta_hp
+            l.c_hp_fb.commit(l.v4 - v_fb_new, h)
+            return (true, iter, damped_cnt, res_norm / i_scale)
+        }
+
+        let jac = retake.instruments.circuit.Jacobian.zero(4)
+        jac.set(0, 0, gc1 + g0 + g1);  jac.set(0, 1, -g1);  jac.set(0, 3, k_fb * alpha_hp * g0)
+        jac.set(1, 0, -g1);            jac.set(1, 1, gc2 + g1 + g2);  jac.set(1, 2, -g2)
+        jac.set(2, 1, -g2);            jac.set(2, 2, gc3 + g2 + g3);  jac.set(2, 3, -g3)
+        jac.set(3, 2, -g3);            jac.set(3, 3, gc4 + l.g_out_load + g3 + g4)
+        let rhs = retake.instruments.circuit.NodeVec.from_4(-f0, -f1, -f2, -f3)
+        let .Some(dx) = retake.instruments.circuit.solve_linear(jac, rhs) else {
+            return (false, iter + 1, damped_cnt, res_norm / i_scale)
+        }
+
+        let dv1 = dx.v[0]; let dv2 = dx.v[1]; let dv3 = dx.v[2]; let dv4 = dx.v[3]
+        let max_dv = std.f64.max(
+            std.f64.max(dv1.abs(), dv2.abs()),
+            std.f64.max(dv3.abs(), dv4.abs())
+        )
+        if !max_dv.is_finite() {
+            return (false, iter + 1, damped_cnt, res_norm / i_scale)
+        }
+
+        let alpha = if max_dv > 10.0 * l.vt { (10.0 * l.vt) / max_dv } else { 1.0 }
+        if alpha < 1.0 { damped_cnt += 1 }
+
+        let accepted = false
+        for _ in 0..5u64 {
+            let n1 = v1 + alpha * dv1
+            let n2 = v2 + alpha * dv2
+            let n3 = v3 + alpha * dv3
+            let n4 = v4 + alpha * dv4
+            let (nf0, nf1, nf2, nf3, _, _, _, _, _) = diode_ladder_eval(
+                l, n1, n2, n3, n4, v_in, i_half, k_fb, alpha_hp, beta_hp,
+                gc1, ieq1, gc2, ieq2, gc3, ieq3, gc4, ieq4
+            )
+            let nres = std.f64.max(
+                std.f64.max(nf0.abs(), nf1.abs()),
+                std.f64.max(nf2.abs(), nf3.abs())
+            )
+            if nres.is_finite() && (nres < res_norm || nres <= i_tol) {
+                v1 = n1; v2 = n2; v3 = n3; v4 = n4
+                accepted = true
+                break
+            }
+            alpha *= 0.5
+            damped_cnt += 1
+        }
+        if !accepted {
+            v1 += alpha * dv1; v2 += alpha * dv2; v3 += alpha * dv3; v4 += alpha * dv4
+        }
+
+        if alpha * max_dv <= v_tol {
+            let (cf0, cf1, cf2, cf3, _, _, _, _, _) = diode_ladder_eval(
+                l, v1, v2, v3, v4, v_in, i_half, k_fb, alpha_hp, beta_hp,
+                gc1, ieq1, gc2, ieq2, gc3, ieq3, gc4, ieq4
+            )
+            let cres = std.f64.max(
+                std.f64.max(cf0.abs(), cf1.abs()),
+                std.f64.max(cf2.abs(), cf3.abs())
+            )
+            if cres.is_finite() && cres <= 1.0e-6 * i_scale {
+                l.v1 = retake.instruments.flush_denormal(v1)
+                l.v2 = retake.instruments.flush_denormal(v2)
+                l.v3 = retake.instruments.flush_denormal(v3)
+                l.v4 = retake.instruments.flush_denormal(v4)
+                l.c1.commit(l.v1, h)
+                l.c2.commit(l.v2, h)
+                l.c3.commit(l.v3, h)
+                l.c4.commit(l.v4, h)
+                let v_fb_new = alpha_hp * l.v4 + beta_hp
+                l.c_hp_fb.commit(l.v4 - v_fb_new, h)
+                return (true, iter + 1, damped_cnt, cres / i_scale)
+            }
+        }
+    }
+
+    let (ff0, ff1, ff2, ff3, _, _, _, _, _) = diode_ladder_eval(
+        l, v1, v2, v3, v4, v_in, i_half, k_fb, alpha_hp, beta_hp,
+        gc1, ieq1, gc2, ieq2, gc3, ieq3, gc4, ieq4
+    )
+    let fres = std.f64.max(
+        std.f64.max(ff0.abs(), ff1.abs()),
+        std.f64.max(ff2.abs(), ff3.abs())
+    )
+    if fres.is_finite() && fres <= 1.0e-5 * i_scale {
+        l.v1 = retake.instruments.flush_denormal(v1)
+        l.v2 = retake.instruments.flush_denormal(v2)
+        l.v3 = retake.instruments.flush_denormal(v3)
+        l.v4 = retake.instruments.flush_denormal(v4)
+        l.c1.commit(l.v1, h)
+        l.c2.commit(l.v2, h)
+        l.c3.commit(l.v3, h)
+        l.c4.commit(l.v4, h)
+        let v_fb_new = alpha_hp * l.v4 + beta_hp
+        l.c_hp_fb.commit(l.v4 - v_fb_new, h)
+        return (true, max_iters, damped_cnt, fres / i_scale)
+    }
+    (false, max_iters, damped_cnt, fres / i_scale)
+}
+
+/// Advances the coupled 4-stage diode ladder by one internal sub-step `dt` (seconds)
+/// with full-step + two-half-step retry and safe restore/fade on persistent failure.
+/// Returns buffered differential output voltage `v_flt` (Volts).
+pub fn Tb303DiodeLadder.tick_sub(
+    mut l: Tb303DiodeLadder,
+    v_in: f64,
+    cutoff_hz: f64,
+    resonance: f64,
+    dt: f64,
+    noise_enabled: bool,
+) -> f64 {
+    let i_ctrl = l.cutoff_to_ictrl(cutoff_hz, dt)
+    let k_fb = tb303_res_to_kfb(resonance)
+    let thermal = if noise_enabled { l.rng.noise() * 4.0e-7 } else { 0.0 }
+    let x = v_in + thermal
+
+    let saved = l
+    l.stats.solves += 1
+    let (ok, iters, damped, res) = l.step_single(x, i_ctrl, k_fb, dt)
+    l.stats.total_iters += iters
+    l.stats.damped_steps += damped
+    if iters > l.stats.max_iters_used { l.stats.max_iters_used = iters }
+    if res.is_finite() {
+        l.stats.last_residual = res
+        if res > l.stats.max_residual { l.stats.max_residual = res }
+    } else {
+        l.stats.non_finite_rejects += 1
+    }
+
+    if !ok {
+        let cur_stats = l.stats
+        l = saved
+        l.stats = cur_stats
+        l.stats.half_step_retries += 1
+        let (ok1, it1, d1, r1) = l.step_single(x, i_ctrl, k_fb, 0.5 * dt)
+        l.stats.total_iters += it1
+        l.stats.damped_steps += d1
+        if it1 > l.stats.max_iters_used { l.stats.max_iters_used = it1 }
+        if ok1 {
+            let (ok2, it2, d2, r2) = l.step_single(x, i_ctrl, k_fb, 0.5 * dt)
+            l.stats.total_iters += it2
+            l.stats.damped_steps += d2
+            if it2 > l.stats.max_iters_used { l.stats.max_iters_used = it2 }
+            if ok2 {
+                if r2.is_finite() {
+                    l.stats.last_residual = r2
+                    if r2 > l.stats.max_residual { l.stats.max_residual = r2 }
+                }
+            } else {
+                let fail_stats = l.stats
+                l = saved
+                l.stats = fail_stats
+                l.stats.failures += 1
+                l.v4 *= 0.995
+            }
+        } else {
+            if !r1.is_finite() { l.stats.non_finite_rejects += 1 }
+            let fail_stats = l.stats
+            l = saved
+            l.stats = fail_stats
+            l.stats.failures += 1
+            l.v4 *= 0.995
+        }
+    }
+    l.a_diff * l.v4
+}
+
+// ============================================================================
+// Block 5: BA662A OTA VCA (IC15B)
+// ============================================================================
+
+/// Roland BA662A OTA VCA stage modeled via `circuit.diff_pair_iv` soft saturation.
+@derive(Copy)
+pub struct Tb303Ba662Vca {
+    pub v_clip: f64 = V_BA662_CLIP_NOM,
+    pub vt: f64 = retake.instruments.circuit.VT_NOMINAL,
+    /// Effective input attenuation feeding BA662 differential pair (maps v_clip to ~2*V_T).
+    pub in_atten: f64 = 0.0287,
+    pub last_out_v: f64 = 0.0,
+}
+
+pub fn Tb303Ba662Vca.from_profile(profile: retake.instruments.circuit.ModelProfile) -> Tb303Ba662Vca {
+    let vt = retake.instruments.circuit.thermal_voltage(profile.temp_kelvin)
+    Tb303Ba662Vca {
+        v_clip: V_BA662_CLIP_NOM,
+        vt,
+        in_atten: (2.0 * vt) / V_BA662_CLIP_NOM,
+    }
+}
+
+/// Processes one VCA sample: `v_flt_out` (Volts) modulated by `vca_env` (linear + accent boost).
+/// Returns VCA output voltage (Volts; 1.0 V = 1.0 raw Retake sample).
+@inline
+pub fn Tb303Ba662Vca.tick(mut vca: Tb303Ba662Vca, v_flt_out: f64, vca_env: f64) -> f64 {
+    let env = std.f64.clamp(vca_env, 0.0, 2.0)
+    // Scale filter output (~0.25-0.6 Vpk nominal) into BA662 OTA differential pair
+    let v_scaled = v_flt_out * 3.2
+    let dp = retake.instruments.circuit.diff_pair_iv(v_scaled * vca.in_atten, env, 1.0, vca.vt)
+    let out = vca.v_clip * dp.i_diff
+    vca.last_out_v = retake.instruments.flush_denormal(out)
+    vca.last_out_v
+}
+
+// ============================================================================
+// Provenance Tags & Retake Entry Points (`play`, `play_model`, `play_model_detailed`)
+// ============================================================================
+
+/// Truthful per-block provenance tags for the Roland TB-303 Rev 1 model.
+pub fn tb303_block_tags() -> Vec<retake.instruments.circuit.BlockTag> {
+    [
+        retake.instruments.circuit.BlockTag.new(
+            "diode_ladder_vcf_rev1",
+            .CircuitDerived,
+            "4-pole diode ladder Q12-Q19, C18=18nF vs C19/C24/C26=33nF, 150Hz HPF feedback, 4x4 trapezoidal Newton (unverified on hardware)"
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "pitch_slide_rc_c35",
+            .CircuitDerived,
+            "IC12 CMOS switch + C35=0.22uF / R_slide=272.7kOhm (tau=60ms) first-order RC glide in 1V/oct CV"
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "accent_decay_env_c42_c13",
+            .CircuitDerived,
+            "C42=1uF main EG, D27/Q23 fixed-fast decay on accent, C13=1uF wow stacking, VR4B resonance-accent coupling"
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "vco_saw_q24_q28_and_q8_square",
+            .Approximation,
+            "PolyBLEP asymmetric sawtooth (Q24-Q28) + Q8 single-transistor asymmetric ~45% square shaper"
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "vca_ba662_ic15b",
+            .Approximation,
+            "BA662A OTA VCA differential-pair soft saturation with accent current boost (opaque IC internals)"
+        ),
+    ]
+}
+
+/// Default ModelProfile for `tb303.play` (4x oversampling, nominal parts, safety limiter enabled).
+pub fn default_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .Legacy,
+        oversample: 4,
+        tolerance_scale: 0.0,
+        noise_enabled: true,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+/// Detailed component-modelled TB-303 render returning raw + hosted outputs,
+/// limiter stats, solver stats, and per-block provenance tags.
+/// Boundary scale: `1.0` raw sample unit = `1.0 V` at the BA662A VCA output.
+pub fn play_model_detailed(
+    t: retake.engine.Trigger,
+    p: Tb303Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let rel_sec: f64 = 0.090
+    let raw = retake.engine.Sound.new_capped(t.gate + rel_sec, t.max_frames)
+    let pitches = retake.instruments.trigger_pitches(t, 65.406391) // C2 default
+    let n_voices = pitches.len()
+    let norm = 1.0 / (n_voices.to_f64()).sqrt()
+
+    let base_cut = std.f64.clamp(p.cutoff, 60.0, 5000.0)
+    let base_log2_cut = std.f64.log2(base_cut)
+    let tune_mult = std.f64.exp2(std.f64.clamp(p.tuning, -12.0, 12.0) / 12.0)
+    let drive_scale = std.f64.clamp(p.drive, 0.1, 3.0)
+    let os_factor = if profile.oversample <= 1 { 2u64 } else { profile.oversample }
+    let n_frames = raw.frames()
+    let agg_stats = retake.instruments.circuit.SolverStats {}
+
+    for k in 0..n_voices {
+        let target_hz = pitches[k] * tune_mult
+        let has_from = k == 0 && t.from_hz > 0.0
+        let start_hz = if has_from { t.from_hz * tune_mult } else { target_hz }
+        let slide_active = p.slide_on || has_from
+
+        let trim_vco = retake.instruments.circuit.component_spread(
+            profile.unit_seed, k, 410, 0.02, profile.tolerance_scale
+        )
+        let slide = Tb303SlideRc.new(start_hz, p.slide_tau)
+        let vco = Tb303Vco.new(0.0, trim_vco)
+        let env = Tb303Envelope.new(p.accent_stack)
+        let ladder = Tb303DiodeLadder.from_profile(profile, k, t.seed)
+        let vca = Tb303Ba662Vca.from_profile(profile)
+        let rc = retake.instruments.circuit.RateConverter.new(os_factor)
+        let dt_sub = rc.step_dt(retake.instruments.RATE)
+
+        for i in 0..n_frames {
+            let sec = i.to_f64() * retake.instruments.INV_RATE
+            let gate_open = sec < t.gate
+
+            let cur_hz = slide.tick(target_hz, slide_active, retake.instruments.INV_RATE)
+            let eo = env.tick(
+                gate_open,
+                p.accented,
+                p.decay,
+                p.env_mod,
+                p.accent,
+                p.resonance,
+                retake.instruments.INV_RATE,
+            )
+            let cutoff_hz = std.f64.clamp(std.f64.exp2(base_log2_cut + eo.filter_mod_oct), 40.0, 18000.0)
+
+            let out_sub: [f64; 8] = [0.0; 8]
+            for sub in 0..rc.factor {
+                let v_vco = vco.tick(cur_hz, p.wave, dt_sub) * drive_scale
+                let v_flt = ladder.tick_sub(v_vco, cutoff_hz, p.resonance, dt_sub, profile.noise_enabled)
+                let v_out = vca.tick(v_flt, eo.vca_env)
+                out_sub[sub] = v_out
+            }
+
+            let y_raw = rc.decimate_from(out_sub) * norm
+            let idx = i * 2
+            raw.samples[idx] = raw.samples[idx] + y_raw.to_f32()
+            raw.samples[idx + 1] = raw.samples[idx + 1] + y_raw.to_f32()
+
+            if n_voices == 1 {
+                raw.trace("pitch", "Hz", i, cur_hz)
+            } else {
+                raw.trace_note(k, "pitch", "Hz", i, cur_hz)
+            }
+            if k == 0 {
+                raw.trace("level", "", i, eo.vca_env * t.gain)
+                raw.trace("cutoff", "Hz", i, cutoff_hz)
+                raw.trace("accent_c13", "V", i, eo.v_c13)
+            }
+        }
+        agg_stats.merge(ladder.stats)
+    }
+
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw,
+        p.output_gain * t.gain,
+        0.0,
+        0.56,
+        0.68,
+        profile.host_limit,
+    )
+    hosted.traces = raw.traces.clone()
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: agg_stats,
+        profile,
+        blocks: tb303_block_tags(),
+        volts_per_unit: 1.0,
+    }
+}
+
+/// Opt-in component-modelled entry point (`play_model(t, patch, profile) -> Sound`).
+pub fn play_model(
+    t: retake.engine.Trigger,
+    patch: Tb303Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.engine.Sound {
+    play_model_detailed(t, patch, profile).hosted
+}
+
+/// Standard Retake entry point (`play(t, patch) -> Sound`).
+pub fn play(t: retake.engine.Trigger, patch: Tb303Patch) -> retake.engine.Sound {
+    play_model(t, patch, default_profile())
+}

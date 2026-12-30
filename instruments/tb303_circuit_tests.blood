@@ -1,0 +1,445 @@
+namespace retake.instruments.tb303
+
+// Comprehensive circuit-level & musical verification suite for Roland TB-303 Bass Line.
+// Every test name includes both `tb303` and `circuit` so both
+// `blood test instruments --release -k tb303` and `-k circuit` select them.
+
+/// Streaming Goertzel single-bin DFT (zero allocation).
+@derive(Copy)
+priv struct Goertzel {
+    coeff: f64 = 0.0,
+    cos_w: f64 = 0.0,
+    sin_w: f64 = 0.0,
+    q1: f64 = 0.0,
+    q2: f64 = 0.0,
+    n: u64 = 0,
+}
+
+priv fn Goertzel.new(target_hz: f64, sample_rate: f64) -> Goertzel {
+    let w = retake.instruments.TAU * target_hz / sample_rate
+    let cw = w.cos()
+    let sw = w.sin()
+    Goertzel { coeff: 2.0 * cw, cos_w: cw, sin_w: sw }
+}
+
+@inline
+priv fn Goertzel.push(mut g: Goertzel, x: f64) {
+    let q0 = g.coeff * g.q1 - g.q2 + x
+    g.q2 = g.q1
+    g.q1 = q0
+    g.n += 1
+}
+
+priv fn Goertzel.amplitude(g: Goertzel) -> f64 {
+    if g.n == 0 { return 0.0 }
+    let re = g.q1 - g.q2 * g.cos_w
+    let im = g.q2 * g.sin_w
+    (2.0 * (re * re + im * im).sqrt()) / g.n.to_f64()
+}
+
+priv fn bench_profile(os: u64 = 4, noise: bool = false, temp_k: f64 = 300.0) -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .Legacy,
+        oversample: os,
+        temp_kelvin: temp_k,
+        tolerance_scale: 0.0,
+        noise_enabled: noise,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+priv fn sound_rms_peak(s: retake.engine.Sound) -> (f64, f64) {
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let a = v.abs()
+        if a > peak { peak = a }
+        sq += v * v
+    }
+    let rms = if s.samples.is_empty() { 0.0 } else { (sq / s.samples.len().to_f64()).sqrt() }
+    (rms, peak)
+}
+
+// ============================================================================
+// 1. Diode Ladder DC Bias Operating Point (Cross-checked vs tb303_ref.py)
+// ============================================================================
+
+test "tb303 circuit diode ladder dc bias" {
+    let prof = bench_profile(4, false, 300.0)
+    let lad = Tb303DiodeLadder.from_profile(prof, 0, 1)
+
+    // Verify half-sized first capacitor C18 (18 nF) vs C19/C24/C26 (33 nF)
+    assert (lad.c1.c - C18_NOM).abs() < 1.0e-15
+    assert (lad.c2.c - C19_NOM).abs() < 1.0e-15
+    assert (lad.c3.c - C24_NOM).abs() < 1.0e-15
+    assert (lad.c4.c - C26_NOM).abs() < 1.0e-15
+    assert lad.c1.c < lad.c2.c * 0.60
+
+    // Zero DC input -> exact 0 V across all 4 ladder capacitors
+    let dc0 = lad.solve_dc_bias(0.0, 1000.0)
+    assert dc0.converged
+    assert dc0.v_c18.abs() < 1.0e-12
+    assert dc0.v_c19.abs() < 1.0e-12
+    assert dc0.v_c24.abs() < 1.0e-12
+    assert dc0.v_c26.abs() < 1.0e-12
+    assert dc0.v_out.abs() < 1.0e-12
+
+    // +10 mV DC input -> exact 4:3:2:1 diode-ladder voltage taper matching tb303_ref.py
+    // (v_c18=0.008886V, v_c19=0.006659V, v_c24=0.004432V, v_c26=0.002205V, v_out=0.009921V)
+    let dc10 = lad.solve_dc_bias(0.010, 1000.0)
+    assert dc10.converged
+    assert dc10.iters <= 4
+    assert (dc10.v_c18 - 0.008886).abs() < 0.0001
+    assert (dc10.v_c19 - 0.006659).abs() < 0.0001
+    assert (dc10.v_c24 - 0.004432).abs() < 0.0001
+    assert (dc10.v_c26 - 0.002205).abs() < 0.0001
+    assert (dc10.v_out - 0.009921).abs() < 0.0002
+}
+
+// ============================================================================
+// 2. Solver Convergence (4x vs 8x) & Large-Signal Diode Saturation
+// ============================================================================
+
+test "tb303 circuit diode ladder solver convergence 4x vs 8x" {
+    let prof4 = bench_profile(4, false, 300.0)
+    let prof8 = bench_profile(8, false, 300.0)
+    let fs4 = 4.0 * retake.instruments.RATE
+    let fs8 = 8.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let dt8 = 1.0 / fs8
+
+    // Step-size convergence: 4x vs 8x at fc = 1000 Hz, res = 0.65, 250 Hz @ 5 mV
+    // Cross-checked vs tb303_ref.py (-14.181 dB, delta_4x_8x < 0.01 dB)
+    let l4 = Tb303DiodeLadder.from_profile(prof4, 0, 10)
+    let l8 = Tb303DiodeLadder.from_profile(prof8, 0, 10)
+    let g4 = Goertzel.new(250.0, fs4)
+    let g8 = Goertzel.new(250.0, fs8)
+
+    let n_host: u64 = 2400 // 50 ms at 48 kHz
+    for i in 0..n_host {
+        let t0 = i.to_f64() * retake.instruments.INV_RATE
+        for s in 0..4u64 {
+            let v = 0.005 * (retake.instruments.TAU * 250.0 * (t0 + s.to_f64() * dt4)).sin()
+            let y = l4.tick_sub(v, 1000.0, 0.65, dt4, false)
+            if i >= 1200 { g4.push(y) }
+        }
+        for s in 0..8u64 {
+            let v = 0.005 * (retake.instruments.TAU * 250.0 * (t0 + s.to_f64() * dt8)).sin()
+            let y = l8.tick_sub(v, 1000.0, 0.65, dt8, false)
+            if i >= 1200 { g8.push(y) }
+        }
+    }
+    assert l4.stats.failures == 0
+    assert l8.stats.failures == 0
+    assert l4.stats.max_iters_used <= 4
+    let db4 = 20.0 * std.f64.log10(g4.amplitude() / 0.005)
+    let db8 = 20.0 * std.f64.log10(g8.amplitude() / 0.005)
+    assert (db4 - db8).abs() < 0.05
+    assert (db4 - (-14.181)).abs() < 0.25
+
+    // Large-signal diode saturation: THD rises monotonically from 15 mV to 450 mV drive
+    let drives = [0.015f64, 0.120, 0.450]
+    let h3_ratios = [0.0f64, 0.0, 0.0]
+    for idx in 0..3u64 {
+        let lad = Tb303DiodeLadder.from_profile(prof4, 0, 20 + idx)
+        let g1 = Goertzel.new(200.0, fs4)
+        let g3 = Goertzel.new(600.0, fs4)
+        let n_sub: u64 = 17280 // 50 ms warm-up + 40 ms (8 exact cycles of 200 Hz) at 192 kHz
+        let amp = drives[idx]
+        for i in 0..n_sub {
+            let v = amp * (retake.instruments.TAU * 200.0 * i.to_f64() * dt4).sin()
+            let y = lad.tick_sub(v, 1000.0, 0.65, dt4, false)
+            if i >= 9600 {
+                g1.push(y)
+                g3.push(y)
+            }
+        }
+        assert lad.stats.failures == 0
+        h3_ratios[idx] = g3.amplitude() / std.f64.max(g1.amplitude(), 1.0e-12)
+    }
+    assert h3_ratios[0] < 0.0005
+    assert h3_ratios[1] > h3_ratios[0] * 10.0
+    assert h3_ratios[2] > h3_ratios[1] * 8.0 && h3_ratios[2] > 0.008
+}
+
+// ============================================================================
+// 3. Diode-Ladder Cutoff, Resonance & Mismatched C18 First-Stage Pole
+// ============================================================================
+
+test "tb303 circuit diode ladder cutoff resonance and c18 mismatched pole" {
+    let prof = bench_profile(4, false, 300.0)
+    let fs = 4.0 * retake.instruments.RATE
+    let dt = 1.0 / fs
+
+    // A) Cutoff response at res = 0: low cutoff attenuates 1000 Hz much more than high cutoff
+    let lad_lo = Tb303DiodeLadder.from_profile(prof, 0, 30)
+    let lad_hi = Tb303DiodeLadder.from_profile(prof, 0, 31)
+    let g_lo = Goertzel.new(1000.0, fs)
+    let g_hi = Goertzel.new(1000.0, fs)
+    for i in 0..9600u64 {
+        let v = 0.005 * (retake.instruments.TAU * 1000.0 * i.to_f64() * dt).sin()
+        let y_lo = lad_lo.tick_sub(v, 300.0, 0.0, dt, false)
+        let y_hi = lad_hi.tick_sub(v, 3000.0, 0.0, dt, false)
+        if i >= 4800 {
+            g_lo.push(y_lo)
+            g_hi.push(y_hi)
+        }
+    }
+    assert g_hi.amplitude() > g_lo.amplitude() * 10.0
+
+    // B) Resonance sweep at fc = 1000 Hz: gain at 1000 Hz climbs strongly (> +14 dB)
+    let res_vals = [0.0f64, 0.50, 0.85, 0.98]
+    let pk_db = [0.0f64, 0.0, 0.0, 0.0]
+    for idx in 0..4u64 {
+        let lad = Tb303DiodeLadder.from_profile(prof, 0, 40 + idx)
+        let g = Goertzel.new(1000.0, fs)
+        for i in 0..12480u64 {
+            let v = 0.004 * (retake.instruments.TAU * 1000.0 * i.to_f64() * dt).sin()
+            let y = lad.tick_sub(v, 1000.0, res_vals[idx], dt, false)
+            if i >= 7680 { g.push(y) }
+        }
+        assert lad.stats.failures == 0
+        pk_db[idx] = 20.0 * std.f64.log10(g.amplitude() / 0.004)
+    }
+    assert pk_db[1] > pk_db[0] + 2.5
+    assert pk_db[2] > pk_db[1] + 6.0
+    assert pk_db[3] > pk_db[2] + 4.0
+    assert pk_db[3] - pk_db[0] > 15.0
+
+    // C) Half-sized first capacitor C18 (18 nF) vs equal 33 nF ladder at same I_ctrl:
+    //    Above cutoff (3000 Hz at fc = 800 Hz, res = 0), C18=18nF passes measurably more high end
+    //    because its first pole sits ~1.83x higher (18 dB/oct transition character).
+    let lad_303 = Tb303DiodeLadder.from_profile(prof, 0, 50)
+    let lad_eq = Tb303DiodeLadder.from_profile(prof, 0, 51)
+    lad_eq.c1 = retake.instruments.circuit.CapCompanion.new(C19_NOM, 0.0)
+    let g_303 = Goertzel.new(3000.0, fs)
+    let g_eq = Goertzel.new(3000.0, fs)
+    for i in 0..9600u64 {
+        let v = 0.005 * (retake.instruments.TAU * 3000.0 * i.to_f64() * dt).sin()
+        let y_303 = lad_303.tick_sub(v, 800.0, 0.0, dt, false)
+        let y_eq = lad_eq.tick_sub(v, 800.0, 0.0, dt, false)
+        if i >= 4800 {
+            g_303.push(y_303)
+            g_eq.push(y_eq)
+        }
+    }
+    assert g_303.amplitude() > g_eq.amplitude() * 1.25
+}
+
+// ============================================================================
+// 4. Coupled Accent Circuit: Fixed-Fast Decay, C13 Stacking & VR4B Resonance Boost
+// ============================================================================
+
+test "tb303 circuit accent vs normal decay c13 stacking and vr4b boost" {
+    let dt = retake.instruments.INV_RATE
+
+    // A) Fixed-fast decay on accented note (D27/Q23 shunts VR5):
+    //    With decay = 1.5 s, normal note stays high at 350 ms while accented note decays much faster.
+    let e_norm = Tb303Envelope.new(0.0)
+    let e_acc = Tb303Envelope.new(0.0)
+    let c42_norm_350: f64 = 0.0
+    let c42_acc_350: f64 = 0.0
+    let c13_norm_pk: f64 = 0.0
+    let c13_acc_pk: f64 = 0.0
+    let vca_norm_pk: f64 = 0.0
+    let vca_acc_pk: f64 = 0.0
+    let n_350: u64 = (0.350 * retake.instruments.RATE).to_u64()
+    for i in 0..n_350 {
+        let gate = i < (0.300 * retake.instruments.RATE).to_u64()
+        let on = e_norm.tick(gate, false, 1.5, 0.70, 0.85, 0.75, dt)
+        let oa = e_acc.tick(gate, true, 1.5, 0.70, 0.85, 0.75, dt)
+        if on.v_c13 > c13_norm_pk { c13_norm_pk = on.v_c13 }
+        if oa.v_c13 > c13_acc_pk { c13_acc_pk = oa.v_c13 }
+        if on.vca_env > vca_norm_pk { vca_norm_pk = on.vca_env }
+        if oa.vca_env > vca_acc_pk { vca_acc_pk = oa.vca_env }
+        c42_norm_350 = on.v_c42
+        c42_acc_350 = oa.v_c42
+    }
+    assert c42_norm_350 > c42_acc_350 * 2.5
+    assert c13_norm_pk == 0.0
+    assert c13_acc_pk > 0.50
+    assert vca_acc_pk > vca_norm_pk * 1.25
+
+    // B) Consecutive accented 16th notes stack C13 charge (135 BPM, step = 111.11 ms)
+    let e_stack = Tb303Envelope.new(0.0)
+    let step_sec = 60.0 / (135.0 * 4.0)
+    let gate_sec = 0.055
+    let total_n = (3.0 * step_sec * retake.instruments.RATE).to_u64()
+    let peaks = [0.0f64, 0.0, 0.0]
+    for i in 0..total_n {
+        let t = i.to_f64() * dt
+        let step_idx = std.num.min((t / step_sec).floor().to_u64(), 2)
+        let t_in_step = t - step_idx.to_f64() * step_sec
+        let gate = t_in_step < gate_sec
+        let eo = e_stack.tick(gate, true, 0.60, 0.70, 0.85, 0.75, dt)
+        if eo.v_c13 > peaks[step_idx] { peaks[step_idx] = eo.v_c13 }
+    }
+    assert peaks[1] > peaks[0] * 1.20
+    assert peaks[2] > peaks[1] * 1.03
+
+    // C) Resonance-dependent accent boost (ganged VR4B): higher resonance drives C13 higher
+    let e_res_lo = Tb303Envelope.new(0.0)
+    let e_res_hi = Tb303Envelope.new(0.0)
+    let pk_lo: f64 = 0.0
+    let pk_hi: f64 = 0.0
+    for i in 0..4800u64 {
+        let gate = i < 3600
+        let o_lo = e_res_lo.tick(gate, true, 0.50, 0.70, 0.85, 0.10, dt)
+        let o_hi = e_res_hi.tick(gate, true, 0.50, 0.70, 0.85, 0.95, dt)
+        if o_lo.v_c13 > pk_lo { pk_lo = o_lo.v_c13 }
+        if o_hi.v_c13 > pk_hi { pk_hi = o_hi.v_c13 }
+    }
+    assert pk_hi > pk_lo * 1.40
+
+    // D) End-to-end rendered accent vs normal note: accented note has higher peak cutoff & RMS
+    let prof = bench_profile(4, false, 300.0)
+    let t = retake.engine.Trigger {
+        sound: "tb303", gate: 0.18, hz: [65.406], from_hz: 0.0, gain: 0.9, vowel: "", seed: 303, beat: 0.5,
+    }
+    let p_norm = Tb303Patch { accented: false, decay: 0.80, accent: 0.90, resonance: 0.80, ..acid_squelch() }
+    let p_acc = Tb303Patch { accented: true, decay: 0.80, accent: 0.90, resonance: 0.80, ..acid_squelch() }
+    let out_norm = play_model_detailed(t, p_norm, prof)
+    let out_acc = play_model_detailed(t, p_acc, prof)
+    assert out_norm.is_clean() && out_acc.is_clean()
+
+    let max_cut_norm: f64 = 0.0
+    let max_cut_acc: f64 = 0.0
+    for tr in out_norm.hosted.traces {
+        if tr.name == "cutoff" {
+            for v in tr.values {
+                if v.to_f64() > max_cut_norm { max_cut_norm = v.to_f64() }
+            }
+        }
+    }
+    for tr in out_acc.hosted.traces {
+        if tr.name == "cutoff" {
+            for v in tr.values {
+                if v.to_f64() > max_cut_acc { max_cut_acc = v.to_f64() }
+            }
+        }
+    }
+    assert max_cut_acc > max_cut_norm * 1.50
+}
+
+// ============================================================================
+// 5. RC-Network Pitch Slide (~60 ms Exponential Glide in 1 V/oct CV)
+// ============================================================================
+
+test "tb303 circuit rc slide 60ms glide curve" {
+    let dt = retake.instruments.INV_RATE
+    let start_hz = 65.406391 // C2
+    let target_hz = 130.812783 // C3 (1 octave up)
+    let slide = Tb303SlideRc.new(start_hz, 0.060)
+    assert (slide.tau_sec() - 0.060).abs() < 1.0e-6
+
+    let v_start = slide.v_cv
+    let v_target = retake.instruments.hz_to_midi(target_hz) / 12.0
+
+    let n_60ms: u64 = (0.060 * retake.instruments.RATE).round().to_u64()
+    let n_120ms: u64 = (0.120 * retake.instruments.RATE).round().to_u64()
+    let v_at_60: f64 = 0.0
+    let v_at_120: f64 = 0.0
+    for i in 0..n_120ms {
+        let _ = slide.tick(target_hz, true, dt)
+        if i + 1 == n_60ms { v_at_60 = slide.v_cv }
+        if i + 1 == n_120ms { v_at_120 = slide.v_cv }
+    }
+    // At t = tau (60 ms): 1 - exp(-1) = 63.212% complete
+    // At t = 2*tau (120 ms): 1 - exp(-2) = 86.466% complete
+    let pct_60 = (v_at_60 - v_start) / (v_target - v_start)
+    let pct_120 = (v_at_120 - v_start) / (v_target - v_start)
+    assert (pct_60 - 0.63212).abs() < 0.002
+    assert (pct_120 - 0.86466).abs() < 0.002
+
+    // End-to-end trigger with from_hz > 0 glides pitch trace smoothly from C2 to C3
+    let prof = bench_profile(4, false, 300.0)
+    let t_slide = retake.engine.Trigger {
+        sound: "tb303", gate: 0.25, hz: [target_hz], from_hz: start_hz, gain: 0.85, vowel: "", seed: 77, beat: 0.5,
+    }
+    let out = play_model_detailed(t_slide, rubber_slide(), prof)
+    assert out.is_clean()
+    let found_pitch = false
+    for tr in out.hosted.traces {
+        if tr.name == "pitch" {
+            found_pitch = true
+            let n = tr.values.len()
+            assert n > 10
+            let f_begin = tr.values[0].to_f64()
+            let f_mid = tr.values[n / 3].to_f64()
+            let f_end = tr.values[n - 1].to_f64()
+            assert f_begin < 75.0
+            assert f_mid > f_begin + 15.0 && f_mid < target_hz - 5.0
+            assert (f_end - target_hz).abs() < 2.5
+        }
+    }
+    assert found_pitch
+}
+
+// ============================================================================
+// 6. All Presets Finite Outputs, Provenance Tags & Saw vs Square Contrast
+// ============================================================================
+
+test "tb303 circuit all presets finite outputs and provenance" {
+    let prof = bench_profile(4, false, 300.0)
+    let t = retake.engine.Trigger {
+        sound: "tb303", gate: 0.16, hz: [82.40689], from_hz: 55.0, gain: 0.9, vowel: "", seed: 42, beat: 0.5,
+    }
+    let presets = [
+        acid_squelch(),
+        accent_scream(),
+        square_acid(),
+        deep_sub_303(),
+        rubber_slide(),
+        resonant_chirp(),
+        electro_pluck(),
+    ]
+    for k in 0..presets.len() {
+        let out = play_model_detailed(t, presets[k], prof)
+        assert out.is_clean()
+        assert out.blocks.len() == 5
+        assert (out.volts_per_unit - 1.0).abs() < 1.0e-12
+        let (rms, pk) = sound_rms_peak(out.hosted)
+        assert rms > 0.01 && pk > 0.03 && pk <= 0.69
+    }
+
+    // Verify saw (wave=0) vs Q8 square (wave=1) produce audibly distinct waveforms
+    let p_saw = Tb303Patch { wave: 0, cutoff: 1400.0, resonance: 0.25, env_mod: 0.0, ..acid_squelch() }
+    let p_sq = Tb303Patch { wave: 1, cutoff: 1400.0, resonance: 0.25, env_mod: 0.0, ..acid_squelch() }
+    let s_saw = play_model(t, p_saw, prof)
+    let s_sq = play_model(t, p_sq, prof)
+    let diff_sq: f64 = 0.0
+    for i in 0..s_saw.samples.len() {
+        let d = s_saw.samples[i].to_f64() - s_sq.samples[i].to_f64()
+        diff_sq += d * d
+    }
+    let diff_rms = (diff_sq / s_saw.samples.len().to_f64()).sqrt()
+    assert diff_rms > 0.03
+}
+
+// ============================================================================
+// 7. Determinism & Capped-Prefix Equality (`max_frames`)
+// ============================================================================
+
+test "tb303 circuit determinism and capped prefix equality" {
+    let t_full = retake.engine.Trigger {
+        sound: "tb303", gate: 0.20, hz: [110.0], from_hz: 73.416, gain: 0.85, vowel: "", seed: 909, beat: 0.5,
+    }
+    let s1 = play(t_full, accent_scream())
+    let s2 = play(t_full, accent_scream())
+    assert s1.samples.len() == s2.samples.len()
+    for i in 0..s1.samples.len() {
+        assert s1.samples[i] == s2.samples[i]
+    }
+
+    // Capped render (`max_frames = 2048`) must match full render prefix bit-for-bit
+    let cap_frames: u64 = 2048
+    let t_cap = retake.engine.Trigger { max_frames: cap_frames, ..t_full }
+    let s_cap = play(t_cap, accent_scream())
+    assert s_cap.frames() == cap_frames
+    for i in 0..(cap_frames * 2) {
+        assert s_cap.samples[i] == s1.samples[i]
+    }
+}

@@ -1,0 +1,13 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vpos_12v,AGND,V,+12.0 V,N/A,<0.5 Ohm,+11.9 to +12.1 V,Voice PCB +12V regulated rail,none,N/A,Circuit-derived
+vref_5v333,AGND,V,+5.333 V,N/A,<1 Ohm,+5.330 to +5.336 V,IC11 precision 5.333V pitch/CV reference,none,N/A,Circuit-derived
+cv_pitch_c35,AGND,V,1.0 V/oct (0.0 to +5.0 V),272.7 kOhm (slide on),~1 kOhm,+1.0 to +4.5 V (tau = 60 ms RC glide),C35 (0.22 uF) after IC12 slide switch,pitch (Hz),N/A,Circuit-derived
+vco_saw_q28,AGND,V,0.0 V (AC after C16),N/A,~2 kOhm,-0.22 to +0.22 Vpk at filter input,Q28 JFET source follower / SW1 saw,pitch (Hz),N/A,Approximation
+vco_sq_q8,AGND,V,0.0 V (AC after C16),N/A,~5 kOhm,-0.20 to +0.20 Vpk (~45% duty),Q8 2SC945 collector / SW1 square,pitch (Hz),N/A,Approximation
+ladder_cap_c18,AGND,V,0.0 V differential,diode bridge r_d,diode bridge r_d,-120 to +120 mVpk differential,Across C18 (18 nF) first diode ladder rung,cutoff (Hz),N/A,Circuit-derived
+ladder_cap_c19_c24_c26,AGND,V,0.0 V differential,diode bridge r_d,diode bridge r_d,-80 to +80 mVpk differential,Across C19/C24/C26 (33 nF) rungs 2-4,cutoff (Hz),N/A,Circuit-derived
+vcf_fb_hpf,AGND,V,0.0 V (AC-coupled),10.6 kOhm / C_fb,high-Z buffer,-1.5 to +1.5 Vpk (f_hp = 150 Hz),VR4A resonance feedback return after C17/C20,none (internal bench),N/A,Circuit-derived
+env_c42,AGND,V,0.0 V idle,VR5 / Q23,high-Z buffer,0.0 to +1.0 normalized (fast 180 ms on accent),Main envelope cap C42 (1.0 uF),none,N/A,Circuit-derived
+accent_c13,AGND,V,0.0 V idle,VR6 / VR4B,high-Z buffer,0.0 to +1.5 V (stacks on consecutive accents),Accent wow capacitor C13 (1.0 uF),accent_c13 (V),N/A,Circuit-derived
+vcf_diff_out,AGND,V,0.0 V (AC-coupled),1.0 MOhm buffer,~1 kOhm,-1.8 to +1.8 Vpk (A_diff = 4.5 V/V),Differential output amp after C26,none (pre-VCA),1.0 unit/V,Circuit-derived
+vca_ba662_out,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-1.8 to +1.8 Vpk (OTA soft clip),IC15B BA662A VCA output before host limiter,level / raw Sound,1.0 Retake sample = 1.0 V at VCA out,Approximation

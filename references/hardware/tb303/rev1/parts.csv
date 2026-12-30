@@ -1,0 +1,16 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+C33,Polypropylene/mylar timing cap,0.0022 uF (2.2 nF),unverified,+-5%,26.85,Circuit-derived (S1),fixed,VCO sawtooth ramp integration capacitor (Q24-Q28 core)
+Q24_Q28,2SC1583 / 2SC945 / 2SK30A,Matched exp pair + JFET buffer,unverified,BJT/JFET spread,26.85,Approximation (S1),fixed,VCO sawtooth core exponential converter and JFET source follower
+Q8,2SC945 NPN BJT,beta_F~200 V_be~0.65V,unverified,BJT spread,26.85,Approximation (S1),fixed,Single-transistor asymmetric square-wave shaper driven by VCO sawtooth (~45% duty)
+C16,Mylar coupling cap,0.01 uF (10 nF),unverified,+-10%,26.85,Circuit-derived (S1),fixed,AC coupling from VCO waveform switch SW1 into diode ladder input
+C35,Tantalum/film slide cap,0.22 uF,unverified,+-10%,26.85,Circuit-derived (S1/S2),fixed,Pitch slide RC storage capacitor (tau = R_slide * C35 = 60.0 ms)
+R92_IC12,Resistor + CD4066 switch,272.7 kOhm effective,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Pitch slide RC charging resistance on 1 V/oct pitch CV
+Q12_Q19,2SC536 / 2SC945 diode-wired NPNs (4 pairs),eta=1.0 V_T=25.865 mV,unverified,matched +-2 mV,26.85,Circuit-derived (S1/S3/S4),fixed,Four matched diode ladder rungs (bidirectional junction coupling)
+C18,Polyester film capacitor,0.018 uF (18 nF),unverified,+-5%,26.85,Circuit-derived (S1/S3),fixed,First diode ladder rung capacitor (half-sized vs C19/C24/C26 -> 18 dB/oct character)
+C19_C24_C26,Polyester film capacitor (x3),0.033 uF (33 nF),unverified,+-5%,26.85,Circuit-derived (S1/S3),fixed,Second, third, and fourth diode ladder rung capacitors
+C17_C20,Coupling capacitors (feedback HPF),f_hp = 150 Hz (0.1 uF / 10.6 kOhm),unverified,+-10%,26.85,Circuit-derived (S1/S2),fixed,AC-coupled resonance feedback high-pass network preserving low bass weight
+VR4,Dual-ganged 50 kOhm pot,VR4A (Resonance) + VR4B (Accent),unverified,+-10%,26.85,Circuit-derived (S1/S2),fixed,Mechanically couples Resonance knob to Accent filter sweep depth
+C42,Electrolytic envelope cap,1.0 uF,unverified,+-20%,26.85,Circuit-derived (S1/S2),fixed,Main filter envelope generator capacitor (fast 3 ms attack; VR5 decay or fixed-fast on accent)
+D27_Q23,1S1588 diode + 2SC945 NPN,Fixed-fast accent decay (~180 ms),unverified,BJT spread,26.85,Circuit-derived (S1/S2),fixed,Shunts VR5 Decay pot during accented notes to force fast decay
+C13,Electrolytic accent wow cap,1.0 uF,unverified,+-20%,26.85,Circuit-derived (S1/S2),fixed,Accent sweep storage capacitor; stacks charge on consecutive accented notes
+IC15B,Roland BA662A OTA VCA,V_clip ~ 1.8 V,unverified,IC spread,26.85,Approximation (S1),fixed,Monolithic OTA VCA driven by gate envelope + accent current boost
