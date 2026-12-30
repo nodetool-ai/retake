@@ -1,0 +1,17 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+IC1_REV1,Korg35,Hybrid VCF IC (HPF stage),unverified,IC lot spread,26.85,Circuit-derived (S1) / Approximation (internal JFET knee),fixed,Rev 1 KLM-126 6 dB/oct Sallen-Key HPF core
+IC2_REV1,Korg35,Hybrid VCF IC (LPF stage),unverified,IC lot spread,26.85,Circuit-derived (S1) / Approximation (internal JFET knee),fixed,Rev 1 KLM-126 12 dB/oct Sallen-Key LPF core
+IC1_REV2,LM13600,Dual OTA IC (HPF stage),unverified,IC lot spread,26.85,Circuit-derived (S2/S3),fixed,Rev 2 KLM-304 6 dB/oct Sallen-Key HPF; diode-linearized diff pair (2*n*V_T / gamma ~= 1.65 V)
+IC2_REV2,LM13600,Dual OTA IC (LPF stage),unverified,IC lot spread,26.85,Circuit-derived (S2/S3),fixed,Rev 2 KLM-304 12 dB/oct Sallen-Key LPF; smooth tanh OTA saturation
+C_HP1..C_HP2,Polyester/Polystyrene cap,10 nF (0.01 uF),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,HPF Sallen-Key integrating/coupling capacitors (both Rev 1 and Rev 2)
+C_LP1..C_LP2,Polystyrene cap,3.3 nF (0.0033 uF),unverified,+-2.5%,26.85,Circuit-derived (S1/S2),fixed,LPF Sallen-Key integrating capacitors (both Rev 1 and Rev 2)
+D_FB1..D_FB4,1S1588 / 1N4148,Antiparallel silicon diodes,unverified,standard,26.85,Circuit-derived (S1),fixed,Rev 1 Korg35 resonance feedback clipper (I_s=2.52 nA; n=1.752; ~0.58 V knee; 12 mV mismatch)
+R_FB_REV1,Carbon film resistor,10 kOhm,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Rev 1 resonance feedback drive resistor feeding antiparallel diode clamp
+R_SHUNT_REV1,Carbon film resistor,1.0 MOhm,unverified,+-5%,26.85,Approximation,fixed,DC return path across Rev 1 diode clamp node
+GAMMA_REV2,Input resistor divider,0.036,unverified,+-5%,26.85,Approximation (S2/S3),fitted,Attenuates signal into LM13600 OTA differential input pair
+V_FBLIM_REV2,Op-amp/OTA soft limit,3.2 V,unverified,est.,26.85,Approximation (S2),fitted,Rev 2 smooth resonance feedback headroom (no hard 0.6 V diode clipper)
+R_LEAK,Buffer input impedance,100 MOhm,unverified,est.,26.85,Approximation,fixed,Sallen-Key node buffer leakage resistance
+VCO1_2,Discrete Hz/V VCOs,Dual saw-core oscillators,unverified,trim spread,26.85,Approximation (S1),fixed,VCO1 (tri/saw/PWM/noise) and VCO2 (saw/sq/narrow-pulse/XOR ring-mod)
+EG1_2,Discrete/RC EGs,DAR (EG1) & HADSR (EG2),unverified,+-10%,26.85,Approximation (S1),fixed,Exponential RC envelopes with Delay (EG1) and Hold (EG2)
+VCA_MAIN,Discrete/OTA VCA,Linear/exp VCA (4.5 V lin),unverified,standard,26.85,Approximation (S1),fixed,Final amplitude stage controlled by EG2
+PSU_RAILS,7815 / 7915,+15.0 V / -15.0 V,unverified,+-2%,26.85,Circuit-derived (S1),fixed,Regulated bipolar analog power supply rails on KLM-125

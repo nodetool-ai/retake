@@ -1,0 +1,1263 @@
+namespace retake.instruments.ms20
+
+// Component-level physical circuit model of the Korg MS-20 (1978-1983) monophonic
+// semi-modular analog synthesizer, implementing BOTH iconic filter revisions:
+//
+// - Rev 1 (1978-1981, KLM-126): Dual Korg35 hybrid ICs in serial 6 dB/oct HPF (C = 10 nF)
+//   -> 12 dB/oct LPF (C = 3.3 nF) Sallen-Key topology, with antiparallel silicon clipping
+//   diodes (2x 1S1588 / 1N4148 class) in the instantaneous resonance feedback loop.
+//   Produces aggressive, gritty, odd+even harmonic scream under drive and resonance.
+//
+// - Rev 2 (1981-1983, KLM-304): Dual LM13600 OTAs in the same serial 6 dB/oct HPF ->
+//   12 dB/oct LPF Sallen-Key topology, with smooth bipolar differential-pair OTA saturation
+//   and soft op-amp resonance headroom. Produces warmer, cleaner overdrive and purer
+//   self-oscillation.
+//
+// Signal path:
+//   VCO1 (Tri / Saw / PWM / Noise) + VCO2 (Saw / Square / NarrowPulse / XOR RingMod)
+//   -> Resistive Mixer / ESP Drive -> Oversampled Serial Sallen-Key HPF -> LPF
+//   -> Soft-saturating VCA (EG2 HADSR) -> Raw Hardware Boundary -> Retake Host Stage
+//
+// Modulators:
+//   - EG1: Delay / Attack / Release (routed to Pitch and HPF cutoff)
+//   - EG2: Hold / Attack / Decay / Sustain / Release (routed to VCA, LPF, and HPF)
+//   - MG (LFO): Triangle modulation generator (routed to Pitch, HPF, and LPF)
+//
+// Boundary calibration: 1.0 Retake raw sample == NOMINAL_AUDIO_VOLTS (2.0 V peak).
+// Hardware validation status: unverified (see `references/hardware/ms20/rev1/validation.md`).
+
+/// Volts corresponding to unity (1.0) raw Retake sample amplitude at VCF input / VCA output.
+pub const NOMINAL_AUDIO_VOLTS: f64 = 2.0
+
+/// Nominal component values (SI units) from `references/hardware/ms20/rev1/parts.csv`.
+pub const C_HP_NOM: f64 = 10.0e-9
+pub const C_LP_NOM: f64 = 3.3e-9
+pub const R_FB_REV1: f64 = 10000.0
+pub const R_SHUNT_REV1: f64 = 1.0e6
+pub const R_LEAK_NOM: f64 = 100.0e6
+
+/// Component IDs for deterministic per-unit tolerance derivation.
+const COMP_HP_C1: u64 = 201
+const COMP_HP_C2: u64 = 202
+const COMP_LP_C1: u64 = 203
+const COMP_LP_C2: u64 = 204
+const COMP_VCO2_DETUNE: u64 = 210
+const COMP_NOISE_AUDIO: u64 = 220
+const COMP_NOISE_THERMAL: u64 = 221
+
+/// Korg MS-20 hardware filter board revision.
+@derive(Copy, std.Eq)
+pub enum FilterRev {
+    /// Early production (1978-1981, KLM-126): Korg35 IC + antiparallel diode resonance clipper.
+    Rev1Korg35,
+    /// Late production (1981-1983, KLM-304): LM13600 OTA Sallen-Key with smoother saturation.
+    Rev2Ota,
+}
+
+/// VCO 1 waveform selector (matching MS-20 panel).
+@derive(Copy, std.Eq)
+pub enum Vco1Wave {
+    Tri,
+    Saw,
+    Pulse,
+    Noise,
+}
+
+/// VCO 2 waveform selector (matching MS-20 panel).
+@derive(Copy, std.Eq)
+pub enum Vco2Wave {
+    Saw,
+    Square,
+    NarrowPulse,
+    RingMod,
+}
+
+/// Front-panel patch parameters for the Korg MS-20.
+@derive(Copy)
+pub struct Ms20Patch {
+    /// Hardware filter revision selector (Rev1Korg35 vs Rev2Ota).
+    pub filter_rev: FilterRev = .Rev1Korg35,
+    /// Component tolerance spread multiplier [0 .. 1] (0 = exact nominal).
+    pub vintage: f64 = 0.25,
+    /// Portamento / glide time [0 .. 1].
+    pub glide: f64 = 0.0,
+
+    // --- VCO 1 ---
+    pub vco1_wave: Vco1Wave = .Saw,
+    /// Octave shift (-2 = 32', -1 = 16', 0 = 8', +1 = 4').
+    pub vco1_octave: i64 = 0,
+    /// Pulse width [0.05 .. 0.95] when `vco1_wave == .Pulse`.
+    pub vco1_pw: f64 = 0.50,
+    /// VCO 1 mixer level [0 .. 1].
+    pub vco1_level: f64 = 0.85,
+
+    // --- VCO 2 ---
+    pub vco2_wave: Vco2Wave = .Saw,
+    /// Octave shift (-1 = 16', 0 = 8', +1 = 4', +2 = 2').
+    pub vco2_octave: i64 = 0,
+    /// Pitch interval in semitones (-12 .. +12).
+    pub vco2_pitch_semi: f64 = 0.0,
+    /// Fine detune in semitones (-0.5 .. +0.5).
+    pub vco2_fine: f64 = 0.08,
+    /// VCO 2 mixer level [0 .. 1].
+    pub vco2_level: f64 = 0.70,
+
+    // --- Mixer / ESP Overdrive ---
+    /// Input drive gain into HPF (1.0 = nominal, >1.5 = ESP-style saturation).
+    pub drive: f64 = 1.0,
+
+    // --- Serial Sallen-Key HPF (6 dB/oct) ---
+    pub hpf_cutoff_hz: f64 = 32.0,
+    /// HPF Peak / resonance [0 .. 1] (self-oscillates above ~0.78).
+    pub hpf_peak: f64 = 0.0,
+    /// EG2 -> HPF modulation depth in octaves (-4 .. +6).
+    pub hpf_eg2_amt: f64 = 0.0,
+    /// MG (LFO) -> HPF modulation depth in octaves.
+    pub hpf_mg_amt: f64 = 0.0,
+    /// Keyboard tracking to HPF [0 .. 1].
+    pub hpf_kbd: f64 = 0.0,
+
+    // --- Serial Sallen-Key LPF (12 dB/oct) ---
+    pub lpf_cutoff_hz: f64 = 1400.0,
+    /// LPF Peak / resonance [0 .. 1] (self-oscillates above ~0.78).
+    pub lpf_peak: f64 = 0.35,
+    /// EG2 -> LPF modulation depth in octaves (-4 .. +6).
+    pub lpf_eg2_amt: f64 = 2.8,
+    /// MG (LFO) -> LPF modulation depth in octaves.
+    pub lpf_mg_amt: f64 = 0.0,
+    /// Keyboard tracking to LPF [0 .. 1].
+    pub lpf_kbd: f64 = 0.50,
+
+    // --- Modulation Generator (MG / LFO) ---
+    pub mg_rate_hz: f64 = 5.0,
+    /// MG -> VCO1+VCO2 pitch depth in semitones.
+    pub mg_pitch_amt: f64 = 0.0,
+
+    // --- EG 1 (Delay / Attack / Release) ---
+    pub eg1_delay: f64 = 0.0,
+    pub eg1_attack: f64 = 0.02,
+    pub eg1_release: f64 = 0.20,
+    /// EG1 -> VCO pitch modulation in semitones (-24 .. +36).
+    pub eg1_pitch_amt: f64 = 0.0,
+    /// EG1 -> HPF cutoff modulation in octaves.
+    pub eg1_hpf_amt: f64 = 0.0,
+
+    // --- EG 2 (Hold / Attack / Decay / Sustain / Release) ---
+    pub eg2_hold: f64 = 0.0,
+    pub eg2_attack: f64 = 0.01,
+    pub eg2_decay: f64 = 0.35,
+    pub eg2_sustain: f64 = 0.55,
+    pub eg2_release: f64 = 0.22,
+
+    // --- Output ---
+    pub pan: f64 = 0.0,
+    pub output_gain: f64 = 0.42,
+}
+
+// ============================================================================
+// Iconic MS-20 Factory Presets (8 patches across Rev 1 Korg35 & Rev 2 LM13600)
+// ============================================================================
+
+/// Rev 1 Korg35 screaming acid/electro bass with hard diode-clipped resonance.
+pub fn korg35_scream_bass() -> Ms20Patch {
+    Ms20Patch {
+        filter_rev: .Rev1Korg35,
+        vintage: 0.30,
+        vco1_wave: .Saw, vco1_octave: -1, vco1_level: 0.92,
+        vco2_wave: .Square, vco2_octave: -1, vco2_fine: 0.06, vco2_level: 0.65,
+        drive: 1.85,
+        hpf_cutoff_hz: 52.0, hpf_peak: 0.48,
+        lpf_cutoff_hz: 320.0, lpf_peak: 0.72, lpf_eg2_amt: 3.6, lpf_kbd: 0.45,
+        eg2_attack: 0.004, eg2_decay: 0.24, eg2_sustain: 0.22, eg2_release: 0.16,
+        output_gain: 0.42,
+    }
+}
+
+/// Rev 1 Korg35 aggressive industrial lead with narrow pulse, drive, and EG1 pitch snap.
+pub fn korg35_industrial_lead() -> Ms20Patch {
+    Ms20Patch {
+        filter_rev: .Rev1Korg35,
+        vintage: 0.28,
+        glide: 0.12,
+        vco1_wave: .Saw, vco1_octave: 0, vco1_level: 0.90,
+        vco2_wave: .NarrowPulse, vco2_octave: 0, vco2_pitch_semi: 7.0, vco2_fine: 0.10, vco2_level: 0.78,
+        drive: 2.20,
+        hpf_cutoff_hz: 160.0, hpf_peak: 0.42,
+        lpf_cutoff_hz: 820.0, lpf_peak: 0.68, lpf_eg2_amt: 2.6, lpf_kbd: 0.75,
+        eg1_attack: 0.005, eg1_release: 0.12, eg1_pitch_amt: 4.0,
+        eg2_attack: 0.008, eg2_decay: 0.30, eg2_sustain: 0.72, eg2_release: 0.22,
+        output_gain: 0.40,
+    }
+}
+
+/// Rev 2 LM13600 OTA warm, smooth resonant bass with clean sub punch.
+pub fn ota_rev2_warm_bass() -> Ms20Patch {
+    Ms20Patch {
+        filter_rev: .Rev2Ota,
+        vintage: 0.22,
+        vco1_wave: .Saw, vco1_octave: -1, vco1_level: 0.88,
+        vco2_wave: .Saw, vco2_octave: -1, vco2_fine: 0.09, vco2_level: 0.76,
+        drive: 1.35,
+        hpf_cutoff_hz: 45.0, hpf_peak: 0.40,
+        lpf_cutoff_hz: 280.0, lpf_peak: 0.56, lpf_eg2_amt: 3.1, lpf_kbd: 0.40,
+        eg2_attack: 0.006, eg2_decay: 0.28, eg2_sustain: 0.38, eg2_release: 0.20,
+        output_gain: 0.44,
+    }
+}
+
+/// Rev 1 Korg35 metallic XOR ring-modulator clangorous lead/percussion.
+pub fn ring_mod_clang() -> Ms20Patch {
+    Ms20Patch {
+        filter_rev: .Rev1Korg35,
+        vintage: 0.25,
+        vco1_wave: .Pulse, vco1_octave: 0, vco1_pw: 0.50, vco1_level: 0.20,
+        vco2_wave: .RingMod, vco2_octave: 0, vco2_pitch_semi: 7.0, vco2_fine: 0.31, vco2_level: 0.95,
+        drive: 1.65,
+        hpf_cutoff_hz: 260.0, hpf_peak: 0.52,
+        lpf_cutoff_hz: 1100.0, lpf_peak: 0.62, lpf_eg2_amt: 2.8, lpf_kbd: 0.60,
+        eg2_attack: 0.003, eg2_decay: 0.36, eg2_sustain: 0.14, eg2_release: 0.30,
+        output_gain: 0.40,
+    }
+}
+
+/// Rev 1 Korg35 iconic resonant HPF sub-bass kick with EG1 pitch drop.
+pub fn hpf_sub_kick() -> Ms20Patch {
+    Ms20Patch {
+        filter_rev: .Rev1Korg35,
+        vintage: 0.15,
+        vco1_wave: .Tri, vco1_octave: -1, vco1_level: 0.95,
+        vco2_wave: .Saw, vco2_octave: -1, vco2_level: 0.0,
+        drive: 1.50,
+        hpf_cutoff_hz: 56.0, hpf_peak: 0.74, hpf_kbd: 0.0,
+        lpf_cutoff_hz: 240.0, lpf_peak: 0.25, lpf_eg2_amt: 2.4, lpf_kbd: 0.0,
+        eg1_attack: 0.001, eg1_release: 0.075, eg1_pitch_amt: 24.0,
+        eg2_hold: 0.04, eg2_attack: 0.002, eg2_decay: 0.26, eg2_sustain: 0.0, eg2_release: 0.12,
+        output_gain: 0.48,
+    }
+}
+
+/// Rev 1 Korg35 pure filter self-oscillation siren (zero VCOs, LPF Peak > oscillation threshold).
+pub fn self_osc_siren() -> Ms20Patch {
+    Ms20Patch {
+        filter_rev: .Rev1Korg35,
+        vintage: 0.20,
+        vco1_wave: .Saw, vco1_level: 0.0,
+        vco2_wave: .Saw, vco2_level: 0.0,
+        drive: 1.0,
+        hpf_cutoff_hz: 30.0, hpf_peak: 0.0,
+        lpf_cutoff_hz: 520.0, lpf_peak: 0.94, lpf_eg2_amt: 1.8, lpf_mg_amt: 0.65, lpf_kbd: 1.0,
+        mg_rate_hz: 6.2,
+        eg2_attack: 0.02, eg2_decay: 0.45, eg2_sustain: 0.75, eg2_release: 0.35,
+        output_gain: 0.55,
+    }
+}
+
+/// Rev 1 Korg35 punchy dual-saw brass stab utilizing EG2 Hold.
+pub fn korg35_brass_stab() -> Ms20Patch {
+    Ms20Patch {
+        filter_rev: .Rev1Korg35,
+        vintage: 0.35,
+        vco1_wave: .Saw, vco1_octave: 0, vco1_level: 0.85,
+        vco2_wave: .Saw, vco2_octave: 0, vco2_fine: 0.12, vco2_level: 0.82,
+        drive: 1.45,
+        hpf_cutoff_hz: 85.0, hpf_peak: 0.28,
+        lpf_cutoff_hz: 480.0, lpf_peak: 0.52, lpf_eg2_amt: 3.0, lpf_kbd: 0.60,
+        eg2_hold: 0.08, eg2_attack: 0.045, eg2_decay: 0.32, eg2_sustain: 0.48, eg2_release: 0.24,
+        output_gain: 0.42,
+    }
+}
+
+/// Rev 2 LM13600 OTA singing resonant acid lead with serial HPF/LPF shaping.
+pub fn ota_rev2_acid_lead() -> Ms20Patch {
+    Ms20Patch {
+        filter_rev: .Rev2Ota,
+        vintage: 0.24,
+        glide: 0.08,
+        vco1_wave: .Pulse, vco1_octave: 0, vco1_pw: 0.32, vco1_level: 0.88,
+        vco2_wave: .Saw, vco2_octave: 1, vco2_fine: 0.07, vco2_level: 0.52,
+        drive: 1.55,
+        hpf_cutoff_hz: 140.0, hpf_peak: 0.46,
+        lpf_cutoff_hz: 620.0, lpf_peak: 0.76, lpf_eg2_amt: 2.9, lpf_mg_amt: 0.18, lpf_kbd: 0.80,
+        mg_rate_hz: 5.4, mg_pitch_amt: 0.12,
+        eg2_attack: 0.008, eg2_decay: 0.34, eg2_sustain: 0.58, eg2_release: 0.26,
+        output_gain: 0.42,
+    }
+}
+
+// ============================================================================
+// Circuit Block 1: Rev 1 Korg35 2-Pole Sallen-Key Filter (HPF 6dB / LPF 12dB)
+// ============================================================================
+
+/// Physical SI parameters for one Korg35 Sallen-Key section (HPF or LPF).
+@derive(Copy)
+pub struct Korg35Params {
+    pub is_hpf: bool = false,
+    pub c1: f64 = C_LP_NOM,
+    pub c2: f64 = C_LP_NOM,
+    pub r_fb: f64 = R_FB_REV1,
+    pub r_shunt: f64 = R_SHUNT_REV1,
+    pub r_leak: f64 = R_LEAK_NOM,
+    /// Korg35 internal JFET/BJT conductance saturation knee (Volts).
+    pub v_lin: f64 = 3.0,
+    /// Mild Korg35 stage asymmetry offset (Volts).
+    pub v_asym: f64 = 0.04,
+    /// Antiparallel 1S1588/1N4148 diode parameters & slight pair mismatch (Volts).
+    pub diode: retake.instruments.circuit.DiodeParams = retake.instruments.circuit.DiodeParams {},
+    pub diode_asym_v: f64 = 0.012,
+    /// Maximum small-signal resonance gain k at peak = 1.0 (self-oscillates above ~2.04).
+    pub k_max: f64 = 2.58,
+}
+
+pub fn Korg35Params.nominal_lpf() -> Korg35Params {
+    Korg35Params { is_hpf: false, c1: C_LP_NOM, c2: C_LP_NOM }
+}
+
+pub fn Korg35Params.nominal_hpf() -> Korg35Params {
+    Korg35Params { is_hpf: true, c1: C_HP_NOM, c2: C_HP_NOM }
+}
+
+/// 2-capacitor reactive state for a 2-pole Sallen-Key filter (zero allocation, Copy-safe).
+@derive(Copy)
+pub struct TwoCapState {
+    pub c1: retake.instruments.circuit.CapCompanion,
+    pub c2: retake.instruments.circuit.CapCompanion,
+}
+
+/// Evaluates Korg35 JFET/BJT variable conductance stage current and analytic derivative.
+@inline
+priv fn korg35_stage_iv(p: Korg35Params, v_diff: f64, g: f64) -> retake.instruments.circuit.IV {
+    let inv_vl = 1.0 / p.v_lin
+    let (t, s2) = retake.instruments.circuit.tanh_sech2((v_diff + p.v_asym) * inv_vl)
+    let (t0, _) = retake.instruments.circuit.tanh_sech2(p.v_asym * inv_vl)
+    retake.instruments.circuit.IV {
+        i: g * p.v_lin * (t - t0),
+        g: g * std.f64.max(1.0e-12, s2),
+    }
+}
+
+/// Evaluates antiparallel 1S1588/1N4148 diode pair with slight real-world mismatch `v_asym`.
+@inline
+priv fn korg35_diodes_iv(p: Korg35Params, v_fb: f64) -> retake.instruments.circuit.IV {
+    let d_pos = retake.instruments.circuit.diode_iv(v_fb + p.diode_asym_v, p.diode)
+    let d_neg = retake.instruments.circuit.diode_iv(-v_fb, p.diode)
+    retake.instruments.circuit.IV {
+        i: d_pos.i - d_neg.i,
+        g: d_pos.g + d_neg.g,
+    }
+}
+
+/// Evaluates 3-node KCL residual and exact 3x3 Jacobian for Korg35 Sallen-Key (HPF or LPF).
+/// Node vector: x = [v1, v2, v_fb].
+@inline
+priv fn korg35_eval_residual(
+    p: Korg35Params,
+    caps: TwoCapState,
+    xv: retake.instruments.circuit.NodeVec,
+    v_in: f64,
+    g: f64,
+    k_res: f64,
+    dt: f64,
+    is_dc: bool,
+) -> retake.instruments.circuit.ResidualEval {
+    let v1 = xv.v[0]
+    let v2 = xv.v[1]
+    let vfb = xv.v[2]
+    if !v1.is_finite() || !v2.is_finite() || !vfb.is_finite() {
+        return retake.instruments.circuit.ResidualEval {
+            res: retake.instruments.circuit.NodeVec.zero(3),
+            jac: retake.instruments.circuit.Jacobian.zero(3),
+            ok: false,
+        }
+    }
+
+    let gl = 1.0 / p.r_leak
+    let g_fb = 1.0 / p.r_fb
+    let g_sh = 1.0 / p.r_shunt
+    let d_fb = korg35_diodes_iv(p, vfb)
+
+    let jm = retake.instruments.circuit.Jacobian.zero(3)
+    let res = retake.instruments.circuit.NodeVec.zero(3)
+
+    if !p.is_hpf {
+        let ic1 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c1.eval(v1 - vfb, dt) }
+        let ic2 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c2.eval(v2, dt) }
+        let s1 = korg35_stage_iv(p, v1 - v_in, g)
+        let s2 = korg35_stage_iv(p, v2 - v1, g)
+
+        res.v[0] = ic1.i + s1.i + gl * v1
+        res.v[1] = ic2.i + s2.i + gl * v2
+        res.v[2] = g_fb * (vfb - k_res * v2) + d_fb.i + g_sh * vfb
+
+        jm.set(0, 0, ic1.g + s1.g + gl)
+        jm.set(0, 2, -ic1.g)
+        jm.set(1, 0, -s2.g)
+        jm.set(1, 1, ic2.g + s2.g + gl)
+        jm.set(2, 1, -k_res * g_fb)
+        jm.set(2, 2, g_fb + d_fb.g + g_sh)
+    } else {
+        let ic1 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c1.eval(v1 - v_in, dt) }
+        let ic2 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c2.eval(v2, dt) }
+        let s1 = korg35_stage_iv(p, v1 - vfb, g)
+        let s2 = korg35_stage_iv(p, v2 - v1, g)
+
+        res.v[0] = ic1.i + s1.i + gl * v1
+        res.v[1] = ic2.i + s2.i + gl * v2
+        res.v[2] = g_fb * (vfb - k_res * (v1 - v2)) + d_fb.i + g_sh * vfb
+
+        jm.set(0, 0, ic1.g + s1.g + gl)
+        jm.set(0, 2, -s1.g)
+        jm.set(1, 0, -s2.g)
+        jm.set(1, 1, ic2.g + s2.g + gl)
+        jm.set(2, 0, -k_res * g_fb)
+        jm.set(2, 1, k_res * g_fb)
+        jm.set(2, 2, g_fb + d_fb.g + g_sh)
+    }
+
+    retake.instruments.circuit.ResidualEval { res, jac: jm, ok: true }
+}
+
+/// Stateful Rev 1 Korg35 2-pole Sallen-Key filter with instantaneous diode-clipped resonance.
+@derive(Copy)
+pub struct Korg35SallenKey {
+    pub params: Korg35Params,
+    pub caps: TwoCapState,
+    pub x: retake.instruments.circuit.NodeVec,
+    pub v_prev_in: f64 = 0.0,
+    pub guard: retake.instruments.circuit.SafeOutputGuard,
+    pub stats: retake.instruments.circuit.SolverStats,
+}
+
+pub fn Korg35SallenKey.new(params: Korg35Params, init_fc_hz: f64, init_k_res: f64) -> Korg35SallenKey {
+    let caps0 = TwoCapState {
+        c1: retake.instruments.circuit.CapCompanion.new(params.c1, 0.0),
+        c2: retake.instruments.circuit.CapCompanion.new(params.c2, 0.0),
+    }
+    let flt = Korg35SallenKey {
+        params,
+        caps: caps0,
+        x: retake.instruments.circuit.NodeVec.zero(3),
+        guard: retake.instruments.circuit.SafeOutputGuard.new(retake.instruments.circuit.NodeVec.zero(3)),
+        stats: retake.instruments.circuit.SolverStats {},
+    }
+    flt.solve_dc(0.0, init_fc_hz, init_k_res)
+    flt
+}
+
+/// Solves DC operating point and initializes capacitor voltages.
+pub fn Korg35SallenKey.solve_dc(mut f: Korg35SallenKey, v_in_dc: f64, fc_hz: f64, k_res: f64) -> retake.instruments.circuit.NodeVec {
+    let p = f.params
+    let fc = std.f64.clamp(fc_hz, 15.0, 24000.0)
+    let c_nom = if p.is_hpf { C_HP_NOM } else { C_LP_NOM }
+    let g = retake.instruments.TAU * fc * c_nom
+    let dummy_caps = f.caps
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        v_scale: 1.0, i_scale: 1.0e-6, tol: 1.0e-9, step_tol: 1.0e-9, max_step_v: 2.0,
+    }
+    let dc = retake.instruments.circuit.solve_dc_op(
+        retake.instruments.circuit.NodeVec.zero(3),
+        cfg,
+        { xv => korg35_eval_residual(p, dummy_caps, xv, v_in_dc, g, k_res, 1.0, true) },
+    )
+    f.x = dc.x
+    let vc1_dc = if !p.is_hpf { dc.x.v[0] - dc.x.v[2] } else { dc.x.v[0] - v_in_dc }
+    f.caps = TwoCapState {
+        c1: retake.instruments.circuit.CapCompanion.new(p.c1, vc1_dc),
+        c2: retake.instruments.circuit.CapCompanion.new(p.c2, dc.x.v[1]),
+    }
+    f.guard = retake.instruments.circuit.SafeOutputGuard.new(dc.x)
+    f.v_prev_in = v_in_dc
+    dc.x
+}
+
+/// Advances the Korg35 Sallen-Key filter by one sub-step `dt` seconds (Volts in -> Volts out).
+pub fn Korg35SallenKey.step_dt(mut f: Korg35SallenKey, v_in: f64, fc_hz: f64, k_res: f64, dt: f64) -> f64 {
+    let p = f.params
+    let fc = std.f64.clamp(fc_hz, 15.0, 24000.0)
+    let c_nom = if p.is_hpf { C_HP_NOM } else { C_LP_NOM }
+    let g = retake.instruments.TAU * fc * c_nom
+    let v0_in = f.v_prev_in
+    let gc_nom = f.caps.c1.conductance(dt)
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        max_iters: 8,
+        v_scale: 1.0,
+        i_scale: std.f64.max(1.0e-6, gc_nom),
+        tol: 1.0e-7,
+        step_tol: 1.0e-7,
+        max_step_v: 3.5,
+    }
+    let step = retake.instruments.circuit.solve_transient_step(
+        f.caps,
+        f.x,
+        dt,
+        v_in,
+        cfg,
+        mut f.stats,
+        mut f.guard,
+        { cs, xv, h_dt, frac =>
+            let vin_f = v0_in + (v_in - v0_in) * frac
+            korg35_eval_residual(p, cs, xv, vin_f, g, k_res, h_dt, false)
+        },
+        { cs, xv, h_dt =>
+            let next_cs = cs
+            let vc1 = if !p.is_hpf { xv.v[0] - xv.v[2] } else { xv.v[0] - v_in }
+            next_cs.c1.commit(vc1, h_dt)
+            next_cs.c2.commit(xv.v[1], h_dt)
+            next_cs
+        },
+        { cs => cs },
+    )
+    f.caps = step.state
+    f.x = step.x
+    f.v_prev_in = v_in
+    let out_v = if p.is_hpf { step.x.v[0] } else { step.x.v[1] }
+    out_v * step.fade_gain
+}
+
+// ============================================================================
+// Circuit Block 2: Rev 2 LM13600 OTA 2-Pole Sallen-Key Filter (HPF / LPF)
+// ============================================================================
+
+/// Physical SI parameters for one LM13600 OTA Sallen-Key section (HPF or LPF).
+@derive(Copy)
+pub struct Lm13600Params {
+    pub is_hpf: bool = false,
+    pub c1: f64 = C_LP_NOM,
+    pub c2: f64 = C_LP_NOM,
+    /// Resistive input divider ratio attenuating signal into LM13600 differential pair.
+    pub gamma_in: f64 = 0.036,
+    /// LM13600 diode-linearized input ideality factor.
+    pub ota_n: f64 = 1.15,
+    /// Thermal voltage V_T = kT / q (Volts).
+    pub v_t: f64 = retake.instruments.circuit.VT_NOMINAL,
+    /// Smooth op-amp/OTA resonance feedback headroom (Volts; no hard 0.6 V diode clamp).
+    pub v_fb_lim: f64 = 3.2,
+    pub r_leak: f64 = R_LEAK_NOM,
+    /// Maximum small-signal resonance gain k at peak = 1.0 (self-oscillates above ~2.02).
+    pub k_max: f64 = 2.52,
+}
+
+pub fn Lm13600Params.nominal_lpf() -> Lm13600Params {
+    Lm13600Params { is_hpf: false, c1: C_LP_NOM, c2: C_LP_NOM }
+}
+
+pub fn Lm13600Params.nominal_hpf() -> Lm13600Params {
+    Lm13600Params { is_hpf: true, c1: C_HP_NOM, c2: C_HP_NOM }
+}
+
+/// Evaluates LM13600 OTA cell current and analytic transconductance using `retake.instruments.circuit.ota_iv`.
+@inline
+priv fn lm13600_stage_iv(p: Lm13600Params, v_diff: f64, g: f64) -> retake.instruments.circuit.IV {
+    // Small-signal g = I_abc * gamma_in / (2 * n * V_T) => I_abc = g * (2 * n * V_T) / gamma_in
+    let two_nvt = 2.0 * p.ota_n * p.v_t
+    let i_abc = (g * two_nvt) / std.f64.max(p.gamma_in, 1.0e-6)
+    let ota_p = retake.instruments.circuit.OtaParams {
+        i_abc,
+        n: p.ota_n,
+        v_t: p.v_t,
+    }
+    let ev = retake.instruments.circuit.ota_iv(v_diff * p.gamma_in, ota_p)
+    retake.instruments.circuit.IV {
+        i: ev.i,
+        g: ev.g * p.gamma_in,
+    }
+}
+
+/// Evaluates smooth op-amp/OTA resonance feedback voltage and derivative `dv_fb / dv_tap`.
+@inline
+priv fn lm13600_fb(p: Lm13600Params, v_tap: f64, k_res: f64) -> (f64, f64) {
+    let (t, s2) = retake.instruments.circuit.tanh_sech2((k_res * v_tap) / p.v_fb_lim)
+    (p.v_fb_lim * t, k_res * std.f64.max(1.0e-12, s2))
+}
+
+/// Evaluates 2-node KCL residual and exact 2x2 Jacobian for LM13600 Sallen-Key (HPF or LPF).
+@inline
+priv fn lm13600_eval_residual(
+    p: Lm13600Params,
+    caps: TwoCapState,
+    xv: retake.instruments.circuit.NodeVec,
+    v_in: f64,
+    g: f64,
+    k_res: f64,
+    dt: f64,
+    is_dc: bool,
+) -> retake.instruments.circuit.ResidualEval {
+    let v1 = xv.v[0]
+    let v2 = xv.v[1]
+    if !v1.is_finite() || !v2.is_finite() {
+        return retake.instruments.circuit.ResidualEval {
+            res: retake.instruments.circuit.NodeVec.zero(2),
+            jac: retake.instruments.circuit.Jacobian.zero(2),
+            ok: false,
+        }
+    }
+
+    let gl = 1.0 / p.r_leak
+    let jm = retake.instruments.circuit.Jacobian.zero(2)
+    let res = retake.instruments.circuit.NodeVec.zero(2)
+
+    if !p.is_hpf {
+        let (vfb, dfb) = lm13600_fb(p, v2, k_res)
+        let ic1 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c1.eval(v1 - vfb, dt) }
+        let ic2 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c2.eval(v2, dt) }
+        let s1 = lm13600_stage_iv(p, v1 - v_in, g)
+        let s2 = lm13600_stage_iv(p, v2 - v1, g)
+
+        res.v[0] = ic1.i + s1.i + gl * v1
+        res.v[1] = ic2.i + s2.i + gl * v2
+
+        jm.set(0, 0, ic1.g + s1.g + gl)
+        jm.set(0, 1, -ic1.g * dfb)
+        jm.set(1, 0, -s2.g)
+        jm.set(1, 1, ic2.g + s2.g + gl)
+    } else {
+        let (vfb, dfb) = lm13600_fb(p, v1 - v2, k_res)
+        let ic1 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c1.eval(v1 - v_in, dt) }
+        let ic2 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c2.eval(v2, dt) }
+        let s1 = lm13600_stage_iv(p, v1 - vfb, g)
+        let s2 = lm13600_stage_iv(p, v2 - v1, g)
+
+        res.v[0] = ic1.i + s1.i + gl * v1
+        res.v[1] = ic2.i + s2.i + gl * v2
+
+        jm.set(0, 0, ic1.g + s1.g * (1.0 - dfb) + gl)
+        jm.set(0, 1, s1.g * dfb)
+        jm.set(1, 0, -s2.g)
+        jm.set(1, 1, ic2.g + s2.g + gl)
+    }
+
+    retake.instruments.circuit.ResidualEval { res, jac: jm, ok: true }
+}
+
+/// Stateful Rev 2 LM13600 OTA 2-pole Sallen-Key filter with smooth OTA saturation.
+@derive(Copy)
+pub struct Lm13600SallenKey {
+    pub params: Lm13600Params,
+    pub caps: TwoCapState,
+    pub x: retake.instruments.circuit.NodeVec,
+    pub v_prev_in: f64 = 0.0,
+    pub guard: retake.instruments.circuit.SafeOutputGuard,
+    pub stats: retake.instruments.circuit.SolverStats,
+}
+
+pub fn Lm13600SallenKey.new(params: Lm13600Params, init_fc_hz: f64, init_k_res: f64) -> Lm13600SallenKey {
+    let caps0 = TwoCapState {
+        c1: retake.instruments.circuit.CapCompanion.new(params.c1, 0.0),
+        c2: retake.instruments.circuit.CapCompanion.new(params.c2, 0.0),
+    }
+    let flt = Lm13600SallenKey {
+        params,
+        caps: caps0,
+        x: retake.instruments.circuit.NodeVec.zero(2),
+        guard: retake.instruments.circuit.SafeOutputGuard.new(retake.instruments.circuit.NodeVec.zero(2)),
+        stats: retake.instruments.circuit.SolverStats {},
+    }
+    flt.solve_dc(0.0, init_fc_hz, init_k_res)
+    flt
+}
+
+pub fn Lm13600SallenKey.solve_dc(mut f: Lm13600SallenKey, v_in_dc: f64, fc_hz: f64, k_res: f64) -> retake.instruments.circuit.NodeVec {
+    let p = f.params
+    let fc = std.f64.clamp(fc_hz, 15.0, 24000.0)
+    let c_nom = if p.is_hpf { C_HP_NOM } else { C_LP_NOM }
+    let g = retake.instruments.TAU * fc * c_nom
+    let dummy_caps = f.caps
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        v_scale: 1.0, i_scale: 1.0e-6, tol: 1.0e-9, step_tol: 1.0e-9, max_step_v: 2.0,
+    }
+    let dc = retake.instruments.circuit.solve_dc_op(
+        retake.instruments.circuit.NodeVec.zero(2),
+        cfg,
+        { xv => lm13600_eval_residual(p, dummy_caps, xv, v_in_dc, g, k_res, 1.0, true) },
+    )
+    f.x = dc.x
+    let vc1_dc = if !p.is_hpf {
+        let (vfb, _) = lm13600_fb(p, dc.x.v[1], k_res)
+        dc.x.v[0] - vfb
+    } else {
+        dc.x.v[0] - v_in_dc
+    }
+    f.caps = TwoCapState {
+        c1: retake.instruments.circuit.CapCompanion.new(p.c1, vc1_dc),
+        c2: retake.instruments.circuit.CapCompanion.new(p.c2, dc.x.v[1]),
+    }
+    f.guard = retake.instruments.circuit.SafeOutputGuard.new(dc.x)
+    f.v_prev_in = v_in_dc
+    dc.x
+}
+
+/// Advances the LM13600 Sallen-Key filter by one sub-step `dt` seconds (Volts in -> Volts out).
+pub fn Lm13600SallenKey.step_dt(mut f: Lm13600SallenKey, v_in: f64, fc_hz: f64, k_res: f64, dt: f64) -> f64 {
+    let p = f.params
+    let fc = std.f64.clamp(fc_hz, 15.0, 24000.0)
+    let c_nom = if p.is_hpf { C_HP_NOM } else { C_LP_NOM }
+    let g = retake.instruments.TAU * fc * c_nom
+    let v0_in = f.v_prev_in
+    let gc_nom = f.caps.c1.conductance(dt)
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        max_iters: 8,
+        v_scale: 1.0,
+        i_scale: std.f64.max(1.0e-6, gc_nom),
+        tol: 1.0e-7,
+        step_tol: 1.0e-7,
+        max_step_v: 3.5,
+    }
+    let step = retake.instruments.circuit.solve_transient_step(
+        f.caps,
+        f.x,
+        dt,
+        v_in,
+        cfg,
+        mut f.stats,
+        mut f.guard,
+        { cs, xv, h_dt, frac =>
+            let vin_f = v0_in + (v_in - v0_in) * frac
+            lm13600_eval_residual(p, cs, xv, vin_f, g, k_res, h_dt, false)
+        },
+        { cs, xv, h_dt =>
+            let next_cs = cs
+            let vc1 = if !p.is_hpf {
+                let (vfb, _) = lm13600_fb(p, xv.v[1], k_res)
+                xv.v[0] - vfb
+            } else {
+                xv.v[0] - v_in
+            }
+            next_cs.c1.commit(vc1, h_dt)
+            next_cs.c2.commit(xv.v[1], h_dt)
+            next_cs
+        },
+        { cs => cs },
+    )
+    f.caps = step.state
+    f.x = step.x
+    f.v_prev_in = v_in
+    let out_v = if p.is_hpf { step.x.v[0] } else { step.x.v[1] }
+    out_v * step.fade_gain
+}
+
+// ============================================================================
+// Oversampled Dual Serial Sallen-Key Filter (HPF 6dB/oct -> LPF 12dB/oct)
+// ============================================================================
+
+/// Complete oversampled MS-20 serial filter pair (HPF -> LPF) supporting both Rev 1 & Rev 2.
+@derive(Copy)
+pub struct Ms20DualFilter {
+    pub rev: FilterRev = .Rev1Korg35,
+    pub r1_hpf: Korg35SallenKey,
+    pub r1_lpf: Korg35SallenKey,
+    pub r2_hpf: Lm13600SallenKey,
+    pub r2_lpf: Lm13600SallenKey,
+    pub rates: retake.instruments.circuit.RateConverter,
+    pub prev_hpf_fc: f64 = 32.0,
+    pub prev_lpf_fc: f64 = 1400.0,
+    pub prev_hpf_k: f64 = 0.0,
+    pub prev_lpf_k: f64 = 0.0,
+    pub thermal_noise_v: f64 = 3.0e-5,
+    pub noise_enabled: bool = true,
+    pub rng: retake.engine.Rng,
+}
+
+pub fn Ms20DualFilter.new(
+    rev: FilterRev,
+    profile: retake.instruments.circuit.ModelProfile,
+    vintage_scale: f64,
+    init_hpf_fc: f64,
+    init_hpf_peak: f64,
+    init_lpf_fc: f64,
+    init_lpf_peak: f64,
+    thermal_seed: u64,
+) -> Ms20DualFilter {
+    let sc = std.f64.clamp(profile.tolerance_scale * vintage_scale, 0.0, 2.0)
+    let us = profile.unit_seed
+    let v_t = retake.instruments.circuit.thermal_voltage(profile.temp_kelvin)
+
+    let c_hp1 = C_HP_NOM * retake.instruments.circuit.component_spread(us, 0, COMP_HP_C1, 0.04, sc)
+    let c_hp2 = C_HP_NOM * retake.instruments.circuit.component_spread(us, 0, COMP_HP_C2, 0.04, sc)
+    let c_lp1 = C_LP_NOM * retake.instruments.circuit.component_spread(us, 0, COMP_LP_C1, 0.025, sc)
+    let c_lp2 = C_LP_NOM * retake.instruments.circuit.component_spread(us, 0, COMP_LP_C2, 0.025, sc)
+
+    let dp = retake.instruments.circuit.DiodeParams { v_t, ..retake.instruments.circuit.DiodeParams {} }
+    let r1_hp_p = Korg35Params { is_hpf: true, c1: c_hp1, c2: c_hp2, diode: dp }
+    let r1_lp_p = Korg35Params { is_hpf: false, c1: c_lp1, c2: c_lp2, diode: dp }
+    let r2_hp_p = Lm13600Params { is_hpf: true, c1: c_hp1, c2: c_hp2, v_t }
+    let r2_lp_p = Lm13600Params { is_hpf: false, c1: c_lp1, c2: c_lp2, v_t }
+
+    let k_hp = std.f64.clamp(init_hpf_peak, 0.0, 1.0) * (if rev == .Rev1Korg35 { r1_hp_p.k_max } else { r2_hp_p.k_max })
+    let k_lp = std.f64.clamp(init_lpf_peak, 0.0, 1.0) * (if rev == .Rev1Korg35 { r1_lp_p.k_max } else { r2_lp_p.k_max })
+
+    Ms20DualFilter {
+        rev,
+        r1_hpf: Korg35SallenKey.new(r1_hp_p, init_hpf_fc, k_hp),
+        r1_lpf: Korg35SallenKey.new(r1_lp_p, init_lpf_fc, k_lp),
+        r2_hpf: Lm13600SallenKey.new(r2_hp_p, init_hpf_fc, k_hp),
+        r2_lpf: Lm13600SallenKey.new(r2_lp_p, init_lpf_fc, k_lp),
+        rates: retake.instruments.circuit.RateConverter.new(profile.oversample),
+        prev_hpf_fc: init_hpf_fc,
+        prev_lpf_fc: init_lpf_fc,
+        prev_hpf_k: k_hp,
+        prev_lpf_k: k_lp,
+        noise_enabled: profile.noise_enabled,
+        rng: retake.engine.Rng.new(thermal_seed),
+    }
+}
+
+/// Processes one host-rate sample (Volts in -> Volts out) through oversampled serial HPF -> LPF.
+pub fn Ms20DualFilter.tick(
+    mut f: Ms20DualFilter,
+    v_in: f64,
+    hpf_fc: f64,
+    hpf_peak: f64,
+    lpf_fc: f64,
+    lpf_peak: f64,
+) -> f64 {
+    let fac = f.rates.factor
+    let dt = f.rates.step_dt(retake.instruments.RATE)
+    let up = f.rates.upsample_into(v_in)
+    let out_buf: [f64; 8] = [0.0; 8]
+
+    let k_hp_target = std.f64.clamp(hpf_peak, 0.0, 1.0) * (if f.rev == .Rev1Korg35 { f.r1_hpf.params.k_max } else { f.r2_hpf.params.k_max })
+    let k_lp_target = std.f64.clamp(lpf_peak, 0.0, 1.0) * (if f.rev == .Rev1Korg35 { f.r1_lpf.params.k_max } else { f.r2_lpf.params.k_max })
+
+    for s in 0..fac {
+        let f_hp = retake.instruments.circuit.interp_control(f.prev_hpf_fc, hpf_fc, s, fac)
+        let f_lp = retake.instruments.circuit.interp_control(f.prev_lpf_fc, lpf_fc, s, fac)
+        let k_hp = retake.instruments.circuit.interp_control(f.prev_hpf_k, k_hp_target, s, fac)
+        let k_lp = retake.instruments.circuit.interp_control(f.prev_lpf_k, k_lp_target, s, fac)
+        let n_th = if f.noise_enabled { f.rng.noise() * f.thermal_noise_v } else { 0.0 }
+        let x_sub = up[s] + n_th
+
+        out_buf[s] = if f.rev == .Rev1Korg35 {
+            let y_hp = f.r1_hpf.step_dt(x_sub, f_hp, k_hp, dt)
+            f.r1_lpf.step_dt(y_hp, f_lp, k_lp, dt)
+        } else {
+            let y_hp = f.r2_hpf.step_dt(x_sub, f_hp, k_hp, dt)
+            f.r2_lpf.step_dt(y_hp, f_lp, k_lp, dt)
+        }
+    }
+
+    f.prev_hpf_fc = hpf_fc
+    f.prev_lpf_fc = lpf_fc
+    f.prev_hpf_k = k_hp_target
+    f.prev_lpf_k = k_lp_target
+    f.rates.decimate_from(out_buf)
+}
+
+/// Returns merged solver statistics from both HPF and LPF sections.
+pub fn Ms20DualFilter.merged_stats(f: Ms20DualFilter) -> retake.instruments.circuit.SolverStats {
+    let st = retake.instruments.circuit.SolverStats {}
+    if f.rev == .Rev1Korg35 {
+        st.merge(f.r1_hpf.stats)
+        st.merge(f.r1_lpf.stats)
+    } else {
+        st.merge(f.r2_hpf.stats)
+        st.merge(f.r2_lpf.stats)
+    }
+    st
+}
+
+// ============================================================================
+// Dual VCOs (VCO1 + VCO2 + MS-20 XOR Ring Modulator + Noise)
+// ============================================================================
+
+@derive(Copy)
+priv struct Ms20VcoPair {
+    phase1: f64 = 0.0,
+    phase2: f64 = 0.0,
+    noise: retake.instruments.PinkNoise,
+}
+
+priv fn Ms20VcoPair.new(noise_seed: u64) -> Ms20VcoPair {
+    Ms20VcoPair {
+        phase1: 0.0,
+        phase2: 0.0,
+        noise: retake.instruments.PinkNoise.new(noise_seed),
+    }
+}
+
+/// Generates one sample of `(vco1_out, vco2_out)` in [-1, +1] normalized units.
+@inline
+priv fn Ms20VcoPair.tick(
+    mut v: Ms20VcoPair,
+    f1: f64,
+    f2: f64,
+    w1: Vco1Wave,
+    pw1: f64,
+    w2: Vco2Wave,
+    noise_enabled: bool,
+) -> (f64, f64) {
+    let dt1 = std.f64.clamp(f1 * retake.instruments.INV_RATE, 0.0, 0.45)
+    let dt2 = std.f64.clamp(f2 * retake.instruments.INV_RATE, 0.0, 0.45)
+    v.phase1 = retake.instruments.wrap_phase(v.phase1 + dt1)
+    v.phase2 = retake.instruments.wrap_phase(v.phase2 + dt2)
+    let p1 = v.phase1
+    let p2 = v.phase2
+
+    // VCO1 square (also feeds the MS-20 XOR ring modulator)
+    let sq1_raw = if p1 < 0.5 { 1.0 } else { -1.0 }
+    let sq1 = sq1_raw
+        + retake.instruments.poly_blep(p1, dt1)
+        - retake.instruments.poly_blep(retake.instruments.wrap_phase(p1 - 0.5), dt1)
+
+    let out1: f64 = match w1 {
+        .Tri => {
+            let tri_raw = if p1 < 0.5 { 4.0 * p1 - 1.0 } else { 3.0 - 4.0 * p1 }
+            tri_raw + 4.0 * dt1 * (
+                retake.instruments.poly_blamp(p1, dt1)
+                - retake.instruments.poly_blamp(retake.instruments.wrap_phase(p1 - 0.5), dt1)
+            )
+        },
+        .Saw => (2.0 * p1 - 1.0) - retake.instruments.poly_blep(p1, dt1),
+        .Pulse => {
+            let pw = std.f64.clamp(pw1, 0.05, 0.95)
+            let raw_p = if p1 < pw { 1.0 } else { -1.0 }
+            let bl = raw_p
+                + retake.instruments.poly_blep(p1, dt1)
+                - retake.instruments.poly_blep(retake.instruments.wrap_phase(p1 - pw), dt1)
+            bl - (2.0 * pw - 1.0)
+        },
+        .Noise => if noise_enabled { v.noise.next_white() * 0.85 } else { 0.0 },
+    }
+
+    // VCO2 square (also feeds XOR ring modulator)
+    let sq2_raw = if p2 < 0.5 { 1.0 } else { -1.0 }
+    let sq2 = sq2_raw
+        + retake.instruments.poly_blep(p2, dt2)
+        - retake.instruments.poly_blep(retake.instruments.wrap_phase(p2 - 0.5), dt2)
+
+    let out2: f64 = match w2 {
+        .Saw => (2.0 * p2 - 1.0) - retake.instruments.poly_blep(p2, dt2),
+        .Square => sq2,
+        .NarrowPulse => {
+            let pw = 0.16
+            let raw_p = if p2 < pw { 1.0 } else { -1.0 }
+            let bl = raw_p
+                + retake.instruments.poly_blep(p2, dt2)
+                - retake.instruments.poly_blep(retake.instruments.wrap_phase(p2 - pw), dt2)
+            bl - (2.0 * pw - 1.0)
+        },
+        // Iconic MS-20 CMOS/diode-gate XOR ring modulator (VCO1 square * VCO2 square)
+        .RingMod => sq1 * sq2,
+    }
+
+    (out1, out2)
+}
+
+// ============================================================================
+// Envelopes: EG1 (Delay/Attack/Release) & EG2 (Hold/Attack/Decay/Sustain/Release)
+// ============================================================================
+
+priv fn norm_to_time(n: f64, min_s: f64, max_s: f64) -> f64 {
+    min_s * std.f64.pow(max_s / min_s, std.f64.clamp(n, 0.0, 1.0))
+}
+
+/// MS-20 EG1: Delay / Attack / Release exponential RC envelope.
+@derive(Copy)
+priv struct Ms20Eg1 {
+    delay_samples: u64 = 0,
+    elapsed: u64 = 0,
+    stage: i64 = 0, // 0=delay, 1=attack, 2=sustain(1.0), 3=release, 4=done
+    level: f64 = 0.0,
+    att_coeff: f64 = 0.1,
+    rel_coeff: f64 = 0.01,
+}
+
+priv fn Ms20Eg1.new(delay_n: f64, att_n: f64, rel_n: f64) -> Ms20Eg1 {
+    let d_sec = if delay_n <= 1.0e-5 { 0.0 } else { norm_to_time(delay_n, 0.005, 2.5) }
+    let a_sec = norm_to_time(att_n, 0.0008, 6.0)
+    let r_sec = norm_to_time(rel_n, 0.0020, 8.0)
+    let d_samp = (d_sec * retake.instruments.RATE).round().to_u64()
+    Ms20Eg1 {
+        delay_samples: d_samp,
+        stage: if d_samp > 0 { 0 } else { 1 },
+        att_coeff: 1.0 - (-1.713 / std.f64.max(1.0e-5, a_sec * retake.instruments.RATE)).exp(),
+        rel_coeff: 1.0 - (-4.6 / std.f64.max(1.0e-5, r_sec * retake.instruments.RATE)).exp(),
+    }
+}
+
+@inline
+priv fn Ms20Eg1.tick(mut e: Ms20Eg1, gate_open: bool) -> f64 {
+    if !gate_open && e.stage < 3 { e.stage = 3 }
+    if e.stage == 0 {
+        e.elapsed += 1
+        if e.elapsed >= e.delay_samples { e.stage = 1 }
+        e.level = 0.0
+    } else if e.stage == 1 {
+        e.level += e.att_coeff * (1.22 - e.level)
+        if e.level >= 1.0 {
+            e.level = 1.0
+            e.stage = 2
+        }
+    } else if e.stage == 2 {
+        e.level = 1.0
+    } else if e.stage == 3 {
+        e.level += e.rel_coeff * (0.0 - e.level)
+        if e.level < 1.0e-4 {
+            e.level = 0.0
+            e.stage = 4
+        }
+    } else {
+        e.level = 0.0
+    }
+    e.level
+}
+
+/// MS-20 EG2: Hold / Attack / Decay / Sustain / Release exponential RC envelope.
+@derive(Copy)
+priv struct Ms20Eg2 {
+    hold_samples: u64 = 0,
+    elapsed: u64 = 0,
+    stage: i64 = 0, // 0=attack, 1=decay, 2=sustain, 3=release, 4=done
+    level: f64 = 0.0,
+    att_coeff: f64 = 0.1,
+    dec_coeff: f64 = 0.01,
+    rel_coeff: f64 = 0.01,
+    sustain: f64 = 0.55,
+}
+
+priv fn Ms20Eg2.new(hold_n: f64, att_n: f64, dec_n: f64, sus_n: f64, rel_n: f64) -> Ms20Eg2 {
+    let h_sec = if hold_n <= 1.0e-5 { 0.0 } else { norm_to_time(hold_n, 0.008, 2.0) }
+    let a_sec = norm_to_time(att_n, 0.0008, 6.0)
+    let d_sec = norm_to_time(dec_n, 0.0025, 8.0)
+    let r_sec = norm_to_time(rel_n, 0.0025, 10.0)
+    Ms20Eg2 {
+        hold_samples: (h_sec * retake.instruments.RATE).round().to_u64(),
+        att_coeff: 1.0 - (-1.713 / std.f64.max(1.0e-5, a_sec * retake.instruments.RATE)).exp(),
+        dec_coeff: 1.0 - (-4.6 / std.f64.max(1.0e-5, d_sec * retake.instruments.RATE)).exp(),
+        rel_coeff: 1.0 - (-4.6 / std.f64.max(1.0e-5, r_sec * retake.instruments.RATE)).exp(),
+        sustain: std.f64.clamp(sus_n, 0.0, 1.0),
+    }
+}
+
+@inline
+priv fn Ms20Eg2.tick(mut e: Ms20Eg2, gate_open: bool) -> f64 {
+    e.elapsed += 1
+    let eff_gate = gate_open || (e.elapsed <= e.hold_samples)
+    if !eff_gate && e.stage < 3 { e.stage = 3 }
+    if e.stage == 0 {
+        e.level += e.att_coeff * (1.22 - e.level)
+        if e.level >= 1.0 {
+            e.level = 1.0
+            e.stage = 1
+        }
+    } else if e.stage == 1 {
+        e.level += e.dec_coeff * (e.sustain - e.level)
+        if (e.level - e.sustain).abs() < 1.0e-4 {
+            e.level = e.sustain
+            e.stage = 2
+        }
+    } else if e.stage == 2 {
+        e.level = e.sustain
+    } else if e.stage == 3 {
+        e.level += e.rel_coeff * (0.0 - e.level)
+        if e.level < 1.0e-4 {
+            e.level = 0.0
+            e.stage = 4
+        }
+    } else {
+        e.level = 0.0
+    }
+    e.level
+}
+
+// ============================================================================
+// Profiles, Provenance & Complete Render Entry Points
+// ============================================================================
+
+/// Default ModelProfile for Korg MS-20 (4x oversampling = 192 kHz internal circuit rate).
+pub fn default_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .Legacy,
+        unit_seed: 0x4D53323052455631u64,
+        model_version: 1,
+        trim_id: 0,
+        oversample: 4,
+        temp_kelvin: retake.instruments.circuit.T_NOMINAL,
+        tolerance_scale: 1.0,
+        noise_enabled: true,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+/// Clean nominal bench profile (exact parts, noise off, 4x oversampling).
+pub fn nominal_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        tolerance_scale: 0.0,
+        noise_enabled: false,
+        ..default_profile()
+    }
+}
+
+priv fn ms20_block_tags(rev: FilterRev) -> Vec<retake.instruments.circuit.BlockTag> {
+    let vcf_note = match rev {
+        .Rev1Korg35 => "Rev 1 Korg35 serial 6dB/oct HPF (10nF) -> 12dB/oct LPF (3.3nF) Sallen-Key + antiparallel 1S1588 feedback diodes (hardware-validated: unverified)",
+        .Rev2Ota => "Rev 2 LM13600 OTA serial 6dB/oct HPF (10nF) -> 12dB/oct LPF (3.3nF) Sallen-Key + smooth OTA saturation (hardware-validated: unverified)",
+    }
+    [
+        retake.instruments.circuit.BlockTag.new("vco_pair", .Approximation, "Dual Hz/V-class VCOs (PolyBLEP/PolyBLAMP) + CMOS/diode XOR ring modulator + noise"),
+        retake.instruments.circuit.BlockTag.new("vcf_serial", .CircuitDerived, vcf_note),
+        retake.instruments.circuit.BlockTag.new("envelopes", .Approximation, "EG1 (Delay/Attack/Release) & EG2 (Hold/Attack/Decay/Sustain/Release) exponential RC"),
+        retake.instruments.circuit.BlockTag.new("vca", .Approximation, "Soft-saturating analog VCA (4.5 V linear headroom)"),
+        retake.instruments.circuit.BlockTag.new("host_stage", .Approximation, "Retake host gain, stereo pan & soft-knee safety limiter"),
+    ]
+}
+
+/// Full component-level MS-20 render returning separated raw hardware output, hosted output,
+/// limiter diagnostics, solver statistics, and per-block provenance tags.
+pub fn play_model_output(
+    t: retake.engine.Trigger,
+    patch: Ms20Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let base_hz = if t.hz.len() > 0 && t.hz[0] > 1.0 { t.hz[0] } else { 110.0 }
+    let target_midi = retake.instruments.hz_to_midi(base_hz)
+    let start_midi = if t.from_hz > 1.0 { retake.instruments.hz_to_midi(t.from_hz) } else { target_midi }
+
+    let gate_s = std.f64.max(0.02, t.gate)
+    let hold_s = if patch.eg2_hold <= 1.0e-5 { 0.0 } else { norm_to_time(patch.eg2_hold, 0.008, 2.0) }
+    let rel_s = norm_to_time(patch.eg2_release, 0.0025, 10.0)
+    let total_s = std.f64.max(gate_s, hold_s) + std.f64.min(rel_s * 1.35 + 0.04, 4.5)
+    let full_frames = std.num.max(240, (total_s * retake.instruments.RATE).round().to_u64())
+    let n_frames = if t.max_frames > 0 && t.max_frames < full_frames { t.max_frames } else { full_frames }
+    let gate_frames = (gate_s * retake.instruments.RATE).round().to_u64()
+
+    let raw = retake.engine.Sound {
+        soft_strike: false,
+        decays: true,
+        samples: Vec.filled<f32>(n_frames * 2, 0.0),
+        traces: [],
+    }
+
+    let us = profile.unit_seed
+    let sc = std.f64.clamp(profile.tolerance_scale * patch.vintage, 0.0, 2.0)
+    let cal_vco2 = retake.instruments.circuit.component_offset(us, 0, COMP_VCO2_DETUNE, 0.03, sc)
+
+    let audio_noise_seed = retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_NOISE_AUDIO)
+    let thermal_noise_seed = retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_NOISE_THERMAL)
+
+    let vcos = Ms20VcoPair.new(audio_noise_seed)
+    let eg1 = Ms20Eg1.new(patch.eg1_delay, patch.eg1_attack, patch.eg1_release)
+    let eg2 = Ms20Eg2.new(patch.eg2_hold, patch.eg2_attack, patch.eg2_decay, patch.eg2_sustain, patch.eg2_release)
+
+    let kbd_hp = (target_midi - 60.0) / 12.0 * std.f64.clamp(patch.hpf_kbd, 0.0, 1.0)
+    let kbd_lp = (target_midi - 60.0) / 12.0 * std.f64.clamp(patch.lpf_kbd, 0.0, 1.0)
+    let init_hp_fc = std.f64.clamp(patch.hpf_cutoff_hz * std.f64.exp2(kbd_hp), 15.0, 20000.0)
+    let init_lp_fc = std.f64.clamp(patch.lpf_cutoff_hz * std.f64.exp2(kbd_lp), 20.0, 22000.0)
+
+    let flt = Ms20DualFilter.new(
+        patch.filter_rev,
+        profile,
+        patch.vintage,
+        init_hp_fc,
+        patch.hpf_peak,
+        init_lp_fc,
+        patch.lpf_peak,
+        thermal_noise_seed,
+    )
+
+    let glide_coeff = if patch.glide <= 1.0e-5 {
+        1.0
+    } else {
+        let g_sec = norm_to_time(patch.glide, 0.005, 0.65)
+        1.0 - (-1.0 / (g_sec * retake.instruments.RATE)).exp()
+    }
+    let cur_midi = start_midi
+    let mg_phase: f64 = 0.0
+    let mg_inc = std.f64.clamp(patch.mg_rate_hz, 0.05, 40.0) * retake.instruments.INV_RATE
+    let vel = std.f64.clamp(t.gain, 0.05, 1.5)
+    let drive = std.f64.clamp(patch.drive, 0.1, 4.5)
+    let dc_block = retake.instruments.DcBlocker.new(8.0)
+
+    let vco1_oct_semi = (std.num.clamp(patch.vco1_octave, -2, 1) * 12).to_f64()
+    let vco2_oct_semi = (std.num.clamp(patch.vco2_octave, -1, 2) * 12).to_f64()
+    let v_vca_lin = 4.5
+
+    for i in 0..n_frames {
+        let gate_open = i < gate_frames
+
+        // 1. Glide & MG (Triangle LFO)
+        cur_midi = cur_midi + (target_midi - cur_midi) * glide_coeff
+        mg_phase = retake.instruments.wrap_phase(mg_phase + mg_inc)
+        let mg_sig = if mg_phase < 0.5 { 4.0 * mg_phase - 1.0 } else { 3.0 - 4.0 * mg_phase }
+
+        // 2. Envelopes (EG1 DAR, EG2 HADSR)
+        let e1 = eg1.tick(gate_open)
+        let e2 = eg2.tick(gate_open)
+
+        // 3. Dual VCO frequencies & waveforms
+        let pitch_mod = patch.eg1_pitch_amt * e1 + patch.mg_pitch_amt * mg_sig
+        let m1 = cur_midi + vco1_oct_semi + pitch_mod
+        let m2 = cur_midi + vco2_oct_semi + patch.vco2_pitch_semi + patch.vco2_fine + cal_vco2 + pitch_mod
+        let f1 = std.f64.clamp(retake.instruments.midi_to_hz(m1), 12.0, 18000.0)
+        let f2 = std.f64.clamp(retake.instruments.midi_to_hz(m2), 12.0, 18000.0)
+
+        let (o1, o2) = vcos.tick(f1, f2, patch.vco1_wave, patch.vco1_pw, patch.vco2_wave, profile.noise_enabled)
+
+        // 4. Resistive VCO mixer -> ESP Drive (Volts at HPF input; +-11 V op-amp rail limit)
+        let mix_unit = (o1 * patch.vco1_level + o2 * patch.vco2_level) * 0.65 * drive
+        // Tiny deterministic 200 uV startup pulse on sample 0 excites self-oscillation even in clean bench mode
+        let kick_v = if i == 0 { 2.0e-4 } else { 0.0 }
+        let mix_v_raw = mix_unit * NOMINAL_AUDIO_VOLTS + kick_v
+        let (t_mix, _) = retake.instruments.circuit.tanh_sech2(mix_v_raw / 11.0)
+        let mix_v = 11.0 * t_mix
+
+        // 5. Serial Sallen-Key HPF (6 dB/oct) -> LPF (12 dB/oct)
+        let kbd_oct = (cur_midi - 60.0) / 12.0
+        let hpf_mod_oct = kbd_oct * std.f64.clamp(patch.hpf_kbd, 0.0, 1.0)
+            + patch.hpf_eg2_amt * e2
+            + patch.eg1_hpf_amt * e1
+            + patch.hpf_mg_amt * mg_sig
+        let lpf_mod_oct = kbd_oct * std.f64.clamp(patch.lpf_kbd, 0.0, 1.0)
+            + patch.lpf_eg2_amt * e2
+            + patch.lpf_mg_amt * mg_sig
+        let hpf_fc = std.f64.clamp(patch.hpf_cutoff_hz * std.f64.exp2(hpf_mod_oct), 15.0, 20000.0)
+        let lpf_fc = std.f64.clamp(patch.lpf_cutoff_hz * std.f64.exp2(lpf_mod_oct), 20.0, 22000.0)
+
+        let vcf_v = flt.tick(mix_v, hpf_fc, patch.hpf_peak, lpf_fc, patch.lpf_peak)
+
+        // 6. AC coupling + soft-saturating analog VCA driven by EG2
+        let v_ac = dc_block.process(vcf_v)
+        let (t_vca, _) = retake.instruments.circuit.tanh_sech2(v_ac / v_vca_lin)
+        let vca_v = v_vca_lin * t_vca * e2
+        let sample_raw = vca_v / NOMINAL_AUDIO_VOLTS
+
+        raw.set(i, sample_raw, sample_raw)
+        raw.trace("pitch", "Hz", i, f1)
+        raw.trace("hpf_cutoff", "Hz", i, hpf_fc)
+        raw.trace("lpf_cutoff", "Hz", i, lpf_fc)
+        raw.trace("level", "", i, e2 * vel)
+    }
+
+    let (hosted, lim) = retake.instruments.circuit.host_stage(
+        raw,
+        patch.output_gain * vel,
+        patch.pan,
+        0.54,
+        0.66,
+        profile.host_limit,
+    )
+    hosted.traces = raw.traces.clone()
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim,
+        solver: flt.merged_stats(),
+        profile,
+        blocks: ms20_block_tags(patch.filter_rev),
+        volts_per_unit: NOMINAL_AUDIO_VOLTS,
+    }
+}
+
+/// Opt-in Retake-compatible entry point with explicit `ModelProfile`.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    patch: Ms20Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.engine.Sound {
+    play_model_output(t, patch, profile).hosted
+}
+
+/// Standard Retake entry point returning hosted stereo `Sound`.
+pub fn play(t: retake.engine.Trigger, patch: Ms20Patch) -> retake.engine.Sound {
+    play_model_output(t, patch, default_profile()).hosted
+}

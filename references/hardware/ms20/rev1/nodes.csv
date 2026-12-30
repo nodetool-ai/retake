@@ -1,0 +1,13 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,KLM-125 +15V rail,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,KLM-125 -15V rail,none,N/A,Circuit-derived
+vco_mix_out,AGND,V,0.0 V (AC-coupled),~47 kOhm,~1 kOhm,-6.0 to +6.0 Vpk,VCO1+VCO2 resistive mixer output into HPF input,pitch (Hz),1.0 Retake sample = 2.0 Vpk,Approximation
+hpf_v1_out,AGND,V,0.0 V nominal,100 MOhm,~1 kOhm buffer,-4.0 to +4.0 Vpk,HPF Sallen-Key output node v1 (C_HP1 = 10 nF),hpf_cutoff (Hz),0.5 unit/V,Circuit-derived
+hpf_v2_ref,AGND,V,0.0 V nominal,100 MOhm,internal,-4.0 to +4.0 Vpk,HPF Sallen-Key phase-shift node v2 (C_HP2 = 10 nF),none (internal),0.5 unit/V,Circuit-derived
+hpf_v_fb,AGND,V,0.0 V nominal,10 kOhm / diodes,nonlinear clamp,-0.65 to +0.65 Vpk (Rev 1) / -3.2 to +3.2 Vpk (Rev 2),HPF resonance feedback return node,none (internal),0.5 unit/V,Circuit-derived
+lpf_v1_mid,AGND,V,0.0 V nominal,100 MOhm,internal,-4.0 to +4.0 Vpk,LPF Sallen-Key stage 1 node v1 (C_LP1 = 3.3 nF to v_fb),none (internal),0.5 unit/V,Circuit-derived
+lpf_v2_out,AGND,V,0.0 V nominal,100 MOhm,~1 kOhm buffer,-4.0 to +4.0 Vpk,LPF Sallen-Key output node v2 (C_LP2 = 3.3 nF to GND),lpf_cutoff (Hz),0.5 unit/V,Circuit-derived
+lpf_v_fb,AGND,V,0.0 V nominal,10 kOhm / diodes,nonlinear clamp,-0.65 to +0.65 Vpk (Rev 1) / -3.2 to +3.2 Vpk (Rev 2),LPF resonance feedback return node (1S1588 diodes on Rev 1),none (internal),0.5 unit/V,Circuit-derived
+eg1_cv_out,AGND,V,0.0 to +5.0 V,~100 kOhm,<1 kOhm,0.0 to +5.0 V,EG1 Delay/Attack/Release output,none,0.2 unit/V,Approximation
+eg2_cv_out,AGND,V,0.0 to +5.0 V,~100 kOhm,<1 kOhm,0.0 to +5.0 V,EG2 Hold/Attack/Decay/Sustain/Release output,level,0.2 unit/V,Approximation
+vca_out_raw,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,Main VCA output before Retake host stage,raw Sound output,1.0 Retake sample = 2.0 Vpk,Approximation

@@ -1,0 +1,73 @@
+{
+  "engine": "ms20",
+  "revision": "rev1_and_rev2",
+  "hardware_target": "Korg MS-20 Rev 1 (KLM-126 Korg35) & Rev 2 (KLM-304 LM13600 OTA)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Korg MS-20 recordings exist in this repository. All verification is currently against the independent offline circuit simulator references/hardware/offline/ms20_ref.py.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "vco_mix_out / vca_out_raw",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_ms20_rev1_rev2_bench",
+      "script": "references/hardware/offline/ms20_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "rev1_lpf_12db_oct_ac_sweep",
+        "rev1_hpf_6db_oct_ac_sweep",
+        "rev2_lpf_12db_oct_ac_sweep",
+        "rev2_hpf_6db_oct_ac_sweep",
+        "serial_hpf200_lpf2000_bandpass",
+        "lpf_overdrive_harmonics_rev1_vs_rev2",
+        "lpf_self_oscillation_onset_and_thd_rev1_vs_rev2",
+        "step_size_convergence_2x_4x_8x"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "ms20_rev1_cal_filter_sweep",
+      "checksum": null,
+      "unit_id": "TBD_MS20_REV1_KORG35",
+      "revision": "Rev 1 KLM-126 (Korg35 IC)",
+      "tuning": "A4=440Hz, 30 min warm-up",
+      "patch_settings": "Direct signal into ESP/External In -> HPF -> LPF, Peak 0/5/8/10, 3 drive levels",
+      "stimulus": "Swept sine + steady 250 Hz sine at 0.05/0.50/1.50 Vpk",
+      "controller_timing": "Static panel holds, 3 s per step",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "ms20_rev2_val_filter_sweep",
+      "checksum": null,
+      "unit_id": "TBD_MS20_REV2_LM13600",
+      "revision": "Rev 2 KLM-304 (LM13600 OTA)",
+      "tuning": "A4=440Hz, 30 min warm-up",
+      "patch_settings": "Matched Rev 1 sweep matrix + self-oscillation + ring-mod clang diagnostic",
+      "stimulus": "Swept sine + steady 250 Hz sine + VCO1/VCO2 ring-mod intervals",
+      "controller_timing": "Static holds + gated envelopes (EG1 DAR, EG2 HADSR)",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

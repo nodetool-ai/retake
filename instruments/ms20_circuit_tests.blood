@@ -1,0 +1,475 @@
+namespace retake.instruments.ms20
+
+// Comprehensive component-level circuit verification suite for the Korg MS-20 (Rev 1 & Rev 2).
+// Every test name includes both `circuit` and `ms20` so both
+// `blood test instruments --release -k circuit` and `-k ms20` select them.
+
+priv fn ms20_trig(sound: str, hz: Vec<f64>, gate: f64, seed: u64, gain: f64 = 0.9, max_frames: u64 = 0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: sound.clone(),
+        gate,
+        hz: hz.clone(),
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+        max_frames,
+    }
+}
+
+priv fn has_trace(s: retake.engine.Sound, name: str) -> bool {
+    for tr in s.traces {
+        if tr.name == name { return true }
+    }
+    false
+}
+
+priv fn dft_mag(samples: Vec<f64>, fs: f64, freq_hz: f64) -> f64 {
+    let n = samples.len()
+    if n == 0 { return 0.0 }
+    let nf = n.to_f64()
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let w_sum: f64 = 0.0
+    for i in 0..n {
+        let i_f = i.to_f64()
+        let w = 0.5 * (1.0 - (retake.instruments.TAU * i_f / nf).cos())
+        let ang = retake.instruments.TAU * freq_hz * i_f / fs
+        let xw = samples[i] * w
+        re += xw * ang.cos()
+        im -= xw * ang.sin()
+        w_sum += w
+    }
+    2.0 * (re * re + im * im).sqrt() / std.f64.max(w_sum, 1.0e-12)
+}
+
+priv fn ratio_db(num: f64, den: f64) -> f64 {
+    20.0 * std.f64.log10(std.f64.max(num, 1.0e-12) / std.f64.max(den, 1.0e-12))
+}
+
+priv fn assert_healthy_sound(s: retake.engine.Sound, min_rms: f64, max_peak: f64) {
+    assert s.frames() > 240
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let av = v.abs()
+        if av > peak { peak = av }
+        sq += v * v
+    }
+    let rms = (sq / s.samples.len().to_f64()).sqrt()
+    assert peak < max_peak
+    assert rms > min_rms
+}
+
+// ============================================================================
+// 1. Rev 1 Korg35 & Rev 2 LM13600 LPF (12 dB/oct) & HPF (6 dB/oct) AC Response
+// ============================================================================
+
+test "circuit ms20: rev1 korg35 and rev2 lm13600 lpf 12db and hpf 6db responses match offline ref" {
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let amp = 0.02
+
+    // LPF fc = 1000 Hz, k = 0.0: 100 Hz (~0 dB), 1000 Hz (~-6.02 dB), 4000 Hz (~-24.6 dB)
+    let lp_freqs: [f64; 3] = [100.0, 1000.0, 4000.0]
+    let lp_exp: [f64; 3] = [-0.095, -6.026, -24.635]
+    for fi in 0..3u64 {
+        let fp = lp_freqs[fi]
+        let r1 = Korg35SallenKey.new(Korg35Params.nominal_lpf(), 1000.0, 0.0)
+        let r2 = Lm13600SallenKey.new(Lm13600Params.nominal_lpf(), 1000.0, 0.0)
+        let n_skip: u64 = 3840
+        let n_win: u64 = 3840
+        let b1 = Vec.filled<f64>(n_win, 0.0)
+        let b2 = Vec.filled<f64>(n_win, 0.0)
+        for n in 0..(n_skip + n_win) {
+            let x = amp * (retake.instruments.TAU * fp * n.to_f64() * dt4).sin()
+            let y1 = r1.step_dt(x, 1000.0, 0.0, dt4)
+            let y2 = r2.step_dt(x, 1000.0, 0.0, dt4)
+            assert y1.is_finite() && y2.is_finite()
+            if n >= n_skip {
+                b1[n - n_skip] = y1
+                b2[n - n_skip] = y2
+            }
+        }
+        let g1 = ratio_db(dft_mag(b1, fs4, fp), amp)
+        let g2 = ratio_db(dft_mag(b2, fs4, fp), amp)
+        assert (g1 - lp_exp[fi]).abs() < 0.35
+        assert (g2 - lp_exp[fi]).abs() < 0.35
+        assert r1.stats.failures == 0 && r2.stats.failures == 0
+    }
+
+    // LPF resonance k = 1.5: zero bass loss at 100 Hz (~0 dB) and strong peak at 1000 Hz (> +5 dB)
+    let r1_res = Korg35SallenKey.new(Korg35Params.nominal_lpf(), 1000.0, 1.5)
+    let r2_res = Lm13600SallenKey.new(Lm13600Params.nominal_lpf(), 1000.0, 1.5)
+    let n_skip_r: u64 = 5760
+    let n_win_r: u64 = 3840
+    let b1_r = Vec.filled<f64>(n_win_r, 0.0)
+    let b2_r = Vec.filled<f64>(n_win_r, 0.0)
+    for n in 0..(n_skip_r + n_win_r) {
+        let x = amp * (retake.instruments.TAU * 1000.0 * n.to_f64() * dt4).sin()
+        let y1 = r1_res.step_dt(x, 1000.0, 1.5, dt4)
+        let y2 = r2_res.step_dt(x, 1000.0, 1.5, dt4)
+        if n >= n_skip_r {
+            b1_r[n - n_skip_r] = y1
+            b2_r[n - n_skip_r] = y2
+        }
+    }
+    assert ratio_db(dft_mag(b1_r, fs4, 1000.0), amp) > 5.0
+    assert ratio_db(dft_mag(b2_r, fs4, 1000.0), amp) > 5.0
+
+    // HPF fc = 400 Hz, k = 0.0: 100 Hz (~-12.3 dB = 6 dB/oct), 400 Hz (~-3.01 dB), 4000 Hz (~0 dB)
+    let hp_freqs: [f64; 3] = [100.0, 400.0, 4000.0]
+    let hp_exp: [f64; 3] = [-12.307, -3.012, -0.043]
+    for fi in 0..3u64 {
+        let fp = hp_freqs[fi]
+        let h1 = Korg35SallenKey.new(Korg35Params.nominal_hpf(), 400.0, 0.0)
+        let h2 = Lm13600SallenKey.new(Lm13600Params.nominal_hpf(), 400.0, 0.0)
+        let n_skip: u64 = 3840
+        let n_win: u64 = 3840
+        let b1 = Vec.filled<f64>(n_win, 0.0)
+        let b2 = Vec.filled<f64>(n_win, 0.0)
+        for n in 0..(n_skip + n_win) {
+            let x = amp * (retake.instruments.TAU * fp * n.to_f64() * dt4).sin()
+            let y1 = h1.step_dt(x, 400.0, 0.0, dt4)
+            let y2 = h2.step_dt(x, 400.0, 0.0, dt4)
+            assert y1.is_finite() && y2.is_finite()
+            if n >= n_skip {
+                b1[n - n_skip] = y1
+                b2[n - n_skip] = y2
+            }
+        }
+        let g1 = ratio_db(dft_mag(b1, fs4, fp), amp)
+        let g2 = ratio_db(dft_mag(b2, fs4, fp), amp)
+        assert (g1 - hp_exp[fi]).abs() < 0.35
+        assert (g2 - hp_exp[fi]).abs() < 0.35
+        assert h1.stats.failures == 0 && h2.stats.failures == 0
+    }
+}
+
+// ============================================================================
+// 2. Serial HPF -> LPF Bandpass Response (Host-Rate Oversampled Ms20DualFilter)
+// ============================================================================
+
+test "circuit ms20: serial hpf to lpf bandpass response on both revisions" {
+    let prof = nominal_profile()
+    let fs = retake.instruments.RATE
+    let amp = 0.05
+    let freqs: [f64; 3] = [50.0, 600.0, 8000.0]
+
+    let g1_vals: [f64; 3] = [0.0; 3]
+    let g2_vals: [f64; 3] = [0.0; 3]
+
+    for fi in 0..3u64 {
+        let fp = freqs[fi]
+        let f1 = Ms20DualFilter.new(.Rev1Korg35, prof, 0.0, 200.0, 0.0, 2000.0, 0.0, 101)
+        let f2 = Ms20DualFilter.new(.Rev2Ota, prof, 0.0, 200.0, 0.0, 2000.0, 0.0, 102)
+        let n_skip: u64 = 1920
+        let n_win: u64 = 1920
+        let b1 = Vec.filled<f64>(n_win, 0.0)
+        let b2 = Vec.filled<f64>(n_win, 0.0)
+        for n in 0..(n_skip + n_win) {
+            let x = amp * (retake.instruments.TAU * fp * n.to_f64() / fs).sin()
+            let y1 = f1.tick(x, 200.0, 0.0, 2000.0, 0.0)
+            let y2 = f2.tick(x, 200.0, 0.0, 2000.0, 0.0)
+            assert y1.is_finite() && y2.is_finite()
+            if n >= n_skip {
+                b1[n - n_skip] = y1
+                b2[n - n_skip] = y2
+            }
+        }
+        g1_vals[fi] = ratio_db(dft_mag(b1, fs, fp), amp)
+        g2_vals[fi] = ratio_db(dft_mag(b2, fs, fp), amp)
+        assert f1.merged_stats().failures == 0
+        assert f2.merged_stats().failures == 0
+    }
+
+    // Passband at 600 Hz is near 0 dB (> -2.5 dB), while 50 Hz is attenuated (< -10 dB) and 8000 Hz (< -22 dB)
+    assert g1_vals[1] > -2.5 && g1_vals[0] < -10.0 && g1_vals[2] < -22.0
+    assert g2_vals[1] > -2.5 && g2_vals[0] < -10.0 && g2_vals[2] < -22.0
+}
+
+// ============================================================================
+// 3. Audible & Measurable Harmonic Distinction: Rev 1 (Korg35) vs Rev 2 (LM13600)
+// ============================================================================
+
+test "circuit ms20: audible and measurable harmonic distinction rev1 korg35 vs rev2 lm13600" {
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let f0 = 250.0
+    let fc = 1000.0
+    let k_res = 1.6
+    let amp = 0.50 // Moderate resonant drive where Rev 1 diodes bite hard
+
+    let r1 = Korg35SallenKey.new(Korg35Params.nominal_lpf(), fc, k_res)
+    let r2 = Lm13600SallenKey.new(Lm13600Params.nominal_lpf(), fc, k_res)
+
+    let n_skip: u64 = 9216 // 12 cycles at 250 Hz / 192 kHz
+    let n_win: u64 = 6144  // 8 exact cycles
+    let b1 = Vec.filled<f64>(n_win, 0.0)
+    let b2 = Vec.filled<f64>(n_win, 0.0)
+
+    for n in 0..(n_skip + n_win) {
+        let x = amp * (retake.instruments.TAU * f0 * n.to_f64() * dt4).sin()
+        let y1 = r1.step_dt(x, fc, k_res, dt4)
+        let y2 = r2.step_dt(x, fc, k_res, dt4)
+        assert y1.is_finite() && y2.is_finite()
+        if n >= n_skip {
+            b1[n - n_skip] = y1
+            b2[n - n_skip] = y2
+        }
+    }
+
+    let r1_h1 = dft_mag(b1, fs4, f0)
+    let r1_h2 = dft_mag(b1, fs4, f0 * 2.0)
+    let r1_h3 = dft_mag(b1, fs4, f0 * 3.0)
+    let r1_h5 = dft_mag(b1, fs4, f0 * 5.0)
+
+    let r2_h1 = dft_mag(b2, fs4, f0)
+    let r2_h2 = dft_mag(b2, fs4, f0 * 2.0)
+    let r2_h3 = dft_mag(b2, fs4, f0 * 3.0)
+    let r2_h5 = dft_mag(b2, fs4, f0 * 5.0)
+
+    let r1_h3_dbc = ratio_db(r1_h3, r1_h1)
+    let r2_h3_dbc = ratio_db(r2_h3, r2_h1)
+    let r1_h5_dbc = ratio_db(r1_h5, r1_h1)
+    let r2_h5_dbc = ratio_db(r2_h5, r2_h1)
+    let r1_h2_dbc = ratio_db(r1_h2, r1_h1)
+    let r2_h2_dbc = ratio_db(r2_h2, r2_h1)
+
+    let r1_thd = (r1_h2 * r1_h2 + r1_h3 * r1_h3 + r1_h5 * r1_h5).sqrt() / r1_h1
+    let r2_thd = (r2_h2 * r2_h2 + r2_h3 * r2_h3 + r2_h5 * r2_h5).sqrt() / r2_h1
+
+    // Rev 1 antiparallel silicon diodes produce dramatically richer H3, H5, H2, and THD than Rev 2 OTA
+    assert r1_h3_dbc > r2_h3_dbc + 12.0
+    assert r1_h5_dbc > r2_h5_dbc + 25.0
+    assert r1_h2_dbc > r2_h2_dbc + 20.0
+    assert r1_thd > r2_thd * 5.0
+    assert r1.stats.failures == 0 && r2.stats.failures == 0
+}
+
+// ============================================================================
+// 4. Self-Oscillation Threshold & Settled Limit Cycle (Rev 1 vs Rev 2)
+// ============================================================================
+
+test "circuit ms20: self oscillation onset threshold and limit cycle character rev1 vs rev2" {
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let fc = 1000.0
+    let n_total: u64 = 15360 // 80 ms
+    let n_tail: u64 = 2880   // last 15 ms
+
+    // Below threshold (k = 1.85): impulse decays away to < 5 mV
+    let r1_sub = Korg35SallenKey.new(Korg35Params.nominal_lpf(), fc, 1.85)
+    let r2_sub = Lm13600SallenKey.new(Lm13600Params.nominal_lpf(), fc, 1.85)
+    let pk1_sub: f64 = 0.0
+    let pk2_sub: f64 = 0.0
+    for n in 0..n_total {
+        let x = if n < 4 { 0.01 } else { 0.0 }
+        let y1 = r1_sub.step_dt(x, fc, 1.85, dt4)
+        let y2 = r2_sub.step_dt(x, fc, 1.85, dt4)
+        if n >= n_total - n_tail {
+            if y1.abs() > pk1_sub { pk1_sub = y1.abs() }
+            if y2.abs() > pk2_sub { pk2_sub = y2.abs() }
+        }
+    }
+    assert pk1_sub < 0.005 && pk2_sub < 0.005
+
+    // Above threshold (k = 2.35): sustained self-oscillation on both revisions
+    let r1_osc = Korg35SallenKey.new(Korg35Params.nominal_lpf(), fc, 2.35)
+    let r2_osc = Lm13600SallenKey.new(Lm13600Params.nominal_lpf(), fc, 2.35)
+    let pk1_osc: f64 = 0.0
+    let pk2_osc: f64 = 0.0
+    for n in 0..n_total {
+        let x = if n < 4 { 0.005 } else { 0.0 }
+        let y1 = r1_osc.step_dt(x, fc, 2.35, dt4)
+        let y2 = r2_osc.step_dt(x, fc, 2.35, dt4)
+        assert y1.is_finite() && y2.is_finite()
+        if n >= n_total - n_tail {
+            if y1.abs() > pk1_osc { pk1_osc = y1.abs() }
+            if y2.abs() > pk2_osc { pk2_osc = y2.abs() }
+        }
+    }
+    // Rev 1 clamps earlier via 0.6V silicon diodes (~0.20 Vpk), Rev 2 swings wider (~1.45 Vpk)
+    assert pk1_osc > 0.08 && pk1_osc < 0.50
+    assert pk2_osc > 0.80 && pk2_osc < 3.00
+    assert r1_osc.stats.failures == 0 && r2_osc.stats.failures == 0
+
+    // Full voice preset `self_osc_siren` (zero VCOs) produces healthy audible self-oscillation
+    let siren_out = play_model_output(ms20_trig("siren", [440.0], 0.35, 701), self_osc_siren(), nominal_profile())
+    assert siren_out.is_clean()
+    assert_healthy_sound(siren_out.hosted, 0.02, 0.90)
+}
+
+// ============================================================================
+// 5. Step-Size Convergence (4x vs 8x < 0.1 dB)
+// ============================================================================
+
+test "circuit ms20: step size convergence 4x vs 8x under 0.1 db" {
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let dt8 = 0.5 * dt4
+    let fc = 1200.0
+    let k_res = 1.4
+    let fp = 300.0
+    let amp = 0.02
+
+    let r1_4 = Korg35SallenKey.new(Korg35Params.nominal_lpf(), fc, k_res)
+    let r1_8 = Korg35SallenKey.new(Korg35Params.nominal_lpf(), fc, k_res)
+    let r2_4 = Lm13600SallenKey.new(Lm13600Params.nominal_lpf(), fc, k_res)
+    let r2_8 = Lm13600SallenKey.new(Lm13600Params.nominal_lpf(), fc, k_res)
+
+    let n_skip: u64 = 6400
+    let n_win: u64 = 3840
+    let b1_4 = Vec.filled<f64>(n_win, 0.0)
+    let b1_8 = Vec.filled<f64>(n_win, 0.0)
+    let b2_4 = Vec.filled<f64>(n_win, 0.0)
+    let b2_8 = Vec.filled<f64>(n_win, 0.0)
+
+    for n in 0..(n_skip + n_win) {
+        let t0 = n.to_f64() * dt4
+        let x0 = amp * (retake.instruments.TAU * fp * t0).sin()
+        let xh = amp * (retake.instruments.TAU * fp * (t0 + dt8)).sin()
+
+        let y1_4 = r1_4.step_dt(x0, fc, k_res, dt4)
+        let _ = r1_8.step_dt(x0, fc, k_res, dt8)
+        let y1_8 = r1_8.step_dt(xh, fc, k_res, dt8)
+
+        let y2_4 = r2_4.step_dt(x0, fc, k_res, dt4)
+        let _ = r2_8.step_dt(x0, fc, k_res, dt8)
+        let y2_8 = r2_8.step_dt(xh, fc, k_res, dt8)
+
+        if n >= n_skip {
+            let j = n - n_skip
+            b1_4[j] = y1_4
+            b1_8[j] = y1_8
+            b2_4[j] = y2_4
+            b2_8[j] = y2_8
+        }
+    }
+
+    let d1 = (ratio_db(dft_mag(b1_4, fs4, fp), amp) - ratio_db(dft_mag(b1_8, fs4, fp), amp)).abs()
+    let d2 = (ratio_db(dft_mag(b2_4, fs4, fp), amp) - ratio_db(dft_mag(b2_8, fs4, fp), amp)).abs()
+    assert d1 < 0.1
+    assert d2 < 0.1
+    assert r1_4.stats.failures == 0 && r1_8.stats.failures == 0
+    assert r2_4.stats.failures == 0 && r2_8.stats.failures == 0
+}
+
+// ============================================================================
+// 6. Ring Modulator Sidebands & EG1 Delay / EG2 Hold Articulation
+// ============================================================================
+
+test "circuit ms20: ring modulator clang and dual vco waveforms" {
+    // Pure RingMod with VCO1 = 300 Hz, VCO2 = 450 Hz (+7.02 semi) should create strong
+    // difference sideband at 150 Hz and sum sideband at 750 Hz, with suppressed 300 Hz carrier
+    let p_rm = Ms20Patch {
+        filter_rev: .Rev2Ota,
+        vintage: 0.0,
+        vco1_wave: .Pulse, vco1_level: 0.0,
+        vco2_wave: .RingMod, vco2_pitch_semi: 7.01955, vco2_fine: 0.0, vco2_level: 1.0,
+        drive: 1.0,
+        hpf_cutoff_hz: 20.0, hpf_peak: 0.0,
+        lpf_cutoff_hz: 12000.0, lpf_peak: 0.0, lpf_eg2_amt: 0.0, lpf_kbd: 0.0,
+        eg2_attack: 0.001, eg2_decay: 0.1, eg2_sustain: 1.0, eg2_release: 0.05,
+        output_gain: 0.5,
+    }
+    let out = play_model_output(ms20_trig("rm", [300.0], 0.25, 42), p_rm, nominal_profile())
+    assert out.is_clean()
+
+    let skip: u64 = 2400
+    let win: u64 = 4800 // 0.1 s = exact integer cycles for 150, 300, 750 Hz
+    let buf = Vec.filled<f64>(win, 0.0)
+    for i in 0..win {
+        buf[i] = out.raw.samples[(skip + i) * 2].to_f64()
+    }
+    let mag_diff = dft_mag(buf, retake.instruments.RATE, 150.0)
+    let mag_sum = dft_mag(buf, retake.instruments.RATE, 750.0)
+    let mag_car = dft_mag(buf, retake.instruments.RATE, 300.0)
+    assert mag_diff > 0.15
+    assert mag_sum > 0.10
+    assert mag_diff > mag_car * 3.0
+
+    // Verify EG2 Hold extends short 20 ms gate so audio stays alive at 120 ms
+    let p_hold = Ms20Patch {
+        eg2_hold: 0.55, // > 150 ms hold
+        eg2_attack: 0.002, eg2_decay: 0.1, eg2_sustain: 0.85, eg2_release: 0.02,
+        ..ota_rev2_warm_bass()
+    }
+    let s_hold = play(ms20_trig("hold", [110.0], 0.02, 43), p_hold)
+    let f_chk: u64 = 5280 // 110 ms
+    let pk_hold: f64 = 0.0
+    for i in f_chk..(f_chk + 480) {
+        let v = s_hold.samples[i * 2].to_f64().abs()
+        if v > pk_hold { pk_hold = v }
+    }
+    assert pk_hold > 0.04
+}
+
+// ============================================================================
+// 7. All 8 Factory Presets Healthy, Finite, Zero Solver Failures & Named Traces
+// ============================================================================
+
+test "circuit ms20: all presets healthy finite zero solver failures and named traces" {
+    let presets: [Ms20Patch; 8] = [
+        korg35_scream_bass(),
+        korg35_industrial_lead(),
+        ota_rev2_warm_bass(),
+        ring_mod_clang(),
+        hpf_sub_kick(),
+        self_osc_siren(),
+        korg35_brass_stab(),
+        ota_rev2_acid_lead(),
+    ]
+    let pitches: [f64; 8] = [65.41, 220.0, 55.0, 196.0, 55.0, 330.0, 261.63, 146.83]
+
+    for idx in 0..8u64 {
+        let t = ms20_trig("preset", [pitches[idx]], 0.25, 900 + idx)
+        let out = play_model_output(t, presets[idx], default_profile())
+        assert out.is_clean()
+        assert out.blocks.len() >= 4
+        assert out.volts_per_unit == NOMINAL_AUDIO_VOLTS
+        assert_healthy_sound(out.hosted, 0.01, 0.90)
+        assert has_trace(out.hosted, "pitch")
+        assert has_trace(out.hosted, "hpf_cutoff")
+        assert has_trace(out.hosted, "lpf_cutoff")
+        assert has_trace(out.hosted, "level")
+    }
+}
+
+// ============================================================================
+// 8. Determinism & Exact Capped-Prefix Equality (Both Rev 1 & Rev 2)
+// ============================================================================
+
+test "circuit ms20: determinism and exact capped prefix equality" {
+    let p_r1 = korg35_scream_bass()
+    let p_r2 = ota_rev2_warm_bass()
+    let prof = default_profile()
+
+    // Determinism: repeated renders with same trigger & profile are bit-identical
+    let a1 = play_model(ms20_trig("det1", [110.0], 0.20, 12345), p_r1, prof)
+    let b1 = play_model(ms20_trig("det1", [110.0], 0.20, 12345), p_r1, prof)
+    assert a1.samples.len() == b1.samples.len()
+    for i in 0..a1.samples.len() {
+        assert a1.samples[i] == b1.samples[i]
+    }
+
+    // Capped-prefix equality for Rev 1
+    let cap_n: u64 = 1600
+    let full1 = play_model(ms20_trig("cap1", [110.0], 0.20, 54321, 0.9, 0), p_r1, prof)
+    let capped1 = play_model(ms20_trig("cap1", [110.0], 0.20, 54321, 0.9, cap_n), p_r1, prof)
+    assert capped1.frames() == cap_n
+    for i in 0..(cap_n * 2) {
+        assert capped1.samples[i] == full1.samples[i]
+    }
+
+    // Capped-prefix equality for Rev 2
+    let full2 = play_model(ms20_trig("cap2", [110.0], 0.20, 67890, 0.9, 0), p_r2, prof)
+    let capped2 = play_model(ms20_trig("cap2", [110.0], 0.20, 67890, 0.9, cap_n), p_r2, prof)
+    assert capped2.frames() == cap_n
+    for i in 0..(cap_n * 2) {
+        assert capped2.samples[i] == full2.samples[i]
+    }
+}
