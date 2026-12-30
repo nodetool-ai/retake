@@ -1,0 +1,415 @@
+namespace retake.instruments.tr909
+
+// Comprehensive circuit-level & musical verification suite for the Roland TR-909 Rhythm Composer.
+// Every test name includes `tr909` and `circuit` so `blood test instruments --release -k circuit`
+// and `blood test instruments --release -k tr909` both select all tests.
+
+/// Streaming Goertzel single-bin DFT helper (zero allocation).
+@derive(Copy)
+priv struct Goertzel {
+    coeff: f64 = 0.0,
+    cos_w: f64 = 0.0,
+    sin_w: f64 = 0.0,
+    q1: f64 = 0.0,
+    q2: f64 = 0.0,
+    n: u64 = 0,
+}
+
+priv fn Goertzel.new(target_hz: f64, sample_rate: f64) -> Goertzel {
+    let w = retake.instruments.TAU * target_hz / sample_rate
+    let cw = w.cos()
+    let sw = w.sin()
+    Goertzel { coeff: 2.0 * cw, cos_w: cw, sin_w: sw }
+}
+
+@inline
+priv fn Goertzel.push(mut g: Goertzel, x: f64) {
+    let q0 = g.coeff * g.q1 - g.q2 + x
+    g.q2 = g.q1
+    g.q1 = q0
+    g.n += 1
+}
+
+priv fn Goertzel.amplitude(g: Goertzel) -> f64 {
+    if g.n == 0 { return 0.0 }
+    let re = g.q1 - g.q2 * g.cos_w
+    let im = g.q2 * g.sin_w
+    (2.0 * (re * re + im * im).sqrt()) / g.n.to_f64()
+}
+
+priv fn trig(seed: u64 = 909, gain: f64 = 1.0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: "tr909", gate: 0.25, hz: [], from_hz: 0.0, gain, vowel: "", seed, beat: 0.5,
+    }
+}
+
+priv fn sound_rms_peak(s: retake.engine.Sound) -> (f64, f64) {
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let a = v.abs()
+        if a > peak { peak = a }
+        sq += v * v
+    }
+    let rms = if s.samples.is_empty() { 0.0 } else { (sq / s.samples.len().to_f64()).sqrt() }
+    (rms, peak)
+}
+
+priv fn measure_zc_freq_sound(s: retake.engine.Sound, start_sec: f64, end_sec: f64) -> f64 {
+    let n = s.frames()
+    let i0 = std.num.max(1u64, (start_sec * retake.instruments.RATE).to_u64())
+    let i1 = std.num.min(n - 1, (end_sec * retake.instruments.RATE).to_u64())
+    let first_t: f64 = -1.0
+    let last_t: f64 = -1.0
+    let count: u64 = 0
+    for i in i0..i1 {
+        let y0 = s.samples[(i - 1) * 2].to_f64()
+        let y1 = s.samples[i * 2].to_f64()
+        if y0 <= 0.0 && y1 > 0.0 {
+            let frac = -y0 / (y1 - y0)
+            let t = ((i - 1).to_f64() + frac) * retake.instruments.INV_RATE
+            if first_t < 0.0 {
+                first_t = t
+            } else {
+                last_t = t
+                count += 1
+            }
+        }
+    }
+    if count < 2 || last_t <= first_t { return 0.0 }
+    count.to_f64() / (last_t - first_t)
+}
+
+priv fn window_rms_sound(s: retake.engine.Sound, start_sec: f64, end_sec: f64) -> f64 {
+    let n = s.frames()
+    let i0 = std.num.min(n, (start_sec * retake.instruments.RATE).to_u64())
+    let i1 = std.num.min(n, (end_sec * retake.instruments.RATE).to_u64())
+    if i1 <= i0 { return 0.0 }
+    let sq: f64 = 0.0
+    for i in i0..i1 {
+        let v = s.samples[i * 2].to_f64()
+        sq += v * v
+    }
+    (sq / (i1 - i0).to_f64()).sqrt()
+}
+
+// ============================================================================
+// 1. Bass Drum: Diode Sine-Shaper Harmonics, Pitch Drop, Attack, Decay & Accent
+// ============================================================================
+
+test "tr909 circuit bass drum diode shaper harmonics pitch drop and accent" {
+    // A) Direct 1S1588/1N4148 antiparallel diode sine-shaper harmonic check at 54 Hz
+    //    Cross-checked against offline ref (`tr909_ref.py`: peak=0.517 V, H3=-12.6 dBc, H5=-19.0 dBc)
+    let sr = retake.instruments.RATE * 4.0
+    let h = 1.0 / sr
+    let f0 = 54.0
+    let shaper = DiodeSineShaper.new(10000.0)
+    let g1 = Goertzel.new(f0, sr)
+    let g2 = Goertzel.new(2.0 * f0, sr)
+    let g3 = Goertzel.new(3.0 * f0, sr)
+    let g5 = Goertzel.new(5.0 * f0, sr)
+    let phase: f64 = 0.0
+    let peak_d: f64 = 0.0
+    let n_skip: u64 = 9600
+    let n_total: u64 = n_skip + 96000 // exact 27 cycles of 54 Hz at 192 kHz (zero DFT leakage)
+    for i in 0..n_total {
+        let tri: f64 = if phase < 0.25 {
+            4.0 * phase
+        } else if phase < 0.75 {
+            2.0 - 4.0 * phase
+        } else {
+            4.0 * phase - 4.0
+        }
+        let vd = shaper.process(tri * 2.8)
+        assert vd.is_finite()
+        if vd.abs() > peak_d { peak_d = vd.abs() }
+        if i >= n_skip {
+            g1.push(vd); g2.push(vd); g3.push(vd); g5.push(vd)
+        }
+        phase = retake.instruments.wrap_phase(phase + f0 * h)
+    }
+    assert shaper.stats.failures == 0
+    assert (peak_d - 0.517).abs() < 0.015
+    let h1 = g1.amplitude()
+    let h2_dbc = 20.0 * std.f64.log10(std.f64.max(g2.amplitude(), 1.0e-12) / h1)
+    let h3_dbc = 20.0 * std.f64.log10(std.f64.max(g3.amplitude(), 1.0e-12) / h1)
+    let h5_dbc = 20.0 * std.f64.log10(std.f64.max(g5.amplitude(), 1.0e-12) / h1)
+    assert h2_dbc < -50.0
+    assert h3_dbc > -15.0 && h3_dbc < -10.0
+    assert h5_dbc > -22.0 && h5_dbc < -16.0
+
+    // B) Pitch drop & accent response (unaccented 4 V vs accented 14 V)
+    let prof = default_profile(909, 0.0)
+    let out_lo = play_detailed(trig(1), .BD, VoicePatch { decay: 0.5, attack: 0.5, accent: 0.0, ..bd_classic() }, prof)
+    let out_hi = play_detailed(trig(1), .BD, VoicePatch { decay: 0.5, attack: 0.5, accent: 1.0, ..bd_classic() }, prof)
+    assert out_lo.is_clean() && out_hi.is_clean()
+    let (_, pk_lo) = sound_rms_peak(out_lo.raw)
+    let (_, pk_hi) = sound_rms_peak(out_hi.raw)
+    assert pk_lo > 2.5 && pk_lo < 5.0
+    assert pk_hi > pk_lo * 2.8
+
+    // Early pitch (1..20 ms) is substantially higher than steady fundamental (60..200 ms)
+    let f_early = measure_zc_freq_sound(out_hi.raw, 0.001, 0.020)
+    let f_steady = measure_zc_freq_sound(out_hi.raw, 0.060, 0.200)
+    assert f_early > f_steady + 50.0
+    assert (f_steady - 54.0).abs() < 1.5
+
+    // C) Decay sweep & Attack click transient
+    let out_short = play_detailed(trig(2), .BD, VoicePatch { decay: 0.05, ..bd_classic() }, prof)
+    let out_long = play_detailed(trig(2), .BD, VoicePatch { decay: 0.95, ..bd_classic() }, prof)
+    assert out_short.is_clean() && out_long.is_clean()
+    assert window_rms_sound(out_long.raw, 0.16, 0.28) > window_rms_sound(out_short.raw, 0.16, 0.28) * 3.0
+
+    let out_no_clk = play_detailed(trig(3), .BD, VoicePatch { attack: 0.0, ..bd_classic() }, prof)
+    let out_clk = play_detailed(trig(3), .BD, VoicePatch { attack: 1.0, ..bd_classic() }, prof)
+    assert out_no_clk.is_clean() && out_clk.is_clean()
+    let g_clk_off = Goertzel.new(1850.0, retake.instruments.RATE)
+    let g_clk_on = Goertzel.new(1850.0, retake.instruments.RATE)
+    let g_clk_diff = Goertzel.new(1850.0, retake.instruments.RATE)
+    let n_att = (0.004 * retake.instruments.RATE).to_u64()
+    for i in 0..n_att {
+        let v_off = out_no_clk.raw.samples[i * 2].to_f64()
+        let v_on = out_clk.raw.samples[i * 2].to_f64()
+        g_clk_off.push(v_off)
+        g_clk_on.push(v_on)
+        g_clk_diff.push(v_on - v_off)
+    }
+    assert g_clk_diff.amplitude() > 0.25
+    assert g_clk_on.amplitude() > g_clk_off.amplitude() * 1.25
+}
+
+// ============================================================================
+// 2. Snare Drum: Dual Bridged-T (187.6 / 330.1 Hz), Tone Decay & Snappy Noise
+// ============================================================================
+
+test "tr909 circuit snare drum dual body tone decay and snappy noise" {
+    let prof_clean = retake.instruments.circuit.ModelProfile { noise_enabled: false, ..default_profile(909, 0.0) }
+    let out_body = play_detailed(trig(10), .SD, VoicePatch { snappy: 0.0, accent: 0.6, ..sd_classic() }, prof_clean)
+    assert out_body.is_clean()
+
+    // Both 187.6 Hz and 330.1 Hz Bridged-T body modes are strongly excited
+    let g188 = Goertzel.new(187.6, retake.instruments.RATE)
+    let g330 = Goertzel.new(330.1, retake.instruments.RATE)
+    let g700 = Goertzel.new(700.0, retake.instruments.RATE)
+    let n_win = (0.080 * retake.instruments.RATE).to_u64()
+    for i in 0..n_win {
+        let v = out_body.raw.samples[i * 2].to_f64()
+        g188.push(v); g330.push(v); g700.push(v)
+    }
+    assert g188.amplitude() > g700.amplitude() * 4.0
+    assert g330.amplitude() > g700.amplitude() * 4.0
+
+    // Snappy raises high-frequency wire noise dramatically
+    let prof = default_profile(909, 0.0)
+    let out_dry = play_detailed(trig(11), .SD, VoicePatch { snappy: 0.0, ..sd_classic() }, prof)
+    let out_snap = play_detailed(trig(11), .SD, VoicePatch { snappy: 0.95, ..sd_classic() }, prof)
+    assert out_dry.is_clean() && out_snap.is_clean()
+    let g4k_dry = Goertzel.new(4200.0, retake.instruments.RATE)
+    let g4k_snap = Goertzel.new(4200.0, retake.instruments.RATE)
+    for i in 0..n_win {
+        g4k_dry.push(out_dry.raw.samples[i * 2].to_f64())
+        g4k_snap.push(out_snap.raw.samples[i * 2].to_f64())
+    }
+    assert g4k_snap.amplitude() > g4k_dry.amplitude() * 5.0
+
+    // Tone controls snare noise decay time (55 ms .. 340 ms)
+    let out_short_tone = play_detailed(trig(12), .SD, VoicePatch { tone: 0.05, snappy: 0.9, ..sd_classic() }, prof)
+    let out_long_tone = play_detailed(trig(12), .SD, VoicePatch { tone: 0.95, snappy: 0.9, ..sd_classic() }, prof)
+    assert out_short_tone.is_clean() && out_long_tone.is_clean()
+    assert window_rms_sound(out_long_tone.raw, 0.14, 0.24) > window_rms_sound(out_short_tone.raw, 0.14, 0.24) * 2.5
+}
+
+// ============================================================================
+// 3. Toms (LT/MT/HT Pitch-Swept VCO) & Rim Shot (Triple Bridged-T)
+// ============================================================================
+
+test "tr909 circuit toms pitch swept vco and rimshot triple resonator" {
+    let prof_clean = retake.instruments.circuit.ModelProfile { noise_enabled: false, ..default_profile(909, 0.0) }
+
+    let out_lt = play_detailed(trig(20), .LT, lt_classic(), prof_clean)
+    let out_mt = play_detailed(trig(21), .MT, mt_classic(), prof_clean)
+    let out_ht = play_detailed(trig(22), .HT, ht_classic(), prof_clean)
+    assert out_lt.is_clean() && out_mt.is_clean() && out_ht.is_clean()
+
+    let f_lt_early = measure_zc_freq_sound(out_lt.raw, 0.001, 0.025)
+    let f_lt_steady = measure_zc_freq_sound(out_lt.raw, 0.060, 0.180)
+    let f_mt_early = measure_zc_freq_sound(out_mt.raw, 0.001, 0.025)
+    let f_mt_steady = measure_zc_freq_sound(out_mt.raw, 0.060, 0.180)
+    let f_ht_early = measure_zc_freq_sound(out_ht.raw, 0.001, 0.025)
+    let f_ht_steady = measure_zc_freq_sound(out_ht.raw, 0.060, 0.180)
+
+    // Verify downward pitch sweep on all 3 toms and correct steady ordering (88 < 132 < 195 Hz)
+    assert f_lt_early > f_lt_steady + 15.0
+    assert f_mt_early > f_mt_steady + 20.0
+    assert f_ht_early > f_ht_steady + 25.0
+    assert (f_lt_steady - 88.0).abs() < 3.0
+    assert (f_mt_steady - 132.0).abs() < 4.0
+    assert (f_ht_steady - 195.0).abs() < 5.0
+    assert f_lt_steady < f_mt_steady && f_mt_steady < f_ht_steady
+
+    // Rim Shot: triple Bridged-T (220 / 460 / 1680 Hz) + diode clip + 400 Hz HPF
+    let out_rs = play_detailed(trig(23), .RS, rs_classic(), prof_clean)
+    assert out_rs.is_clean()
+    assert out_rs.solver.failures == 0
+    let (_, pk_rs) = sound_rms_peak(out_rs.raw)
+    assert pk_rs > 0.5 && pk_rs < 8.0
+    let g460 = Goertzel.new(460.0, retake.instruments.RATE)
+    let g1680 = Goertzel.new(1680.0, retake.instruments.RATE)
+    let n_rs = (0.040 * retake.instruments.RATE).to_u64()
+    for i in 0..n_rs {
+        let v = out_rs.raw.samples[i * 2].to_f64()
+        g460.push(v); g1680.push(v)
+    }
+    assert g460.amplitude() > 0.02
+    assert g1680.amplitude() > 0.02
+}
+
+// ============================================================================
+// 4. Hand Clap: 4-Burst 9.5 ms Spacing & OTA VCA
+// ============================================================================
+
+test "tr909 circuit hand clap four burst spacing and ota vca" {
+    // A) Direct ClapEnvelope timing check: 4 distinct peaks at 0.0, 9.5, 19.0, 28.5 ms
+    let env = ClapEnvelope {}
+    let dt = retake.instruments.INV_RATE
+    let n = (0.042 * retake.instruments.RATE).to_u64()
+    let peaks_ms: [f64; 4] = [0.0; 4]
+    let peak_vals: [f64; 4] = [0.0; 4]
+    for i in 0..n {
+        let t_ms = i.to_f64() * dt * 1000.0
+        let v = env.tick(dt)
+        let bucket = (t_ms / 9.5).floor().to_u64()
+        if bucket < 4 && v > peak_vals[bucket] {
+            peak_vals[bucket] = v
+            peaks_ms[bucket] = t_ms
+        }
+    }
+    assert (peaks_ms[0] - 0.0).abs() < 0.5
+    assert (peaks_ms[1] - 9.5).abs() < 0.5
+    assert (peaks_ms[2] - 19.0).abs() < 0.5
+    assert (peaks_ms[3] - 28.5).abs() < 0.5
+    assert peak_vals[0] > 0.95 && peak_vals[1] > 0.95 && peak_vals[2] > 0.95 && peak_vals[3] > 0.82
+
+    // B) Rendered HC voice decays cleanly from burst region into reverb tail
+    let prof = default_profile(909, 0.0)
+    let out_hc = play_detailed(trig(30), .HC, hc_classic(), prof)
+    assert out_hc.is_clean()
+    let rms_early = window_rms_sound(out_hc.raw, 0.000, 0.040)
+    let rms_tail = window_rms_sound(out_hc.raw, 0.080, 0.180)
+    let rms_end = window_rms_sound(out_hc.raw, 0.400, 0.520)
+    assert rms_early > rms_tail && rms_tail > rms_end * 2.5
+}
+
+// ============================================================================
+// 5. Hybrid 6-Bit DAC Quantization, Variable Clock ZOH Tuning & User ROM
+// ============================================================================
+
+test "tr909 circuit hybrid 6bit dac quantization clock tuning and user rom" {
+    // A) 6-bit DAC quantization on incommensurate 997 Hz sine: 64 levels & ~37.9 dB SQNR
+    let seen: [bool; 64] = [false; 64]
+    let sig_sq: f64 = 0.0
+    let err_sq: f64 = 0.0
+    for i in 0..4096u64 {
+        let x = (retake.instruments.TAU * 997.0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+        let u6 = quantize_6bit(x)
+        seen[u6.to_u64()] = true
+        let q = dac_6bit_volts(u6)
+        sig_sq += x * x
+        let e = q - x
+        err_sq += e * e
+    }
+    let unique_count: u64 = 0
+    for k in 0..64u64 {
+        if seen[k] { unique_count += 1 }
+    }
+    let sqnr_db = 10.0 * std.f64.log10(sig_sq / std.f64.max(err_sq, 1.0e-18))
+    assert unique_count == 64
+    assert sqnr_db > 36.5 && sqnr_db < 39.0
+
+    // B) Variable clock-rate tuning via user ROM slice:
+    //    Store a 2.5 kHz sine at 25 kHz nominal clock (so it passes Crash's 2.2 kHz HPF cleanly).
+    //    At tune=0.0 (14 kHz clock) -> 1400 Hz; at tune=1.0 (38 kHz clock) -> 3800 Hz.
+    let user_rom = Vec.filled<u8>(2500, 32u8)
+    for i in 0..2500u64 {
+        let s = (retake.instruments.TAU * 2500.0 * i.to_f64() / CR_CLOCK_NOM_HZ).sin()
+        user_rom[i] = quantize_6bit(s)
+    }
+    let prof = default_profile(909, 0.0)
+    let out_lo = play_detailed_with_rom(trig(40), .CR, VoicePatch { tune: 0.0, decay: 0.5, ..cr_classic() }, prof, user_rom.clone())
+    let out_hi = play_detailed_with_rom(trig(40), .CR, VoicePatch { tune: 1.0, decay: 0.5, ..cr_classic() }, prof, user_rom)
+    assert out_lo.is_clean() && out_hi.is_clean()
+
+    let f_lo = measure_zc_freq_sound(out_lo.raw, 0.010, 0.060)
+    let f_hi = measure_zc_freq_sound(out_hi.raw, 0.010, 0.060)
+    assert (f_lo - 1400.0).abs() < 40.0
+    assert (f_hi - 3800.0).abs() < 80.0
+    assert f_hi > f_lo * 2.4
+}
+
+// ============================================================================
+// 6. Hi-Hat CH vs OH Decay Separation & CH Choking OH
+// ============================================================================
+
+test "tr909 circuit hihat ch choke oh and decay separation" {
+    let prof = default_profile(909, 0.0)
+
+    // A) Closed Hi-Hat decays much faster than Open Hi-Hat
+    let out_ch = play_detailed(trig(50), .CH, ch_classic(), prof)
+    let out_oh = play_detailed(trig(50), .OH, VoicePatch { decay: 0.65, ..oh_classic() }, prof)
+    assert out_ch.is_clean() && out_oh.is_clean()
+    let ch_late = window_rms_sound(out_ch.raw, 0.06, 0.11)
+    let oh_late = window_rms_sound(out_oh.raw, 0.06, 0.11)
+    assert oh_late > ch_late * 3.5
+
+    // B) CH choking OH at 40 ms clamps the OH VCA envelope (> 20 dB tail attenuation)
+    let out_oh_choked = play_detailed(trig(50), .OH, VoicePatch { decay: 0.65, choke_at_sec: 0.040, ..oh_classic() }, prof)
+    assert out_oh_choked.is_clean()
+    let rms_free = window_rms_sound(out_oh.raw, 0.055, 0.100)
+    let rms_choked = window_rms_sound(out_oh_choked.raw, 0.055, 0.100)
+    assert rms_free > 0.10
+    assert rms_free > rms_choked * 25.0
+
+    // C) Composite `render_oh_choked_by_ch` renders cleanly with finite output
+    let out_pair = render_oh_choked_by_ch(trig(51), oh_classic(), 0.040, ch_classic(), prof)
+    assert out_pair.is_clean()
+    let (rms_p, pk_p) = sound_rms_peak(out_pair.raw)
+    assert rms_p > 0.05 && pk_p > 0.2
+}
+
+// ============================================================================
+// 7. Full 11-Voice Matrix: Finite Bounds, Determinism & Provenance
+// ============================================================================
+
+test "tr909 circuit all 11 voices finite bounds determinism and provenance" {
+    let voices: [Voice; 11] = [
+        .BD, .SD, .LT, .MT, .HT, .RS, .HC, .CH, .OH, .CR, .RD,
+    ]
+    let patches: [VoicePatch; 11] = [
+        bd_classic(), sd_classic(), lt_classic(), mt_classic(),
+        ht_classic(), rs_classic(), hc_classic(), ch_classic(),
+        oh_classic(), cr_classic(), rd_classic(),
+    ]
+    let prof = default_profile(0x5452393039u64, 0.5)
+
+    for idx in 0..11u64 {
+        let out_a = play_detailed(trig(600 + idx, 0.9), voices[idx], patches[idx], prof)
+        let out_b = play_detailed(trig(600 + idx, 0.9), voices[idx], patches[idx], prof)
+        assert out_a.is_clean()
+        assert out_a.solver.failures == 0
+        assert !out_a.blocks.is_empty()
+        assert out_a.volts_per_unit == 1.0
+
+        let (rms_raw, pk_raw) = sound_rms_peak(out_a.raw)
+        let (rms_host, pk_host) = sound_rms_peak(out_a.hosted)
+        assert rms_raw > 0.005 && pk_raw > 0.05 && pk_raw < 15.0
+        assert rms_host > 0.001 && pk_host <= 0.70
+
+        // Bit-identical determinism for same unit_seed & event_seed
+        assert out_a.hosted.samples.len() == out_b.hosted.samples.len()
+        for k in 0..std.num.min(out_a.hosted.samples.len(), 256u64) {
+            assert out_a.hosted.samples[k] == out_b.hosted.samples[k]
+        }
+    }
+}

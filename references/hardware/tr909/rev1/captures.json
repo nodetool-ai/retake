@@ -1,0 +1,76 @@
+{
+  "engine": "tr909",
+  "revision": "rev1",
+  "hardware_target": "Roland TR-909 Rhythm Composer (Rev 1 Main/Voice PCB, 1983, +/-15 V analog & +5 V digital rails)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "rom_copyright_policy": "Original Roland TR-909 cymbal/hat EPROMs (HN613256P / 27C256) are copyrighted and NOT included. Clean synthesized 6-bit metallic/noise ROM tables drive the exact 6-bit DAC + variable clock ZOH + analog VCA/filter circuit, with optional user ROM loading.",
+  "notes": "No physical Roland TR-909 recordings or Voice Board scope traces exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 1.0,
+    "probe_node": "voice_mix_out_raw (1.0 Retake sample = 1.0 V at individual voice output)",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_tr909_rev1_voices",
+      "script": "references/hardware/offline/tr909_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Digital reconstruction + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "bd_vco_diode_shaper_convergence_2x_4x_8x",
+        "bd_diode_shaper_odd_harmonics",
+        "bd_decay_sweep_min_mid_max",
+        "bd_accent_4v_vs_14v_pitch_drop",
+        "sd_dual_bridged_t_and_snappy_tone_noise",
+        "toms_lt_mt_ht_pitch_swept_vco",
+        "rimshot_triple_bridged_t",
+        "hand_clap_4burst_9_5ms_and_ota_vca",
+        "hybrid_6bit_dac_sqnr_and_variable_clock_zoh",
+        "hat_ch_choking_oh_40ms"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "tr909_cal_analog_bd_sd_toms_rs_hc",
+      "checksum": null,
+      "unit_id": "TBD_ROLAND_TR909_UNIT",
+      "revision": "Rev 1 Voice Board",
+      "tuning": "Factory trim after 30 min warm-up",
+      "patch_settings": "BD tune/attack/decay 0/5/10, accent 0/5/10; SD tune/tone/snappy 0/5/10; LT/MT/HT tune/decay 0/5/10; RS; HC",
+      "stimulus": "Internal sequencer trigger pulses (unaccented & accented)",
+      "controller_timing": "Single hits spaced 2.5 s apart for full T60 capture",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "tr909_val_heldout_hybrid_hats_cymbals",
+      "checksum": null,
+      "unit_id": "TBD_ROLAND_TR909_UNIT",
+      "revision": "Rev 1 Voice Board",
+      "tuning": "Factory trim",
+      "patch_settings": "CH decay 0/5/10; OH decay 0/5/10 + CH choke at 40 ms; CR tune 0/5/10; RD tune 0/5/10 (unaccented & accented)",
+      "stimulus": "Internal sequencer trigger pulses + 16-step pattern",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

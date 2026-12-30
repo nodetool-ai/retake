@@ -1,0 +1,19 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+PSU_ANALOG,Regulated dual analog supply,+15.0 V / -15.0 V,unverified,+-2%,26.85,Circuit-derived (S1/S2),fixed,Main Voice Board analog rails (AGND = 0 V)
+PSU_DIGITAL,Regulated digital logic supply,+5.0 V,unverified,+-3%,26.85,Circuit-derived (S1/S2),fixed,Supplies 6-bit cymbal/hat ROM counters DAC and shift-register noise
+IC_OPAMP,NJM4558 / uPC4558C / TL072 op-amp,V_clip = +-13.5 V,unverified,rail-limited,26.85,Circuit-derived (S1/S2),fixed,Active integrators Bridged-T resonators filters and summing buffers
+ACCENT_DAC,6-bit muxed Accent CV / Trigger bus,+4.0 V (min) to +14.0 V (max) 1 ms pulse,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Per-voice accent/velocity CV and trigger pulses
+NOISE_LFSR,HD14006 / shift-register noise generator,24-bit maximal-length LFSR white noise,unverified,digital,26.85,Approximation (S1/S2),fixed,Master digital white noise feeding SD Toms and HC
+BD_VCO_CORE,Phase-reset triangle-core VCO,f_base = 54.0 Hz (42..76 Hz Tune),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Integrator + Schmitt hysteresis reset to 0 rad on trigger pulse
+BD_C11_SWEEP,BD pitch-drop RC envelope,C11 = 47 nF tau_pitch = 11 ms (+210 Hz drop),unverified,+-10%,26.85,Circuit-derived (S1/S2),fixed,Fast exponential pitch sweep giving 909 kick punch
+BD_D_SHAPER,1S1588 / 1N4148 antiparallel diode pair + 10 kOhm,Is = 2.52 nA n = 1.752 R = 10 kOhm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Triangle-to-sine soft clipper generating warm odd harmonics (H3 -12.6 dBc)
+BD_VCA_DECAY,BA662 / transistor OTA VCA + Decay RC,tau = 70..480 ms R_load = 47 kOhm,unverified,+-10%,26.85,Circuit-derived (S1/S2),fixed,Controls BD sustain and accent amplitude; summed with Attack click transient
+SD_BT_LOW,Snare low-body Bridged-T resonator,C = 10 nF R1 = 10 kOhm R2 = 720 kOhm (187.6 Hz),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Lower snare shell modal resonator
+SD_BT_HIGH,Snare high-body Bridged-T resonator,C = 10 nF R1 = 5.6 kOhm R2 = 415 kOhm (330.1 Hz),unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Upper snare shell modal resonator
+SD_NOISE_VCA,Snare noise HPF + Tone decay + Snappy VCA,f_hp = 1.8 kHz tau = 55..340 ms (Tone),unverified,+-10%,26.85,Circuit-derived / Approximation (S1/S2),fixed,Tone pot sets noise decay tau; Snappy pot sets OTA VCA level
+TOM_VCO_LMH,LT / MT / HT pitch-swept triangle VCOs,88 Hz / 132 Hz / 195 Hz + diode sine-shaper,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Pitch-swept VCO + 1S1588 diode shaper + filtered noise transient + Decay VCA
+RS_TRIPLE_BT,Rim Shot triple Bridged-T + diode clip,220 Hz / 460 Hz / 1680 Hz + 400 Hz HPF,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Three parallel Bridged-T resonators summed into antiparallel diode clipper
+HC_4BURST_VCA,Hand Clap 4-burst envelope + BPF + OTA VCA,9.5 ms x 3 bursts + 115 ms tail / 1.15 kHz BPF,unverified,+-10%,26.85,Circuit-derived / Approximation (S1/S2),fixed,4-burst envelope driving BA662/AN6551 OTA VCA
+HYBRID_DAC6,6-bit R-2R DAC + variable clock ZOH,64 levels (0..63) f_clk = 14..42 kHz,unverified,+-3%,26.85,Digital reconstruction (S1/S2),fixed,Drives CH/OH (32 kHz nom) CR (25 kHz nom) RD (27.5 kHz nom); clean synthesized ROMs (no copyrighted Roland EPROMs)
+HYBRID_HAT_CHOKE,CH / OH shared analog filter + OTA VCA choke,f_hp = 4.5 kHz f_lp = 13.5 kHz tau_choke = 1.5 ms,unverified,+-10%,26.85,Circuit-derived (S1/S2),fixed,CH trigger rapidly discharges OH envelope capacitor via 1.5 ms choke clamp
+HYBRID_CYM_FLT,Crash / Ride analog filter + OTA VCA,CR HPF 2.2 kHz / RD HPF 1.8 kHz + 12.5 kHz LPF,unverified,+-10%,26.85,Circuit-derived / Approximation (S1/S2),fixed,Analog reconstruction and tone shaping after 6-bit ZOH DAC
