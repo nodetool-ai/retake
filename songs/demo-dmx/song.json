@@ -1,0 +1,360 @@
+{
+  "format": 1,
+  "name": "DMX Electro 82",
+  "engine_version": "0.1.0",
+  "tempo": 106,
+  "beats_per_bar": 4,
+  "sections": [
+    { "name": "Beat Intro", "bars": 4 },
+    { "name": "Electro Groove", "bars": 4 },
+    { "name": "Moog Lead", "bars": 4 },
+    { "name": "Breakdown & Out", "bars": 4 }
+  ],
+  "lanes": [
+    { "id": "drums", "name": "DMX Bus", "sounds": [], "bus": true },
+    { "id": "kick", "name": "DMX Kick", "sounds": ["rt_dmx_bd"], "group": "drums" },
+    { "id": "snare", "name": "DMX Snare & Clap", "sounds": ["rt_dmx_sd", "rt_dmx_cp"], "group": "drums" },
+    { "id": "perc", "name": "DMX Rim & Toms", "sounds": ["rt_dmx_rim", "dmx_tom_hi", "rt_dmx_tom", "dmx_tom_lo", "rt_dmx_cr"], "group": "drums" },
+    { "id": "hat", "name": "DMX Hi-Hat", "sounds": ["rt_dmx_ch", "rt_dmx_oh"], "group": "drums" },
+    { "id": "bass", "name": "Moog Bass", "sounds": ["rt_moog_bass"] },
+    { "id": "chords", "name": "Prophet Brass", "sounds": ["rt_prophet_brass"] },
+    { "id": "lead", "name": "Moog Lead", "sounds": ["rt_moog_lead"] }
+  ],
+  "patterns": [
+    {
+      "name": "kick_intro",
+      "lane": "kick",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.1", "len": 2, "level": 0.0 },
+        { "at": "1.2.4", "len": 2, "level": -2.0 },
+        { "at": "1.3.3", "len": 2, "level": -0.5 },
+        { "at": "2.1.1", "len": 2, "level": 0.0 },
+        { "at": "2.3.1", "len": 2, "level": -1.5 },
+        { "at": "2.3.3", "len": 2, "level": -0.5 },
+        { "at": "3.1.1", "len": 2, "level": 0.0 },
+        { "at": "3.2.4", "len": 2, "level": -2.0 },
+        { "at": "3.3.3", "len": 2, "level": -0.5 },
+        { "at": "4.1.1", "len": 2, "level": 0.0 },
+        { "at": "4.2.4", "len": 2, "level": -1.5 }
+      ]
+    },
+    {
+      "name": "kick_main",
+      "lane": "kick",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.1", "len": 2, "level": 0.5 },
+        { "at": "1.2.4", "len": 2, "level": -1.5 },
+        { "at": "1.3.3", "len": 2, "level": 0.0 },
+        { "at": "2.1.1", "len": 2, "level": 0.5 },
+        { "at": "2.1.4", "len": 1, "level": -4.0 },
+        { "at": "2.3.1", "len": 2, "level": -1.0 },
+        { "at": "2.3.3", "len": 2, "level": 0.0 },
+        { "at": "3.1.1", "len": 2, "level": 0.5 },
+        { "at": "3.2.4", "len": 2, "level": -1.5 },
+        { "at": "3.3.3", "len": 2, "level": 0.0 },
+        { "at": "3.4.4", "len": 1, "level": -3.5 },
+        { "at": "4.1.1", "len": 2, "level": 0.5 },
+        { "at": "4.2.4", "len": 2, "level": -1.5 },
+        { "at": "4.3.3", "len": 2, "level": -0.5 }
+      ]
+    },
+    {
+      "name": "kick_outro",
+      "lane": "kick",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.1", "len": 2, "level": -1.0 },
+        { "at": "2.1.1", "len": 2, "level": -1.0 },
+        { "at": "2.3.3", "len": 2, "level": -2.0 },
+        { "at": "3.1.1", "len": 2, "level": 0.5 },
+        { "at": "3.2.4", "len": 2, "level": -1.5 },
+        { "at": "3.3.3", "len": 2, "level": 0.0 },
+        { "at": "4.1.1", "len": 2, "level": 0.5 },
+        { "at": "4.2.4", "len": 2, "level": -1.5 }
+      ]
+    },
+    {
+      "name": "snare_intro",
+      "lane": "snare",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.2.1", "len": 2, "sound": "rt_dmx_sd", "level": -0.5 },
+        { "at": "1.4.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.0 },
+        { "at": "2.2.1", "len": 2, "sound": "rt_dmx_sd", "level": -0.5 },
+        { "at": "2.4.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.0 },
+        { "at": "3.2.1", "len": 2, "sound": "rt_dmx_sd", "level": -0.5 },
+        { "at": "3.4.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.0 },
+        { "at": "3.4.1", "len": 2, "sound": "rt_dmx_cp", "level": -2.5 },
+        { "at": "4.2.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.0 },
+        { "at": "4.2.1", "len": 2, "sound": "rt_dmx_cp", "level": -2.0 }
+      ]
+    },
+    {
+      "name": "snare_main",
+      "lane": "snare",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.2.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.0 },
+        { "at": "1.2.1", "len": 2, "sound": "rt_dmx_cp", "level": -2.0 },
+        { "at": "1.4.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.5 },
+        { "at": "1.4.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.5 },
+        { "at": "2.2.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.0 },
+        { "at": "2.2.1", "len": 2, "sound": "rt_dmx_cp", "level": -2.0 },
+        { "at": "2.4.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.5 },
+        { "at": "2.4.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.5 },
+        { "at": "2.4.4", "len": 1, "sound": "rt_dmx_sd", "level": -6.5 },
+        { "at": "3.2.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.0 },
+        { "at": "3.2.1", "len": 2, "sound": "rt_dmx_cp", "level": -2.0 },
+        { "at": "3.4.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.5 },
+        { "at": "3.4.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.5 },
+        { "at": "4.2.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.0 },
+        { "at": "4.2.1", "len": 2, "sound": "rt_dmx_cp", "level": -2.0 },
+        { "at": "4.4.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.5 },
+        { "at": "4.4.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.0 }
+      ]
+    },
+    {
+      "name": "snare_outro",
+      "lane": "snare",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.2.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.5 },
+        { "at": "1.4.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.0 },
+        { "at": "2.2.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.5 },
+        { "at": "2.4.1", "len": 2, "sound": "rt_dmx_sd", "level": -1.0 },
+        { "at": "2.4.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.0 },
+        { "at": "3.2.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.0 },
+        { "at": "3.2.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.5 },
+        { "at": "3.4.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.5 },
+        { "at": "3.4.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.0 },
+        { "at": "4.2.1", "len": 2, "sound": "rt_dmx_sd", "level": 0.0 },
+        { "at": "4.2.1", "len": 2, "sound": "rt_dmx_cp", "level": -1.5 }
+      ]
+    },
+    {
+      "name": "perc_intro",
+      "lane": "perc",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.4", "len": 1, "sound": "rt_dmx_rim", "level": -4.0 },
+        { "at": "1.4.3", "len": 1, "sound": "rt_dmx_rim", "level": -3.5 },
+        { "at": "2.2.3", "len": 1, "sound": "rt_dmx_rim", "level": -4.5 },
+        { "at": "3.1.4", "len": 1, "sound": "rt_dmx_rim", "level": -4.0 },
+        { "at": "3.4.3", "len": 1, "sound": "rt_dmx_rim", "level": -3.5 },
+        { "at": "4.3.3", "len": 1, "sound": "dmx_tom_hi", "level": -1.5 },
+        { "at": "4.4.1", "len": 1, "sound": "rt_dmx_tom", "level": -1.0 },
+        { "at": "4.4.3", "len": 2, "sound": "dmx_tom_lo", "level": 0.0 }
+      ]
+    },
+    {
+      "name": "perc_main",
+      "lane": "perc",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.1", "len": 4, "sound": "rt_dmx_cr", "level": -3.5 },
+        { "at": "1.1.4", "len": 1, "sound": "rt_dmx_rim", "level": -4.0 },
+        { "at": "1.4.3", "len": 1, "sound": "rt_dmx_rim", "level": -3.5 },
+        { "at": "2.2.3", "len": 1, "sound": "rt_dmx_rim", "level": -4.5 },
+        { "at": "2.4.3", "len": 1, "sound": "rt_dmx_rim", "level": -3.5 },
+        { "at": "3.1.4", "len": 1, "sound": "rt_dmx_rim", "level": -4.0 },
+        { "at": "3.4.3", "len": 1, "sound": "rt_dmx_rim", "level": -3.5 },
+        { "at": "4.3.1", "len": 1, "sound": "dmx_tom_hi", "level": -1.5 },
+        { "at": "4.3.2", "len": 1, "sound": "dmx_tom_hi", "level": -3.0 },
+        { "at": "4.3.3", "len": 1, "sound": "rt_dmx_tom", "level": -1.0 },
+        { "at": "4.4.2", "len": 1, "sound": "rt_dmx_tom", "level": -1.5 },
+        { "at": "4.4.3", "len": 2, "sound": "dmx_tom_lo", "level": 0.0 }
+      ]
+    },
+    {
+      "name": "perc_outro",
+      "lane": "perc",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.4", "len": 1, "sound": "rt_dmx_rim", "level": -3.5 },
+        { "at": "1.3.2", "len": 1, "sound": "rt_dmx_rim", "level": -4.5 },
+        { "at": "2.1.4", "len": 1, "sound": "rt_dmx_rim", "level": -3.5 },
+        { "at": "2.3.2", "len": 1, "sound": "rt_dmx_rim", "level": -4.5 },
+        { "at": "3.1.1", "len": 4, "sound": "rt_dmx_cr", "level": -3.0 },
+        { "at": "3.4.3", "len": 1, "sound": "rt_dmx_rim", "level": -3.5 },
+        { "at": "4.3.1", "len": 1, "sound": "dmx_tom_hi", "level": -1.5 },
+        { "at": "4.3.3", "len": 1, "sound": "rt_dmx_tom", "level": -1.0 },
+        { "at": "4.4.1", "len": 2, "sound": "dmx_tom_lo", "level": 0.0 },
+        { "at": "4.4.3", "len": 2, "sound": "rt_dmx_cr", "level": -2.5 }
+      ]
+    },
+    {
+      "name": "hat_16th",
+      "lane": "hat",
+      "bars": 2,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.1", "len": 1, "sound": "rt_dmx_ch", "level": -2.0 },
+        { "at": "1.1.2", "len": 1, "sound": "rt_dmx_ch", "level": -8.5 },
+        { "at": "1.1.3", "len": 1, "sound": "rt_dmx_ch", "level": -3.5 },
+        { "at": "1.1.4", "len": 1, "sound": "rt_dmx_ch", "level": -9.0 },
+        { "at": "1.2.1", "len": 1, "sound": "rt_dmx_ch", "level": -3.0 },
+        { "at": "1.2.2", "len": 1, "sound": "rt_dmx_ch", "level": -8.5 },
+        { "at": "1.2.3", "len": 2, "sound": "rt_dmx_oh", "level": -4.0 },
+        { "at": "1.3.1", "len": 1, "sound": "rt_dmx_ch", "level": -2.0 },
+        { "at": "1.3.2", "len": 1, "sound": "rt_dmx_ch", "level": -8.5 },
+        { "at": "1.3.3", "len": 1, "sound": "rt_dmx_ch", "level": -3.5 },
+        { "at": "1.3.4", "len": 1, "sound": "rt_dmx_ch", "level": -9.0 },
+        { "at": "1.4.1", "len": 1, "sound": "rt_dmx_ch", "level": -3.0 },
+        { "at": "1.4.2", "len": 1, "sound": "rt_dmx_ch", "level": -8.5 },
+        { "at": "1.4.3", "len": 1, "sound": "rt_dmx_ch", "level": -3.0 },
+        { "at": "1.4.4", "len": 1, "sound": "rt_dmx_ch", "level": -7.5 },
+        { "at": "2.1.1", "len": 1, "sound": "rt_dmx_ch", "level": -2.0 },
+        { "at": "2.1.2", "len": 1, "sound": "rt_dmx_ch", "level": -8.5 },
+        { "at": "2.1.3", "len": 1, "sound": "rt_dmx_ch", "level": -3.5 },
+        { "at": "2.1.4", "len": 1, "sound": "rt_dmx_ch", "level": -9.0 },
+        { "at": "2.2.1", "len": 1, "sound": "rt_dmx_ch", "level": -3.0 },
+        { "at": "2.2.2", "len": 1, "sound": "rt_dmx_ch", "level": -8.5 },
+        { "at": "2.2.3", "len": 1, "sound": "rt_dmx_ch", "level": -3.5 },
+        { "at": "2.2.4", "len": 1, "sound": "rt_dmx_ch", "level": -9.0 },
+        { "at": "2.3.1", "len": 1, "sound": "rt_dmx_ch", "level": -2.0 },
+        { "at": "2.3.2", "len": 1, "sound": "rt_dmx_ch", "level": -8.5 },
+        { "at": "2.3.3", "len": 1, "sound": "rt_dmx_ch", "level": -3.5 },
+        { "at": "2.3.4", "len": 1, "sound": "rt_dmx_ch", "level": -8.5 },
+        { "at": "2.4.1", "len": 1, "sound": "rt_dmx_ch", "level": -3.0 },
+        { "at": "2.4.3", "len": 2, "sound": "rt_dmx_oh", "level": -3.5 }
+      ]
+    },
+    {
+      "name": "bass_funk",
+      "lane": "bass",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.1", "len": 3, "pitch": "F1", "level": -2.0 },
+        { "at": "1.1.4", "len": 2, "pitch": "F2", "level": -3.5 },
+        { "at": "1.2.4", "len": 2, "pitch": "Eb2", "level": -3.0 },
+        { "at": "1.3.3", "len": 2, "pitch": "F1", "level": -2.0 },
+        { "at": "1.4.2", "len": 1, "pitch": "Ab1", "level": -4.0 },
+        { "at": "1.4.3", "len": 2, "pitch": "Bb1", "level": -3.0 },
+        { "at": "2.1.1", "len": 3, "pitch": "F1", "level": -2.0 },
+        { "at": "2.2.3", "len": 2, "pitch": "C2", "level": -3.5 },
+        { "at": "2.3.1", "len": 2, "pitch": "F1", "level": -2.5 },
+        { "at": "2.3.3", "len": 2, "pitch": "Eb1", "level": -2.0 },
+        { "at": "2.4.3", "len": 2, "pitch": "Eb2", "from": "C2", "level": -3.0 },
+        { "at": "3.1.1", "len": 3, "pitch": "Db1", "level": -1.5 },
+        { "at": "3.1.4", "len": 2, "pitch": "Db2", "level": -3.0 },
+        { "at": "3.2.4", "len": 2, "pitch": "C2", "level": -3.0 },
+        { "at": "3.3.3", "len": 2, "pitch": "Db1", "level": -2.0 },
+        { "at": "3.4.3", "len": 2, "pitch": "Eb1", "level": -2.5 },
+        { "at": "4.1.1", "len": 3, "pitch": "C1", "level": -1.5 },
+        { "at": "4.2.1", "len": 2, "pitch": "C2", "level": -3.0 },
+        { "at": "4.2.4", "len": 2, "pitch": "Bb1", "level": -3.0 },
+        { "at": "4.3.3", "len": 2, "pitch": "C2", "level": -2.5 },
+        { "at": "4.4.3", "len": 2, "pitch": "Eb2", "from": "C2", "level": -3.0 }
+      ]
+    },
+    {
+      "name": "chords_tease",
+      "lane": "chords",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "3.1.1", "len": 6, "pitch": "Db3 F3 Ab3 C4", "level": -6.0 },
+        { "at": "4.1.1", "len": 4, "pitch": "C3 Eb3 G3 Bb3", "level": -6.0 },
+        { "at": "4.3.3", "len": 2, "pitch": "C3 Eb3 G3 Bb3", "level": -7.0 }
+      ]
+    },
+    {
+      "name": "chords_main",
+      "lane": "chords",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.1", "len": 3, "pitch": "F3 Ab3 C4 Eb4", "level": -4.5 },
+        { "at": "1.2.3", "len": 2, "pitch": "F3 Ab3 C4 Eb4", "level": -6.0 },
+        { "at": "1.4.1", "len": 3, "pitch": "Eb3 G3 Bb3 D4", "level": -5.5 },
+        { "at": "2.1.3", "len": 4, "pitch": "F3 Ab3 C4 Eb4", "level": -5.0 },
+        { "at": "2.4.1", "len": 3, "pitch": "Eb3 G3 Bb3 D4", "level": -5.5 },
+        { "at": "3.1.1", "len": 5, "pitch": "Db3 F3 Ab3 C4", "level": -4.5 },
+        { "at": "3.3.3", "len": 3, "pitch": "Db3 F3 Ab3 C4", "level": -6.0 },
+        { "at": "4.1.1", "len": 4, "pitch": "C3 Eb3 G3 Bb3", "level": -4.5 },
+        { "at": "4.3.3", "len": 2, "pitch": "C3 E3 G3 Bb3", "level": -5.0 }
+      ]
+    },
+    {
+      "name": "chords_break",
+      "lane": "chords",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.1", "len": 14, "pitch": "F3 Ab3 C4 Eb4", "level": -5.0 },
+        { "at": "2.1.1", "len": 14, "pitch": "Eb3 G3 Bb3 D4", "level": -5.5 },
+        { "at": "3.1.1", "len": 5, "pitch": "Db3 F3 Ab3 C4", "level": -4.5 },
+        { "at": "3.3.3", "len": 3, "pitch": "Db3 F3 Ab3 C4", "level": -5.5 },
+        { "at": "4.1.1", "len": 6, "pitch": "C3 Eb3 G3 Bb3", "level": -4.5 }
+      ]
+    },
+    {
+      "name": "lead_hook",
+      "lane": "lead",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "1.1.3", "len": 2, "pitch": "C5", "from": "Bb4", "level": -4.5 },
+        { "at": "1.2.1", "len": 2, "pitch": "Ab4", "level": -5.5 },
+        { "at": "1.2.4", "len": 2, "pitch": "Bb4", "level": -5.0 },
+        { "at": "1.3.3", "len": 4, "pitch": "F4", "level": -4.5 },
+        { "at": "2.1.3", "len": 2, "pitch": "Ab4", "level": -5.0 },
+        { "at": "2.2.1", "len": 2, "pitch": "Bb4", "level": -4.5 },
+        { "at": "2.2.4", "len": 3, "pitch": "C5", "from": "Bb4", "level": -4.0 },
+        { "at": "2.3.4", "len": 3, "pitch": "Eb5", "from": "C5", "level": -4.0 },
+        { "at": "3.1.1", "len": 4, "pitch": "F5", "from": "Eb5", "level": -4.0 },
+        { "at": "3.2.3", "len": 2, "pitch": "Eb5", "level": -5.0 },
+        { "at": "3.3.1", "len": 2, "pitch": "C5", "level": -5.0 },
+        { "at": "3.3.4", "len": 3, "pitch": "Ab4", "level": -5.5 },
+        { "at": "4.1.1", "len": 3, "pitch": "Bb4", "level": -4.5 },
+        { "at": "4.2.1", "len": 2, "pitch": "Ab4", "level": -5.5 },
+        { "at": "4.2.4", "len": 4, "pitch": "G4", "level": -5.0 },
+        { "at": "4.4.1", "len": 2, "pitch": "Bb4", "from": "G4", "level": -4.5 }
+      ]
+    },
+    {
+      "name": "lead_outro",
+      "lane": "lead",
+      "bars": 4,
+      "swing": 0.08,
+      "notes": [
+        { "at": "3.1.3", "len": 2, "pitch": "C5", "from": "Bb4", "level": -4.5 },
+        { "at": "3.2.1", "len": 2, "pitch": "Ab4", "level": -5.5 },
+        { "at": "3.2.4", "len": 2, "pitch": "Bb4", "level": -5.0 },
+        { "at": "3.3.3", "len": 4, "pitch": "F4", "level": -4.5 },
+        { "at": "4.1.1", "len": 4, "pitch": "C5", "from": "Ab4", "level": -4.0 },
+        { "at": "4.2.3", "len": 4, "pitch": "F4", "from": "C5", "level": -4.5 }
+      ]
+    }
+  ],
+  "arrangement": [
+    { "pattern": "kick_intro", "bar": 1 },
+    { "pattern": "kick_main", "bar": 5, "times": 2 },
+    { "pattern": "kick_outro", "bar": 13 },
+    { "pattern": "snare_intro", "bar": 1 },
+    { "pattern": "snare_main", "bar": 5, "times": 2 },
+    { "pattern": "snare_outro", "bar": 13 },
+    { "pattern": "perc_intro", "bar": 1 },
+    { "pattern": "perc_main", "bar": 5, "times": 2 },
+    { "pattern": "perc_outro", "bar": 13 },
+    { "pattern": "hat_16th", "bar": 1, "times": 8 },
+    { "pattern": "bass_funk", "bar": 1, "times": 4 },
+    { "pattern": "chords_tease", "bar": 1 },
+    { "pattern": "chords_main", "bar": 5, "times": 2 },
+    { "pattern": "chords_break", "bar": 13 },
+    { "pattern": "lead_hook", "bar": 9 },
+    { "pattern": "lead_outro", "bar": 13 }
+  ]
+}

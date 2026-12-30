@@ -1,0 +1,26 @@
+namespace song.track_demo_dmx
+
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        [
+            retake.engine.SoundInfo { sound: "dmx_tom_hi", file: "instruments/band.blood", symbol: "tom_hi", mono: false },
+            retake.engine.SoundInfo { sound: "dmx_tom_lo", file: "instruments/band.blood", symbol: "tom_lo", mono: false },
+        ]
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "dmx_tom_hi" { return tom_hi(t) }
+        if t.sound == "dmx_tom_lo" { return tom_lo(t) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+priv fn tom_hi(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.dmx.tom_small(t)
+}
+
+priv fn tom_lo(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.dmx.tom_large(t)
+}

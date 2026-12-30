@@ -1,0 +1,38 @@
+namespace song.track_demo_drumtraks
+
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        [
+            retake.engine.SoundInfo { sound: "dt_tom2", file: "instruments/band.blood", symbol: "dt_tom2", mono: false },
+            retake.engine.SoundInfo { sound: "dt_crash", file: "instruments/band.blood", symbol: "dt_crash", mono: false },
+            retake.engine.SoundInfo { sound: "prophet_bass", file: "instruments/band.blood", symbol: "prophet_bass", mono: true },
+            retake.engine.SoundInfo { sound: "prophet_pad", file: "instruments/band.blood", symbol: "prophet_pad", mono: false },
+        ]
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "dt_tom2" { return dt_tom2(t) }
+        if t.sound == "dt_crash" { return dt_crash(t) }
+        if t.sound == "prophet_bass" { return prophet_bass(t) }
+        if t.sound == "prophet_pad" { return prophet_pad(t) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+priv fn dt_tom2(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.drumtraks.tom2(t)
+}
+
+priv fn dt_crash(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.drumtraks.crash(t)
+}
+
+priv fn prophet_bass(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.prophetx.play(t, retake.instruments.prophetx.punchy_synth_bass())
+}
+
+priv fn prophet_pad(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.prophetx.play(t, retake.instruments.prophetx.warm_rev2_strings())
+}
