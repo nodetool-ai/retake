@@ -1,0 +1,727 @@
+namespace retake.instruments.prophetx
+
+// Comprehensive circuit & voice-card verification suite for Prophet-X 5.
+// All test names include `circuit` so `blood test instruments --release -k circuit` selects them.
+
+priv fn test_trig(sound: str, hz: Vec<f64>, gate: f64, seed: u64, gain: f64 = 0.9, max_frames: u64 = 0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: sound.clone(),
+        gate,
+        hz: hz.clone(),
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+        max_frames,
+    }
+}
+
+priv fn has_trace_name(s: retake.engine.Sound, name: str) -> bool {
+    for tr in s.traces {
+        if tr.name == name { return true }
+    }
+    false
+}
+
+/// Computes single-frequency Hann-windowed DFT magnitude (peak amplitude) on `samples` at rate `fs`.
+priv fn dft_mag_at(samples: Vec<f64>, fs: f64, freq_hz: f64) -> f64 {
+    let n = samples.len()
+    if n == 0 { return 0.0 }
+    let n_f = n.to_f64()
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let w_sum: f64 = 0.0
+    for i in 0..n {
+        let i_f = i.to_f64()
+        let w = 0.5 * (1.0 - (retake.instruments.TAU * i_f / n_f).cos())
+        let ang = retake.instruments.TAU * freq_hz * i_f / fs
+        let xw = samples[i] * w
+        re += xw * ang.cos()
+        im -= xw * ang.sin()
+        w_sum += w
+    }
+    2.0 * (re * re + im * im).sqrt() / std.f64.max(w_sum, 1.0e-12)
+}
+
+/// Measures harmonics H1..H5 peak amplitudes on `samples` at rate `fs` and fundamental `f0`.
+priv fn measure_h1_to_h5(samples: Vec<f64>, fs: f64, f0: f64) -> [f64; 5] {
+    [
+        dft_mag_at(samples, fs, f0),
+        dft_mag_at(samples, fs, f0 * 2.0),
+        dft_mag_at(samples, fs, f0 * 3.0),
+        dft_mag_at(samples, fs, f0 * 4.0),
+        dft_mag_at(samples, fs, f0 * 5.0),
+    ]
+}
+
+priv fn ratio_db(num: f64, den: f64) -> f64 {
+    20.0 * std.f64.log10(std.f64.max(num, 1.0e-12) / std.f64.max(den, 1.0e-12))
+}
+
+priv fn assert_sound_healthy_circuit(s: retake.engine.Sound, min_rms: f64, max_peak: f64) {
+    assert s.frames() > 240
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let av = v.abs()
+        if av > peak { peak = av }
+        sq += v * v
+    }
+    let rms = (sq / s.samples.len().to_f64()).sqrt()
+    assert peak < max_peak
+    assert rms > min_rms
+}
+
+// ============================================================================
+// 1. Single Loaded Pole: DC, Step, Swept AC, Overdrive, Step-Size Convergence
+// ============================================================================
+
+test "circuit prophetx: single loaded pole dc step sweep overdrive and step-size convergence" {
+    let fc = 1000.0
+    let tau = 1.0 / (retake.instruments.TAU * fc)
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let dt8 = 0.5 * dt4
+
+    // --- A. DC operating point & step response (both CEM3320 and SSM2040 poles) ---
+    let cem_p = Cem3320SinglePole.new(Cem3320Params.nominal(), fc)
+    let ssm_p = Ssm2040SinglePole.new(Ssm2040Params.nominal(), fc)
+    assert cem_p.v_dc.is_finite() && cem_p.v_dc.abs() < 0.1
+    assert ssm_p.v_dc.is_finite() && ssm_p.v_dc.abs() < 0.1
+
+    // Small-signal step (+0.1 V): at t = tau (~30.56 sub-samples at 192 kHz), y/0.1 should be ~1 - 1/e = 0.6321
+    let n_tau = (tau / dt4).round().to_u64()
+    let target_frac = 1.0 - (-(n_tau.to_f64() * dt4) / tau).exp()
+    let yc_tau: f64 = 0.0
+    let ys_tau: f64 = 0.0
+    for i in 0..(n_tau * 6) {
+        let yc = cem_p.step_dt(0.1, fc, dt4)
+        let ys = ssm_p.step_dt(0.1, fc, dt4)
+        assert yc.is_finite() && ys.is_finite()
+        if i + 1 == n_tau {
+            yc_tau = yc
+            ys_tau = ys
+        }
+    }
+    assert ((yc_tau / 0.1) - target_frac).abs() < 0.025
+    assert ((ys_tau / 0.1) - target_frac).abs() < 0.025
+    assert cem_p.stats.failures == 0 && ssm_p.stats.failures == 0
+
+    // --- B. Small-signal swept AC response (100 Hz passband, 1000 Hz -3 dB, 4000 Hz -12.3 dB) ---
+    let freqs: [f64; 3] = [100.0, 1000.0, 4000.0]
+    let expected_db: [f64; 3] = [-0.04, -3.01, -12.30]
+    for fi in 0..3u64 {
+        let f_probe = freqs[fi]
+        let cp = Cem3320SinglePole.new(Cem3320Params.nominal(), fc)
+        let sp = Ssm2040SinglePole.new(Ssm2040Params.nominal(), fc)
+        let skip: u64 = 3840 // 20 ms
+        let win: u64 = 3840  // 20 ms (exact integer cycles for 100, 1000, 4000 Hz)
+        let c_buf = Vec.filled<f64>(win, 0.0)
+        let s_buf = Vec.filled<f64>(win, 0.0)
+        let amp = 0.05
+        for n in 0..(skip + win) {
+            let x = amp * (retake.instruments.TAU * f_probe * n.to_f64() * dt4).sin()
+            let yc = cp.step_dt(x, fc, dt4)
+            let ys = sp.step_dt(x, fc, dt4)
+            if n >= skip {
+                c_buf[n - skip] = yc
+                s_buf[n - skip] = ys
+            }
+        }
+        let c_db = ratio_db(dft_mag_at(c_buf, fs4, f_probe), amp)
+        let s_db = ratio_db(dft_mag_at(s_buf, fs4, f_probe), amp)
+        assert (c_db - expected_db[fi]).abs() < 0.35
+        assert (s_db - expected_db[fi]).abs() < 0.35
+    }
+
+    // --- C. Nonlinear overdrive: SSM2040 pole saturates richer than CEM3320 pole at 2.5 V ---
+    let cp_od = Cem3320SinglePole.new(Cem3320Params.nominal(), fc)
+    let sp_od = Ssm2040SinglePole.new(Ssm2040Params.nominal(), fc)
+    let skip_od: u64 = 1920
+    let win_od: u64 = 3840
+    let c_od = Vec.filled<f64>(win_od, 0.0)
+    let s_od = Vec.filled<f64>(win_od, 0.0)
+    for n in 0..(skip_od + win_od) {
+        let x = 2.5 * (retake.instruments.TAU * 500.0 * n.to_f64() * dt4).sin()
+        let yc = cp_od.step_dt(x, fc, dt4)
+        let ys = sp_od.step_dt(x, fc, dt4)
+        if n >= skip_od {
+            c_od[n - skip_od] = yc
+            s_od[n - skip_od] = ys
+        }
+    }
+    let ch = measure_h1_to_h5(c_od, fs4, 500.0)
+    let sh = measure_h1_to_h5(s_od, fs4, 500.0)
+    let cem_h2 = ratio_db(ch[1], ch[0])
+    let ssm_h2 = ratio_db(sh[1], sh[0])
+    let cem_h3 = ratio_db(ch[2], ch[0])
+    let ssm_h3 = ratio_db(sh[2], sh[0])
+    // SSM2040 unlinearized diff pair + class-A asymmetry produces noticeably richer H2 & H3
+    assert ssm_h2 > cem_h2 + 10.0
+    assert ssm_h3 > cem_h3 + 8.0
+
+    // --- D. Step-size convergence: halving dt (4x -> 8x) changes passband < 0.1 dB ---
+    let cp4 = Cem3320SinglePole.new(Cem3320Params.nominal(), fc)
+    let cp8 = Cem3320SinglePole.new(Cem3320Params.nominal(), fc)
+    let sp4 = Ssm2040SinglePole.new(Ssm2040Params.nominal(), fc)
+    let sp8 = Ssm2040SinglePole.new(Ssm2040Params.nominal(), fc)
+    let skip_c: u64 = 1920
+    let win_c: u64 = 1920
+    let c4_b = Vec.filled<f64>(win_c, 0.0)
+    let c8_b = Vec.filled<f64>(win_c, 0.0)
+    let s4_b = Vec.filled<f64>(win_c, 0.0)
+    let s8_b = Vec.filled<f64>(win_c, 0.0)
+    for n in 0..(skip_c + win_c) {
+        let t0 = n.to_f64() * dt4
+        let x0 = 0.08 * (retake.instruments.TAU * 500.0 * t0).sin()
+        let x_half = 0.08 * (retake.instruments.TAU * 500.0 * (t0 + dt8)).sin()
+        let yc4 = cp4.step_dt(x0, fc, dt4)
+        let _ = cp8.step_dt(x0, fc, dt8)
+        let yc8 = cp8.step_dt(x_half, fc, dt8)
+        let ys4 = sp4.step_dt(x0, fc, dt4)
+        let _ = sp8.step_dt(x0, fc, dt8)
+        let ys8 = sp8.step_dt(x_half, fc, dt8)
+        if n >= skip_c {
+            c4_b[n - skip_c] = yc4
+            c8_b[n - skip_c] = yc8
+            s4_b[n - skip_c] = ys4
+            s8_b[n - skip_c] = ys8
+        }
+    }
+    let dc_cem = (ratio_db(dft_mag_at(c4_b, fs4, 500.0), 0.08) - ratio_db(dft_mag_at(c8_b, fs4, 500.0), 0.08)).abs()
+    let dc_ssm = (ratio_db(dft_mag_at(s4_b, fs4, 500.0), 0.08) - ratio_db(dft_mag_at(s8_b, fs4, 500.0), 0.08)).abs()
+    assert dc_cem < 0.1
+    assert dc_ssm < 0.1
+}
+
+// ============================================================================
+// 2. Baseline Legacy vs CEM3320 & SSM2040 across 5 Cutoffs x 5 Resonances x 3 Levels
+// ============================================================================
+
+test "circuit prophetx: baseline legacy vs cem3320 and ssm2040 5x5x3 sweep" {
+    let cutoffs: [f64; 5] = [250.0, 500.0, 1000.0, 2200.0, 4800.0]
+    let res_vals: [f64; 5] = [0.0, 0.30, 0.55, 0.75, 0.92]
+    let levels: [f64; 3] = [0.05, 0.50, 1.50] // 0.1 V, 1.0 V, 3.0 V peak at VCF input
+
+    let total_points: u64 = 0
+    let ssm_richer_h2_8db: u64 = 0
+    let ssm_richer_h2_any: u64 = 0
+    let ssm_richer_h3_low_res: u64 = 0
+    let ssm_richer_h3_all: u64 = 0
+
+    for ci in 0..5u64 {
+        let fc = cutoffs[ci]
+        // Choose exact integer-cycle probe frequency & window (>= 4 cycles) so Hann DFT has zero mainlobe leakage into H2..H5
+        let f_probe: f64 = if ci == 0 { 125.0 } else if ci == 1 { 250.0 } else if ci == 2 { 500.0 } else if ci == 3 { 1000.0 } else { 1500.0 }
+        let win: u64 = if ci == 0 { 1536 } else if ci == 1 { 768 } else { 384 }
+        let skip: u64 = if ci == 0 { 768 } else if ci == 1 { 480 } else { 240 }
+
+        for ri in 0..5u64 {
+            let res = res_vals[ri]
+            // High-Q resonant poles need longer settle time so turn-on ringing dies out before DFT
+            let skip_eff: u64 = if ri >= 3 { skip * 4 } else { skip }
+            for li in 0..3u64 {
+                let amp = levels[li]
+                total_points += 1
+
+                let leg_r3 = LegacyFilterBench.new(1001, res, 1)
+                let leg_r2 = LegacyFilterBench.new(1002, res, 0)
+                let cem = Cem3320Filter.new(Cem3320Params.nominal(), 2001, 4, fc, res, false)
+                let ssm = Ssm2040Filter.new(Ssm2040Params.nominal(), 2002, 4, fc, res, false)
+
+                let buf_l3 = Vec.filled<f64>(win, 0.0)
+                let buf_l2 = Vec.filled<f64>(win, 0.0)
+                let buf_c = Vec.filled<f64>(win, 0.0)
+                let buf_s = Vec.filled<f64>(win, 0.0)
+
+                for i in 0..(skip_eff + win) {
+                    let x = amp * (retake.instruments.TAU * f_probe * i.to_f64() * retake.instruments.INV_RATE).sin()
+                    let y_l3 = leg_r3.tick(x, fc)
+                    let y_l2 = leg_r2.tick(x, fc)
+                    let y_c = cem.tick(x, fc, res)
+                    let y_s = ssm.tick(x, fc, res)
+                    assert y_l3.is_finite() && y_l2.is_finite() && y_c.is_finite() && y_s.is_finite()
+                    if i >= skip_eff {
+                        let j = i - skip_eff
+                        buf_l3[j] = y_l3
+                        buf_l2[j] = y_l2
+                        buf_c[j] = y_c
+                        buf_s[j] = y_s
+                    }
+                }
+
+                assert cem.stats.failures == 0
+                assert ssm.stats.failures == 0
+
+                let h_c = measure_h1_to_h5(buf_c, retake.instruments.RATE, f_probe)
+                let h_s = measure_h1_to_h5(buf_s, retake.instruments.RATE, f_probe)
+                let h_l2 = measure_h1_to_h5(buf_l2, retake.instruments.RATE, f_probe)
+                let h_l3 = measure_h1_to_h5(buf_l3, retake.instruments.RATE, f_probe)
+
+                assert h_c[0] > 1.0e-5 && h_s[0] > 1.0e-5
+                assert h_l2[0] > 1.0e-5 && h_l3[0] > 1.0e-5
+
+                // At low level (0.05) and moderate resonance (0.55), check natural passband gain drops
+                // relative to res=0 (no artificial bass compensation) while legacy Rev 2 boosts bass.
+                if li == 0 && ri == 2 && ci == 2 {
+                    let g_c_db = ratio_db(h_c[0], amp)
+                    let g_s_db = ratio_db(h_s[0], amp)
+                    let g_l2_db = ratio_db(h_l2[0], amp)
+                    // Natural 4-pole ladder at res=0.55 drops passband below -4 dB; legacy Rev 2 compensates higher
+                    assert g_c_db < -4.0 && g_s_db < -4.0
+                    assert g_l2_db > g_s_db + 1.5
+                }
+
+                // At high drive (amp = 1.50 = 3.0 V) and non-oscillating resonance (ri <= 3),
+                // verify SSM2040 produces richer H2 & H3 harmonics than CEM3320
+                if li == 2 && ri <= 3 {
+                    let c_h2 = ratio_db(h_c[1], h_c[0])
+                    let s_h2 = ratio_db(h_s[1], h_s[0])
+                    let c_h3 = ratio_db(h_c[2], h_c[0])
+                    let s_h3 = ratio_db(h_s[2], h_s[0])
+                    if s_h2 > c_h2 + 8.0 { ssm_richer_h2_8db += 1 }
+                    if s_h2 > c_h2 + 3.0 { ssm_richer_h2_any += 1 }
+                    if ri <= 2 && s_h3 > c_h3 + 6.0 { ssm_richer_h3_low_res += 1 }
+                    if s_h3 > c_h3 { ssm_richer_h3_all += 1 }
+                }
+            }
+        }
+    }
+
+    assert total_points == 75
+    // Across all 5 cutoffs x 4 sub-oscillation resonances (20 operating points), SSM2040 must consistently
+    // show richer even and odd overdrive harmonics than CEM3320.
+    assert ssm_richer_h2_8db >= 16
+    assert ssm_richer_h2_any >= 19
+    assert ssm_richer_h3_low_res >= 12
+    assert ssm_richer_h3_all >= 15
+
+    // --- Decisive Resonance Peak Compression under Rising Drive (fc = 1000 Hz, res = 0.75) ---
+    let peak_c_lo: f64 = 0.0
+    let peak_c_hi: f64 = 0.0
+    let peak_s_lo: f64 = 0.0
+    let peak_s_hi: f64 = 0.0
+    for idx in 0..2u64 {
+        let amp = if idx == 0 { 0.025 } else { 1.50 }
+        let cem = Cem3320Filter.new(Cem3320Params.nominal(), 3001, 4, 1000.0, 0.75, false)
+        let ssm = Ssm2040Filter.new(Ssm2040Params.nominal(), 3002, 4, 1000.0, 0.75, false)
+        let skip: u64 = 960
+        let win: u64 = 480
+        let bc = Vec.filled<f64>(win, 0.0)
+        let bs = Vec.filled<f64>(win, 0.0)
+        for i in 0..(skip + win) {
+            let x = amp * (retake.instruments.TAU * 1000.0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+            let yc = cem.tick(x, 1000.0, 0.75)
+            let ys = ssm.tick(x, 1000.0, 0.75)
+            if i >= skip {
+                bc[i - skip] = yc
+                bs[i - skip] = ys
+            }
+        }
+        let gc = ratio_db(dft_mag_at(bc, retake.instruments.RATE, 1000.0), amp)
+        let gs = ratio_db(dft_mag_at(bs, retake.instruments.RATE, 1000.0), amp)
+        if idx == 0 { peak_c_lo = gc; peak_s_lo = gs } else { peak_c_hi = gc; peak_s_hi = gs }
+    }
+    // Both have strong small-signal resonant peak (> +3 dB); under 3 V drive SSM2040 ducks peak MORE than CEM3320
+    assert peak_c_lo > 3.0 && peak_s_lo > 3.0
+    assert (peak_s_lo - peak_s_hi) > (peak_c_lo - peak_c_hi) + 4.0
+
+    // --- Self-Oscillation Onset (damped at res=0.80 -> sustained bounded sine at res=0.96) ---
+    let cem_lo = Cem3320Filter.new(Cem3320Params.nominal(), 4001, 4, 1000.0, 0.80, false)
+    let cem_hi = Cem3320Filter.new(Cem3320Params.nominal(), 4002, 4, 1000.0, 0.96, false)
+    let ssm_lo = Ssm2040Filter.new(Ssm2040Params.nominal(), 4003, 4, 1000.0, 0.80, false)
+    let ssm_hi = Ssm2040Filter.new(Ssm2040Params.nominal(), 4004, 4, 1000.0, 0.96, false)
+    let tail_c_lo: f64 = 0.0
+    let tail_c_hi: f64 = 0.0
+    let tail_s_lo: f64 = 0.0
+    let tail_s_hi: f64 = 0.0
+    for i in 0..7200u64 { // 150 ms
+        let imp = if i < 4 { 0.04 } else { 0.0 }
+        let yc0 = cem_lo.tick(imp, 1000.0, 0.80)
+        let yc1 = cem_hi.tick(imp, 1000.0, 0.96)
+        let ys0 = ssm_lo.tick(imp, 1000.0, 0.80)
+        let ys1 = ssm_hi.tick(imp, 1000.0, 0.96)
+        if i > 4800 {
+            if yc0.abs() > tail_c_lo { tail_c_lo = yc0.abs() }
+            if yc1.abs() > tail_c_hi { tail_c_hi = yc1.abs() }
+            if ys0.abs() > tail_s_lo { tail_s_lo = ys0.abs() }
+            if ys1.abs() > tail_s_hi { tail_s_hi = ys1.abs() }
+        }
+    }
+    assert tail_c_lo < 0.005 && tail_s_lo < 0.005
+    assert tail_c_hi > 0.30 && tail_c_hi < 3.0
+    assert tail_s_hi > 0.15 && tail_s_hi < 2.0
+    // CEM3320 oscillates at higher clean amplitude than SSM2040's lower internal swing
+    assert tail_c_hi > tail_s_hi
+}
+
+// ============================================================================
+// 3. 4-Pole Closed-Loop Convergence, Oversampled Reference, Newton Stats & Aliasing
+// ============================================================================
+
+test "circuit prophetx: 4-pole closed-loop convergence oversampled reference and newton stats" {
+    let fc = 1200.0
+    let res = 0.60
+    let f0 = 300.0
+    let amp = 0.08
+
+    // Compare 4x vs 8x oversampled reference mode in linear passband (< 0.1 dB)
+    let cem4 = Cem3320Filter.new(Cem3320Params.nominal(), 5001, 4, fc, res, false)
+    let cem8 = Cem3320Filter.new(Cem3320Params.nominal(), 5001, 8, fc, res, false)
+    let ssm4 = Ssm2040Filter.new(Ssm2040Params.nominal(), 5002, 4, fc, res, false)
+    let ssm8 = Ssm2040Filter.new(Ssm2040Params.nominal(), 5002, 8, fc, res, false)
+
+    let skip: u64 = 480
+    let win: u64 = 640 // 4 exact periods of 300 Hz at 48 kHz
+    let b_c4 = Vec.filled<f64>(win, 0.0)
+    let b_c8 = Vec.filled<f64>(win, 0.0)
+    let b_s4 = Vec.filled<f64>(win, 0.0)
+    let b_s8 = Vec.filled<f64>(win, 0.0)
+
+    for i in 0..(skip + win) {
+        let x = amp * (retake.instruments.TAU * f0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+        let yc4 = cem4.tick(x, fc, res)
+        let yc8 = cem8.tick(x, fc, res)
+        let ys4 = ssm4.tick(x, fc, res)
+        let ys8 = ssm8.tick(x, fc, res)
+        if i >= skip {
+            let j = i - skip
+            b_c4[j] = yc4; b_c8[j] = yc8
+            b_s4[j] = ys4; b_s8[j] = ys8
+        }
+    }
+
+    let delta_cem = (ratio_db(dft_mag_at(b_c4, retake.instruments.RATE, f0), amp)
+        - ratio_db(dft_mag_at(b_c8, retake.instruments.RATE, f0), amp)).abs()
+    let delta_ssm = (ratio_db(dft_mag_at(b_s4, retake.instruments.RATE, f0), amp)
+        - ratio_db(dft_mag_at(b_s8, retake.instruments.RATE, f0), amp)).abs()
+    assert delta_cem < 0.1
+    assert delta_ssm < 0.1
+
+    // Verify Newton iteration budget & zero failures/retries
+    assert cem4.stats.failures == 0 && cem4.stats.half_step_retries == 0
+    assert ssm4.stats.failures == 0 && ssm4.stats.half_step_retries == 0
+    assert cem4.stats.max_iters_used <= 8 && ssm4.stats.max_iters_used <= 8
+    let avg_c = cem4.stats.total_iters.to_f64() / cem4.stats.solves.to_f64()
+    let avg_s = ssm4.stats.total_iters.to_f64() / ssm4.stats.solves.to_f64()
+    assert avg_c < 4.0 && avg_s < 4.0
+
+    // Verify DC operating point produces zero startup click on silence
+    let cem_sil = Cem3320Filter.new(Cem3320Params.nominal(), 5010, 4, 1000.0, 0.5, false)
+    let ssm_sil = Ssm2040Filter.new(Ssm2040Params.nominal(), 5011, 4, 1000.0, 0.5, false)
+    for _ in 0..256u64 {
+        assert cem_sil.tick(0.0, 1000.0, 0.5).abs() < 1.0e-7
+        assert ssm_sil.tick(0.0, 1000.0, 0.5).abs() < 1.0e-7
+    }
+
+    // Aliasing check: 12 kHz clean sine into 4x oversampled filters -> folded components < -75 dBc
+    let n_fft: u64 = 256
+    let skip_a: u64 = 128
+    let cem_al = Cem3320Filter.new(Cem3320Params.nominal(), 5020, 4, 16000.0, 0.2, false)
+    let ssm_al = Ssm2040Filter.new(Ssm2040Params.nominal(), 5021, 4, 16000.0, 0.2, false)
+    let al_c = Vec.filled<f64>(n_fft, 0.0)
+    let al_s = Vec.filled<f64>(n_fft, 0.0)
+    for i in 0..(skip_a + n_fft) {
+        let x = 0.25 * (retake.instruments.TAU * 12000.0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+        let yc = cem_al.tick(x, 16000.0, 0.2)
+        let ys = ssm_al.tick(x, 16000.0, 0.2)
+        if i >= skip_a {
+            al_c[i - skip_a] = yc
+            al_s[i - skip_a] = ys
+        }
+    }
+    let fund_c = dft_mag_at(al_c, retake.instruments.RATE, 12000.0)
+    let fund_s = dft_mag_at(al_s, retake.instruments.RATE, 12000.0)
+    // Check folded frequencies (e.g. 6 kHz, 9 kHz, 15 kHz, 18 kHz — none are harmonics of 12 kHz)
+    let probe_al: [f64; 4] = [6000.0, 9000.0, 15000.0, 18000.0]
+    for k in 0..4u64 {
+        let fc_al = probe_al[k]
+        assert ratio_db(dft_mag_at(al_c, retake.instruments.RATE, fc_al), fund_c) < -75.0
+        assert ratio_db(dft_mag_at(al_s, retake.instruments.RATE, fc_al), fund_s) < -75.0
+    }
+}
+
+// ============================================================================
+// 4. Numerical Safety: Extreme Controls, Min Gates, Silence, DC, Bursts, High-Res Run
+// ============================================================================
+
+test "circuit prophetx: numerical safety extreme controls silence dc bursts and high resonance" {
+    let cem = Cem3320Filter.new(Cem3320Params.nominal(), 6001, 4, 200.0, 0.99, true)
+    let ssm = Ssm2040Filter.new(Ssm2040Params.nominal(), 6002, 4, 200.0, 0.99, true)
+
+    // Streaming stress loop (fixed O(1) memory — no large buffers!)
+    // Phase 1: extreme cutoff & resonance sweeps + loud impulse bursts + DC steps
+    let peak_c: f64 = 0.0
+    let peak_s: f64 = 0.0
+    for i in 0..4800u64 {
+        let x: f64 = if i < 600 {
+            0.0 // silence
+        } else if i < 1200 {
+            2.5 // sustained +5 V DC step
+        } else if i < 1800 {
+            -2.5 // sustained -5 V DC step
+        } else if i == 2000 || i == 2001 || i == 2400 {
+            4.5 // loud +9 V impulse burst
+        } else if i == 2800 {
+            -4.5 // loud -9 V impulse burst
+        } else {
+            1.2 * (retake.instruments.TAU * 330.0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+        }
+        let ph = (i.to_f64() / 4800.0)
+        let fc = 18.0 * std.f64.pow(1000.0, (0.5 + 0.5 * (retake.instruments.TAU * 3.0 * ph).sin()))
+        let res = std.f64.clamp(0.5 + 0.5 * (retake.instruments.TAU * 5.0 * ph).cos(), 0.0, 1.0)
+        let yc = cem.tick(x, fc, res)
+        let ys = ssm.tick(x, fc, res)
+        assert yc.is_finite() && ys.is_finite()
+        if yc.abs() > peak_c { peak_c = yc.abs() }
+        if ys.abs() > peak_s { peak_s = ys.abs() }
+    }
+    assert peak_c < 8.0 && peak_s < 8.0
+    assert cem.stats.failures == 0 && ssm.stats.failures == 0
+
+    // Phase 2: Sustained high-resonance streaming run (2.0 s = 96,000 host samples = 384,000 internal steps)
+    let cem_hr = Cem3320Filter.new(Cem3320Params.nominal(), 6010, 4, 1500.0, 0.99, true)
+    let ssm_hr = Ssm2040Filter.new(Ssm2040Params.nominal(), 6011, 4, 1500.0, 0.99, true)
+    let hr_c_max: f64 = 0.0
+    let hr_s_max: f64 = 0.0
+    for i in 0..96000u64 {
+        let imp = if i < 4 { 0.1 } else { 0.0 }
+        let yc = cem_hr.tick(imp, 1500.0, 0.99)
+        let ys = ssm_hr.tick(imp, 1500.0, 0.99)
+        assert yc.is_finite() && ys.is_finite()
+        if i > 48000 {
+            if yc.abs() > hr_c_max { hr_c_max = yc.abs() }
+            if ys.abs() > hr_s_max { hr_s_max = ys.abs() }
+        }
+    }
+    assert hr_c_max > 0.25 && hr_c_max < 3.5
+    assert hr_s_max > 0.10 && hr_s_max < 2.5
+    assert cem_hr.stats.failures == 0 && ssm_hr.stats.failures == 0
+    assert cem_hr.guard.fade_gain == 1.0 && ssm_hr.guard.fade_gain == 1.0
+
+    // Phase 3: Minimum gate (1 ms) & extreme patch controls through full play_model_output
+    let min_t = test_trig("min_gate", [440.0], 0.001, 6020)
+    let ext_p = Patch {
+        filter_cutoff: 1.0, filter_res: 1.0, filter_env_amt: 1.0,
+        poly_filt_env: 1.0, poly_osc_b: 1.0, poly_dest_freq_a: true, poly_dest_pw_a: true, poly_dest_filter: true,
+        filter_attack: 0.0, filter_decay: 0.0, filter_release: 0.0,
+        amp_attack: 0.0, amp_decay: 0.0, amp_release: 0.0,
+        ..sync_lead()
+    }
+    let out_r3 = play_model_output(min_t, ext_p, retake.instruments.circuit.ModelProfile.for_rev(.ProphetRev3))
+    let out_r2 = play_model_output(min_t, ext_p, retake.instruments.circuit.ModelProfile.for_rev(.ProphetRev2))
+    assert out_r3.is_clean() && out_r2.is_clean()
+    assert out_r3.limiter.max_hosted_peak <= 0.625 && out_r2.limiter.max_hosted_peak <= 0.625
+}
+
+// ============================================================================
+// 5. Voice-Card Interactions, Envelopes, Hard Sync, Poly-Mod & 4 Musical Presets
+// ============================================================================
+
+test "circuit prophetx: voice card envelopes oscillators polymod and musical presets" {
+    // --- A. Revision-specific RC envelopes: timing accuracy & partial-charge retrigger ---
+    let env_r3 = ProphetModelEnv.new(false, 0.30, 0.30, 0.40, 0.25, 1.0)
+    let env_r2 = ProphetModelEnv.new(true, 0.30, 0.30, 0.40, 0.25, 1.0)
+    let t10_r3: u64 = 0; let t90_r3: u64 = 0
+    let t10_r2: u64 = 0; let t90_r2: u64 = 0
+    let mid_diff_sum: f64 = 0.0
+    for i in 0..8000u64 {
+        let (v3, _) = env_r3.tick(true)
+        let (v2, _) = env_r2.tick(true)
+        if t10_r3 == 0 && v3 >= 0.10 { t10_r3 = i }
+        if t90_r3 == 0 && v3 >= 0.90 { t90_r3 = i }
+        if t10_r2 == 0 && v2 >= 0.10 { t10_r2 = i }
+        if t90_r2 == 0 && v2 >= 0.90 { t90_r2 = i }
+        if i < 500 { mid_diff_sum += (v3 - v2).abs() }
+    }
+    assert t90_r3 > t10_r3 && t90_r2 > t10_r2
+    // Rev 2 (1.18x) and Rev 3 (1.33x) have genuinely distinct charging curvature
+    assert mid_diff_sum > 0.5
+
+    // Verify retrigger from partial charge: release partway, then retrigger -> must climb from v_cap > 0!
+    let env_rt = ProphetModelEnv.new(false, 0.20, 0.25, 0.50, 0.40, 1.0)
+    for _ in 0..4000u64 { let _ = env_rt.tick(true) }
+    for _ in 0..400u64 { let _ = env_rt.tick(false) }
+    let v_before_retrig = env_rt.v_cap
+    assert v_before_retrig > 0.5 && v_before_retrig < 4.9
+    env_rt.retrigger()
+    let (_, v_after1) = env_rt.tick(true)
+    assert v_after1 > v_before_retrig // climbed immediately from partial charge, never snapped to 0!
+
+    // --- B. Voice-card interactions: isolated saw, detuned saws, non-integer hard sync, audio-rate Poly-Mod, chord ---
+    let prof_r3 = retake.instruments.circuit.ModelProfile.for_rev(.ProphetRev3)
+    let prof_r2 = retake.instruments.circuit.ModelProfile.for_rev(.ProphetRev2)
+    let t_note = test_trig("vc", [220.0], 0.18, 7001)
+
+    // 1. Isolated saw (Rev 2 vs Rev 3)
+    let p_iso = Patch {
+        osc_a_saw: true, osc_a_pulse: false,
+        mix_osc_a: 0.90, mix_osc_b: 0.0, mix_noise: 0.0,
+        filter_cutoff: 0.55, filter_res: 0.25, filter_env_amt: 0.0,
+        amp_release: 0.10, ..Patch {}
+    }
+    let iso_r3 = play_model_output(t_note, p_iso, prof_r3)
+    let iso_r2 = play_model_output(t_note, p_iso, prof_r2)
+    assert iso_r3.is_clean() && iso_r2.is_clean()
+    assert_sound_healthy_circuit(iso_r3.hosted, 0.008, 0.70)
+    assert_sound_healthy_circuit(iso_r2.hosted, 0.008, 0.70)
+
+    // 2. Two detuned saws
+    let p_det = Patch { mix_osc_b: 0.85, osc_b_fine: 0.14, ..p_iso }
+    let det_out = play_model_output(t_note, p_det, prof_r3)
+    assert det_out.is_clean()
+    assert_sound_healthy_circuit(det_out.hosted, 0.008, 0.70)
+
+    // 3. Non-integer hard sync (Osc A +7.3 semitones synced to Osc B)
+    let p_sync = Patch {
+        osc_a_freq: 7.3, osc_a_sync: true, mix_osc_a: 0.95, mix_osc_b: 0.15,
+        filter_cutoff: 0.70, filter_res: 0.20, ..p_iso
+    }
+    let sync_r3 = play_model_output(t_note, p_sync, prof_r3)
+    let sync_r2 = play_model_output(t_note, p_sync, prof_r2)
+    assert sync_r3.is_clean() && sync_r2.is_clean()
+    assert_sound_healthy_circuit(sync_r3.hosted, 0.008, 0.70)
+    assert_sound_healthy_circuit(sync_r2.hosted, 0.008, 0.70)
+
+    // 4. Audio-rate Poly-Mod filter cutoff modulation (Osc B at +19 semitones modulating cutoff)
+    let p_pm_off = Patch {
+        osc_b_freq: 19.0, osc_b_tri: true, osc_b_saw: false,
+        mix_osc_a: 0.70, mix_osc_b: 0.0,
+        poly_osc_b: 0.0, poly_dest_filter: true,
+        filter_cutoff: 0.45, filter_res: 0.50, ..p_iso
+    }
+    let p_pm_on = Patch { poly_osc_b: 0.70, ..p_pm_off }
+    let pm_off = play_model_output(t_note, p_pm_off, prof_r2)
+    let pm_on = play_model_output(t_note, p_pm_on, prof_r2)
+    assert pm_on.is_clean() && has_trace_name(pm_on.hosted, "poly_mod")
+    // Audio-rate Poly-Mod must meaningfully alter the filtered waveform
+    let diff_sq: f64 = 0.0
+    let n_cmp = std.num.min(pm_off.raw.samples.len(), pm_on.raw.samples.len())
+    for i in 0..n_cmp {
+        let d = (pm_on.raw.samples[i] - pm_off.raw.samples[i]).to_f64()
+        diff_sq += d * d
+    }
+    assert (diff_sq / n_cmp.to_f64()).sqrt() > 0.01
+
+    // 5. Simultaneous 4-voice chord
+    let t_chord = test_trig("chord", [220.0, 261.63, 329.63, 392.0], 0.20, 7002)
+    let chord_out = play_model_output(t_chord, prophet_brass_78(), prof_r3)
+    assert chord_out.is_clean()
+    assert_sound_healthy_circuit(chord_out.hosted, 0.008, 0.70)
+    assert has_trace_name(chord_out.hosted, "cutoff") && has_trace_name(chord_out.hosted, "level")
+
+    // --- C. Four Required Musical Presets (`warm_rev2_strings`, `cem3320_pluck`, `sync_lead`, `poly_mod_bell`) ---
+    let t_mus = test_trig("mus", [261.63], 0.22, 7010)
+    let m_strings = play_model_output(t_mus, warm_rev2_strings(), prof_r2)
+    let m_pluck = play_model_output(t_mus, cem3320_pluck(), prof_r3)
+    let m_sync = play_model_output(t_mus, sync_lead(), prof_r3)
+    let m_bell = play_model_output(t_mus, poly_mod_bell(), prof_r2)
+
+    for out in [m_strings, m_pluck, m_sync, m_bell] {
+        assert out.is_clean()
+        assert_sound_healthy_circuit(out.hosted, 0.003, 0.70)
+        assert has_trace_name(out.hosted, "pitch")
+        assert has_trace_name(out.hosted, "level")
+        assert has_trace_name(out.hosted, "cutoff")
+        // Verify truthful provenance tags: never claim HardwareValidated without recordings!
+        assert !out.blocks.is_empty()
+        for blk in out.blocks {
+            assert blk.provenance != .HardwareValidated
+        }
+    }
+}
+
+// ============================================================================
+// 6. Retake Contract: Determinism, Exact max_frames Prefix, Raw vs Hosted, Unchanged Legacy
+// ============================================================================
+
+test "circuit prophetx: retake contract determinism max_frames prefix raw vs hosted and legacy unchanged" {
+    let prof_r3 = retake.instruments.circuit.ModelProfile.for_rev(.ProphetRev3)
+    let p_brass = prophet_brass_78()
+
+    // 1. Determinism: identical trigger & profile produce bit-identical raw and hosted output
+    let t_det = test_trig("det", [261.63, 329.63], 0.16, 8001)
+    let a = play_model_output(t_det, p_brass, prof_r3)
+    let b = play_model_output(t_det, p_brass, prof_r3)
+    assert a.raw.samples.len() == b.raw.samples.len()
+    assert a.hosted.samples.len() == b.hosted.samples.len()
+    for i in 0..a.raw.samples.len() {
+        assert a.raw.samples[i] == b.raw.samples[i]
+        assert a.hosted.samples[i] == b.hosted.samples[i]
+    }
+
+    // 2. Fixed per-voice trims & independent noise stream:
+    //    - Nominal profile (tolerance_scale = 0, noise = false) is invariant to unit_seed
+    //    - Vintage profile (tolerance_scale = 1) produces distinct fixed trims for different unit_seeds
+    //    - Enabling mix_noise never alters oscillator pitch or cutoff CV traces (independent noise stream)
+    let nom_a = retake.instruments.circuit.ModelProfile { unit_seed: 11111, ..retake.instruments.circuit.ModelProfile.nominal(.ProphetRev3) }
+    let nom_b = retake.instruments.circuit.ModelProfile { unit_seed: 99999, ..retake.instruments.circuit.ModelProfile.nominal(.ProphetRev3) }
+    let on_a = play_model_output(t_det, p_brass, nom_a)
+    let on_b = play_model_output(t_det, p_brass, nom_b)
+    assert on_a.raw.samples[1000] == on_b.raw.samples[1000]
+
+    let vint_b = retake.instruments.circuit.ModelProfile { unit_seed: 99999, ..prof_r3 }
+    let ov_b = play_model_output(t_det, p_brass, vint_b)
+    let trim_diff: f64 = 0.0
+    for i in 0..std.num.min(a.raw.samples.len(), ov_b.raw.samples.len()) {
+        trim_diff += (a.raw.samples[i] - ov_b.raw.samples[i]).abs().to_f64()
+    }
+    assert trim_diff > 1.0
+
+    let p_no_noise = Patch { mix_noise: 0.0, ..p_brass }
+    let p_with_noise = Patch { mix_noise: 0.35, ..p_brass }
+    let o_nn = play_model_output(t_det, p_no_noise, prof_r3)
+    let o_wn = play_model_output(t_det, p_with_noise, prof_r3)
+    assert o_nn.hosted.traces.len() == o_wn.hosted.traces.len()
+    for ti in 0..o_nn.hosted.traces.len() {
+        assert o_nn.hosted.traces[ti].name == o_wn.hosted.traces[ti].name
+        assert o_nn.hosted.traces[ti].values.len() == o_wn.hosted.traces[ti].values.len()
+        for vi in 0..o_nn.hosted.traces[ti].values.len() {
+            assert o_nn.hosted.traces[ti].values[vi] == o_wn.hosted.traces[ti].values[vi]
+        }
+    }
+
+    // 3. Exact max_frames prefix (both raw and hosted)
+    let cap_frames: u64 = 3200
+    let t_full = test_trig("prefix", [220.0], 0.15, 8002, 0.9, 0)
+    let t_cap = test_trig("prefix", [220.0], 0.15, 8002, 0.9, cap_frames)
+    let o_full = play_model_output(t_full, cem3320_pluck(), prof_r3)
+    let o_cap = play_model_output(t_cap, cem3320_pluck(), prof_r3)
+    assert o_cap.raw.frames() == cap_frames
+    assert o_cap.hosted.frames() == cap_frames
+    assert o_full.raw.frames() > cap_frames
+    for i in 0..(cap_frames * 2) {
+        assert o_cap.raw.samples[i] == o_full.raw.samples[i]
+        assert o_cap.hosted.samples[i] == o_full.hosted.samples[i]
+    }
+
+    // 4. Raw vs Hosted separation & limiter activity exposure
+    let t_hot = test_trig("hot", [220.0, 277.18, 329.63], 0.14, 8003, 4.5, 0)
+    let prof_lim = retake.instruments.circuit.ModelProfile { host_limit: true, ..prof_r3 }
+    let prof_nolim = retake.instruments.circuit.ModelProfile { host_limit: false, ..prof_r3 }
+    let o_lim = play_model_output(t_hot, p_brass, prof_lim)
+    let o_nolim = play_model_output(t_hot, p_brass, prof_nolim)
+    // Raw output is strictly identical regardless of host_limit and is mono hardware card bus (L == R)
+    for i in 0..o_lim.raw.frames() {
+        assert o_lim.raw.samples[i * 2] == o_nolim.raw.samples[i * 2]
+        assert o_lim.raw.samples[i * 2] == o_lim.raw.samples[i * 2 + 1]
+    }
+    // Hosted limiter engaged on hot chord and reported non-zero activity + gain reduction
+    assert o_lim.limiter.engaged()
+    assert o_lim.limiter.max_gain_reduction_db > 0.5
+    assert o_lim.limiter.max_hosted_peak <= 0.625
+    assert o_nolim.limiter.max_hosted_peak > o_lim.limiter.max_hosted_peak
+    assert o_lim.is_clean()
+
+    // 5. Legacy play(t, patch) unchanged and matches Legacy profile bit-for-bit
+    let t_leg = test_trig("legacy", [440.0], 0.15, 301)
+    let leg_direct = play(t_leg, sync_lead())
+    let leg_via_model = play_model(t_leg, sync_lead(), retake.instruments.circuit.ModelProfile.for_rev(.Legacy))
+    assert leg_direct.samples.len() == leg_via_model.samples.len()
+    for i in 0..leg_direct.samples.len() {
+        assert leg_direct.samples[i] == leg_via_model.samples[i]
+    }
+}

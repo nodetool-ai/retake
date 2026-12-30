@@ -6,6 +6,8 @@ Run `blood guide` before you write Blood.
 
 For ready-to-play IDs and genre pairings, start with the [preset guide](preset-guide.md). The [modern drum and 808 module](../instruments/modern.blood) separates fixed-pitch hits from gated bass notes.
 
+For planned changes to the five hardware models, see the [component modelling plan](component-modelling.md).
+
 ## Contract
 
 ```blood

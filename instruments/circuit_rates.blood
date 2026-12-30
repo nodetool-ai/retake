@@ -1,0 +1,400 @@
+namespace retake.instruments.circuit
+
+// Multi-rate oversampling (2x / 4x / 8x), stateful fractional resampling,
+// sub-sample event timing, analytic latency accounting, and split-block continuity.
+// Reuses `Halfband2xUp` and `Halfband2x` from `retake.instruments` (6th-order HIIR,
+// <0.01 dB passband ripple to 0.44*Fs, >94 dB image/stopband rejection).
+
+/// Analytic DC group delay (in base-rate samples) of one `Halfband2xUp` / `Halfband2x` stage.
+/// Branch A0 coeffs: [0.045362164348961, 0.337149687979074, 0.708064136363538] -> tau_0 = 1.579848636
+/// Branch A1 coeffs: [0.168087481234502, 0.522377854308354, 0.897445591172774] -> tau_1 = 1.079981741
+/// Average stage delay in stage output samples for decimation (from older input sample): ~1.329915.
+/// Roundtrip (up + dec) DC group delay of a single 2x stage in host samples:
+pub const HALFBAND_2X_UP_DELAY: f64 = 1.3299151885
+pub const HALFBAND_2X_DEC_DELAY: f64 = 1.3299151885
+pub const HALFBAND_2X_ROUNDTRIP_DELAY: f64 = 2.6598303770
+
+/// Exact analytic DC group delay in host samples for roundtrip upsample + decimate at `factor` (1, 2, 4, 8).
+pub fn oversample_latency_samples(factor: u64) -> f64 {
+    if factor <= 1 {
+        0.0
+    } else if factor == 2 {
+        HALFBAND_2X_ROUNDTRIP_DELAY
+    } else if factor == 4 {
+        // Outer 2x stage runs at 1x host rate; inner 2x stage runs at 2x (half host-sample delay).
+        HALFBAND_2X_ROUNDTRIP_DELAY * 1.5
+    } else {
+        // 8x: 1 + 1/2 + 1/4 = 1.75x outer stage delay.
+        HALFBAND_2X_ROUNDTRIP_DELAY * 1.75
+    }
+}
+
+/// Exact analytic DC group delay in host samples when synthesizing directly at internal rate
+/// and only running the decimator cascade (`factor` = 1, 2, 4, 8).
+pub fn decimator_latency_samples(factor: u64) -> f64 {
+    if factor <= 1 {
+        0.0
+    } else if factor == 2 {
+        HALFBAND_2X_DEC_DELAY
+    } else if factor == 4 {
+        HALFBAND_2X_DEC_DELAY * 1.5
+    } else {
+        HALFBAND_2X_DEC_DELAY * 1.75
+    }
+}
+
+// ============================================================================
+// Fixed-Factor Oversamplers (2x, 4x, 8x) — Zero Allocation, Copy-Safe
+// ============================================================================
+
+/// Stateful 2x oversampler (96 kHz internal at 48 kHz host).
+@derive(Copy)
+pub struct Oversampler2x {
+    pub up: retake.instruments.Halfband2xUp = retake.instruments.Halfband2xUp {},
+    pub dec: retake.instruments.Halfband2x = retake.instruments.Halfband2x {},
+}
+
+@inline
+pub fn Oversampler2x.upsample(mut o: Oversampler2x, x: f64) -> [f64; 2] {
+    let (s0, s1) = o.up.upsample(x)
+    [s0, s1]
+}
+
+@inline
+pub fn Oversampler2x.decimate(mut o: Oversampler2x, s: [f64; 2]) -> f64 {
+    o.dec.decimate(s[0], s[1])
+}
+
+pub fn Oversampler2x.process_sample(mut o: Oversampler2x, x: f64, f: (f64) -> f64) -> f64 {
+    let (s0, s1) = o.up.upsample(x)
+    o.dec.decimate(f(s0), f(s1))
+}
+
+/// Stateful 4x oversampler (192 kHz internal at 48 kHz host).
+@derive(Copy)
+pub struct Oversampler4x {
+    pub up1: retake.instruments.Halfband2xUp = retake.instruments.Halfband2xUp {},
+    pub up2: retake.instruments.Halfband2xUp = retake.instruments.Halfband2xUp {},
+    pub dec2: retake.instruments.Halfband2x = retake.instruments.Halfband2x {},
+    pub dec1: retake.instruments.Halfband2x = retake.instruments.Halfband2x {},
+}
+
+@inline
+pub fn Oversampler4x.upsample(mut o: Oversampler4x, x: f64) -> [f64; 4] {
+    let (y0, y1) = o.up1.upsample(x)
+    let (z0, z1) = o.up2.upsample(y0)
+    let (z2, z3) = o.up2.upsample(y1)
+    [z0, z1, z2, z3]
+}
+
+@inline
+pub fn Oversampler4x.decimate(mut o: Oversampler4x, s: [f64; 4]) -> f64 {
+    let y0 = o.dec2.decimate(s[0], s[1])
+    let y1 = o.dec2.decimate(s[2], s[3])
+    o.dec1.decimate(y0, y1)
+}
+
+pub fn Oversampler4x.process_sample(mut o: Oversampler4x, x: f64, f: (f64) -> f64) -> f64 {
+    let s = o.upsample(x)
+    let out: [f64; 4] = [f(s[0]), f(s[1]), f(s[2]), f(s[3])]
+    o.decimate(out)
+}
+
+/// Stateful 8x oversampler (384 kHz internal at 48 kHz host).
+@derive(Copy)
+pub struct Oversampler8x {
+    pub up1: retake.instruments.Halfband2xUp = retake.instruments.Halfband2xUp {},
+    pub up2: retake.instruments.Halfband2xUp = retake.instruments.Halfband2xUp {},
+    pub up3: retake.instruments.Halfband2xUp = retake.instruments.Halfband2xUp {},
+    pub dec3: retake.instruments.Halfband2x = retake.instruments.Halfband2x {},
+    pub dec2: retake.instruments.Halfband2x = retake.instruments.Halfband2x {},
+    pub dec1: retake.instruments.Halfband2x = retake.instruments.Halfband2x {},
+}
+
+@inline
+pub fn Oversampler8x.upsample(mut o: Oversampler8x, x: f64) -> [f64; 8] {
+    let (y0, y1) = o.up1.upsample(x)
+    let (z0, z1) = o.up2.upsample(y0)
+    let (z2, z3) = o.up2.upsample(y1)
+    let (w0, w1) = o.up3.upsample(z0)
+    let (w2, w3) = o.up3.upsample(z1)
+    let (w4, w5) = o.up3.upsample(z2)
+    let (w6, w7) = o.up3.upsample(z3)
+    [w0, w1, w2, w3, w4, w5, w6, w7]
+}
+
+@inline
+pub fn Oversampler8x.decimate(mut o: Oversampler8x, s: [f64; 8]) -> f64 {
+    let z0 = o.dec3.decimate(s[0], s[1])
+    let z1 = o.dec3.decimate(s[2], s[3])
+    let z2 = o.dec3.decimate(s[4], s[5])
+    let z3 = o.dec3.decimate(s[6], s[7])
+    let y0 = o.dec2.decimate(z0, z1)
+    let y1 = o.dec2.decimate(z2, z3)
+    o.dec1.decimate(y0, y1)
+}
+
+pub fn Oversampler8x.process_sample(mut o: Oversampler8x, x: f64, f: (f64) -> f64) -> f64 {
+    let s = o.upsample(x)
+    let out: [f64; 8] = [f(s[0]), f(s[1]), f(s[2]), f(s[3]), f(s[4]), f(s[5]), f(s[6]), f(s[7])]
+    o.decimate(out)
+}
+
+/// Unified runtime-selectable rate converter supporting 1x, 2x, 4x, and 8x oversampling.
+/// State is completely contained in the struct, guaranteeing bit-identical split-block continuity.
+@derive(Copy)
+pub struct RateConverter {
+    pub factor: u64 = 4,
+    pub os8: Oversampler8x = Oversampler8x {},
+}
+
+pub fn RateConverter.new(requested_factor: u64) -> RateConverter {
+    let f: u64 = if requested_factor <= 1 {
+        1
+    } else if requested_factor <= 2 {
+        2
+    } else if requested_factor <= 4 {
+        4
+    } else {
+        8
+    }
+    RateConverter { factor: f, os8: Oversampler8x {} }
+}
+
+@inline
+pub fn RateConverter.internal_rate(r: RateConverter, host_rate: f64 = 48000.0) -> f64 {
+    host_rate * r.factor.to_f64()
+}
+
+@inline
+pub fn RateConverter.step_dt(r: RateConverter, host_rate: f64 = 48000.0) -> f64 {
+    1.0 / (host_rate * r.factor.to_f64())
+}
+
+pub fn RateConverter.latency_samples(r: RateConverter) -> f64 {
+    oversample_latency_samples(r.factor)
+}
+
+pub fn RateConverter.decimator_latency_samples(r: RateConverter) -> f64 {
+    decimator_latency_samples(r.factor)
+}
+
+/// Upsamples one host sample into slots `0..r.factor` of the returned 8-element buffer.
+@inline
+pub fn RateConverter.upsample_into(mut r: RateConverter, x: f64) -> [f64; 8] {
+    if r.factor == 1 {
+        [x, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    } else if r.factor == 2 {
+        let (s0, s1) = r.os8.up1.upsample(x)
+        [s0, s1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    } else if r.factor == 4 {
+        let (y0, y1) = r.os8.up1.upsample(x)
+        let (z0, z1) = r.os8.up2.upsample(y0)
+        let (z2, z3) = r.os8.up2.upsample(y1)
+        [z0, z1, z2, z3, 0.0, 0.0, 0.0, 0.0]
+    } else {
+        r.os8.upsample(x)
+    }
+}
+
+/// Decimates slots `0..r.factor` back to one host-rate sample.
+@inline
+pub fn RateConverter.decimate_from(mut r: RateConverter, s: [f64; 8]) -> f64 {
+    if r.factor == 1 {
+        s[0]
+    } else if r.factor == 2 {
+        r.os8.dec1.decimate(s[0], s[1])
+    } else if r.factor == 4 {
+        let y0 = r.os8.dec2.decimate(s[0], s[1])
+        let y1 = r.os8.dec2.decimate(s[2], s[3])
+        r.os8.dec1.decimate(y0, y1)
+    } else {
+        r.os8.decimate(s)
+    }
+}
+
+// ============================================================================
+// Sub-Sample Event Timing & Control Interpolation
+// ============================================================================
+
+/// Sub-sample event descriptor for accurate scheduling inside oversampled loops.
+@derive(Copy)
+pub struct SubEvent {
+    pub host_frame: u64 = 0,
+    /// Fractional offset within `host_frame` in `[0.0, 1.0)`.
+    pub sub_offset: f64 = 0.0,
+    pub kind: u64 = 0,
+    pub value: f64 = 0.0,
+}
+
+/// Maps a host-frame fractional offset `sub_offset` in `[0, 1)` to `(sub_step_idx, frac_in_sub_step)`
+/// for an oversampling factor `factor` (1, 2, 4, or 8).
+@inline
+pub fn sub_sample_index(sub_offset: f64, factor: u64) -> (u64, f64) {
+    let f = std.num.max(factor, 1)
+    let clamped = std.f64.clamp(sub_offset, 0.0, 0.999999999)
+    let scaled = clamped * f.to_f64()
+    let idx = std.num.min(scaled.floor().to_u64(), f - 1)
+    let frac = scaled - idx.to_f64()
+    (idx, frac)
+}
+
+/// Linearly interpolates a host-rate control value across sub-step `sub_idx` of `factor`.
+/// At the final sub-step (`sub_idx == factor - 1`), reaches exact `v_curr`.
+@inline
+pub fn interp_control(v_prev: f64, v_curr: f64, sub_idx: u64, factor: u64) -> f64 {
+    if factor <= 1 { return v_curr }
+    let alpha = (sub_idx + 1).to_f64() / factor.to_f64()
+    v_prev + (v_curr - v_prev) * alpha
+}
+
+// ============================================================================
+// Stateful Fractional Rate Converter (e.g. DX7 49096 Hz -> 48000 Hz)
+// ============================================================================
+
+/// Stateful 4-point Cubic Hermite fractional resampler from `src_rate` to `dst_rate`.
+/// Zero heap allocation, exact phase continuity across arbitrary block boundaries.
+@derive(Copy)
+pub struct FractionalResampler {
+    pub src_rate: f64 = 48000.0,
+    pub dst_rate: f64 = 48000.0,
+    /// Number of source samples consumed per output sample (`src_rate / dst_rate`).
+    pub ratio: f64 = 1.0,
+    /// Fractional read phase in `[0.0, 1.0)` between `s1` (older) and `s2` (newer).
+    pub phase: f64 = 0.0,
+    /// 4-sample causal history window: `s0` (oldest), `s1`, `s2`, `s3` (newest).
+    pub s0: f64 = 0.0,
+    pub s1: f64 = 0.0,
+    pub s2: f64 = 0.0,
+    pub s3: f64 = 0.0,
+}
+
+pub fn FractionalResampler.new(src_rate: f64, dst_rate: f64 = 48000.0) -> FractionalResampler {
+    let sr = std.f64.max(src_rate, 1.0)
+    let dr = std.f64.max(dst_rate, 1.0)
+    FractionalResampler { src_rate: sr, dst_rate: dr, ratio: sr / dr }
+}
+
+/// Nominal causal group delay of the 4-point Hermite window in destination samples.
+pub fn FractionalResampler.latency_samples(r: FractionalResampler) -> f64 {
+    1.0 / std.f64.max(r.ratio, 1.0e-9)
+}
+
+/// Pushes one new source-clock sample into the 4-point shift register.
+@inline
+pub fn FractionalResampler.push(mut r: FractionalResampler, x: f64) {
+    r.s0 = r.s1
+    r.s1 = r.s2
+    r.s2 = r.s3
+    r.s3 = x
+}
+
+/// Returns how many source samples must be pushed before evaluating the next output sample.
+@inline
+pub fn FractionalResampler.needed_inputs(r: FractionalResampler) -> u64 {
+    if r.phase < 1.0 { 0 } else { r.phase.floor().to_u64() }
+}
+
+/// Evaluates the interpolated output sample at current `phase` in `[0, 1)` and advances `phase += ratio`.
+/// Caller must push `needed_inputs()` source samples (subtracting 1.0 from `phase` per push via `consume_input`)
+/// before calling `eval_and_advance`.
+@inline
+pub fn FractionalResampler.consume_input(mut r: FractionalResampler, x: f64) {
+    r.push(x)
+    r.phase = r.phase - 1.0
+}
+
+@inline
+pub fn FractionalResampler.eval_and_advance(mut r: FractionalResampler) -> f64 {
+    let f = std.f64.clamp(r.phase, 0.0, 1.0)
+    let ym1 = r.s0
+    let y0 = r.s1
+    let y1 = r.s2
+    let y2 = r.s3
+    let c0 = y0
+    let c1 = 0.5 * (y1 - ym1)
+    let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1)
+    r.phase = r.phase + r.ratio
+    ((c3 * f + c2) * f + c1) * f + c0
+}
+
+/// Convenience: generates one destination-rate sample by invoking `next_src()` as many times
+/// as required by the source-to-destination clock ratio.
+@inline
+pub fn FractionalResampler.step(mut r: FractionalResampler, next_src: () -> f64) -> f64 {
+    while r.phase >= 1.0 {
+        r.consume_input(next_src())
+    }
+    r.eval_and_advance()
+}
+
+// --- Core rate-converter unit tests ---
+
+test "circuit rates passband latency and split block continuity" {
+    // 1. Split-block continuity for 2x, 4x, and 8x: single call vs arbitrary chunk sizes must be bit-identical
+    let factors: [u64; 3] = [2, 4, 8]
+    for fi in 0..3u64 {
+        let fac = factors[fi]
+        let rc_whole = RateConverter.new(fac)
+        let rc_split = RateConverter.new(fac)
+        let n: u64 = 512
+        let whole = Vec.filled<f64>(n, 0.0)
+        for i in 0..n {
+            let x = (retake.instruments.TAU * 1370.0 * i.to_f64() * retake.instruments.INV_RATE).sin() * 0.7
+            let buf = rc_whole.upsample_into(x)
+            for k in 0..fac { buf[k] = buf[k].tanh() }
+            whole[i] = rc_whole.decimate_from(buf)
+        }
+        let chunks: [u64; 5] = [13, 71, 128, 199, 101]
+        let pos: u64 = 0
+        for ci in 0..5u64 {
+            let len = chunks[ci]
+            for j in 0..len {
+                let idx = pos + j
+                let x = (retake.instruments.TAU * 1370.0 * idx.to_f64() * retake.instruments.INV_RATE).sin() * 0.7
+                let buf = rc_split.upsample_into(x)
+                for k in 0..fac { buf[k] = buf[k].tanh() }
+                let y = rc_split.decimate_from(buf)
+                assert y == whole[idx]
+            }
+            pos += len
+        }
+        assert pos == n
+    }
+
+    // 2. Impulse centroid latency matches analytic oversample_latency_samples within 0.05 samples
+    let rc4 = RateConverter.new(4)
+    let sum_y: f64 = 0.0
+    let sum_ty: f64 = 0.0
+    for i in 0..128u64 {
+        let x = if i == 0 { 1.0 } else { 0.0 }
+        let buf = rc4.upsample_into(x)
+        let y = rc4.decimate_from(buf)
+        sum_y += y
+        sum_ty += i.to_f64() * y
+    }
+    assert (sum_y - 1.0).abs() < 1.0e-5
+    let centroid = sum_ty / sum_y
+    assert (centroid - rc4.latency_samples()).abs() < 0.05
+
+    // 3. Fractional resampler (49096 Hz -> 48000 Hz) preserves 1 kHz sine frequency and amplitude
+    let fr = FractionalResampler.new(49096.0, 48000.0)
+    let src_i: u64 = 0
+    // Prime 2 samples so s1/s2 hold valid data
+    for _ in 0..3u64 {
+        let s = (retake.instruments.TAU * 1000.0 * src_i.to_f64() / 49096.0).sin()
+        fr.push(s)
+        src_i += 1
+    }
+    let peak: f64 = 0.0
+    for _ in 0..480u64 {
+        let y = fr.step({ =>
+            let s = (retake.instruments.TAU * 1000.0 * src_i.to_f64() / 49096.0).sin()
+            src_i += 1
+            s
+        })
+        if y.abs() > peak { peak = y.abs() }
+    }
+    assert (peak - 1.0).abs() < 0.01
+}

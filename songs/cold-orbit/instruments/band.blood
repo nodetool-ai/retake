@@ -1,0 +1,162 @@
+namespace song.track_cold_orbit
+
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        let out: Vec<retake.engine.SoundInfo> = []
+        out.push(retake.engine.SoundInfo { sound: "deep_hit", file: "instruments/band.blood", symbol: "kick_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "snap", file: "instruments/band.blood", symbol: "snap_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "hat_tick", file: "instruments/band.blood", symbol: "hat_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "hat_open", file: "instruments/band.blood", symbol: "hat_open_voice", mono: false })
+        for id in ["glint_core", "glint_air", "veil", "glint", "body", "drift"] {
+            out.push(retake.engine.SoundInfo { sound: id.clone(), file: "instruments/band.blood", symbol: "voice", mono: false })
+        }
+        out
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "deep_hit" { return kick_voice(t) }
+        if t.sound == "snap" { return snap_voice(t) }
+        if t.sound == "hat_tick" { return hat_voice(t) }
+        if t.sound == "hat_open" { return hat_open_voice(t) }
+        voice(t)
+    }
+}
+
+priv fn kick_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.modern.kick(t, retake.instruments.modern.Kick {
+        hz: 52.0, tail: 0.115, sweep: 76.0, bite: 0.36, drive: 1.40,
+    })
+}
+
+priv fn snap_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.modern.backbeat(t, retake.instruments.modern.Backbeat {
+        hz: 260.0, tail: 0.038, wire: 0.98, width: 0.17, tone: 1650.0, flam: true,
+    })
+}
+
+/// Crisp, centered trap closed hi-hat tuned to 8-16 kHz air with clean low-mid rejection.
+priv fn hat_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let out = retake.engine.Sound.new_capped(0.14, t.max_frames)
+    let rng = retake.engine.Rng.new(t.seed)
+    let hp1 = retake.instruments.Biquad {}
+    let hp2 = retake.instruments.Biquad {}
+    let air = retake.instruments.Biquad {}
+    hp1.set_highpass(7400.0, 0.72)
+    hp2.set_highpass(7400.0, 0.72)
+    air.set_bandpass(12200.0, 0.85)
+    let env: f64 = 1.0
+    let tick: f64 = 1.0
+    let fall = (-retake.instruments.INV_RATE / 0.029).exp()
+    let click_fall = (-retake.instruments.INV_RATE / 0.0025).exp()
+    let p1: f64 = 0.0
+    let p2: f64 = 0.0
+    let w1 = std.f64.TAU * 8560.0 * retake.instruments.INV_RATE
+    let w2 = std.f64.TAU * 12680.0 * retake.instruments.INV_RATE
+    let vel = std.f64.clamp(t.gain, 0.0, 1.2)
+    for i in 0..out.frames() {
+        let atk = std.f64.min(1.0, i.to_f64() / 16.0)
+        let n = rng.noise()
+        let h = hp2.process(hp1.process(n))
+        let sizzle = h * 0.72 + air.process(n) * 0.55
+        p1 += w1
+        p2 += w2
+        let metal = (p1.sin() * 0.14 + p2.sin() * 0.10) * (0.35 + 0.65 * tick)
+        let raw = (sizzle + metal) * env * atk * (0.22 + 0.14 * tick)
+        let y = retake.instruments.soft_knee_limit(raw * t.gain, 0.45, 0.58)
+        out.set(i, y, y)
+        out.trace("level", "", i, env * vel)
+        env *= fall
+        tick *= click_fall
+    }
+    out
+}
+
+/// Stereo trap open hi-hat with 6.5-16 kHz bronze shimmer and gate-aware choke release.
+priv fn hat_open_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let dur = std.f64.max(0.24, t.gate + 0.12)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let rng = retake.engine.Rng.new(t.seed)
+    let hpl1 = retake.instruments.Biquad {}
+    let hpl2 = retake.instruments.Biquad {}
+    let hpr1 = retake.instruments.Biquad {}
+    let hpr2 = retake.instruments.Biquad {}
+    let shiml = retake.instruments.Biquad {}
+    let shimr = retake.instruments.Biquad {}
+    hpl1.set_highpass(6200.0, 0.72)
+    hpl2.set_highpass(6200.0, 0.72)
+    hpr1.set_highpass(6200.0, 0.72)
+    hpr2.set_highpass(6200.0, 0.72)
+    shiml.set_bandpass(8400.0, 0.85)
+    shimr.set_bandpass(8750.0, 0.85)
+    let env: f64 = 1.0
+    let fall = (-retake.instruments.INV_RATE / 0.145).exp()
+    let choke = (-retake.instruments.INV_RATE / 0.022).exp()
+    let p1: f64 = 0.0
+    let p2: f64 = 0.0
+    let p3: f64 = 0.0
+    let w1 = std.f64.TAU * 6520.0 * retake.instruments.INV_RATE
+    let w2 = std.f64.TAU * 8540.0 * retake.instruments.INV_RATE
+    let w3 = std.f64.TAU * 12950.0 * retake.instruments.INV_RATE
+    let vel = std.f64.clamp(t.gain, 0.0, 1.2)
+    for i in 0..out.frames() {
+        let sec = i.to_f64() * retake.instruments.INV_RATE
+        let atk = std.f64.min(1.0, i.to_f64() / 32.0)
+        let nl = rng.noise()
+        let nr = rng.noise()
+        let sl = hpl2.process(hpl1.process(nl)) * 0.72 + shiml.process(nl) * 0.50
+        let sr = hpr2.process(hpr1.process(nr)) * 0.72 + shimr.process(nr) * 0.50
+        let mid = 0.5 * (sl + sr)
+        let side = 0.5 * (sl - sr)
+        p1 += w1
+        p2 += w2
+        p3 += w3
+        let metal = (p1.sin() * 0.13 + p2.sin() * 0.12 + p3.sin() * 0.08)
+        let l = (mid + 0.56 * side + metal) * env * atk * 0.24
+        let r = (mid - 0.56 * side - metal * 0.35) * env * atk * 0.24
+        out.set(
+            i,
+            retake.instruments.soft_knee_limit(l * t.gain, 0.45, 0.58),
+            retake.instruments.soft_knee_limit(r * t.gain, 0.45, 0.58),
+        )
+        out.trace("level", "", i, env * vel)
+        env *= if sec < t.gate { fall } else { choke }
+    }
+    out
+}
+
+/// Keep WT-1's strongest partial on the played key, with center/air separation on hooks
+/// and warm octave-down body on drift keys.
+priv fn voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.fablesynth.init()
+    let soft = t.sound == "drift"
+    let core = t.sound == "glint_core"
+    let air = t.sound == "glint_air" || t.sound == "glint"
+    let low = t.sound == "body"
+    p.osc_a.pos = if soft { 0.24 } else if core { 0.52 } else if air { 0.62 } else if low { 0.20 } else { 0.55 }
+    p.osc_a.level = if soft { 0.90 } else { 0.82 }
+    p.osc_a.unison = if low { 1 } else if core { 3 } else if air { 4 } else { 5 }
+    p.osc_a.detune = if core { 0.07 } else if air { 0.12 } else { 0.22 }
+    p.osc_a.spread = if core { 0.36 } else if air { 0.62 } else if soft { 0.68 } else { 0.80 }
+    p.osc_b.on = !low
+    p.osc_b.table = 0
+    p.osc_b.pos = if air { 0.38 } else { 0.25 }
+    p.osc_b.oct = 1
+    p.osc_b.fine = if air { 6.0 } else { 4.0 }
+    p.osc_b.level = if air { 0.54 } else if core { 0.42 } else { 0.24 }
+    p.sub_on = soft
+    p.sub_shape = 0
+    p.sub_oct = -1
+    p.sub_level = if soft { 0.14 } else { 0.0 }
+    p.filter1.cutoff = if low { 310.0 } else if soft { 3600.0 } else if core { 9200.0 } else if air { 11800.0 } else { 4800.0 }
+    p.filter1.res = 0.08
+    p.env1.a = if low { 0.007 } else if core { 0.004 } else if air { 0.008 } else { 0.026 }
+    p.env1.d = if core { 0.38 } else if air { 0.45 } else { 0.76 }
+    p.env1.s = if core { 0.44 } else if air { 0.36 } else { 0.82 }
+    p.env1.r = if low { 0.065 } else if soft { 0.62 } else if core { 0.24 } else { 0.32 }
+    p.fx_chorus_on = !low && !core
+    p.fx_chorus_mix = if air { 0.14 } else { 0.20 }
+    p.output_gain = if soft { 0.88 } else { 0.74 }
+    retake.instruments.fablesynth.play(t, p)
+}

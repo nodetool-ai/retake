@@ -1,0 +1,9 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+X1_XTAL,Quartz crystal,9.4265 MHz,unverified,+-50 ppm,26.85,Digital reconstruction (S1/S4),fixed,Sets OPS clock 4.71325 MHz and native f_s = 49096.354167 Hz
+IC_CPU,HD63B03,8-bit control MCU,unverified,digital,26.85,Digital reconstruction (S1),fixed,Runs DX7 firmware: MIDI/kbd scan; KLS/KRS/vel mapping; LFO; pitch EG
+IC_EGS,YM21290 (EGS),Envelope & Pitch Generator IC,unverified,digital,26.85,Digital reconstruction / Approximation (S1),fixed,Generates per-slot phase & 12-bit log attenuation for 16 voices x 6 ops
+IC_OPS,YM21280 (OPS),FM Operator Synthesizer IC,unverified,digital,26.85,Digital reconstruction (S2/S3/S4),fixed,96-slot TDM pipeline; 1024-entry log-sin & exp ROMs; 32-alg ROM; 2-tap feedback
+IC_DAC,BA9221,12-bit two's-complement DAC,unverified,+-0.5 LSB,26.85,Digital reconstruction (S1/S4),fixed,Original DX7 Mk1 DAC (NOT YM3012); paired with 2-bit SF external reference mux
+MUX_SF,Analog switch + R network,2-bit SF scaling (1x/2x/4x/8x),unverified,+-1% R match,26.85,Circuit-derived (S1/S4),fixed,Expands 12-bit BA9221 to 14-bit pseudo-floating-point dynamic range
+SH_STAGE,Sample-and-hold stage,20.37 us hold period (49096 Hz),unverified,analog tol,26.85,Circuit-derived (S1/S4),fixed,Demultiplexes 785.5 kHz TDM voice words to continuous analog stream
+LPF_OUT,Active reconstruction LPF,fc ~ 13.5-16 kHz,unverified,+-5%,26.85,Approximation (S1),fitted,Removes 49.096 kHz sampling images before mono line output jack

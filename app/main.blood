@@ -135,6 +135,7 @@ pub fn live_values(s: State, p: Palette, controls: retake.mixer.Controls, mut ou
         out[0] = ui.LiveBox { fill: p.text, rect: .Some(ui.Rect.new(x, 0.0, 1.0, layout_of(s).body_h - 112.0)) }
         return 1
     }
+    if s.roll.is_some() { out[0] = roll_live(s, p); return 1 }
     if s.console { return console_live(s,p,controls,mut out) }
     let lay = layout_of(s)
     let span = shown_span(s)
@@ -401,8 +402,8 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
         let pinch = Gestures.take_zoom()
         let taps = Gestures.take_smart()
         if pinch != 1.0 || taps > 0 {
-            let lay = layout_of(s)
-            let frac = (Gestures.x().to_f32() - lay.time_x) / lay.time_w
+            let (left, wide) = gesture_axis(s)
+            let frac = (Gestures.x().to_f32() - left) / wide
             if o.trace { say("pinch ${pinch} taps ${taps} at ${frac}, shown ${s.span.dur} s") }
             if frac >= 0.0 && frac <= 1.0 {
                 update(mut s, if taps > 0 { Msg.ZoomSmart { frac } } else { Msg.Zoom { factor: (1.0 / pinch).to_f32(), frac } })
@@ -545,8 +546,11 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
             }
         }
         if mix_due && s.cur is .Some(t) {
-            let ids = if s.b_on && s.offer is .Some(o2) { o2.lane_ids.clone() } else { t.lane_ids.clone() }
+            let active = if s.b_on && s.offer is .Some(o2) { o2 } else { t }
+            let ids = active.lane_ids.clone()
+            let routes = retake.mixer.resolve_routes(ids.view_of(), active.lane_buses.view_of(), active.lane_groups.view_of())
             controls.apply(s.mix, ids.view_of())
+            controls.set_routing(active.lane_buses.view_of(), routes.view_of())
             mix_due = false
             // Input event to the value in the graph.
             for i in 0..n {

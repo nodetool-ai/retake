@@ -7,6 +7,7 @@ pub fn render_mix(lanes: LaneSet, state: MixerState, lane_ids: [str], tempo: f32
     if total == 0 { return [] }
     let controls = Controls.new()
     controls.apply(state, lane_ids)
+    controls.set_routing(lanes.buses.view_of(), lanes.routes.view_of())
     controls.set_tempo(tempo)
     let mixer = Mixer.new(LaneSet.empty())
     controls.play()
@@ -38,6 +39,7 @@ priv fn measure_mix_stream_inner(
     let step = std.num.max(1u64, SAMPLE_RATE / std.num.max(peaks_per_sec, 1u64))
     let controls = Controls.new()
     controls.apply(state, lane_ids)
+    controls.set_routing(lanes.buses.view_of(), lanes.routes.view_of())
     controls.set_tempo(tempo)
     let mixer = Mixer.new(LaneSet.empty())
     controls.play()

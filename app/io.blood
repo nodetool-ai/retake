@@ -97,6 +97,7 @@ pub fn measure_mix(set: retake.mixer.LaneSet, mix: retake.mixer.MixerState, ids:
 /// Pitched templates (lead, bass, keys, synth, wavetable, choir) return false so recorded notes
 /// preserve their pitches; only drum sounds / drum lane ids return true.
 pub fn looks_like_drum_lane(lane: retake.song.Lane) -> bool {
+    if lane.is_bus() { return false }
     let id = std.text.ascii_lower_str(lane.id.clone())
     if id == "drums" || id.starts_with("drums_") || id == "kick" || id == "snare" || id == "hats" || id == "perc" {
         return true
@@ -105,11 +106,15 @@ pub fn looks_like_drum_lane(lane: retake.song.Lane) -> bool {
     for raw in lane.sounds {
         let s = std.text.ascii_lower_str(raw.clone())
         let is_drum = s == "rt_kick" || s == "rt_snare" || s == "rt_clap" || s == "rt_hat"
+            || s == "rt_brk_kick" || s == "rt_brk_clap" || s == "rt_brk_ghost"
+            || s == "rt_brk_hat" || s == "rt_brk_hat_open"
             || s == "rt_hat_open" || s == "rt_tom" || s == "rt_crash"
             || s == "rt_kick_knock" || s == "rt_kick_club" || s == "rt_kick_felt"
-            || s == "rt_kick_crush" || s == "rt_snare_break" || s == "rt_snare_stack"
-            || s == "rt_snare_dust" || s == "rt_rim" || s == "rt_clap_pop"
-            || s == "rt_hat_tick" || s == "rt_hat_silk"
+            || s == "rt_kick_crush" || s == "rt_kick_trap" || s == "rt_kick_future"
+            || s == "rt_snare_break" || s == "rt_snare_stack" || s == "rt_snare_dust"
+            || s == "rt_snare_future" || s == "rt_rim" || s == "rt_clap_pop" || s == "rt_clap_trap"
+            || s == "rt_hat_tick" || s == "rt_hat_silk" || s == "rt_hat_trap"
+            || s == "rt_hat_trap_open" || s == "rt_hat_shaker"
             || s == "kick" || s == "snare" || s == "clap" || s == "hat" || s == "hihat"
             || s == "tom" || s == "crash" || s == "rim" || s == "ride" || s == "shaker"
         if !is_drum { return false }
@@ -143,6 +148,8 @@ priv fn load_take_rev(dir: str, take: u64, mix: retake.mixer.MixerState, move kn
     }
     let ids: Vec<str> = []
     let names: Vec<str> = []
+    let lane_buses: Vec<bool> = []
+    let lane_groups: Vec<Option<str>> = []
     let lanes: Vec<Vec<f32>> = []
     for lane in info.lanes {
         // A superseded comparison can otherwise fault in hundreds of MiB of stale PCM.
@@ -151,6 +158,8 @@ priv fn load_take_rev(dir: str, take: u64, mix: retake.mixer.MixerState, move kn
         }
         ids.push(lane.id.clone())
         names.push(lane.name.clone())
+        lane_buses.push(lane.bus ?? false)
+        lane_groups.push(lane.group.clone())
         let data = retake.song.read_f32(std.path.join(cache, lane.file))?
         if data.len() != info.frames * 2 {
             fail retake.song.problem(cache, "frames", "lane ${lane.id} has the wrong length")
@@ -282,7 +291,8 @@ priv fn load_take_rev(dir: str, take: u64, mix: retake.mixer.MixerState, move kn
         }
         audio_peaks.push(peaks)
     }
-    let set = retake.mixer.LaneSet { frames: info.frames, lanes, kicks, trim_db: 0.0 }
+    let routes = retake.mixer.resolve_routes(ids.view_of(), lane_buses.view_of(), lane_groups.view_of())
+    let set = retake.mixer.LaneSet { frames: info.frames, lanes, kicks, trim_db: 0.0, routes, buses: lane_buses.clone() }
     let (peaks, lufs) = match move known {
         .Some(k) => k,
         .None => retake.mixer.measure_mix_stream(set, mix, ids.view_of(), tempo, 500u64),
@@ -300,7 +310,7 @@ priv fn load_take_rev(dir: str, take: u64, mix: retake.mixer.MixerState, move kn
     }
     let view = TakeView {
         take, gen: 0, slot: 0, song_name, lane_ids: ids, lane_names: names, blocks, peaks, audio_peaks,
-        frames: info.frames, tempo, shuffle, beats_per_bar: per_bar, sections, lufs, info: infos, clips, notes, patterns, lane_sounds, flats,
+        frames: info.frames, tempo, shuffle, beats_per_bar: per_bar, sections, lufs, info: infos, clips, notes, patterns, lane_sounds, lane_buses, lane_groups, flats,
     }
     Loaded { view, set }
 }
@@ -631,6 +641,8 @@ fn Io.load_into(mut io: Io, slot: u64, take: u64, trim_of: u64, trim_lufs: Optio
                 lanes: set.lanes.clone(),
                 kicks: set.kicks.clone(),
                 trim_db: set.trim_db,
+                routes: set.routes.clone(),
+                buses: set.buses.clone(),
             }
             let _ = measure_jobs.try_send(.Cache {
                 slot,

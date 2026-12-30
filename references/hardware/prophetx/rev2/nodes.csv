@@ -1,0 +1,14 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,PCB 4 +15V rail / SSM2040 V+,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,PCB 4 -15V rail / SSM2040 V-,none,N/A,Circuit-derived
+vco_a_out,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-5.0 to +5.0 Vpk,SSM2030 Osc A waveform mix out,pitch (freq_a Hz),0.5 unit/V (1.0 unit = 2.0 Vpk at VCF in),Approximation
+vco_b_out,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-5.0 to +5.0 Vpk,SSM2030 Osc B waveform mix out,poly_mod (when routed),0.5 unit/V (1.0 unit = 2.0 Vpk at VCF in),Approximation
+vcf_in_div,AGND,V,0.0 V nominal,~47 kOhm (div gamma=0.022),~1 kOhm,-45 to +45 mVpk at internal diff pair,SSM2040 Pin 1 input attenuator node,none,1.0 Retake sample = 2.0 Vpk before divider,Approximation
+vcf_cv_cutoff,AGND,V,0.0 to +10.0 V,~100 kOhm,<100 Ohm,0.0 to +10.0 V (1 V/oct),SSM2040 exponential control input,cutoff (Hz),1 V/oct mapped to Hz,Circuit-derived
+vcf_pole1,AGND,V,0.0 V nominal,1.2 MOhm (EF buffer),low-Z EF (I_sink=500 uA),-1.4 to +1.4 Vpk,SSM2040 CAP 1 (1000 pF polystyrene),none (internal/test bench),0.5 unit/V,Circuit-derived
+vcf_pole2,AGND,V,0.0 V nominal,1.2 MOhm (EF buffer),low-Z EF (I_sink=500 uA),-1.4 to +1.4 Vpk,SSM2040 CAP 2 (1000 pF polystyrene),none (internal/test bench),0.5 unit/V,Circuit-derived
+vcf_pole3,AGND,V,0.0 V nominal,1.2 MOhm (EF buffer),low-Z EF (I_sink=500 uA),-1.4 to +1.4 Vpk,SSM2040 CAP 3 (1000 pF polystyrene),none (internal/test bench),0.5 unit/V,Circuit-derived
+vcf_out_pole4,AGND,V,0.0 V nominal,1.2 MOhm (EF buffer),~1 kOhm buffer,-1.4 to +1.4 Vpk,SSM2040 Stage 4 output buffer,none (raw pre-VCA),0.5 unit/V,Circuit-derived
+vcf_res_vca_out,AGND,V,0.0 V nominal,~47 kOhm,current/voltage return,-1.4 to +1.4 Vpk,External resonance feedback VCA return,none,0.5 unit/V,Approximation
+vca_env_cv,AGND,V,0.0 to +5.0 V,~47 kOhm,<100 Ohm,0.0 to +5.0 V,SSM2050 Amp EG output,level,0.2 unit/V,Approximation
+voice_out_raw,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,SSM2020 Voice VCA output before host limiter,raw Sound output,1.0 Retake sample = 2.0 Vpk,Approximation

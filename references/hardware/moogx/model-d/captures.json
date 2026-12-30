@@ -1,0 +1,71 @@
+{
+  "engine": "moogx",
+  "revision": "model-d",
+  "hardware_target": "Moog Minimoog Model D (Board 4 / 304C Filter+Mixer, Board 1 / 304B VCO, Board 2 Contour/VCA)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Minimoog Model D recordings or Board 4 scope traces exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 1.0,
+    "probe_node": "vca_out_raw (1.0 Retake sample = 1.0 V at VCA output)",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_moogx_model_d_mixer_ladder",
+      "script": "references/hardware/offline/moogx_ladder_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "q1_q2_ebers_moll_dc_operating_point",
+        "q1_q2_asymmetric_transfer_curve",
+        "ladder_step_size_convergence_2x_4x_8x",
+        "bass_loss_vs_emphasis_k_0_to_3p8",
+        "mixer_plus_ladder_overload_1_2_3_oscs",
+        "external_feedback_loop_sweep"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "moogd_cal_mixer_and_ladder_overload",
+      "checksum": null,
+      "unit_id": "TBD_MINIMOOG_D_UNIT",
+      "revision": "Post-10175 Board 4 (304C)",
+      "tuning": "A4=440Hz after 45 min warm-up",
+      "patch_settings": "Unpatched Ext-In; 1 osc, 2 coherent oscs, 2 detuned oscs (two-tone IMD); emphasis 0, 25, 50, 75, 95%",
+      "stimulus": "Direct Board 4 mixer input + internal VCOs at mixer pot positions 2, 5, 8, 10",
+      "controller_timing": "Static holds + loud burst overload recovery",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "45 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "moogd_val_heldout_ext_fb_and_presets",
+      "checksum": null,
+      "unit_id": "TBD_MINIMOOG_D_UNIT",
+      "revision": "Post-10175 Board 4 (304C)",
+      "tuning": "A4=440Hz",
+      "patch_settings": "Patched Headphone-Out -> Ext-In sweep (0..10), sub_bass_1971, cp3_overload_growl equivalent, filter_fm_bell",
+      "stimulus": "Played diagnostic notes + Osc 3 FM + legato retrigger",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "45 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

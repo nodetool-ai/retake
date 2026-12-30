@@ -1,0 +1,857 @@
+namespace retake.instruments.dxxx
+
+// Comprehensive component-model verification suite for the original Yamaha DX7 Mk1 (DXXX).
+// All test names include `circuit` so `blood test instruments --release -k circuit` selects them.
+// Covers:
+// 1. Single-carrier integer digital vectors (256-entry & Ken Shirriff 1024-entry die tables)
+// 2. All 32 algorithms explicit slot schedule, synthetic edge exposure, 2-cycle traces, long feedback
+// 3. Fast per-voice path bit-exact equivalence vs explicit slot-ordered reference
+// 4. Chip-clocked EG timing, timed gate transitions in every stage, KLS/KRS/vel, Pitch EG, LFO, fixed/ratio
+// 5. BA9221 12-bit DAC code transitions near zero & SF scaling boundaries, quiet decays, dense chords, resampler
+// 6. Numerical safety, determinism, exact max_frames prefix, raw-vs-hosted limiter reporting, legacy invariance
+
+priv fn mk_trig(hz: Vec<f64>, gate: f64, gain: f64, seed: u64, max_frames: u64 = 0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: "dxxx_circuit",
+        gate,
+        hz: hz.clone(),
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+        max_frames,
+    }
+}
+
+priv fn assert_sounds_bit_identical(a: retake.engine.Sound, b: retake.engine.Sound) {
+    assert a.samples.len() == b.samples.len()
+    for i in 0..a.samples.len() {
+        assert a.samples[i] == b.samples[i]
+    }
+}
+
+priv fn has_named_trace(s: retake.engine.Sound, name: str) -> bool {
+    for tr in s.traces {
+        if tr.name == name { return true }
+    }
+    false
+}
+
+// ============================================================================
+// 1. Single-Carrier Digital Vectors (256-entry & Ken Shirriff 1024-entry Die ROMs)
+// ============================================================================
+
+test "circuit dxxx ops single carrier digital vectors" {
+    let tbl = Dx7OpsTables.new()
+
+    // --- 256-entry log-sine & exp table properties ---
+    assert tbl.logsin[0] == 2137
+    assert tbl.logsin[255] == 0
+    assert tbl.exp[0] == 1018
+    assert tbl.exp[255] == 0
+    // Monotonically non-increasing tables
+    for i in 1..256u64 {
+        assert tbl.logsin[i] <= tbl.logsin[i - 1u64]
+        assert tbl.exp[i] <= tbl.exp[i - 1u64]
+    }
+
+    // --- Explicit bit extraction, quadrant reflection, sign restoration, wrap ---
+    // Peak Q1 (phase=255) and Peak Q2 (phase=256) both reflect to lut_idx=255 -> +8168
+    let tr_q1 = ops_eval_phase10_traced(tbl, 255, 0)
+    let tr_q2 = ops_eval_phase10_traced(tbl, 256, 0)
+    let tr_q3 = ops_eval_phase10_traced(tbl, 767, 0)
+    let tr_q4 = ops_eval_phase10_traced(tbl, 768, 0)
+    assert tr_q1.sign_bit == 0 && tr_q1.mirror_bit == 0 && tr_q1.lut_idx == 255
+    assert tr_q2.sign_bit == 0 && tr_q2.mirror_bit == 1 && tr_q2.lut_idx == 255
+    assert tr_q3.sign_bit == 1 && tr_q3.mirror_bit == 0 && tr_q3.lut_idx == 255
+    assert tr_q4.sign_bit == 1 && tr_q4.mirror_bit == 1 && tr_q4.lut_idx == 255
+    assert tr_q1.output_14 == 8168
+    assert tr_q2.output_14 == 8168
+    assert tr_q3.output_14 == -8168
+    assert tr_q4.output_14 == -8168
+
+    // Zero-crossing boundaries: phase 0, 511 (+), 512, 1023 (-)
+    let z0 = ops_eval_phase10_traced(tbl, 0, 0)
+    let z511 = ops_eval_phase10_traced(tbl, 511, 0)
+    let z512 = ops_eval_phase10_traced(tbl, 512, 0)
+    let z1023 = ops_eval_phase10_traced(tbl, 1023, 0)
+    assert z0.lut_idx == 0 && z511.lut_idx == 0 && z512.lut_idx == 0 && z1023.lut_idx == 0
+    assert z0.output_14 > 0 && z0.output_14 < 32
+    assert z0.output_14 == z511.output_14
+    assert z512.output_14 == -z0.output_14
+    assert z1023.output_14 == -z0.output_14
+
+    // Full 1024-point symmetry & wrap check:
+    // - Quadrant reflection: eval(q) == eval(511 - q)
+    // - Sign restoration: eval(p) == -eval(p ^ 512)
+    // - Phase wrap: eval(p + 1024) == eval(p)
+    for q in 0..256u64 {
+        let v_q1 = ops_eval_phase10(tbl, q, 0)
+        let v_q2 = ops_eval_phase10(tbl, 511u64 - q, 0)
+        let v_q3 = ops_eval_phase10(tbl, q + 512u64, 0)
+        let v_q4 = ops_eval_phase10(tbl, 1023u64 - q, 0)
+        assert v_q1 == v_q2
+        assert v_q3 == -v_q1
+        assert v_q4 == -v_q1
+        assert ops_eval_phase10(tbl, q + 1024u64, 0) == v_q1
+    }
+
+    // Exact octave halving via 12-bit attenuation (256 units = 1 octave = >> 1)
+    for oct in 0..13u64 {
+        let att = (oct * 256u64).to_i64()
+        let v = ops_eval_phase10(tbl, 255, att)
+        assert v == (8168i64 >> oct.to_i64())
+    }
+    // Full attenuation (4095) produces exact 0 at every quadrant
+    assert ops_eval_phase10(tbl, 255, 4095) == 0
+    assert ops_eval_phase10(tbl, 767, 4095) == 0
+
+    // 14-bit phase wrap equivalence (phase_14 = 16384 wraps to 0)
+    assert ops_eval_phase14(tbl, 0, 0, 0) == ops_eval_phase14(tbl, 16384, 0, 0)
+    assert ops_eval_phase14(tbl, 4080, 0, 0) == 8168
+    assert ops_eval_phase14(tbl, 4080, 8192, 0) == -8168
+    assert ops_eval_phase14(tbl, 0, -4096, 0) == ops_eval_phase14(tbl, 12288, 0, 0)
+
+    // Register width truncation & saturation edge checks
+    assert truncate_signed(8191, 14) == 8191
+    assert truncate_signed(8192, 14) == -8192
+    assert truncate_signed(-8192, 14) == -8192
+    assert truncate_signed(-8193, 14) == 8191
+    assert saturate_signed(9000, 14) == 8191
+    assert saturate_signed(-9000, 14) == -8192
+
+    // --- Ken Shirriff 1024-entry die-level YM21280 OPS vectors (cross-checked with dxxx/mk1/arithmetic.md) ---
+    let die = Dx7DieOpsTables.new()
+    assert die.logsin[0] == 10597
+    assert die.logsin[1023] == 0
+    assert die.exp[0] == 1023
+    assert die.exp[1023] == 0
+    // Exact documented vectors from references/hardware/offline/dxxx_mk1_ref.py:
+    assert ops_die_eval_phase12(die, 1023, 0) == 8188
+    assert ops_die_eval_phase12(die, 1024, 0) == 8188
+    assert ops_die_eval_phase12(die, 3071, 0) == -8188
+    assert ops_die_eval_phase12(die, 3072, 0) == -8188
+    assert ops_die_eval_phase12(die, 1023, 256) == 4094
+    assert ops_die_eval_phase12(die, 0, 0) == 6
+    assert ops_die_eval_phase12(die, 2047, 0) == 6
+    assert ops_die_eval_phase12(die, 2048, 0) == -6
+    assert ops_die_eval_phase12(die, 4095, 0) == -6
+    assert ops_die_eval_phase12(die, 1023, 4095) == 0
+    // Traced die vector intermediate fields
+    let dtr = ops_die_eval_phase12_traced(die, 1023, 256)
+    assert dtr.sign_bit == 0 && dtr.mirror_bit == 0 && dtr.lut_idx == 1023
+    assert dtr.logsin_val == 0 && dtr.total_log == 1024 && dtr.shift == 1 && dtr.frac == 0
+    assert dtr.mantissa_13 == 8188 && dtr.output_14 == 4094
+}
+
+// ============================================================================
+// 2. All 32 Algorithms: Slot Schedule, Synthetic Edges, 2-Cycle Traces, Feedback
+// ============================================================================
+
+test "circuit dxxx all 32 algorithms routing edges and feedback" {
+    let tbl = Dx7OpsTables.new()
+    let synth_bias: [i64; 6] = [11, 23, 37, 53, 71, 97]
+    let no_mute: [bool; 6] = [false; 6]
+
+    for alg in 0..32i64 {
+        let sched = build_alg_schedule(alg)
+        assert sched.alg == alg
+        assert sched.carrier_count >= 1 && sched.carrier_count <= 6
+        assert sched.fb_dest >= sched.fb_src
+
+        // Verify schedule structural invariants: slot 0..5 executes OP6..OP1 strictly topologically
+        let fb_reads: u64 = 0
+        let fb_writes: u64 = 0
+        let car_sums: u64 = 0
+        for s in 0..6u64 {
+            let ins = sched.slots[s]
+            assert ins.slot == s
+            assert ins.op_idx == 5u64 - s
+            assert ins.clear_out_acc == (s == 0u64)
+            if ins.read_fb { fb_reads += 1 }
+            if ins.write_fb { fb_writes += 1 }
+            if ins.sum_to_out { car_sums += 1 }
+            // Every modulator source read must be strictly > op_idx (already computed in an earlier slot)
+            for src in 0..6u64 {
+                if (ins.read_mod_mask & (1u64 << src)) != 0u64 {
+                    assert src > ins.op_idx
+                }
+            }
+        }
+        assert fb_reads == 1 && fb_writes == 1
+        assert car_sums == sched.carrier_count
+
+        // Run 2 full scheduling cycles with synthetic inputs & feedback=7 to verify every intermediate integer
+        let st = Dx7SlotVoiceState {}
+        let c0 = st.step_synthetic_traced(sched, 7, synth_bias, no_mute)
+        let c1 = st.step_synthetic_traced(sched, 7, synth_bias, no_mute)
+        let c2 = st.step_synthetic_traced(sched, 7, synth_bias, no_mute)
+
+        // Cycle 0 starts with zero feedback history -> fb_tap must be 0 in every slot
+        for s in 0..6u64 {
+            assert c0.steps[s].fb_tap_14 == 0
+        }
+        // After cycle 0, fb1 holds fb_src's output and fb2 == 0
+        let src_slot = 5u64 - sched.fb_src
+        let dest_slot = 5u64 - sched.fb_dest
+        assert c0.steps[5].fb1_after == c0.steps[src_slot].op_out_14
+        assert c0.steps[5].fb2_after == 0
+        // On cycle 1, dest_slot reads (fb1 + 0) >> 2 (since fb=7 -> shift = 9-7 = 2)
+        assert c1.steps[dest_slot].fb_tap_14 == (c0.steps[src_slot].op_out_14 >> 2)
+        // On cycle 2, dest_slot reads (fb1_c1 + fb1_c0) >> 2 (full 2-stage feedback tap!)
+        assert c2.steps[dest_slot].fb_tap_14 == ((c1.steps[src_slot].op_out_14 + c0.steps[src_slot].op_out_14) >> 2)
+
+        // Verify carrier accumulator equals exact sum of carrier slot outputs
+        let expected_acc: i64 = 0
+        for s in 0..6u64 {
+            if sched.slots[s].sum_to_out {
+                expected_acc += c0.steps[s].op_out_14
+            }
+        }
+        assert c0.final_out_acc == expected_acc
+        assert c0.final_out_acc > 0
+
+        // Expose every modulation edge: muting any modulator `m` must change its direct consumer's `mod_bus_14`
+        for m in 0..6u64 {
+            let muted_m: [bool; 6] = [false; 6]
+            muted_m[m] = true
+            let st_m = Dx7SlotVoiceState {}
+            let cm = st_m.step_synthetic_traced(sched, 0, synth_bias, muted_m)
+            // Muted op outputs exact 0
+            assert cm.steps[5u64 - m].op_out_14 == 0
+            for s in 0..6u64 {
+                let ins = sched.slots[s]
+                if (ins.read_mod_mask & (1u64 << m)) != 0u64 {
+                    assert cm.steps[s].mod_bus_14 != c0.steps[s].mod_bus_14
+                }
+            }
+        }
+    }
+
+    // Explicit multi-op feedback loop verification: Alg 4 (a=3: OP4->OP6) and Alg 6 (a=5: OP5->OP6)
+    let sched4 = build_alg_schedule(3)
+    assert sched4.fb_dest == 5 && sched4.fb_src == 3
+    let sched6 = build_alg_schedule(5)
+    assert sched6.fb_dest == 5 && sched6.fb_src == 4
+
+    // Feedback 0 vs 7 long run (2048 chip frames, streaming) on Alg 1, Alg 4, Alg 6, Alg 32
+    let fb_algs: [i64; 4] = [0, 3, 5, 31]
+    let incs: [u64; 6] = [150000, 150000, 150000, 150000, 150000, 150000]
+    let att0: [i64; 6] = [0, 0, 0, 0, 0, 0]
+    for ai in 0..4u64 {
+        let sc = build_alg_schedule(fb_algs[ai])
+        let s_fb0 = Dx7SlotVoiceState {}
+        let s_fb7 = Dx7SlotVoiceState {}
+        let diff_sq: f64 = 0.0
+        for _ in 0..2048u64 {
+            let y0 = s_fb0.step_reference(tbl, sc, 0, incs, att0, no_mute)
+            let y7 = s_fb7.step_reference(tbl, sc, 7, incs, att0, no_mute)
+            assert y0.abs() <= 6 * 8192
+            assert y7.abs() <= 6 * 8192
+            let d = (y7 - y0).to_f64()
+            diff_sq += d * d
+        }
+        assert (diff_sq / 2048.0).sqrt() > 100.0
+    }
+
+    // Exact phase cancellation test on Alg 32 (6 parallel carriers): OP1 and OP2 180 deg out of phase -> exact 0!
+    let sc32 = build_alg_schedule(31)
+    let st_cancel = Dx7SlotVoiceState {
+        // Offset OP2 phase_acc by exact half cycle (1 << 23 = 8388608)
+        phase_acc: [0, 8388608, 0, 0, 0, 0],
+    }
+    let mute_3to6: [bool; 6] = [false, false, true, true, true, true]
+    let inc_same: [u64; 6] = [200000, 200000, 0, 0, 0, 0]
+    for _ in 0..256u64 {
+        let out_c = st_cancel.step_reference(tbl, sc32, 0, inc_same, att0, mute_3to6)
+        assert out_c == 0
+    }
+
+    // Cross-check die-level 12-bit slot engine on Alg 1, 4, 5, 6, 32 with ref-docs #15 parameters
+    let die = Dx7DieOpsTables.new()
+    let ref_incs: [u64; 6] = [97, 131, 173, 211, 257, 307]
+    let ref_atts: [i64; 6] = [0, 128, 64, 192, 96, 160]
+    let die_algs: [i64; 5] = [0, 3, 4, 5, 31]
+    for di in 0..5u64 {
+        let sc = build_alg_schedule(die_algs[di])
+        let dst = Dx7SlotVoiceState {}
+        let non_zero: u64 = 0
+        for cyc in 0..8u64 {
+            let tr = dst.step_die_reference_traced(die, sc, 5, ref_incs, ref_atts, no_mute)
+            if cyc == 0u64 {
+                assert tr.steps[5u64 - sc.fb_dest].fb_tap_14 == 0
+            }
+            if tr.final_out_acc != 0 { non_zero += 1 }
+            assert tr.final_dac_in15 >= DAC_IN15_MIN && tr.final_dac_in15 <= DAC_IN15_MAX
+        }
+        assert non_zero >= 6
+    }
+}
+
+// ============================================================================
+// 3. Fast Per-Voice Path Bit-Exact Equivalence vs Slot-Ordered Reference
+// ============================================================================
+
+test "circuit dxxx fast path bit identical to slot reference" {
+    let tbl = Dx7OpsTables.new()
+    let incs: [u64; 6] = [81920, 163840, 245760, 122880, 204800, 286720]
+    let atts: [i64; 6] = [0, 192, 96, 320, 128, 256]
+    let muted: [bool; 6] = [false, false, false, false, false, false]
+
+    // Unit-level integer bit-exact check across ALL 32 algorithms and multiple feedback depths
+    for alg in 0..32i64 {
+        let sched = build_alg_schedule(alg)
+        let fb = (alg % 8)
+        let sv = Dx7SlotVoiceState {}
+        let fv = Dx7FastVoiceState {}
+        for _ in 0..128u64 {
+            let r_acc = sv.step_reference(tbl, sched, fb, incs, atts, muted)
+            let f_acc = fv.step_fast(tbl, sched, fb, incs, atts, muted)
+            assert r_acc == f_acc
+            assert sv.fb1 == fv.fb1
+            assert sv.fb2 == fv.fb2
+            for op in 0..6u64 {
+                assert sv.phase_acc[op] == fv.phase_acc[op]
+            }
+        }
+    }
+
+    // End-to-end polyphonic + long release render bit-exact equivalence (raw AND hosted)
+    let prof = mk1_profile()
+    let chord_t = mk_trig([261.63, 329.63, 392.0], 0.18, 0.9, 5501)
+    let fast_ep = play_model_detail(chord_t, epiano1(), prof)
+    let ref_ep = play_model_reference_detail(chord_t, epiano1(), prof)
+    assert_sounds_bit_identical(fast_ep.raw, ref_ep.raw)
+    assert_sounds_bit_identical(fast_ep.hosted, ref_ep.hosted)
+
+    // Multi-op feedback loop (Alg 4, fb=7) + long release (tubular bells)
+    let rel_t = mk_trig([440.0, 554.37], 0.08, 0.85, 5502)
+    let fast_clav = play_model_detail(rel_t, clav1(), prof)
+    let ref_clav = play_model_reference_detail(rel_t, clav1(), prof)
+    assert_sounds_bit_identical(fast_clav.raw, ref_clav.raw)
+    assert_sounds_bit_identical(fast_clav.hosted, ref_clav.hosted)
+
+    let fast_bell = play_model_detail(rel_t, tubular_bells(), prof)
+    let ref_bell = play_model_reference_detail(rel_t, tubular_bells(), prof)
+    assert_sounds_bit_identical(fast_bell.raw, ref_bell.raw)
+    assert_sounds_bit_identical(fast_bell.hosted, ref_bell.hosted)
+}
+
+// ============================================================================
+// 4. Chip-Clocked EG Timing, Timed Gate Changes, Key Scaling, Pitch EG, LFO, Freq
+// ============================================================================
+
+test "circuit dxxx eg timing pitch eg lfo and freq modes" {
+    // --- A. Timed gate transitions during EVERY EG stage (0, 1, 2, 3, 4) ---
+    let op_slow = Op {
+        r1: 60, r2: 55, r3: 50, r4: 75,
+        l1: 99, l2: 80, l3: 60, l4: 0,
+    }
+    // 1) Gate drop during Stage 0 (Attack): smooth transition into Stage 3 (Release), no jump
+    let e0 = Dx7Mk1Eg.new(op_slow, 60)
+    let prev_l = e0.level
+    for _ in 0..80u64 {
+        prev_l = e0.tick_chip(true)
+    }
+    assert e0.stage == 0 && prev_l > DX7_EG_JUMP_LEVEL && prev_l < eg_level_to_internal(99)
+    let after_drop0 = e0.tick_chip(false)
+    assert e0.stage == 3
+    assert (after_drop0 - prev_l).abs() <= 16
+    for _ in 0..15000u64 { e0.tick_chip(false) }
+    assert e0.stage == 4 && e0.level == 0
+
+    // 2) Gate drop during Stage 1 (Decay 1)
+    let e1 = Dx7Mk1Eg.new(op_slow, 60)
+    let guard: u64 = 0
+    while e1.stage == 0 && guard < 100000u64 {
+        e1.tick_chip(true)
+        guard += 1
+    }
+    assert e1.stage == 1
+    let lvl_s1 = e1.tick_chip(true)
+    let drop_s1 = e1.tick_chip(false)
+    assert e1.stage == 3 && drop_s1 <= lvl_s1
+
+    // 3) Gate drop during Stage 2 (Decay 2 / Sustain) + sustain hold verification
+    let e2 = Dx7Mk1Eg.new(op_slow, 60)
+    guard = 0
+    while e2.stage < 2 && guard < 200000u64 {
+        e2.tick_chip(true)
+        guard += 1
+    }
+    assert e2.stage == 2
+    // Wait until settled at L3 while gate stays open
+    for _ in 0..80000u64 { e2.tick_chip(true) }
+    let l3_int = eg_level_to_internal(60)
+    assert e2.stage == 2 && e2.level == l3_int
+    // Releasing immediately enters stage 3 and decays below L3
+    e2.tick_chip(false)
+    assert e2.stage == 3
+    for _ in 0..2000u64 { e2.tick_chip(false) }
+    assert e2.level < l3_int
+
+    // 4) Timed gate re-open during Stage 3 (Release) and Stage 4 (Finished)
+    let mid_rel = e2.level
+    assert e2.stage == 3 && mid_rel > 0
+    let retrig = e2.tick_chip(true)
+    assert e2.stage == 0 && retrig >= mid_rel
+    // Wait to finish release -> Stage 4 -> re-open
+    for _ in 0..20000u64 { e2.tick_chip(false) }
+    assert e2.stage == 4 && e2.level == 0
+    let retrig4 = e2.tick_chip(true)
+    assert e2.stage == 0 && retrig4 >= DX7_EG_JUMP_LEVEL
+
+    // --- B. Rate monotonic ordering & KRS speed-up on high notes ---
+    let op_fast = Op { r1: 99, r2: 99, r3: 99, r4: 99, l1: 99, l2: 99, l3: 99, l4: 0, krs: 0 }
+    let ef = Dx7Mk1Eg.new(op_fast, 60)
+    let atk_ticks: u64 = 0
+    while ef.stage == 0 && atk_ticks < 2000u64 {
+        ef.tick_chip(true)
+        atk_ticks += 1
+    }
+    // R=99 attack completes in ~0.8..2.5 ms (40..125 chip ticks at 49,096 Hz)
+    assert atk_ticks >= 20 && atk_ticks <= 200
+    let rel_ticks: u64 = 0
+    while ef.stage != 4 && rel_ticks < 5000u64 {
+        ef.tick_chip(false)
+        rel_ticks += 1
+    }
+    // R=99 full 96 dB decay completes in ~10..15 ms (~500..750 chip ticks)
+    assert rel_ticks >= 450 && rel_ticks <= 800
+
+    // KRS > 0 speeds up MIDI 96 vs MIDI 36
+    let op_krs = Op { r1: 99, r2: 99, r3: 99, r4: 55, l1: 99, l2: 99, l3: 99, l4: 0, krs: 6 }
+    let e_lo = Dx7Mk1Eg.new(op_krs, 36)
+    let e_hi = Dx7Mk1Eg.new(op_krs, 96)
+    for _ in 0..200u64 { e_lo.tick_chip(true); e_hi.tick_chip(true) }
+    for _ in 0..4000u64 { e_lo.tick_chip(false); e_hi.tick_chip(false) }
+    assert e_hi.level < e_lo.level
+
+    // --- C. KLS (all 4 curves) and Velocity Sensitivity ---
+    // At exact breakpoint (kls_bp=39 -> MIDI 60), KLS offset is 0
+    let op_kls_neg = Op { kls_bp: 39, kls_ld: 60, kls_rd: 60, kls_lc: 0, kls_rc: 1 }
+    let op_kls_pos = Op { kls_bp: 39, kls_ld: 60, kls_rd: 60, kls_lc: 2, kls_rc: 3 }
+    assert eg_kls_offset_int(60, op_kls_neg) == 0
+    assert eg_kls_offset_int(36, op_kls_neg) < 0
+    assert eg_kls_offset_int(84, op_kls_neg) < 0
+    assert eg_kls_offset_int(36, op_kls_pos) > 0
+    assert eg_kls_offset_int(84, op_kls_pos) > 0
+
+    assert eg_velocity_offset_int(0.3, 0) == 0
+    assert eg_velocity_offset_int(1.0, 7) > eg_velocity_offset_int(0.3, 7)
+
+    // --- D. Pitch EG (4 stages + timed release + pitch trace effect) ---
+    assert pitch_eg_level_to_log_oct(50) == 0
+    assert pitch_eg_level_to_log_oct(99) > 3000
+    assert pitch_eg_level_to_log_oct(0) < -3000
+    let peg = Dx7PitchEg.new(80, 70, 60, 80, 75, 50, 50, 35)
+    assert peg.active
+    let start_p = peg.value
+    assert start_p < 0 // starts at L4 = 35 (< 50)
+    for _ in 0..3000u64 { peg.tick_chip(true) }
+    assert peg.value > start_p
+    // Release drops toward L4 = 35
+    let pre_rel_p = peg.value
+    for _ in 0..6000u64 { peg.tick_chip(false) }
+    assert peg.value < pre_rel_p
+
+    // --- E. Fixed vs Ratio frequency modes & Detune ---
+    let op_ratio = Op { fixed: false, coarse: 1, fine: 50, detune: 0 }
+    let op_half = Op { fixed: false, coarse: 0, fine: 0, detune: 0 }
+    let op_det_p = Op { fixed: false, coarse: 1, fine: 0, detune: 7 }
+    let op_det_m = Op { fixed: false, coarse: 1, fine: 0, detune: -7 }
+    let op_fixed = Op { fixed: true, coarse: 2, fine: 0, detune: 0 } // 10^2 = 100 Hz
+
+    assert (op_frequency_mk1(440.0, op_ratio, 69, 0) - 660.0).abs() < 0.01
+    assert (op_frequency_mk1(440.0, op_half, 69, 0) - 220.0).abs() < 0.01
+    assert op_frequency_mk1(440.0, op_det_p, 69, 0) > 440.0
+    assert op_frequency_mk1(440.0, op_det_m, 69, 0) < 440.0
+    // +1 octave pitch modulation doubles ratio frequency
+    assert (op_frequency_mk1(440.0, op_half, 69, 1024) - 440.0).abs() < 0.01
+    // Fixed frequency ignores base_hz, MIDI note, and pitch modulation!
+    assert (op_frequency_mk1(440.0, op_fixed, 69, 0) - 100.0).abs() < 0.01
+    assert (op_frequency_mk1(880.0, op_fixed, 81, 1024) - 100.0).abs() < 0.01
+
+    // --- F. LFO: all 6 waveforms, delay ramp, AMD/PMD, key sync ---
+    for w in 0..6i64 {
+        let lfo = Dx7Lfo.new(w, 82, 0, 80, 80, 5, true, 1234)
+        let min_b: i64 = 9999
+        let max_b: i64 = -9999
+        let max_am: i64 = 0
+        let max_pm: i64 = 0
+        for _ in 0..30000u64 {
+            lfo.tick_chip()
+            if lfo.bipolar < min_b { min_b = lfo.bipolar }
+            if lfo.bipolar > max_b { max_b = lfo.bipolar }
+            let am = lfo.am_atten_12(3)
+            let pm = lfo.pm_log_oct().abs()
+            if am > max_am { max_am = am }
+            if pm > max_pm { max_pm = pm }
+        }
+        assert max_b > 200 && min_b < -200
+        assert max_am > 200 && max_pm > 20
+    }
+    // LFO delay ramp starts near 0 and grows with time
+    let lfo_del = Dx7Lfo.new(LFO_WAVE_SQUARE, 70, 20, 99, 99, 6, true, 42)
+    lfo_del.tick_chip()
+    let early_mag = lfo_del.bipolar.abs()
+    for _ in 0..40000u64 { lfo_del.tick_chip() }
+    assert lfo_del.bipolar.abs() > early_mag + 500
+    // LFO key sync: true starts at phase 0, false starts at deterministic non-zero phase
+    let lfo_sync = Dx7Lfo.new(LFO_WAVE_SINE, 40, 0, 50, 0, 3, true, 777)
+    let lfo_free = Dx7Lfo.new(LFO_WAVE_SINE, 40, 0, 50, 0, 3, false, 777)
+    assert lfo_sync.phase == 0 && lfo_free.phase != 0
+}
+
+// ============================================================================
+// 5. BA9221 12-Bit DAC Boundaries, Quiet Decays, Dense Chords & Resampler
+// ============================================================================
+
+test "circuit dxxx ba9221 dac boundaries and resampler" {
+    let ideal_trims: [f64; 4] = [1.0, 1.0, 1.0, 1.0]
+
+    // --- A. Code transitions near zero crossing (exact 1-LSB resolution, sf_exp = 0) ---
+    let prev_v: f64 = -10.0
+    for code in -4..=4i64 {
+        let w = ba9221_encode(code, 7, ideal_trims, 0.0)
+        assert w.sf_exp == 0
+        assert w.dac_word == code
+        assert w.offset_binary == (code + 2048).to_u64()
+        assert w.analog_volts > prev_v
+        prev_v = w.analog_volts
+    }
+    assert ba9221_encode(0, 7, ideal_trims, 0.0).analog_volts == 0.0
+
+    // --- B. Exact SF scaling boundaries: 2047/2048 (0->1), 4095/4096 (1->2), 8191/8192 (2->3) ---
+    let b0_hi = ba9221_encode(2047, 7, ideal_trims, 0.0)
+    let b1_lo = ba9221_encode(2048, 7, ideal_trims, 0.0)
+    assert b0_hi.sf_exp == 0 && b1_lo.sf_exp == 1
+    assert b0_hi.dac_word == 2047 && b1_lo.dac_word == 1024
+    // Voltage step across sf_exp 0->1 boundary is exact 1 LSB (2.5 / 16384 ≈ 0.0001526 V)
+    let lsb_v = 2.5 / 16384.0
+    assert ((b1_lo.analog_volts - b0_hi.analog_volts) - lsb_v).abs() < 1.0e-9
+
+    let b1_hi = ba9221_encode(4095, 7, ideal_trims, 0.0)
+    let b2_lo = ba9221_encode(4096, 7, ideal_trims, 0.0)
+    assert b1_hi.sf_exp == 1 && b2_lo.sf_exp == 2
+    assert (b2_lo.analog_volts - b1_hi.analog_volts) > 0.0
+    assert (b2_lo.analog_volts - b1_hi.analog_volts) <= 2.0 * lsb_v + 1.0e-9
+
+    let b2_hi = ba9221_encode(8191, 7, ideal_trims, 0.0)
+    let b3_lo = ba9221_encode(8192, 7, ideal_trims, 0.0)
+    assert b2_hi.sf_exp == 2 && b3_lo.sf_exp == 3
+    assert (b3_lo.analog_volts - b2_hi.analog_volts) > 0.0
+    assert (b3_lo.analog_volts - b2_hi.analog_volts) <= 4.0 * lsb_v + 1.0e-9
+
+    // Negative scaling boundaries symmetric & bounded
+    assert ba9221_encode(-2047, 7, ideal_trims, 0.0).sf_exp == 0
+    assert ba9221_encode(-2048, 7, ideal_trims, 0.0).sf_exp == 1
+    assert ba9221_encode(-16384, 7, ideal_trims, 0.0).dac_word == -2048
+    assert ba9221_encode(16383, 7, ideal_trims, 0.0).dac_word == 2047
+
+    // --- C. 3-bit reference volume ladder monotonicity ---
+    let prev_vol: f64 = 0.0
+    for vs in 0..8u64 {
+        let wv = ba9221_encode(8192, vs, ideal_trims, 0.0)
+        assert wv.analog_volts > prev_vol
+        prev_vol = wv.analog_volts
+    }
+
+    // --- D. Quiet decay traversing all 4 SF bands cleanly ---
+    let dac = Dx7Ba9221Dac.new(7, 14500.0, ideal_trims, 0.0)
+    let quiet_rms_sq: f64 = 0.0
+    let quiet_cnt: u64 = 0
+    for i in 0..4096u64 {
+        let env = 12000.0 * (-i.to_f64() / 700.0).exp()
+        let x = (env * (retake.instruments.TAU * 440.0 * i.to_f64() * DX7_INV_CHIP_RATE).sin()).round().to_i64()
+        let y = dac.tick_chip(x)
+        assert y.is_finite()
+        if i >= 3500 {
+            quiet_rms_sq += y * y
+            quiet_cnt += 1
+        }
+    }
+    // Traverses sf_exp = 3 -> 2 -> 1 -> 0 many times across waveform cycles
+    assert dac.sf_transitions > 50
+    // Still resolves clean non-zero signal even at ~-45 dB tail (around ±60..±100 LSBs in sf_exp=0)
+    let tail_rms = (quiet_rms_sq / quiet_cnt.to_f64()).sqrt()
+    assert tail_rms > 0.001 && tail_rms < 0.03
+
+    // --- E. Dense 6-note chord & stepped levels through play_model_detail ---
+    let prof_nom = mk1_nominal_profile()
+    let dense_t = mk_trig([130.81, 196.0, 261.63, 329.63, 392.0, 493.88], 0.20, 1.0, 7701)
+    let dense_out = play_model_detail(dense_t, brass1(), prof_nom)
+    assert dense_out.is_clean()
+    assert dense_out.limiter.non_finite_count == 0
+    assert dense_out.limiter.max_raw_peak > 0.05
+    assert dense_out.limiter.max_hosted_peak <= 0.65 + 1.0e-5
+    // Raw output is strictly mono hardware line output (L == R)
+    for i in 0..dense_out.raw.frames() {
+        assert dense_out.raw.samples[i * 2] == dense_out.raw.samples[i * 2 + 1]
+    }
+    // Hot gain exercises host limiter and reports limiter.engaged() accurately while raw stays unlimited
+    let hot_t = mk_trig([261.63, 329.63, 392.0], 0.10, 2.5, 7702)
+    let hot_lim = play_model_detail(hot_t, brass1(), prof_nom)
+    let hot_unlim = play_model_detail(hot_t, brass1(), retake.instruments.circuit.ModelProfile { host_limit: false, ..prof_nom })
+    assert hot_lim.limiter.engaged()
+    assert hot_lim.limiter.max_hosted_peak <= 0.65 + 1.0e-5
+    assert hot_unlim.limiter.max_hosted_peak > hot_lim.limiter.max_hosted_peak
+    assert_sounds_bit_identical(hot_lim.raw, hot_unlim.raw)
+
+    // --- F. Stateful Resampler (49,096.354 Hz -> 48,000 Hz): latency, passband, aliasing, split-block ---
+    let bank = Dx7ResamplerBank.new()
+
+    // 1) Impulse centroid latency matches documented RESAMP_LATENCY_HOST_SAMPLES (~11.24 host samples)
+    let r_imp = Dx7ChipResampler.new()
+    let chip_idx: u64 = 0
+    let sum_y: f64 = 0.0
+    let sum_ty: f64 = 0.0
+    for h in 0..64u64 {
+        let need = r_imp.advance_host_step()
+        for _ in 0..need {
+            // Impulse at chip sample 20 (inside buffer)
+            let x = if chip_idx == 20u64 { 1.0 } else { 0.0 }
+            r_imp.push_chip(x)
+            chip_idx += 1u64
+        }
+        let y = r_imp.eval_host(bank)
+        sum_y += y
+        sum_ty += h.to_f64() * y
+    }
+    // Impulse integral under rate conversion equals f_host / f_chip = 1 / DX7_CHIP_PER_HOST (~0.97767)
+    let expected_area = 1.0 / DX7_CHIP_PER_HOST
+    assert (sum_y - expected_area).abs() < 1.0e-3
+    // Constant DC input produces exact unity gain (1.0) at steady state
+    let r_dc = Dx7ChipResampler.new()
+    for h in 0..64u64 {
+        let need = r_dc.advance_host_step()
+        for _ in 0..need { r_dc.push_chip(1.0) }
+        let y_dc = r_dc.eval_host(bank)
+        if h >= 32u64 {
+            assert (y_dc - 1.0).abs() < 1.0e-6
+        }
+    }
+    // Expected impulse arrival in 0-indexed host samples:
+    // 0-indexed chip_idx = 20 is the 21st pushed chip sample -> (21.0 + 11.5) / DX7_CHIP_PER_HOST - 1.0
+    let expected_h = (21.0 + RESAMP_LATENCY_CHIP_SAMPLES) / DX7_CHIP_PER_HOST - 1.0
+    let centroid = sum_ty / sum_y
+    assert (centroid - expected_h).abs() < 0.05
+
+    // 2) Passband flatness at 1 kHz, 8 kHz, 16 kHz within +-0.2 dB
+    let pb_freqs: [f64; 3] = [1000.0, 8000.0, 16000.0]
+    for fi in 0..3u64 {
+        let f_hz = pb_freqs[fi]
+        let rr = Dx7ChipResampler.new()
+        let ci: u64 = 0
+        let sq: f64 = 0.0
+        let cnt: u64 = 0
+        for h in 0..640u64 {
+            let need = rr.advance_host_step()
+            for _ in 0..need {
+                let x = (retake.instruments.TAU * f_hz * ci.to_f64() * DX7_INV_CHIP_RATE).sin()
+                rr.push_chip(x)
+                ci += 1u64
+            }
+            let y = rr.eval_host(bank)
+            if h >= 128u64 {
+                sq += y * y
+                cnt += 1u64
+            }
+        }
+        let rms = (sq / cnt.to_f64()).sqrt()
+        let db = 20.0 * std.f64.log10(rms / 0.7071067811865476)
+        assert db > -0.2 && db < 0.2
+    }
+
+    // 3) Aliasing / stopband test: 15 kHz sine at 49,096.354 Hz resampled to 48,000 Hz
+    // Exact bin 80 of 256-pt DFT (15000 / 48000 * 256 = 80.0); all non-fundamental bins must be < -75 dB!
+    let n_fft: u64 = 256
+    let skip: u64 = 128
+    let r_al = Dx7ChipResampler.new()
+    let ci_al: u64 = 0
+    let buf = Vec.filled<f64>(n_fft, 0.0)
+    for h in 0..(skip + n_fft) {
+        let need = r_al.advance_host_step()
+        for _ in 0..need {
+            let x = (retake.instruments.TAU * 15000.0 * ci_al.to_f64() * DX7_INV_CHIP_RATE).sin()
+            r_al.push_chip(x)
+            ci_al += 1u64
+        }
+        let y = r_al.eval_host(bank)
+        if h >= skip { buf[h - skip] = y }
+    }
+    let w_sum: f64 = 0.0
+    let win = Vec.filled<f64>(n_fft, 0.0)
+    for n in 0..n_fft {
+        let ph = retake.instruments.TAU * n.to_f64() / n_fft.to_f64()
+        let w = 0.35875 - 0.48829 * ph.cos() + 0.14128 * (2.0 * ph).cos() - 0.01168 * (3.0 * ph).cos()
+        win[n] = w
+        w_sum += w
+    }
+    let fund_mag: f64 = 0.0
+    let max_spur: f64 = 0.0
+    for bin in 1..(n_fft / 2) {
+        let re: f64 = 0.0
+        let im: f64 = 0.0
+        for n in 0..n_fft {
+            let ang = retake.instruments.TAU * bin.to_f64() * n.to_f64() / n_fft.to_f64()
+            let xw = buf[n] * win[n]
+            re += xw * ang.cos()
+            im -= xw * ang.sin()
+        }
+        let mag = 2.0 * (re * re + im * im).sqrt() / w_sum
+        if bin == 80u64 {
+            fund_mag = mag
+        } else if bin < 76u64 || bin > 84u64 {
+            if mag > max_spur { max_spur = mag }
+        }
+    }
+    let spur_rel_db = 20.0 * std.f64.log10(std.f64.max(max_spur / std.f64.max(fund_mag, 1.0e-12), 1.0e-12))
+    assert fund_mag > 0.95
+    assert spur_rel_db < -75.0
+
+    // 4) Split-block continuity: contiguous vs uneven chunks are bit-identical
+    let r_full = Dx7ChipResampler.new()
+    let r_split = Dx7ChipResampler.new()
+    let full_out = Vec.filled<f64>(256, 0.0)
+    let cf: u64 = 0
+    for h in 0..256u64 {
+        let need = r_full.advance_host_step()
+        for _ in 0..need {
+            r_full.push_chip((retake.instruments.TAU * 1370.0 * cf.to_f64() * DX7_INV_CHIP_RATE).sin())
+            cf += 1u64
+        }
+        full_out[h] = r_full.eval_host(bank)
+    }
+    let chunks: [u64; 5] = [11, 37, 64, 93, 51]
+    let pos: u64 = 0
+    let cs: u64 = 0
+    for c in 0..5u64 {
+        for _ in 0..chunks[c] {
+            let need = r_split.advance_host_step()
+            for _ in 0..need {
+                r_split.push_chip((retake.instruments.TAU * 1370.0 * cs.to_f64() * DX7_INV_CHIP_RATE).sin())
+                cs += 1u64
+            }
+            assert r_split.eval_host(bank) == full_out[pos]
+            pos += 1u64
+        }
+    }
+    assert pos == 256u64
+}
+
+// ============================================================================
+// 6. Numerical Safety, Determinism, Exact max_frames Prefix, Provenance & Legacy
+// ============================================================================
+
+test "circuit dxxx safety determinism prefix and legacy invariance" {
+    let prof = mk1_profile()
+    let prof_nom = mk1_nominal_profile()
+
+    // --- A. Determinism & unit seed variation ---
+    let t1 = mk_trig([261.63, 329.63], 0.16, 0.9, 8801)
+    let r1 = play_model_detail(t1, epiano1(), prof)
+    let r2 = play_model_detail(t1, epiano1(), prof)
+    assert r1.is_clean()
+    assert_sounds_bit_identical(r1.raw, r2.raw)
+    assert_sounds_bit_identical(r1.hosted, r2.hosted)
+
+    // Different unit_seed produces deterministic distinct analog board trim (when tolerance_scale > 0)
+    let prof_u2 = retake.instruments.circuit.ModelProfile { unit_seed: 0xDEADBEEF12345678u64, ..prof }
+    let r_u2 = play_model_detail(t1, epiano1(), prof_u2)
+    let u_diff: f64 = 0.0
+    for i in 0..r1.raw.samples.len() {
+        let d = r1.raw.samples[i].to_f64() - r_u2.raw.samples[i].to_f64()
+        u_diff += d * d
+    }
+    assert u_diff > 0.0
+
+    // --- B. Truthful provenance tags (never claim HardwareValidated without real captures) ---
+    assert r1.volts_per_unit == 2.5
+    assert r1.blocks.len() == 4
+    for b in r1.blocks {
+        assert b.provenance != .HardwareValidated
+    }
+
+    // --- C. Named traces present on hosted & raw ---
+    assert has_named_trace(r1.hosted, "pitch")
+    assert has_named_trace(r1.hosted, "level")
+    assert has_named_trace(r1.hosted, "fm_index")
+    assert has_named_trace(r1.raw, "pitch")
+
+    // --- D. Exact max_frames prefix invariant ---
+    let cap_n: u64 = 2048
+    let t_full = mk_trig([220.0, 329.63], 0.25, 0.9, 8802, 0)
+    let t_cap = mk_trig([220.0, 329.63], 0.25, 0.9, 8802, cap_n)
+    let s_full = play_model(t_full, bass1(), prof)
+    let s_cap = play_model(t_cap, bass1(), prof)
+    assert s_cap.frames() == cap_n
+    assert s_full.frames() > cap_n
+    for i in 0..(cap_n * 2u64) {
+        assert s_cap.samples[i] == s_full.samples[i]
+    }
+
+    // --- E. Numerical safety: minimum gate, silence, extreme pitches, streaming 10-second fb=7 soak ---
+    let min_gate_t = mk_trig([440.0], 0.0005, 0.9, 8803)
+    let s_min = play_model_detail(min_gate_t, epiano1(), prof_nom)
+    assert s_min.is_clean() && s_min.limiter.non_finite_count == 0
+
+    let sil_t = mk_trig([261.63], 0.05, 0.0, 8804)
+    let s_sil = play_model_detail(sil_t, epiano1(), prof_nom)
+    assert s_sil.is_clean()
+    for x in s_sil.hosted.samples { assert x == 0.0 }
+
+    let lo_t = mk_trig([27.5], 0.08, 0.9, 8805)
+    let hi_t = mk_trig([4186.0], 0.08, 0.9, 8806)
+    assert play_model_detail(lo_t, bass1(), prof_nom).is_clean()
+    assert play_model_detail(hi_t, tubular_bells(), prof_nom).is_clean()
+
+    // Streaming long-run stability check (Alg 4 3-op feedback loop at fb=7 + BA9221 DAC, zero big allocations)
+    let tbl = Dx7OpsTables.new()
+    let sc4 = build_alg_schedule(3)
+    let sv_soak = Dx7FastVoiceState {}
+    let dac_soak = Dx7Ba9221Dac.new(7, 14500.0, [1.0, 1.0, 1.0, 1.0], 0.0)
+    let soak_incs: [u64; 6] = [149950, 150050, 299900, 150000, 449850, 150100]
+    let soak_atts: [i64; 6] = [0, 64, 32, 0, 16, 0]
+    let no_mute: [bool; 6] = [false; 6]
+    let peak_soak: f64 = 0.0
+    // 100,000 chip frames (>2.0 seconds of continuous worst-case fb=7 3-op feedback)
+    for _ in 0..100000u64 {
+        let acc = sv_soak.step_fast(tbl, sc4, 7, soak_incs, soak_atts, no_mute)
+        let in15 = normalize_carrier_acc_to_15(acc, sc4.carrier_count)
+        let y = dac_soak.tick_chip(in15)
+        assert y.is_finite()
+        if y.abs() > peak_soak { peak_soak = y.abs() }
+    }
+    assert peak_soak > 0.1 && peak_soak < 1.5
+
+    // --- F. Legacy play(t, patch) & dac_mode invariance ---
+    let leg_t = mk_trig([261.63, 329.63], 0.12, 0.9, 8810)
+    let leg_cap_t = mk_trig([261.63, 329.63], 0.12, 0.9, 8810, 1024)
+    let p_m0 = Patch { dac_mode: 0, ..epiano1() }
+    let p_m1 = Patch { dac_mode: 1, ..epiano1() }
+    let p_m2 = Patch { dac_mode: 2, ..epiano1() }
+    let l0a = play(leg_t, p_m0)
+    let l0b = play(leg_t, p_m0)
+    let l0c = play(leg_cap_t, p_m0)
+    let l1 = play(leg_t, p_m1)
+    let l2 = play(leg_t, p_m2)
+    assert_sounds_bit_identical(l0a, l0b)
+    for i in 0..2048u64 { assert l0c.samples[i] == l0a.samples[i] }
+    // Distinct legacy dac_mode behaviors remain preserved
+    let d01: f64 = 0.0
+    let d12: f64 = 0.0
+    for i in 0..l0a.samples.len() {
+        let a = l0a.samples[i].to_f64() - l1.samples[i].to_f64()
+        let b = l1.samples[i].to_f64() - l2.samples[i].to_f64()
+        d01 += a * a
+        d12 += b * b
+    }
+    assert d01 > 0.0 && d12 > 0.0
+    // New Mk1 defaulted fields do NOT change legacy play(t, patch) by a single bit
+    let p_mk1_extra = Patch { pitch_l1: 90, lfo_wave: 0, dac_volume: 2, ..p_m0 }
+    assert_sounds_bit_identical(l0a, play(leg_t, p_mk1_extra))
+    // Legacy profile routed through play_model matches play() bit-identically
+    assert_sounds_bit_identical(l0a, play_model(leg_t, p_m0, retake.instruments.circuit.ModelProfile.for_rev(.Legacy)))
+}

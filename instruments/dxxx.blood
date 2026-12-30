@@ -48,6 +48,17 @@ pub struct Patch {
     pub dac_mode: i64 = 0,
     pub ops: [Op; 6] = [Op {}, Op {}, Op {}, Op {}, Op {}, Op {}],
     pub output_gain: f64 = 0.88,
+    // --- Optional DX7 Mk1 component-model fields (defaulted so legacy constructors & play() are unchanged) ---
+    /// Pitch EG rates R1..R4 (0..99). Unused by legacy `play`.
+    pub pitch_r1: i64 = 99, pub pitch_r2: i64 = 99, pub pitch_r3: i64 = 99, pub pitch_r4: i64 = 99,
+    /// Pitch EG target levels L1..L4 (0..99; 50 = neutral 0 semitones). Unused by legacy `play`.
+    pub pitch_l1: i64 = 50, pub pitch_l2: i64 = 50, pub pitch_l3: i64 = 50, pub pitch_l4: i64 = 50,
+    /// DX7 Mk1 LFO waveform (0=Tri, 1=SawDown, 2=SawUp, 3=Square, 4=Sine, 5=S&H). Unused by legacy `play`.
+    pub lfo_wave: i64 = 4,
+    /// DX7 Mk1 LFO key sync (true = restart LFO phase on trigger). Unused by legacy `play`.
+    pub lfo_key_sync: bool = true,
+    /// BA9221 3-bit reference voltage volume ladder setting (0..7; 7 = 0 dB full reference). Unused by legacy `play`.
+    pub dac_volume: i64 = 7,
 }
 
 // --- Factory Presets (exact Yamaha ROM1A parameters from DX7Patch.cpp) ---
@@ -598,4 +609,340 @@ pub fn play_tape(t: retake.engine.Trigger) -> retake.engine.Sound {
         out.set(i, l, r)
     }
     out
+}
+
+// ============================================================================
+// Opt-in DX7 Mk1 Component Model Entry Points (YM21280 OPS + YM21290 EGS + BA9221 DAC)
+// ============================================================================
+
+/// Default DX7 Mk1 component-model profile (Digital reconstruction + BA9221 output circuit).
+pub fn mk1_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile.for_rev(.Dx7Mk1)
+}
+
+/// Clean nominal DX7 Mk1 bench profile (zero component tolerance spread, noise disabled).
+pub fn mk1_nominal_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile.nominal(.Dx7Mk1)
+}
+
+/// Per-voice control & timing bundle clocked strictly at DX7_CHIP_RATE_HZ (~49,096.354 Hz).
+@derive(Copy)
+priv struct Dx7VoiceControl {
+    midi_note: i64 = 60,
+    base_hz: f64 = 261.625565,
+    static_lvl: [i64; 6] = [4064; 6],
+    base_incs_24: [u64; 6] = [0; 6],
+    muted: [bool; 6] = [false; 6],
+    envs: [Dx7Mk1Eg; 6] = [
+        Dx7Mk1Eg {}, Dx7Mk1Eg {}, Dx7Mk1Eg {},
+        Dx7Mk1Eg {}, Dx7Mk1Eg {}, Dx7Mk1Eg {},
+    ],
+    pitch_eg: Dx7PitchEg = Dx7PitchEg {},
+    lfo: Dx7Lfo = Dx7Lfo {},
+}
+
+priv fn Dx7VoiceControl.new(
+    p: Patch,
+    pitch_hz: f64,
+    vel_gain: f64,
+    voice_seed: u64,
+) -> Dx7VoiceControl {
+    let transpose_semi = (p.transpose - 24).to_f64()
+    let midi_f = retake.instruments.hz_to_midi(pitch_hz)
+    let midi_i = std.num.clamp(midi_f.round().to_i64(), 0, 127)
+    let base_hz = retake.instruments.midi_to_hz(midi_f + transpose_semi)
+
+    let static_lvl: [i64; 6] = [0; 6]
+    let base_incs_24: [u64; 6] = [0; 6]
+    let muted: [bool; 6] = [false; 6]
+    let envs: [Dx7Mk1Eg; 6] = [
+        Dx7Mk1Eg.new(p.ops[0], midi_i), Dx7Mk1Eg.new(p.ops[1], midi_i),
+        Dx7Mk1Eg.new(p.ops[2], midi_i), Dx7Mk1Eg.new(p.ops[3], midi_i),
+        Dx7Mk1Eg.new(p.ops[4], midi_i), Dx7Mk1Eg.new(p.ops[5], midi_i),
+    ]
+    for op in 0..6u64 {
+        let op_p = p.ops[op]
+        static_lvl[op] = op_static_level_int(op_p, midi_i, vel_gain)
+        let f0 = op_frequency_mk1(base_hz, op_p, midi_i, 0)
+        base_incs_24[op] = hz_to_phase_inc_24(f0)
+        muted[op] = !op_p.enabled || op_p.level <= 0
+    }
+    let pitch_eg = Dx7PitchEg.new(
+        p.pitch_r1, p.pitch_r2, p.pitch_r3, p.pitch_r4,
+        p.pitch_l1, p.pitch_l2, p.pitch_l3, p.pitch_l4,
+    )
+    let lfo = Dx7Lfo.new(
+        p.lfo_wave, p.lfo_speed, p.lfo_delay, p.lfo_pmd, p.lfo_amd, p.lfo_pms,
+        p.lfo_key_sync, voice_seed,
+    )
+    Dx7VoiceControl { midi_note: midi_i, base_hz, static_lvl, base_incs_24, muted, envs, pitch_eg, lfo }
+}
+
+/// Core DX7 Mk1 component-model renderer.
+/// When `use_slot_reference == false`, runs the fast per-voice `Dx7FastVoiceState.step_fast` path;
+/// when `use_slot_reference == true`, runs the explicit 6-slot `Dx7SlotVoiceState.step_reference` path.
+/// Both paths are verified 100% bit-identical on raw and hosted outputs.
+priv fn render_mk1_internal(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+    use_slot_reference: bool,
+) -> retake.instruments.circuit.CircuitOutput {
+    if profile.rev == .Legacy {
+        let leg = play(t, p)
+        let stats = retake.instruments.circuit.LimiterStats { total_samples: leg.samples.len() }
+        for i in 0..leg.samples.len() {
+            let v = leg.samples[i].to_f64()
+            if !v.is_finite() {
+                stats.non_finite_count += 1
+            } else {
+                let av = v.abs()
+                if av > stats.max_raw_peak { stats.max_raw_peak = av }
+                if av > stats.max_hosted_peak { stats.max_hosted_peak = av }
+            }
+        }
+        return retake.instruments.circuit.CircuitOutput {
+            raw: leg.clone(),
+            hosted: leg,
+            limiter: stats,
+            solver: retake.instruments.circuit.SolverStats {},
+            profile,
+            blocks: [
+                retake.instruments.circuit.BlockTag.new("dxxx_legacy", .Approximation, "Frozen legacy floating-point DXXX engine"),
+            ],
+            volts_per_unit: 1.0,
+        }
+    }
+
+    let tbl = Dx7OpsTables.new()
+    let sched = build_alg_schedule(p.algorithm)
+    let bank = Dx7ResamplerBank.new()
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_voices = pitches.len()
+
+    // Estimate release tail from slowest carrier R4 (capped to 2.5 s matching legacy duration contract)
+    let slowest_r4: i64 = 99
+    for op in 0..6u64 {
+        if (sched.carrier_mask & (1u64 << op)) != 0u64 {
+            if p.ops[op].r4 < slowest_r4 { slowest_r4 = p.ops[op].r4 }
+        }
+    }
+    let est_rel = std.f64.clamp(0.0006 * std.f64.exp2((99.0 - slowest_r4.to_f64()) * 0.168) * 3.0, 0.04, 2.5)
+    let raw = retake.engine.Sound.new_capped(t.gate + est_rel + 0.02, t.max_frames)
+    let n_frames = raw.frames()
+
+    // Per-voice chip-clocked control + OPS states (deterministic from unit_seed + event seed)
+    let ctrls: Vec<Dx7VoiceControl> = Vec.with_capacity<Dx7VoiceControl>(n_voices)
+    let slot_voices: Vec<Dx7SlotVoiceState> = Vec.with_capacity<Dx7SlotVoiceState>(n_voices)
+    let fast_voices: Vec<Dx7FastVoiceState> = Vec.with_capacity<Dx7FastVoiceState>(n_voices)
+    for k in 0..n_voices {
+        let ev_seed = retake.instruments.circuit.event_component_seed(t.seed, k, 1)
+        let vc = Dx7VoiceControl.new(p, pitches[k], t.gain, ev_seed)
+        ctrls.push(vc)
+        let init_phases: [u64; 6] = [0; 6]
+        if !p.osc_key_sync {
+            let prng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(t.seed, k, 2))
+            for op in 0..6u64 {
+                init_phases[op] = (prng.unit() * DX7_PHASE_MOD.to_f64()).floor().to_u64() & DX7_PHASE_MASK
+            }
+        }
+        slot_voices.push(Dx7SlotVoiceState { phase_acc: init_phases })
+        fast_voices.push(Dx7FastVoiceState { phase_acc: init_phases })
+    }
+
+    // Unit-specific BA9221 output board trims (exact nominal when profile.tolerance_scale == 0.0)
+    let sf_trims: [f64; 4] = [
+        retake.instruments.circuit.component_spread(profile.unit_seed, 0, 100, 0.002, profile.tolerance_scale),
+        retake.instruments.circuit.component_spread(profile.unit_seed, 0, 101, 0.002, profile.tolerance_scale),
+        retake.instruments.circuit.component_spread(profile.unit_seed, 0, 102, 0.002, profile.tolerance_scale),
+        retake.instruments.circuit.component_spread(profile.unit_seed, 0, 103, 0.002, profile.tolerance_scale),
+    ]
+    let lpf_fc = 14500.0 * retake.instruments.circuit.component_spread(profile.unit_seed, 0, 200, 0.04, profile.tolerance_scale)
+    let zero_off_lsb = retake.instruments.circuit.component_offset(profile.unit_seed, 0, 201, 0.15, profile.tolerance_scale)
+    let vol_step = std.num.clamp(p.dac_volume, 0, 7).to_u64()
+    let dac = Dx7Ba9221Dac.new(vol_step, lpf_fc, sf_trims, zero_off_lsb)
+    let resamp = Dx7ChipResampler.new()
+
+    // Independent thermal / analog output floor noise stream (~ -84 dBFS when noise_enabled)
+    let noise_rng = retake.engine.Rng.new(retake.instruments.circuit.noise_stream_seed(profile.unit_seed, t.seed, 1))
+
+    // Gate duration in exact native chip ticks (independent of host 48 kHz clock)
+    let gate_chip_ticks = (std.f64.max(t.gate, 0.0) * DX7_CHIP_RATE_HZ).round().to_u64()
+    let chip_tick: u64 = 0
+    let chord_bus_scale = 1.0 / (std.num.max(n_voices, 1u64).to_f64()).sqrt()
+
+    // Cached trace values updated from chip clock (captured into Sound traces per host frame)
+    let last_pitch_hz = Vec.filled<f64>(n_voices, 261.625565)
+    let last_carrier_env: f64 = 0.0
+    let last_mod_idx: f64 = 0.0
+
+    for i in 0..n_frames {
+        let need_chips = resamp.advance_host_step()
+        for _ in 0..need_chips {
+            let gate_open = chip_tick < gate_chip_ticks
+            let bus_volts: f64 = 0.0
+
+            for k in 0..n_voices {
+                let vc = ctrls[k]
+                vc.lfo.tick_chip()
+                let peg_log = vc.pitch_eg.tick_chip(gate_open)
+                let lfo_pm_log = vc.lfo.pm_log_oct()
+                let total_pm_log = peg_log + lfo_pm_log
+
+                let attens_12: [i64; 6] = [OPS_ATTEN12_MASK; 6]
+                let incs_24: [u64; 6] = vc.base_incs_24
+                let car_env_sum: f64 = 0.0
+                let mod_env_sum: f64 = 0.0
+
+                for op in 0..6u64 {
+                    let op_p = p.ops[op]
+                    let eg_lvl = vc.envs[op].tick_chip(gate_open)
+                    let am_att = vc.lfo.am_atten_12(op_p.ams)
+                    let att12 = eg_to_attenuation_12(eg_lvl, vc.static_lvl[op], am_att, op_p.enabled, op_p.level)
+                    attens_12[op] = att12
+
+                    if total_pm_log != 0i64 && !op_p.fixed {
+                        let f_mod = op_frequency_mk1(vc.base_hz, op_p, vc.midi_note, total_pm_log)
+                        incs_24[op] = hz_to_phase_inc_24(f_mod)
+                    }
+
+                    if k == 0u64 && !vc.muted[op] && att12 < OPS_ATTEN12_MASK {
+                        let lin = std.f64.exp2(-(att12.to_f64()) / 256.0)
+                        if (sched.carrier_mask & (1u64 << op)) != 0u64 {
+                            car_env_sum += lin
+                        } else {
+                            mod_env_sum += lin
+                        }
+                    }
+                }
+
+                // Execute either explicit 6-slot reference or bit-identical fast per-voice path
+                let voice_acc: i64 = if use_slot_reference {
+                    let sv = slot_voices[k]
+                    let acc = sv.step_reference(tbl, sched, p.feedback, incs_24, attens_12, vc.muted)
+                    slot_voices[k] = sv
+                    acc
+                } else {
+                    let fv = fast_voices[k]
+                    let acc = fv.step_fast(tbl, sched, p.feedback, incs_24, attens_12, vc.muted)
+                    fast_voices[k] = fv
+                    acc
+                }
+
+                // TDM emission of this voice's carrier bus through BA9221 12-bit DAC + SF switches
+                let voice_in15 = normalize_carrier_acc_to_15(voice_acc, sched.carrier_count)
+                let dac_word = ba9221_encode(voice_in15, dac.vol_step, dac.sf_trims, dac.zero_offset_lsb)
+                if k == 0u64 {
+                    if dac_word.sf_exp != dac.prev_sf_exp {
+                        dac.sf_transitions += 1u64
+                        dac.prev_sf_exp = dac_word.sf_exp
+                    }
+                    dac.last_word = dac_word
+                    last_carrier_env = car_env_sum / sched.carrier_count.to_f64()
+                    last_mod_idx = mod_env_sum
+                }
+                bus_volts += dac_word.analog_volts
+
+                let eff_hz = if total_pm_log == 0i64 {
+                    vc.base_hz
+                } else {
+                    vc.base_hz * std.f64.exp2(total_pm_log.to_f64() / 1024.0)
+                }
+                last_pitch_hz[k] = eff_hz
+                ctrls[k] = vc
+            }
+
+            // Shared analog SH1/SH2 summing bus -> 2nd-order Sallen-Key reconstruction LPF -> AC cap
+            let chip_mono = dac.tick_chip_volts(bus_volts * chord_bus_scale)
+            let noisy_mono = if profile.noise_enabled {
+                chip_mono + noise_rng.noise() * 6.3e-5
+            } else {
+                chip_mono
+            }
+            resamp.push_chip(noisy_mono)
+            chip_tick += 1u64
+        }
+
+        // Pull stateful resampled 48 kHz mono hardware line sample (L == R before host panning)
+        let y_raw = resamp.eval_host(bank)
+        raw.set(i, y_raw, y_raw)
+
+        // Emit standard Retake traces on raw (copied to hosted below)
+        if n_voices == 1u64 {
+            raw.trace("pitch", "Hz", i, last_pitch_hz[0])
+        } else {
+            for k in 0..n_voices {
+                raw.trace_note(k, "pitch", "Hz", i, last_pitch_hz[k])
+            }
+        }
+        raw.trace("level", "", i, std.f64.clamp(last_carrier_env * t.gain, 0.0, 1.0))
+        raw.trace("fm_index", "", i, last_mod_idx)
+    }
+
+    // Separate hardware mono line output (raw) from Retake host gain & safety limiter (hosted)
+    let host_gain = p.output_gain * t.gain * 0.42
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw, host_gain, 0.0, 0.50, 0.65, profile.host_limit,
+    )
+    hosted.traces = raw.traces.clone()
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: retake.instruments.circuit.SolverStats {},
+        profile,
+        blocks: [
+            retake.instruments.circuit.BlockTag.new(
+                "ym21280_ops",
+                .DigitalReconstruction,
+                "256-entry log-sine/exp ROM, 14-bit/10-bit phase, explicit 6-slot schedule, 2-stage feedback (hardware specimen unverified)",
+            ),
+            retake.instruments.circuit.BlockTag.new(
+                "ym21290_eg",
+                .DigitalReconstruction,
+                "49096.354 Hz chip-clocked integer rate counters, KLS/KRS/vel, 4-stage pitch EG, 6-wave LFO with delay",
+            ),
+            retake.instruments.circuit.BlockTag.new(
+                "ba9221_dac_output",
+                .CircuitDerived,
+                "BA9221 12-bit DAC + 2-bit SF external gain switches + 3-bit Vref + SH1/SH2 + 2nd-order Sallen-Key LPF (2.5 Vpk = 1.0)",
+            ),
+            retake.instruments.circuit.BlockTag.new(
+                "chip_to_host_resampler",
+                .Approximation,
+                "Stateful 24-tap Blackman-Harris polyphase resampler 49096.354 Hz -> 48000 Hz (11.24 host-sample latency)",
+            ),
+        ],
+        volts_per_unit: 2.5,
+    }
+}
+
+/// Opt-in DX7 Mk1 component-model render exposing both raw hardware line output and Retake hosted output
+/// with limiter activity and truthful per-block provenance labels (uses the verified fast per-voice path).
+pub fn play_model_detail(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    render_mk1_internal(t, p, profile, false)
+}
+
+/// Slot-ordered reference renderer (explicit 6-slot schedule) for bit-exact equivalence verification.
+pub fn play_model_reference_detail(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    render_mk1_internal(t, p, profile, true)
+}
+
+/// Opt-in DX7 Mk1 component-model entry point matching Retake's instrument contract.
+/// Keeps legacy `play(t, patch)` and `dac_mode` 100% unchanged.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.engine.Sound {
+    play_model_detail(t, p, profile).hosted
 }

@@ -1,0 +1,171 @@
+/// The screen of the piano roll: keys or sounds at the left, the notes on the song's bar grid.
+namespace retake.app
+
+fn roll_id() -> ui.Id { ui.key("root").child("body").child("roll") }
+
+/// The keyboard, or the names of the sounds.
+priv fn roll_keys(mut v: ui.View<Msg>, p: Palette, view: RollView, row_h: f32, first: u64, after: u64) {
+    let label = v.style(ui.Style { font: ui.Font.sized(std.f32.min(row_h - 1.0, 11.0), ui.FACE_MEDIUM), color: .Some(p.muted) })
+    let octave = v.style(ui.Style { font: ui.Font.sized(std.f32.min(row_h - 1.0, 11.0), ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let white = fill_st(mut v, ui.Color.mix_srgb(p.panel, p.text, if p.dark { 0.78 } else { 0.04 }))
+    let black = fill_st(mut v, if p.dark { p.bg } else { p.text })
+    let edge = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+    for r in first..after {
+        let row = view.rows[r]
+        v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center, gap: 8.0, style: edge }) { mut v =>
+            if row.midi is .Some(m) {
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                if m % 12 == 0 { v.text("n", row.name, octave) } else if row_h >= 14.0 && !black_key(m) { v.text("n", row.name, label) }
+                v.row("key", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: row_h - 1.0 }, style: white }) { mut v =>
+                    v.rect("face", ui.Box { w: .Fixed { pt: if black_key(m) { 30.0 } else { 0.0 } }, h: .Fill, style: black })
+                }
+            } else {
+                line(mut v, "n", row.name, std.f32.min(row_h - 1.0, 12.0), p.text, 168.0)
+            }
+        }
+    }
+}
+
+priv fn roll_canvas(mut v: ui.View<Msg>, s: State, p: Palette, t: TakeView, r: Roll, view: RollView, w: f32, h: f32, row_h: f32, first: u64, after: u64) {
+    let tris: Vec<ui.engine.TriInst> = []
+    let dark_key = ui.Color.scale_alpha(p.text, if p.dark { 0.012 } else { 0.035 })
+    for k in first..after {
+        let y = (k - first).to_f32() * row_h
+        let shade = match view.rows[k].midi { .Some(m) => black_key(m), .None => k % 2 == 1 }
+        if shade { quad(mut tris, 0.0, y, y + row_h, w, y, y + row_h, dark_key) }
+        // The line below a C separates the octaves.
+        let octave = match view.rows[k].midi { .Some(m) => m % 12 == 0, .None => true }
+        if octave { quad(mut tris, 0.0, y + row_h - 1.0, y + row_h, w, y + row_h - 1.0, y + row_h, p.line) }
+    }
+    let bottom = (after - first).to_f32() * row_h
+    grid_lines(mut tris, t, r.span, w, 0.0, bottom, ui.Color.scale_alpha(p.text, if p.dark { 0.02 } else { 0.06 }), ui.Color.scale_alpha(p.text, if p.dark { 0.07 } else { 0.18 }), s.join)
+    // Where the pattern starts again.
+    let c = view.clip
+    let loop_bars = std.num.max(c.loop_bars, 1)
+    for k in 1..c.bars {
+        if (c.skip + k) % loop_bars != 0 { continue }
+        let x = r.span.x(c.start + k.to_f32() * t.bar_s(), w)
+        if x > 0.0 && x < w - 2.0 { quad(mut tris, x, 0.0, bottom, x + 2.0, 0.0, bottom, p.block) }
+    }
+    let hue = lane_hue(p, view.lane)
+    for n in view.notes {
+        if n.row < first || n.row >= after { continue }
+        let x0 = r.span.x(n.start, w)
+        let x1 = std.f32.max(r.span.x(n.start + n.len, w) - 1.0, x0 + 3.0)
+        if x1 <= 0.0 || x0 >= w { continue }
+        x0 = std.f32.max(x0, 0.0)
+        x1 = std.f32.min(x1, w)
+        let y0 = (n.row - first).to_f32() * row_h + 1.0
+        let y1 = y0 + row_h - 2.0
+        let on = r.hover is .Some(x) && x.note == n.note && x.row == n.row && x.at == n.start
+        if on { quad(mut tris, x0 - 1.5, y0 - 1.5, y1 + 1.5, x1 + 1.5, y0 - 1.5, y1 + 1.5, p.text) }
+        // A soft note is paler. It stays visible at any level.
+        let strength = std.f32.clamp(1.0 + n.db / 30.0, 0.4, 1.0)
+        let ink = ui.Color.mix_srgb(p.track_bg, hue, strength)
+        quad(mut tris, x0, y0, y1, x1, y0, y1, ink)
+        // The start edge keeps repeated notes apart.
+        quad(mut tris, x0, y0, y1, std.f32.min(x0 + 2.0, x1), y0, y1, ui.Color.mix_srgb(ink, p.text, 0.45))
+    }
+    v.col("notes", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: fill_st(mut v, p.track_bg) }) { mut v =>
+        v.rect("sizer", ui.Box.fill())
+        v.tris(tris.view_of())
+    }
+}
+
+fn roll_editor(mut v: ui.View<Msg>, s: State, plain: Palette, view: RollView) {
+    let .Some(t) = s.cur else { return }
+    let .Some(r) = s.roll else { return }
+    let p = lane_palette(s, plain, view.lane)
+    let w = roll_w(s)
+    let h = roll_h(s)
+    let (row_h, first, after) = roll_rows(view.rows.len(), r.top, h)
+    let c = view.clip
+    let margin = v.style(ui.Style { pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 0.0 }, bg: .Some(plain.panel) })
+    let label = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(plain.muted) })
+    v.col("roll", ui.Box.fill()) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: ROLL_TOP }, style: margin, align: .Center, gap: 14.0 }) { mut v =>
+            v.rect("hue", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 20.0 }, style: fill_st(mut v, lane_hue(p, view.lane)) })
+            line(mut v, "title", "${lane_name(s, view.lane)}   /   ${c.pattern}", 16.0, plain.text, std.f32.min(350.0, s.win_w * 0.28))
+            let bars = if c.bars == 1 { "Bar ${c.bar}" } else { "Bars ${c.bar}–${c.bar + c.bars - 1}" }
+            v.text("where", bars, label)
+            v.spacer("gap", .Fill, .Hug)
+            let words = roll_words(s, view)
+            let count = "${view.notes.len()} ${if view.notes.len() == 1 { "note" } else { "notes" }}  ·  read-only"
+            line(mut v, "read", if words.is_empty() { count } else { words }, 13.0, if words.is_empty() { plain.muted } else { plain.text }, std.f32.min(460.0, s.win_w * 0.4))
+            text_button(mut v, "close", "Close", 56.0, plain.text, plain, Msg.Close)
+        }
+        v.row("editor", ui.Box { w: .Fill, h: .Fixed { pt: ROLL_BARS + h } }) { mut v =>
+            v.col("keys", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fill, style: fill_st(mut v, plain.panel) }) { mut v =>
+                v.spacer("ruler", .Fill, .Fixed { pt: ROLL_BARS })
+                roll_keys(mut v, plain, view, row_h, first, after)
+            }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Wheel { dx: _, dy, precise } => .Send(Msg.Roll { action: .Scroll { dy, precise } }),
+                    _ => .Pass,
+                }
+            })
+            vline(mut v, "split", plain)
+            let ring = v.style(ui.Style { focus_for: v.scope_id().child("chart") })
+            v.stack("chart", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: ring }) { mut v =>
+                v.col("layers", ui.Box.fill()) { mut v =>
+                    bars(mut v, plain, t, r.span, w)
+                    roll_canvas(mut v, s, p, t, r, view, w, h, row_h, first, after)
+                }
+                if view.notes.is_empty() {
+                    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("none", "No notes sound in this clip.", label)
+                    }
+                }
+                v.row("head", ui.Box { w: .Fill, h: .Fill, style: fill_st(mut v, plain.text) }) { mut v =>
+                    v.decorative()
+                    let _ = v.live_box(0u32)
+                }
+            }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Down { .. } => if e.y < ROLL_BARS { .Send(Msg.Roll { action: .Seek { x: e.x } }) } else { .Pass },
+                    .Move => .Send(Msg.Roll { action: .Point { x: e.x, y: e.y - ROLL_BARS } }),
+                    .Leave | .Cancel => .Send(Msg.Roll { action: .Leave }),
+                    .Wheel { dx, dy, precise } => if e.mods.ctrl || e.mods.opt || e.mods.cmd {
+                        .Send(Msg.Zoom { factor: std.f32.exp(dy * 0.01), frac: e.x / e.rect.w })
+                    } else if dy.abs() > dx.abs() {
+                        .Send(Msg.Roll { action: .Scroll { dy, precise } })
+                    } else {
+                        .Send(Msg.Pan { frac: dx / e.rect.w })
+                    },
+                    _ => .Pass,
+                }
+            })
+        }
+    }
+}
+
+/// The playhead of the roll, in the coordinates of its chart.
+fn roll_live(s: State, p: Palette) -> ui.LiveBox {
+    let hidden = ui.LiveBox { fill: p.text, rect: .Some(ui.Rect.new(0.0, 0.0, 0.0, 0.0)) }
+    let .Some(r) = s.roll else { return hidden }
+    let w = roll_w(s)
+    let x = r.span.x(s.pos, w)
+    if x < 0.0 || x > w - 1.0 { return hidden }
+    ui.LiveBox { fill: p.text, rect: .Some(ui.Rect.new(x, 0.0, 1.0, ROLL_BARS + roll_h(s))) }
+}
+
+const NOTES_W: f32 = 52.0
+
+fn notes_button_id() -> ui.Id { upper_id().child("notesat").child("notes") }
+
+/// Beside Mark when a whole clip is selected. A selected note has Unlock there.
+fn notes_button(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, x: f32, y: f32) {
+    let .Some(t) = s.cur else { return }
+    if selected_clips(s, t).len() != 1 { return }
+    let love_right = x + MARK_BTN_W + 62.0 <= strip_width(lay, s.drawer)
+    let left = x - NOTES_W - 4.0 - if love_right { 0.0 } else { 62.0 }
+    if left < lay.time_x { left = x + MARK_BTN_W + 66.0 }
+    if left + NOTES_W > strip_width(lay, s.drawer) { return }
+    let at = v.style(ui.Style { pad: ui.Insets { left, top: y, right: 0.0, bottom: 0.0 } })
+    v.col("notesat", ui.Box { w: .Fixed { pt: left + NOTES_W }, style: at }) { mut v =>
+        let look = v.style(ui.Style { font: ui.Font.sized(13.0, 0u8), color: .Some(p.text), bg: .Some(p.fill), hover_bg: .Some(p.track), border: .Some(p.track), border_w: 1.0, text_align: .Some(ui.TextAlign.Center), radius: 7.0, pad: ui.Insets.zero(), focus_for: v.scope_id().child("notes") })
+        v.button_box("notes", "Notes", .Fixed { pt: NOTES_W }, .Fixed { pt: 24.0 }, look, Msg.Roll { action: .Toggle })
+    }
+}

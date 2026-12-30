@@ -32,7 +32,23 @@ pub fn validate_song(s: Song) -> Vec<Problem> {
             report(mut out, "lanes[${i}].id", "a lane id is small letters, digits, _ or -, not \"${l.id}\"")
         }
         if !lane_ids.insert(l.id.clone()) { report(mut out, "lanes[${i}].id", "lane \"${l.id}\" is declared twice") }
-        if l.sounds.is_empty() { report(mut out, "lanes[${i}].sounds", "a lane needs at least one sound") }
+        if !l.is_bus() && l.sounds.is_empty() { report(mut out, "lanes[${i}].sounds", "a lane needs at least one sound") }
+    }
+    for i in 0..s.lanes.len() {
+        let l = s.lanes[i]
+        if l.group is .Some(g) {
+            if l.is_bus() {
+                report(mut out, "lanes[${i}].group", "bus lane \"${l.id}\" cannot belong to another group")
+            } else if g == l.id {
+                report(mut out, "lanes[${i}].group", "lane \"${l.id}\" cannot group into itself")
+            } else if s.lane_index(g) is .Some(ti) {
+                if !s.lanes[ti].is_bus() {
+                    report(mut out, "lanes[${i}].group", "group \"${g}\" must be a bus lane (set \"bus\": true)")
+                }
+            } else {
+                report(mut out, "lanes[${i}].group", "there is no bus lane \"${g}\"")
+            }
+        }
     }
     let names: Set<str> = Set.new()
     for i in 0..s.patterns.len() {
@@ -87,6 +103,10 @@ priv fn validate_pattern(s: Song, i: u64, mut out: Vec<Problem>) {
     let lane: u64 = 0
     if s.lane_index(p.lane) is .Some(n) {
         lane = n
+        if s.lanes[n].is_bus() {
+            report(mut out, "${here}.lane", "bus lane \"${p.lane}\" cannot hold patterns")
+            return
+        }
     } else {
         report(mut out, "${here}.lane", "there is no lane \"${p.lane}\"")
         return

@@ -1,0 +1,273 @@
+namespace retake.instruments.bl1
+
+// FableSynth BL-1 (BassEngine.cpp, AGPL-3.0). Retake supplies the gate,
+// starting pitch and tempo. Each trigger starts a fresh monophonic voice.
+const SR: f64 = 48000.0
+
+priv struct Svf {
+    band: f64 = 0.0,
+    low: f64 = 0.0,
+}
+
+priv fn limit_state(x: f64) -> f64 {
+    if x.abs() <= 3.0 { return x }
+    let excess = x.abs() - 3.0
+    let y = 3.0 + excess / (1.0 + excess / 3.0)
+    if x < 0.0 { -y } else { y }
+}
+
+priv fn Svf.tick(mut s: Svf, x: f64, g: f64, k: f64, mode: i64, saturate: bool) -> f64 {
+    let bp = (s.band + g * (x - s.low)) / (1.0 + g * (g + k))
+    let lp = s.low + g * bp
+    s.band = 2.0 * bp - s.band
+    s.low = 2.0 * lp - s.low
+    if saturate {
+        s.band = limit_state(s.band)
+        s.low = limit_state(s.low)
+    }
+    if mode == 2 { k * bp } else if mode == 3 { x - k * bp - lp }
+    else if mode == 4 { x - k * bp } else { lp }
+}
+
+priv struct Channel {
+    pre: retake.instruments.fablesynth.DriveOs4 = retake.instruments.fablesynth.DriveOs4 {},
+    first: Svf = Svf {},
+    second: Svf = Svf {},
+    dc: retake.instruments.DcBlocker = retake.instruments.DcBlocker { coeff: 0.9998 },
+    low: f64 = 0.0,
+    post: retake.instruments.fablesynth.DriveOs4 = retake.instruments.fablesynth.DriveOs4 {},
+}
+
+priv struct Drive {
+    gain: f64,
+    comp: f64,
+    mix: f64,
+    tape: bool = false,
+    tone: f64 = 0.0,
+}
+
+priv fn Channel.tick(mut c: Channel, x: f64, amp: f64, g: f64, k: f64, mode: i64,
+    saturate: bool, pre: Drive, post: Drive) -> f64 {
+    let v = c.pre.run(x, pre.mix > 0.0, pre.mix > 0.0, pre.mix, pre.gain, pre.comp)
+    let y = c.first.tick(v, g, k, mode, saturate)
+    if mode == 1 { y = c.second.tick(y, g, 2.0, 0, saturate) }
+    y = c.dc.process(y * amp)
+    if post.mix > 0.0 {
+        y = c.post.run(y, true, true, post.mix, post.gain, post.comp, post.tape)
+        if post.tone != 0.0 {
+            c.low += (1.0 - std.f64.exp(-std.f64.TAU * 1000.0 / SR)) * (y - c.low)
+            y += post.tone * (y - c.low)
+        }
+    }
+    y
+}
+
+priv fn lfo(shape: i64, phase: f64, hold: f64) -> f64 {
+    if shape == 1 { return 1.0 - 4.0 * (phase - 0.5).abs() }
+    if shape == 2 { return 1.0 - 2.0 * phase }
+    if shape == 3 { return if phase < 0.5 { 1.0 } else { -1.0 } }
+    if shape == 4 { return hold }
+    std.f64.sin(std.f64.TAU * phase)
+}
+
+priv fn morph(data: [f32], a: u64, b: u64, frac: f64, phase: f64) -> f64 {
+    let x = retake.instruments.fablesynth.read_hermite_wt(data, a, phase)
+    let y = retake.instruments.fablesynth.read_hermite_wt(data, b, phase)
+    x + (y - x) * frac
+}
+
+priv fn render(t: retake.engine.Trigger, p: Patch, table: retake.instruments.fablesynth.Wavetable,
+    square: [f32]) -> retake.engine.Sound {
+    let release = std.f64.clamp(p.aenv_rel, 0.005, 2.0)
+    let duration = t.gate + release * 2.1 + 0.15
+    let natural = (duration * SR).round().to_u64()
+    let out = retake.engine.Sound.new_capped(duration, t.max_frames)
+    let gate = (t.gate * SR).round().to_u64()
+    let target = retake.instruments.hz_to_midi(t.frequency(65.40639))
+    let note = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { target }
+    let glide = 1.0 - std.f64.exp(-16.0 / (SR * std.f64.max(0.005, p.slide_time)))
+    let velocity = if t.velocities.is_empty() { std.f64.clamp(t.gain, 0.0, 1.0) }
+        else { std.num.min(t.velocities[0], 127u64).to_f64() / 127.0 }
+    // Retake already maps the loudest key to the note level. MIDI velocity
+    // selects the BL-1 accent without attenuating that level a second time.
+    let level = t.gain
+    let accent = 0.0
+    let gain = 0.9 * level
+    let attack = 1.0 / std.f64.max(1.0, p.aenv_att * SR)
+    let decay = 1.0 - std.f64.exp(-4.5 / std.f64.max(1.0, p.aenv_dec * SR))
+    let rel = std.f64.exp(-4.5 / (release * SR))
+    let amp = 0.0
+    let amp_sm = 0.0
+    let attacking = true
+    let env_att = std.f64.max(1.0, p.fenv_att * SR)
+    let base = std.f64.max(20.0, p.flt_cut * std.f64.exp2((target + p.osc_tune - 60.0) * p.flt_track / 12.0))
+    let cut_log = std.f64.log2(base)
+    let cycles_per_sec = retake.instruments.fablesynth.lfo_div_factor(p.lfo_rate) / (if t.beat > 0.0 { t.beat } else { 0.5 })
+    let rng = retake.engine.Rng.new(t.seed)
+    let last_cycle = -1.0
+    let held = 0.0
+    let bend = 0.0
+    let wheel = 0.0
+    let pressure = 0.0
+
+    let uni = std.num.clamp(p.osc_unison, 1i64, 7i64).to_u64()
+    let phase = Vec.filled<f64>(uni, 1024.0)
+    let ratio = Vec.filled<f64>(uni, 1.0)
+    let left = Vec.filled<f64>(uni, 0.0)
+    let right = Vec.filled<f64>(uni, 0.0)
+    let osc_gain = p.osc_level * p.osc_level * 0.32 / uni.to_f64().sqrt()
+    let detune = std.f64.clamp(p.osc_detune, 0.0, 1.0) / 24.0
+    for u in 0..uni {
+        let spread = if uni == 1 { 0.0 } else { 2.0 * u.to_f64() / (uni - 1).to_f64() - 1.0 }
+        ratio[u] = std.f64.exp2(spread * detune)
+        let pan = (1.0 + spread * p.osc_spread) * std.f64.PI / 4.0
+        left[u] = osc_gain * std.f64.cos(pan)
+        right[u] = osc_gain * std.f64.sin(pan)
+    }
+    let layout = table.layout()
+    let pos = std.f64.clamp(p.osc_pos, 0.0, 1.0) * 15.0
+    let frame = pos.floor().to_u64()
+    let frac = pos - frame.to_f64()
+    let sub_phase = 0.5
+    let sub_gain = 0.35 * p.sub_level * p.sub_level
+    let sub_ratio = if p.sub_oct == -2 { 0.25 } else { 0.5 }
+    let tuning = std.f64.exp2((p.osc_tune + p.osc_fine / 100.0) / 12.0)
+    let prev = 0.0
+
+    let drive = std.f64.clamp(p.flt_drive, 0.0, 1.0)
+    let dg = 1.0 + drive * 7.0
+    let pre = Drive { gain: dg, comp: std.f64.pow(dg, -0.55), mix: std.f64.min(1.0, drive * 10.0) }
+    // Use Retake's shared oversampled shaper and chorus for the patch FX.
+    let boost = 1.0 + p.fx_drive_amt * 2.0
+    let shape = 1.0 + p.fx_drive_amt * 12.0
+    let post = Drive { gain: boost * shape, comp: 1.0 / (boost * std.f64.tanh(shape)),
+        tape: p.fx_drive_tape, tone: p.fx_drive_tone * (if p.fx_drive_tone < 0.0 { 0.5 } else { 1.0 }),
+        mix: if p.fx_drive_on { p.fx_drive_mix } else { 0.0 } }
+    let ch_l = Channel {}
+    let ch_r = Channel {}
+    let chorus = retake.instruments.fablesynth.StereoChorus.new()
+    let off: u64 = 0
+    while off < out.frames() {
+        // Always compute a full control interval, including on a capped final block.
+        let time = off.to_f64() / SR
+        note += (target - note) * glide
+        bend += (2.0 * t.pitch_bend(time) - bend) * (1.0 - std.f64.exp(-16.0 / 240.0))
+        let ctrl = 1.0 - std.f64.exp(-16.0 / 480.0)
+        wheel += ((t.cc(1, time) ?? 0.0) - wheel) * ctrl
+        pressure += ((t.control("aftertouch", time) ?? 0.0) - pressure) * ctrl
+        let root = retake.instruments.midi_to_hz(note + bend) / SR
+        if off == 0 { prev = root }
+        let max_inc = std.f64.max(root, prev)
+        let (mip, fine, blend) = retake.instruments.fablesynth.select_mip(max_inc * tuning * std.f64.exp2(detune), 11)
+        let a = layout.offset(frame, mip)
+        let b = layout.offset(frame + 1, mip)
+        let af = layout.offset(frame, fine)
+        let bf = layout.offset(frame + 1, fine)
+        let (sm, sf, sb) = retake.instruments.fablesynth.select_mip(max_inc * sub_ratio, 11)
+
+        let acc_target = if velocity >= 0.8 && off < gate { 1.0 } else { 0.0 }
+        accent += (acc_target - accent) * (1.0 - std.f64.exp(-16.0 / (0.006 * SR)))
+        let amount = accent * p.acc_amt
+        let gain_target = level * 0.9 * (1.0 + 0.7 * amount)
+        let age = (off + 16).to_f64()
+        let dec = std.f64.max(1.0, p.fenv_dec * SR * (1.0 - 0.35 * amount))
+        let env = if age < env_att { age / env_att } else { std.f64.exp(-4.5 * (age - env_att) / dec) }
+        let cycles = time * cycles_per_sec
+        if cycles.floor() != last_cycle {
+            held = rng.noise()
+            last_cycle = cycles.floor()
+        }
+        let mod = lfo(p.lfo_shape, cycles - last_cycle, held) * p.lfo_depth
+        let key = (note + bend + p.osc_tune - 60.0) * p.flt_track / 12.0
+        let hz = p.flt_cut * std.f64.exp2(key + 2.0 * mod + 2.0 * wheel + pressure)
+        base += (hz - base) * (1.0 - std.f64.exp(-16.0 * retake.instruments.LN2 / 128.0))
+        let oct = std.f64.log2(std.f64.max(20.0, base)) + 5.0 * p.flt_env * env * (1.0 + amount)
+        let dest = std.f64.clamp(oct, std.f64.log2(20.0), std.f64.log2(SR * 0.45))
+        cut_log += (dest - cut_log) * (1.0 - std.f64.exp(-16.0 / (0.002 * SR)))
+        let cutoff = std.f64.exp2(cut_log)
+        let g = std.f64.tan(std.f64.PI * cutoff / SR)
+        let res = std.f64.clamp(p.flt_res + pressure * 0.25, 0.0, 0.999)
+        let k = 2.0 - 1.93 * res
+        if p.flt_type == 1 {
+            let kk = k - 1.93 * 0.0035 * res * res * res * res
+            k = std.f64.max(0.002, 0.5 * kk * kk)
+        }
+
+        for i in off..std.num.min(off + 16, out.frames()) {
+            let inc = prev + (root - prev) * (i - off).to_f64() / 16.0
+            let l = 0.0
+            let r = 0.0
+            if inc * tuning <= 0.45 && osc_gain > 0.0 {
+                for u in 0..uni {
+                    let ph = phase[u]
+                    let v = morph(table.data.view_of(), a, b, frac, ph)
+                    if blend >= 0.001 {
+                        v += blend * (morph(table.data.view_of(), af, bf, frac, ph) - v)
+                    }
+                    l += left[u] * v
+                    r += right[u] * v
+                    phase[u] += inc * tuning * ratio[u] * 2048.0
+                    if phase[u] >= 2048.0 { phase[u] -= 2048.0 }
+                }
+            }
+            if sub_gain > 0.0 && inc * sub_ratio > 4.0 / SR && inc * sub_ratio <= 0.45 {
+                let sub = 0.0
+                if p.sub_shape == 1 {
+                    let ph = sub_phase * 4096.0
+                    let v = retake.instruments.fablesynth.read_hermite_subsq(square, sm * 4096, ph)
+                    let w = retake.instruments.fablesynth.read_hermite_subsq(square, sf * 4096, ph)
+                    sub = (v + sb * (w - v)) * 0.8
+                } else {
+                    sub = std.f64.sin(std.f64.TAU * sub_phase) * 1.2
+                }
+                l += sub * sub_gain
+                r += sub * sub_gain
+                sub_phase += inc * sub_ratio
+                if sub_phase >= 1.0 { sub_phase -= 1.0 }
+            }
+            if i >= gate {
+                amp *= rel
+                if amp < 0.0001 { amp = 0.0 }
+            } else if attacking {
+                amp += attack
+                if amp >= 1.0 {
+                    amp = 1.0
+                    attacking = false
+                }
+            } else {
+                amp += (p.aenv_sus - amp) * decay
+            }
+            amp_sm += (amp - amp_sm) * (1.0 - std.f64.exp(-1.0 / (0.0012 * SR)))
+            gain += (gain_target - gain) * (1.0 - std.f64.exp(-1.0 / (0.004 * SR)))
+            l = ch_l.tick(l, amp_sm * gain, g, k, p.flt_type, res > 0.96, pre, post)
+            r = ch_r.tick(r, amp_sm * gain, g, k, p.flt_type, res > 0.96, pre, post)
+            if p.fx_chorus_on {
+                let (cl, cr) = chorus.step(l, r, p.fx_chorus_rate, p.fx_chorus_depth, p.fx_chorus_mix)
+                l = cl
+                r = cr
+            }
+            let fade = std.f64.min(1.0, (natural - 1 - i).to_f64() / 240.0)
+            out.set(i, retake.instruments.soft_knee_limit(l * fade, 0.56, 0.68),
+                retake.instruments.soft_knee_limit(r * fade, 0.56, 0.68))
+            out.trace("level", "", i, amp_sm * gain)
+            out.trace("cutoff", "Hz", i, cutoff)
+            out.trace("pitch", "Hz", i, inc * SR)
+        }
+        prev = root
+        off += 16
+    }
+    out
+}
+
+pub fn play_bank(t: retake.engine.Trigger, p: Patch, bank: retake.instruments.fablesynth.Bank) -> retake.engine.Sound {
+    let id = std.num.clamp(p.osc_table, 0i64, 5i64).to_u64()
+    render(t, p, bank.tables[id], bank.sub_square.view_of())
+}
+
+pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    let frame = (std.f64.clamp(p.osc_pos, 0.0, 1.0) * 15.0).floor().to_u64()
+    let table = retake.instruments.fablesynth.build_table_subset(std.num.clamp(p.osc_table, 0i64, 5i64),
+        frame, std.num.min(frame + 1, 15u64), 0, 10)
+    let square: Vec<f32> = if p.sub_shape == 1 { retake.instruments.fablesynth.build_sub_square_table() } else { [] }
+    render(t, p, table, square.view_of())
+}

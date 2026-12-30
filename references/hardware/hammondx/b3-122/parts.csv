@@ -1,0 +1,13 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+GEN_91,Hammond 91-wheel synchronous generator,60 Hz motor (1200 RPM) exact gear ratios,unverified,mains-locked,26.85,Circuit-derived (S1),fixed,12 rational gear ratios (85/104 .. 108/70); A4 = 440.000 Hz exact
+LC_LINE_L1..18,Vibrato line box inductors (18 sections),145 mH (R_coil = 22 Ohm),unverified,+-5%,26.85,Circuit-derived / Approximation (S1/S3),fitted,Lumped equivalent for 18-section high-Z (~2.7 kOhm) LC line; total delay ~0.97 ms
+LC_LINE_C1..18,Vibrato line box capacitors (18 sections),20 nF,unverified,+-5%,26.85,Circuit-derived / Approximation (S1/S3),fitted,Sets tau_sec = 53.85 us and Bragg cutoff f_c = 5911 Hz
+SCANNER_ROTOR,Capacitive 16-plate rotary scanner,6.89 Hz synchronous drive,unverified,mains-locked,26.85,Circuit-derived (S1),fixed,Scans 9 taps forward/back across 16 stator positions for V1-V3 & C1-C3
+AO28_V1_12AX7,12AX7 dual triode (AO-28),B+=265V Rp=100k Rk=1.5k,unverified,tube spread +-15%,26.85,Circuit-derived (S1) / Approximation (Koren),fixed,DC bias Vp=178.70 V Vk=1.275 V Ip=0.850 mA Av=35.69 dB
+AO28_V2_12AU7,12AU7 dual triode (AO-28),B+=265V Rp=47k Rk=1.5k,unverified,tube spread +-15%,26.85,Circuit-derived (S1) / Approximation (Koren),fixed,DC bias Vp=118.14 V Vk=4.542 V Ip=3.028 mA Av=23.06 dB
+L122_V3_V4,6550 matched push-pull pair (Leslie 122),B+=430V Vg=-42V Iq=45mA/tube 40W,unverified,tube spread +-15%,26.85,Circuit-derived (S2),fixed,Class AB1 beam power tubes driving 4.3 kOhm plate-to-plate OT
+L122_RECT,5U4GB vacuum rectifier (Leslie 122),Full-wave B+ rectifier,unverified,sag provisional,26.85,Approximation,fitted,Supply sag modeled provisionally; requires burst measurements to constrain
+L122_XO_L,Leslie 122 crossover inductor,4.5 mH (DCR ~0.4 Ohm),unverified,+-10%,26.85,Circuit-derived (S2),fixed,2nd-order 800 Hz passive dividing network into 16 Ohm loads
+L122_XO_C,Leslie 122 crossover capacitor,8.8 uF non-polarized (vintage 7.8-12 uF),unverified,+-10%,26.85,Circuit-derived (S2),fixed,Sets design crossover frequency f_xo = 799.8 Hz (-3.11 dB at 800 Hz)
+L122_HORN,Jensen V21 + rotating horn,r=0.185 m; Slow 0.81 Hz / Fast 6.82 Hz,unverified,belt/motor tol,26.85,Approximation,fitted,Peak-to-peak Doppler delay 1.079 ms; fast max shift +-39.56 cents
+L122_DRUM,15-in woofer + rotating foam drum,r=0.215 m; Slow 0.69 Hz / Fast 5.92 Hz,unverified,belt/motor tol,26.85,Approximation,fitted,Counter-rotating relative to horn; peak-to-peak Doppler delay 1.254 ms

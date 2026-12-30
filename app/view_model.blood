@@ -76,8 +76,27 @@ pub struct TakeView {
     pub patterns: Vec<PatternInfo> = []
     /// Available sound names declared for each lane in song.json.
     pub lane_sounds: Vec<Vec<str>> = []
+    /// Per-lane bus flag (true for group/submix bus strips).
+    pub lane_buses: Vec<bool> = []
+    /// Per-lane optional target bus id.
+    pub lane_groups: Vec<Option<str>> = []
     /// The song writes flats, so a moved pitch does too.
     pub flats: bool = false
+}
+
+pub fn bus_lane(t: TakeView, lane: u64) -> bool {
+    lane < t.lane_buses.len() && t.lane_buses[lane]
+}
+
+pub fn lane_group_name(t: TakeView, lane: u64) -> str {
+    if lane >= t.lane_groups.len() { return "" }
+    if t.lane_groups[lane] is .Some(gid) {
+        for i in 0..t.lane_ids.len() {
+            if t.lane_ids[i] == gid && i < t.lane_names.len() { return t.lane_names[i].clone() }
+        }
+        return gid.clone()
+    }
+    ""
 }
 
 pub fn TakeView.seconds(t: TakeView) -> f32 { t.frames.to_f32() / 48000.0 }

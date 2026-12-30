@@ -1,0 +1,13 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+gen_wheel_0..90,CHASSIS_GND,V,0.0 V (AC pickup),N/A,~500 Ohm - 2 kOhm,1 to 15 mVrms per wheel,Tonewheel pickup coil terminals,pitch (Hz),internal bus normalized,Circuit-derived
+manual_bus_sum,CHASSIS_GND,V,0.0 V (AC),~10 kOhm matching xformer,~1 kOhm,10 to 200 mVrms,Drawbar matching transformer output (mono),level,internal bus normalized,Circuit-derived
+scanner_tap_0..18,CHASSIS_GND,V,0.0 V (AC),2.7 kOhm (Z0),2.7 kOhm (Z0),10 to 150 mVrms,Vibrato Line Box LC taps & scanner rotor (mono),none (bench tap),internal bus normalized,Circuit-derived
+ao28_b_plus,CHASSIS_GND,V,+265.0 V DC,N/A,~1 kOhm,+250 to +275 V DC,AO-28 power supply B+ filter node,none,N/A,Circuit-derived
+ao28_v1_plate,CHASSIS_GND,V,+178.70 V DC (I_p=0.850 mA),1 MOhm grid,52 kOhm || 100 kOhm,-40 to +40 Vpk AC,AO-28 12AX7 gain stage plate (Rp=100k Rk=1.5k),none (bench tap),N/A,Circuit-derived
+ao28_line_out,CHASSIS_GND,V,0.0 V (balanced G-G terminals),N/A,~600 Ohm balanced,-2.0 to +2.0 Vrms nominal,AO-28 G-G balanced output -> 6-pin Leslie pin 1/6 (mono),none (organ line tap),1.0 Retake raw = 1.0 Vrms ref,Circuit-derived
+leslie122_b_plus,LESLIE_GND,V,+430.0 V DC,N/A,~200 Ohm,+400 to +440 V DC (sags on loud peaks),Leslie 122 5U4GB rectifier B+ rail,none,N/A,Circuit-derived
+leslie122_6550_grid,LESLIE_GND,V,-42.0 V DC (fixed bias),220 kOhm,phase inverter,-80 to 0 Vpk,6550 push-pull control grids,none,N/A,Circuit-derived
+leslie122_amp_out,LESLIE_GND,V,0.0 V (xformer secondary),N/A,<2 Ohm (16 Ohm tap),-35 to +35 Vpk (40 W into 16 Ohm),Leslie 122 OT secondary before 800 Hz crossover (mono),none (cabinet amp tap),normalized to 1.0 raw,Circuit-derived
+leslie122_xover_horn,LESLIE_GND,V,0.0 V (AC),16 Ohm Jensen V21,crossover HP,>800 Hz band (mono),High-pass branch after 800 Hz LC crossover,none (crossover horn tap),normalized,Circuit-derived
+leslie122_xover_drum,LESLIE_GND,V,0.0 V (AC),16 Ohm 15-in woofer,crossover LP,<800 Hz band (mono),Low-pass branch after 800 Hz LC crossover,none (crossover drum tap),normalized,Circuit-derived
+leslie122_mic_lr,ACOUSTIC,Pa / V,0.0 V (AC),mic preamp,stereo pair,-1.0 to +1.0 Retake raw,Dual stereo microphones outside Leslie 122 louvers,leslie (horn sin) / raw Sound L/R,1.0 Retake sample = nominal mic 0 dB ref,Approximation

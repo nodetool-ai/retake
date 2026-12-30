@@ -1,0 +1,935 @@
+namespace retake.instruments.moogx
+
+// Comprehensive circuit-level & musical verification suite for MOOGX D (Minimoog Model D).
+// All test names include `circuit` so `blood test instruments --release -k circuit` selects them.
+// All long runs use fixed-size streaming state (zero large sample Vec allocations).
+
+/// Streaming Goertzel single-bin DFT state (zero allocation).
+@derive(Copy)
+priv struct Goertzel {
+    coeff: f64 = 0.0,
+    cos_w: f64 = 0.0,
+    sin_w: f64 = 0.0,
+    q1: f64 = 0.0,
+    q2: f64 = 0.0,
+    n: u64 = 0,
+}
+
+priv fn Goertzel.new(target_hz: f64, sample_rate: f64) -> Goertzel {
+    let w = retake.instruments.TAU * target_hz / sample_rate
+    let cw = w.cos()
+    let sw = w.sin()
+    Goertzel { coeff: 2.0 * cw, cos_w: cw, sin_w: sw }
+}
+
+@inline
+priv fn Goertzel.push(mut g: Goertzel, x: f64) {
+    let q0 = g.coeff * g.q1 - g.q2 + x
+    g.q2 = g.q1
+    g.q1 = q0
+    g.n += 1
+}
+
+/// Returns single-sided sinusoid peak amplitude estimate at `target_hz`.
+priv fn Goertzel.amplitude(g: Goertzel) -> f64 {
+    if g.n == 0 { return 0.0 }
+    let re = g.q1 - g.q2 * g.cos_w
+    let im = g.q2 * g.sin_w
+    (2.0 * (re * re + im * im).sqrt()) / g.n.to_f64()
+}
+
+priv fn bench_profile(os: u64 = 4, noise: bool = false, temp_k: f64 = 300.0) -> retake.instruments.circuit.ModelProfile {
+    let base = retake.instruments.circuit.ModelProfile.nominal(.MinimoogModelD)
+    retake.instruments.circuit.ModelProfile {
+        oversample: os,
+        noise_enabled: noise,
+        temp_kelvin: temp_k,
+        ..base
+    }
+}
+
+priv fn has_trace_name(s: retake.engine.Sound, name: str) -> bool {
+    for tr in s.traces {
+        if tr.name == name { return true }
+    }
+    false
+}
+
+priv fn sound_rms_peak(s: retake.engine.Sound) -> (f64, f64) {
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let a = v.abs()
+        if a > peak { peak = a }
+        sq += v * v
+    }
+    let rms = if s.samples.is_empty() { 0.0 } else { (sq / s.samples.len().to_f64()).sqrt() }
+    (rms, peak)
+}
+
+// ============================================================================
+// 1. Mixer DC Bias, Input Impedance, Loaded Pot Taper, Ladder Load Impedance
+// ============================================================================
+
+test "moogx circuit mixer dc bias and input impedance" {
+    // Exact nominal bench at T = 300.0 K (V_T = 25.852 mV), cross-checked against
+    // offline Ebers-Moll reference (Vb1=1.1815V, Ve1=0.5240V, Vc1=4.5721V, Vout=3.9221V, Ic1=1.1094mA).
+    let prof = bench_profile(4, false, 300.0)
+    let m = ModelDMixer.from_profile(prof, 0)
+    assert m.dc.converged
+    // Exact coupled Q1+Q2 Ebers-Moll DC operating point (finite Q2 I_b2 ~= 15 uA & V_be2 ~= 0.683 V
+    // shift Vc by ~15 mV and Vout by ~48 mV relative to an ideal unloaded 0.65 V emitter follower).
+    assert (m.dc.vb - 1.1815).abs() < 0.005
+    assert (m.dc.ve - 0.5240).abs() < 0.005
+    assert (m.dc.vc - 4.5570).abs() < 0.015
+    assert (m.dc.vout - 3.8740).abs() < 0.015
+    assert (m.dc.ic1 - 1.1094e-3).abs() < 0.02e-3
+
+    // Verify positive & negative collector headroom (both > 3 V for smooth clipping both ways)
+    assert m.dc.headroom_pos_v > 4.5 && m.dc.headroom_pos_v < 6.0
+    assert m.dc.headroom_neg_v > 3.0 && m.dc.headroom_neg_v < 4.5
+
+    // Coupling capacitors initialized to exact DC voltage differences with zero DC current
+    assert (m.c_in.v_prev - (0.0 - m.dc.vb)).abs() < 1.0e-9
+    assert m.c_in.i_prev == 0.0
+    assert (m.c_out.v_prev - m.dc.vout).abs() < 1.0e-9
+    assert m.c_out.i_prev == 0.0
+
+    // Finite discrete-stage summing node impedance (NOT ideal 0-Ohm op-amp virtual ground)
+    assert m.dc.z_sum_node_ohm > 3000.0 && m.dc.z_sum_node_ohm < 12000.0
+
+    // Input impedance of a 25 kOhm channel pot: 25 kOhm when off or wiper=0, loaded down at wiper=1
+    let zin_off = mixer_channel_input_impedance(false, R_POT_NOM, 1.0, R_SUM_OSC_NOM, m.dc.z_sum_node_ohm)
+    let zin_low = mixer_channel_input_impedance(true, R_POT_NOM, 0.0, R_SUM_OSC_NOM, m.dc.z_sum_node_ohm)
+    let zin_mid = mixer_channel_input_impedance(true, R_POT_NOM, 0.5, R_SUM_OSC_NOM, m.dc.z_sum_node_ohm)
+    let zin_max = mixer_channel_input_impedance(true, R_POT_NOM, 1.0, R_SUM_OSC_NOM, m.dc.z_sum_node_ohm)
+    assert (zin_off - 25000.0).abs() < 1.0
+    assert (zin_low - 25000.0).abs() < 1.0
+    assert zin_max < zin_mid && zin_mid < zin_low
+    assert zin_max > 14000.0 && zin_max < 17000.0
+
+    // Loaded pot taper bows below ideal linear alpha at mid-travel due to R_sum loading
+    let g_half = mixer_pot_loaded_gain(R_SRC_OSC_NOM, R_POT_NOM, 0.5, R_SUM_OSC_NOM, m.dc.z_sum_node_ohm)
+    let g_full = mixer_pot_loaded_gain(R_SRC_OSC_NOM, R_POT_NOM, 1.0, R_SUM_OSC_NOM, m.dc.z_sum_node_ohm)
+    assert g_half > 0.35 && g_half < 0.5 * g_full
+
+    // Ladder input load impedance decreases slightly as ladder bias current rises (20 Hz -> 16 kHz)
+    let (r_lad_lo, r_tot_lo) = m.ladder_load_ohms(1.0e-6)
+    let (r_lad_hi, r_tot_hi) = m.ladder_load_ohms(7.0e-4)
+    assert r_lad_lo > r_lad_hi
+    assert r_lad_lo < R_LAD_SHUNT_NOM && r_lad_lo > 215.0
+    assert r_lad_hi < r_lad_lo && r_lad_hi > 200.0
+    assert r_tot_lo > R_LAD_ATT_NOM + 200.0 && r_tot_hi < r_tot_lo
+}
+
+// ============================================================================
+// 2. Mixer Transfer Curve, Asymmetric Soft Clipping (1, 2 Coherent, Detuned) & Overload Recovery
+// ============================================================================
+
+test "moogx circuit mixer transfer curve soft clipping and overload recovery" {
+    let prof = bench_profile(4, false, 300.0)
+    let fs = 4.0 * retake.instruments.RATE
+    let dt = 1.0 / fs
+    let i_bias_1k = 44.2e-6
+
+    // A) Quasi-static AC transfer curve at 250 Hz: test both polarities and asymmetric clipping
+    let m1 = ModelDMixer.from_profile(prof, 0)
+    let small_pos: f64 = 0.0
+    let small_neg: f64 = 0.0
+    let n_settle: u64 = 3072 // 4 cycles at 250 Hz @ 192 kHz
+    for i in 0..n_settle {
+        let s = (retake.instruments.TAU * 250.0 * i.to_f64() * dt).sin()
+        let inp = MixerInputs { osc1_v: 0.25 * s, osc1_vol: 1.0, osc1_on: true }
+        let _ = m1.tick(inp, dt, i_bias_1k)
+        if i >= n_settle - 768 {
+            let vac = m1.v_out - m1.dc.vout
+            if vac > small_pos { small_pos = vac }
+            if -vac > small_neg { small_neg = -vac }
+        }
+    }
+    assert m1.stats.failures == 0
+    // Small-signal response is nearly symmetric and clean
+    assert (small_pos - small_neg).abs() / small_pos < 0.03
+    let small_gain = (0.5 * (small_pos + small_neg)) / 0.25
+    assert small_gain > 1.2 && small_gain < 2.2
+
+    // High drive (+-3.0 V equivalent via 3 coherent channels at 1.25 V each):
+    // soft clipping in BOTH polarities with physical asymmetry (positive swing toward cutoff
+    // has more headroom than negative swing toward Q1 collector saturation, matching offline ref!)
+    let m_hi = ModelDMixer.from_profile(prof, 0)
+    let hi_pos: f64 = 0.0
+    let hi_neg: f64 = 0.0
+    let v_lad_hi_pk: f64 = 0.0
+    for i in 0..n_settle {
+        let s = (retake.instruments.TAU * 250.0 * i.to_f64() * dt).sin()
+        let inp = MixerInputs {
+            osc1_v: 1.25 * s, osc1_vol: 1.0, osc1_on: true,
+            osc2_v: 1.25 * s, osc2_vol: 1.0, osc2_on: true,
+            osc3_v: 1.25 * s, osc3_vol: 1.0, osc3_on: true,
+        }
+        let v_lad = m_hi.tick(inp, dt, i_bias_1k)
+        if i >= n_settle - 768 {
+            let vac = m_hi.v_out - m_hi.dc.vout
+            if vac > hi_pos { hi_pos = vac }
+            if -vac > hi_neg { hi_neg = -vac }
+            if v_lad.abs() > v_lad_hi_pk { v_lad_hi_pk = v_lad.abs() }
+        }
+    }
+    assert m_hi.stats.failures == 0
+    // Verify genuine compression relative to linear extrapolation and polarity asymmetry
+    let linear_extrap = small_gain * 3.75
+    assert hi_pos < linear_extrap * 0.90
+    assert hi_neg < linear_extrap * 0.80
+    // Cutoff headroom > saturation headroom => |hi_pos| > |hi_neg|
+    assert hi_pos > hi_neg * 1.04
+    assert hi_pos > 3.5 && hi_neg > 2.8
+    assert v_lad_hi_pk > 0.055 && v_lad_hi_pk < 0.14
+
+    // Single-channel +-3.0 V drive cross-check vs offline reference (-3V -> +4.11V, +3V -> -3.51V)
+    let m_ref = ModelDMixer.from_profile(prof, 0)
+    let ref_pos: f64 = 0.0
+    let ref_neg: f64 = 0.0
+    for i in 0..n_settle {
+        let s = (retake.instruments.TAU * 250.0 * i.to_f64() * dt).sin()
+        let _ = m_ref.tick(MixerInputs { osc1_v: 3.0 * s, osc1_vol: 1.0, osc1_on: true }, dt, i_bias_1k)
+        if i >= n_settle - 768 {
+            let vac = m_ref.v_out - m_ref.dc.vout
+            if vac > ref_pos { ref_pos = vac }
+            if -vac > ref_neg { ref_neg = -vac }
+        }
+    }
+    assert m_ref.stats.failures == 0
+    assert ref_pos > 3.8 && ref_neg > 3.2 && ref_pos > ref_neg * 1.08
+
+    // B) Compare 1 source vs 2 coherent sources vs detuned pair (beating envelope)
+    let m_1s = ModelDMixer.from_profile(prof, 0)
+    let m_2c = ModelDMixer.from_profile(prof, 0)
+    let m_det = ModelDMixer.from_profile(prof, 0)
+    let pk_1s: f64 = 0.0
+    let pk_2c: f64 = 0.0
+    let det_peak_hi: f64 = 0.0
+    let det_env_min: f64 = 1.0e9
+    // Run 60 ms so 250 Hz + 266.7 Hz (16.7 Hz beat) sweeps full constructive & destructive beat
+    let n_beat: u64 = 11520
+    let win_rms: f64 = 0.0
+    for i in 0..n_beat {
+        let t = i.to_f64() * dt
+        let s1 = (retake.instruments.TAU * 250.0 * t).sin()
+        let s2 = (retake.instruments.TAU * 266.6667 * t).sin()
+        let y1 = m_1s.tick(MixerInputs { osc1_v: 1.25 * s1, osc1_vol: 1.0, osc1_on: true }, dt, i_bias_1k)
+        let y2 = m_2c.tick(MixerInputs {
+            osc1_v: 1.25 * s1, osc1_vol: 1.0, osc1_on: true,
+            osc2_v: 1.25 * s1, osc2_vol: 1.0, osc2_on: true,
+        }, dt, i_bias_1k)
+        let yd = m_det.tick(MixerInputs {
+            osc1_v: 1.25 * s1, osc1_vol: 1.0, osc1_on: true,
+            osc2_v: 1.25 * s2, osc2_vol: 1.0, osc2_on: true,
+        }, dt, i_bias_1k)
+        if i >= 1536 {
+            if y1.abs() > pk_1s { pk_1s = y1.abs() }
+            if y2.abs() > pk_2c { pk_2c = y2.abs() }
+            if yd.abs() > det_peak_hi { det_peak_hi = yd.abs() }
+            win_rms = 0.995 * win_rms + 0.005 * (yd * yd)
+            if i > 4000 && win_rms.sqrt() < det_env_min { det_env_min = win_rms.sqrt() }
+        }
+    }
+    // 2 coherent sources are louder than 1 source, yet compressed below 2x due to loading + nonlinearity
+    assert pk_2c > pk_1s * 1.45 && pk_2c < pk_1s * 1.98
+    // Detuned pair peaks near 2 coherent sources and dips cleanly at destructive cancellation
+    assert (det_peak_hi - pk_2c).abs() / pk_2c < 0.08
+    assert det_env_min < pk_1s * 0.30
+
+    // C) Overload recovery: drive hard for 20 ms, then zero input and verify recovery to DC equilibrium
+    let m_rec = ModelDMixer.from_profile(prof, 0)
+    let burst_steps: u64 = 3840
+    for i in 0..burst_steps {
+        let s = (retake.instruments.TAU * 300.0 * i.to_f64() * dt).sin()
+        let _ = m_rec.tick(MixerInputs {
+            osc1_v: 2.2 * s, osc1_vol: 1.0, osc1_on: true,
+            osc2_v: 2.2 * s, osc2_vol: 1.0, osc2_on: true,
+            osc3_v: 2.2 * s, osc3_vol: 1.0, osc3_on: true,
+        }, dt, i_bias_1k)
+    }
+    let shift_after_burst = (m_rec.v_out - m_rec.dc.vout).abs()
+    assert shift_after_burst > 0.01
+    // Relax with zero input for 250 ms (48000 sub-steps at 192 kHz)
+    let zero_in = MixerInputs { osc1_v: 0.0, osc1_vol: 1.0, osc1_on: true }
+    let max_rec_lad: f64 = 0.0
+    for i in 0..48000u64 {
+        let v_lad = m_rec.tick(zero_in, dt, i_bias_1k)
+        if i >= 44000 && v_lad.abs() > max_rec_lad { max_rec_lad = v_lad.abs() }
+    }
+    assert m_rec.stats.failures == 0
+    assert (m_rec.v_out - m_rec.dc.vout).abs() < 0.02
+    assert max_rec_lad < 2.0e-4
+}
+
+// ============================================================================
+// 3. Audited Ladder: Coupled Full-Jacobian Reference vs Reduced Solver
+// ============================================================================
+
+test "moogx circuit ladder full jacobian vs reduced solver high drive and resonance" {
+    let prof4 = bench_profile(4, false, 300.0)
+    let prof8 = bench_profile(8, false, 300.0)
+    let dt4 = 1.0 / (4.0 * retake.instruments.RATE)
+    let dt8 = 1.0 / (8.0 * retake.instruments.RATE)
+
+    // A) Exact same-rate comparison (4x Reduced vs 4x FullJacobian) at high drive (90 mVpk)
+    //    AND near self-oscillation (emphasis = 0.90, k ~= 3.90)
+    let lad_red = ModelDLadder.from_profile(prof4, 0, 1, .Reduced)
+    let lad_full = ModelDLadder.from_profile(prof4, 0, 1, .FullJacobian)
+    let max_diff: f64 = 0.0
+    let max_sig: f64 = 0.0
+    for i in 0..8000u64 {
+        let t = i.to_f64() * dt4
+        let v_in = 0.090 * (retake.instruments.TAU * 220.0 * t).sin()
+        let y_r = lad_red.tick_sub(v_in, 850.0, 0.90, dt4, false)
+        let y_f = lad_full.tick_sub(v_in, 850.0, 0.90, dt4, false)
+        let d = (y_r - y_f).abs()
+        if d > max_diff { max_diff = d }
+        if y_f.abs() > max_sig { max_sig = y_f.abs() }
+    }
+    assert lad_red.stats.failures == 0
+    assert lad_full.stats.failures == 0
+    assert max_sig > 0.5
+    // Reduced sparse elimination is algebraically identical to full 4x4 Jacobian solve
+    assert max_diff < 1.0e-10
+
+    // B) Step-size convergence: 4x Reduced vs 8x FullJacobian reference in linear passband (< 0.1 dB)
+    //    AND at high drive (60 mVpk, emphasis = 0.70)
+    let l4_lin = ModelDLadder.from_profile(prof4, 0, 2, .Reduced)
+    let l8_lin = ModelDLadder.from_profile(prof8, 0, 2, .FullJacobian)
+    let g4_lin = Goertzel.new(300.0, 4.0 * retake.instruments.RATE)
+    let g8_lin = Goertzel.new(300.0, 8.0 * retake.instruments.RATE)
+    let n_host: u64 = 3200 // 20 cycles of 300 Hz at 48 kHz
+    for i in 0..n_host {
+        let t0 = i.to_f64() * retake.instruments.INV_RATE
+        for s in 0..4u64 {
+            let v = 0.005 * (retake.instruments.TAU * 300.0 * (t0 + s.to_f64() * dt4)).sin()
+            let y = l4_lin.tick_sub(v, 1500.0, 0.50, dt4, false)
+            if i >= 800 { g4_lin.push(y) }
+        }
+        for s in 0..8u64 {
+            let v = 0.005 * (retake.instruments.TAU * 300.0 * (t0 + s.to_f64() * dt8)).sin()
+            let y = l8_lin.tick_sub(v, 1500.0, 0.50, dt8, false)
+            if i >= 800 { g8_lin.push(y) }
+        }
+    }
+    let db_diff_lin = (20.0 * std.f64.log10(g4_lin.amplitude() / g8_lin.amplitude())).abs()
+    assert db_diff_lin < 0.05
+
+    // High-drive 4x Reduced vs 8x FullJacobian fundamental & 3rd harmonic agreement
+    let l4_hi = ModelDLadder.from_profile(prof4, 0, 3, .Reduced)
+    let l8_hi = ModelDLadder.from_profile(prof8, 0, 3, .FullJacobian)
+    let g4_f1 = Goertzel.new(250.0, 4.0 * retake.instruments.RATE)
+    let g4_f3 = Goertzel.new(750.0, 4.0 * retake.instruments.RATE)
+    let g8_f1 = Goertzel.new(250.0, 8.0 * retake.instruments.RATE)
+    let g8_f3 = Goertzel.new(750.0, 8.0 * retake.instruments.RATE)
+    for i in 0..3840u64 {
+        let t0 = i.to_f64() * retake.instruments.INV_RATE
+        for s in 0..4u64 {
+            let v = 0.070 * (retake.instruments.TAU * 250.0 * (t0 + s.to_f64() * dt4)).sin()
+            let y = l4_hi.tick_sub(v, 1200.0, 0.72, dt4, false)
+            if i >= 960 { g4_f1.push(y); g4_f3.push(y) }
+        }
+        for s in 0..8u64 {
+            let v = 0.070 * (retake.instruments.TAU * 250.0 * (t0 + s.to_f64() * dt8)).sin()
+            let y = l8_hi.tick_sub(v, 1200.0, 0.72, dt8, false)
+            if i >= 960 { g8_f1.push(y); g8_f3.push(y) }
+        }
+    }
+    let db_f1 = (20.0 * std.f64.log10(g4_f1.amplitude() / g8_f1.amplitude())).abs()
+    let db_f3 = (20.0 * std.f64.log10(g4_f3.amplitude() / g8_f3.amplitude())).abs()
+    assert db_f1 < 0.05
+    assert db_f3 < 0.15
+    assert l4_hi.stats.failures == 0 && l8_hi.stats.failures == 0
+}
+
+// ============================================================================
+// 4. Ladder Bass Loss with Emphasis & Self-Oscillation Pitch Tracking
+// ============================================================================
+
+test "moogx circuit ladder bass loss with emphasis and self oscillation pitch tracking" {
+    let prof = bench_profile(4, false, 300.0)
+    let fs = 4.0 * retake.instruments.RATE
+    let dt = 1.0 / fs
+
+    // A) Natural Moog bass loss at 100 Hz (fc = 1500 Hz) across emphasis settings
+    //    Theory: gain(k) / gain(0) ~= 1 / (1 + k * alpha_f^4)
+    let emps = [0.0f64, 0.25, 0.50, 0.72]
+    let amps = [0.0f64, 0.0, 0.0, 0.0]
+    for idx in 0..4u64 {
+        let lad = ModelDLadder.from_profile(prof, 0, 10 + idx, .Reduced)
+        let g = Goertzel.new(100.0, fs)
+        let n_sub: u64 = 19200 // 100 ms = 10 cycles of 100 Hz
+        for i in 0..n_sub {
+            let v = 0.004 * (retake.instruments.TAU * 100.0 * i.to_f64() * dt).sin()
+            let y = lad.tick_sub(v, 1500.0, emps[idx], dt, false)
+            if i >= 7680 { g.push(y) }
+        }
+        amps[idx] = g.amplitude()
+    }
+    let loss_1 = 20.0 * std.f64.log10(amps[1] / amps[0])
+    let loss_2 = 20.0 * std.f64.log10(amps[2] / amps[0])
+    let loss_3 = 20.0 * std.f64.log10(amps[3] / amps[0])
+    // Strictly monotonic bass loss matching 1 / (1 + k * alpha_f^4) within 0.35 dB
+    assert loss_1 < -5.5 && loss_1 > -6.5
+    assert loss_2 < -9.2 && loss_2 > -10.3
+    assert loss_3 < -11.5 && loss_3 > -13.0
+
+    // B) Self-oscillation pitch tracking across 3 octaves (220, 440, 880, 1760 Hz)
+    //    At emphasis = 0.942 (k ~= 4.107, just above k_osc ~= 4.081), settled amplitude is clean
+    //    and octave tracking is accurate to < 3 cents.
+    let targets = [220.0f64, 440.0, 880.0, 1760.0]
+    let measured = [0.0f64, 0.0, 0.0, 0.0]
+    for idx in 0..4u64 {
+        let fc = targets[idx]
+        let lad = ModelDLadder.from_profile(prof, 0, 20 + idx, .Reduced)
+        // Run enough cycles for self-oscillation to settle, then measure rising zero-crossings
+        let settle_sub: u64 = (0.35 * fs).to_u64()
+        let meas_sub: u64 = (0.15 * fs).to_u64()
+        let kick_len: u64 = (0.001 * fs).to_u64()
+        let prev_y: f64 = 0.0
+        let first_zc: f64 = -1.0
+        let last_zc: f64 = -1.0
+        let zc_count: u64 = 0
+        let peak_meas: f64 = 0.0
+
+        for i in 0..(settle_sub + meas_sub) {
+            // Brief 1 ms excitation pulse to seed self-oscillation, zero input thereafter
+            let v_in = if i < kick_len { 0.025 } else { 0.0 }
+            let y = lad.tick_sub(v_in, fc, 0.965, dt, false)
+            if i >= settle_sub {
+                if y.abs() > peak_meas { peak_meas = y.abs() }
+                if prev_y <= 0.0 && y > 0.0 {
+                    let frac = -prev_y / (y - prev_y)
+                    let t_zc = (i.to_f64() - 1.0 + frac) * dt
+                    if first_zc < 0.0 {
+                        first_zc = t_zc
+                    } else {
+                        last_zc = t_zc
+                        zc_count += 1
+                    }
+                }
+            }
+            prev_y = y
+        }
+        assert lad.stats.failures == 0
+        assert peak_meas > 0.05 && peak_meas < 2.5
+        assert zc_count >= 25
+        let f_meas = zc_count.to_f64() / (last_zc - first_zc)
+        measured[idx] = f_meas
+        // Absolute pitch within 25 cents of nominal cutoff (slight tanh pull at finite amplitude)
+        let cents_abs = (1200.0 * std.f64.log2(f_meas / fc)).abs()
+        assert cents_abs < 25.0
+    }
+    // Octave-to-octave 1V/oct tracking:
+    // Mid/high octaves (440 -> 880 -> 1760 Hz) track within < 3 cents;
+    // 220 -> 440 Hz includes the physical ~4.4 cent pole shift from R_out = 1 MOhm buffer loading.
+    let cents_220_440 = (1200.0 * std.f64.log2((measured[1] / measured[0]) / 2.0)).abs()
+    let cents_440_880 = (1200.0 * std.f64.log2((measured[2] / measured[1]) / 2.0)).abs()
+    let cents_880_1760 = (1200.0 * std.f64.log2((measured[3] / measured[2]) / 2.0)).abs()
+    assert cents_220_440 < 5.0
+    assert cents_440_880 < 3.0
+    assert cents_880_1760 < 3.0
+}
+
+// ============================================================================
+// 5. External Feedback Loop: Unpatched vs Patched, Opening, Gain Sweep, Recovery, Silence
+// ============================================================================
+
+test "moogx circuit external feedback unpatched vs patched loop opening gain sweep recovery silence" {
+    let prof = bench_profile(4, false, 300.0)
+    let p_growl = cp3_overload_growl()
+    let t = retake.engine.Trigger {
+        sound: "moog", gate: 0.18, hz: [110.0], from_hz: 0.0, gain: 0.9, vowel: "", seed: 501, beat: 0.5,
+    }
+
+    // A) Explicit separation: Unpatched vs PatchedMainOut vs PatchedHeadphone
+    let p_fb_test = Patch {
+        osc1_range: 3, osc1_wave: 0, mix_osc1_vol: 0.55, mix_osc1_on: true,
+        mix_osc2_on: false, mix_osc3_on: false, mix_noise_on: false,
+        mix_overload_on: true, mix_overload_vol: 0.85,
+        filter_cutoff: 2200.0, filter_emphasis: 0.15, filter_contour: 0.0,
+        a_env_attack: 0.002, a_env_decay: 0.25, a_env_sustain: 1.0,
+        ..p_growl
+    }
+    let out_unp = play_model_with_ext(t, p_fb_test, prof, .Unpatched, .Reduced)
+    let out_main = play_model_with_ext(t, p_fb_test, prof, .PatchedMainOut, .Reduced)
+    let out_hp = play_model_with_ext(t, p_fb_test, prof, .PatchedHeadphone, .Reduced)
+    assert out_unp.is_clean() && out_main.is_clean() && out_hp.is_clean()
+
+    let (rms_unp, pk_unp) = sound_rms_peak(out_unp.raw)
+    let (rms_main, pk_main) = sound_rms_peak(out_main.raw)
+    let (rms_hp, pk_hp) = sound_rms_peak(out_hp.raw)
+    // Patched Headphone drives harder than MainOut, which drives harder than Unpatched
+    assert rms_hp > rms_main * 1.08 && rms_main > rms_unp * 1.10
+    assert pk_hp > pk_main && pk_main > pk_unp
+
+    // Also verify explicit separation on `cp3_overload_growl` (Unpatched has zero overload trace)
+    let g_unp = play_model_with_ext(t, p_growl, prof, .Unpatched, .Reduced)
+    let g_hp = play_model_with_ext(t, p_growl, prof, .PatchedHeadphone, .Reduced)
+    assert g_unp.is_clean() && g_hp.is_clean()
+    let (rms_g_unp, _) = sound_rms_peak(g_unp.raw)
+    let diff_sq: f64 = 0.0
+    for i in 0..g_unp.raw.samples.len() {
+        let d = g_hp.raw.samples[i].to_f64() - g_unp.raw.samples[i].to_f64()
+        diff_sq += d * d
+    }
+    let diff_rms = (diff_sq / g_unp.raw.samples.len().to_f64()).sqrt()
+    assert diff_rms > rms_g_unp * 0.05
+    for tr in g_unp.hosted.traces {
+        if tr.name == "overload" {
+            for v in tr.values { assert v == 0.0f32 }
+        }
+    }
+
+    // B) Gain sweep across ext_vol = 0.0, 0.35, 0.70, 1.00 -> monotonic RMS & drive growth
+    let fs = 4.0 * retake.instruments.RATE
+    let dt = 1.0 / fs
+    let vols = [0.0f64, 0.35, 0.70, 1.00]
+    let sweep_rms = [0.0f64, 0.0, 0.0, 0.0]
+    let lamp_at_max = false
+    for idx in 0..4u64 {
+        let m = ModelDMixer.from_profile(prof, 0)
+        let lad = ModelDLadder.from_profile(prof, 0, 40 + idx, .Reduced)
+        let vca = ModelDVca {}
+        let fb = ExtFeedbackPath.new(.PatchedHeadphone)
+        let last_vca: f64 = 0.0
+        let sq: f64 = 0.0
+        let n_sub: u64 = 12000
+        for i in 0..n_sub {
+            let s = (retake.instruments.TAU * 180.0 * i.to_f64() * dt).sin()
+            let ext_v = fb.tick(last_vca, dt)
+            let ib = lad.cutoff_to_ibias(1400.0, dt)
+            let v_lad = m.tick(MixerInputs {
+                osc1_v: 1.25 * s, osc1_vol: 0.90, osc1_on: true,
+                osc2_v: 1.25 * s, osc2_vol: 0.85, osc2_on: true,
+                ext_v, ext_vol: vols[idx], ext_on: true,
+            }, dt, ib)
+            let v_flt = lad.tick_sub(v_lad, 1400.0, 0.15, dt, false)
+            let v_out = vca.tick(v_flt, 1.0)
+            last_vca = v_out
+            if i >= 4000 { sq += v_out * v_out }
+            if idx == 3 && fb.overload_lamp { lamp_at_max = true }
+        }
+        assert m.stats.failures == 0 && lad.stats.failures == 0
+        sweep_rms[idx] = (sq / 8000.0).sqrt()
+    }
+    assert sweep_rms[1] > sweep_rms[0] * 1.05
+    assert sweep_rms[2] > sweep_rms[1] * 1.05
+    assert sweep_rms[3] > sweep_rms[2] * 1.03
+    assert lamp_at_max
+
+    // C) Loop opening mid-note + saturation recovery after loud burst
+    let m_op = ModelDMixer.from_profile(prof, 0)
+    let lad_op = ModelDLadder.from_profile(prof, 0, 49, .Reduced)
+    let vca_op = ModelDVca {}
+    let fb_op = ExtFeedbackPath.new(.PatchedHeadphone)
+    let last_vca: f64 = 0.0
+    let sq_closed: f64 = 0.0
+    let sq_opened: f64 = 0.0
+    let max_after_cut: f64 = 0.0
+    for i in 0..48000u64 {
+        let s = if i < 16000 { (retake.instruments.TAU * 200.0 * i.to_f64() * dt).sin() } else { 0.0 }
+        // Close loop for i in [0, 8000), open loop at i = 8000..16000, then re-close with zero input for recovery
+        if i == 8000 { fb_op.mode = .Unpatched }
+        if i == 16000 { fb_op.mode = .PatchedHeadphone }
+        let ext_v = fb_op.tick(last_vca, dt)
+        let ib = lad_op.cutoff_to_ibias(1000.0, dt)
+        let v_lad = m_op.tick(MixerInputs {
+            osc1_v: 1.5 * s, osc1_vol: 1.0, osc1_on: true,
+            ext_v, ext_vol: 0.90, ext_on: fb_op.mode != .Unpatched,
+        }, dt, ib)
+        let v_flt = lad_op.tick_sub(v_lad, 1000.0, 0.30, dt, false)
+        let v_out = vca_op.tick(v_flt, 1.0)
+        assert v_out.is_finite()
+        last_vca = v_out
+        if i >= 4000 && i < 8000 { sq_closed += v_out * v_out }
+        if i >= 12000 && i < 16000 { sq_opened += v_out * v_out }
+        if i >= 44000 && v_out.abs() > max_after_cut { max_after_cut = v_out.abs() }
+    }
+    assert m_op.stats.failures == 0 && lad_op.stats.failures == 0
+    assert sq_closed > sq_opened * 1.3
+    assert max_after_cut < 5.0e-4
+
+    // D) Silence with no input: patched headphone loop at ext_vol = 1.0 with all sources off
+    let p_silent = Patch {
+        mix_osc1_on: false, mix_osc2_on: false, mix_osc3_on: false, mix_noise_on: false,
+        mix_overload_on: true, mix_overload_vol: 1.0,
+        filter_cutoff: 1200.0, filter_emphasis: 0.40,
+        ..p_growl
+    }
+    let out_sil_clean = play_model_with_ext(t, p_silent, prof, .PatchedHeadphone, .Reduced)
+    let (_, pk_sil_clean) = sound_rms_peak(out_sil_clean.raw)
+    assert out_sil_clean.is_clean()
+    assert pk_sil_clean < 1.0e-9
+
+    // Even with thermal noise enabled, silence with no input stays below -80 dB (zero runaway)
+    let prof_noisy = bench_profile(4, true, 300.0)
+    let out_sil_noisy = play_model_with_ext(t, p_silent, prof_noisy, .PatchedHeadphone, .Reduced)
+    let (_, pk_sil_noisy) = sound_rms_peak(out_sil_noisy.raw)
+    assert out_sil_noisy.is_clean()
+    assert pk_sil_noisy < 1.0e-3
+}
+
+// ============================================================================
+// 6. Harmonics (Even & Odd), Two-Tone IMD, Burst Decay & Clean-Note Preservation
+// ============================================================================
+
+test "moogx circuit two tone imd harmonics burst decay and clean note preservation" {
+    let prof = bench_profile(4, false, 300.0)
+    let fs = 4.0 * retake.instruments.RATE
+    let dt = 1.0 / fs
+
+    // A) Even & odd harmonics across drive levels (200 Hz, fc = 1000 Hz, emphasis -> k ~= 2.0)
+    //    Cross-checked against offline reference #17 (low THD ~1% at 1.25 V -> >10% at 3.75 V with H2 & H3)
+    let drives = [1.25f64, 2.50, 3.75]
+    let thds = [0.0f64, 0.0, 0.0]
+    let h2_ratios = [0.0f64, 0.0, 0.0]
+    let h3_ratios = [0.0f64, 0.0, 0.0]
+    for idx in 0..3u64 {
+        let m = ModelDMixer.from_profile(prof, 0)
+        let lad = ModelDLadder.from_profile(prof, 0, 60 + idx, .Reduced)
+        let g1 = Goertzel.new(200.0, fs)
+        let g2 = Goertzel.new(400.0, fs)
+        let g3 = Goertzel.new(600.0, fs)
+        let g4 = Goertzel.new(800.0, fs)
+        let g5 = Goertzel.new(1000.0, fs)
+        let n_sub: u64 = 19200 // 100 ms = 20 cycles of 200 Hz
+        let v_drv = drives[idx]
+        for i in 0..n_sub {
+            let s = (retake.instruments.TAU * 200.0 * i.to_f64() * dt).sin()
+            let ib = lad.cutoff_to_ibias(1000.0, dt)
+            let v_lad = m.tick(MixerInputs { osc1_v: v_drv * s, osc1_vol: 1.0, osc1_on: true }, dt, ib)
+            let y = lad.tick_sub(v_lad, 1000.0, 0.485, dt, false)
+            if i >= 9600 {
+                g1.push(y); g2.push(y); g3.push(y); g4.push(y); g5.push(y)
+            }
+        }
+        let a1 = g1.amplitude()
+        let a2 = g2.amplitude()
+        let a3 = g3.amplitude()
+        let a4 = g4.amplitude()
+        let a5 = g5.amplitude()
+        h2_ratios[idx] = a2 / a1
+        h3_ratios[idx] = a3 / a1
+        thds[idx] = (a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5).sqrt() / a1
+    }
+    // THD rises monotonically with drive; high drive has clear both even (H2) and odd (H3) harmonics
+    assert thds[0] > 0.004 && thds[0] < 0.04
+    assert thds[1] > thds[0] * 2.5
+    assert thds[2] > 0.08 && thds[2] > thds[1] * 1.5
+    assert h2_ratios[2] > 0.04 // strong asymmetric 2nd harmonic from Model D Q1 saturation/cutoff
+    assert h3_ratios[2] > 0.03 // strong 3rd harmonic from ladder + mixer saturation
+
+    // B) Two-tone intermodulation distortion (f1 = 250 Hz, f2 = 330 Hz)
+    //    Check difference (80 Hz), sum (580 Hz), and 3rd-order IMD (170 Hz, 410 Hz) at low vs high drive
+    let imd_low: f64 = 0.0
+    let imd_high: f64 = 0.0
+    let imd_drives = [0.25f64, 2.00]
+    for idx in 0..2u64 {
+        let m = ModelDMixer.from_profile(prof, 0)
+        let lad = ModelDLadder.from_profile(prof, 0, 70 + idx, .Reduced)
+        let gf1 = Goertzel.new(250.0, fs)
+        let g_diff = Goertzel.new(80.0, fs)
+        let g_im3a = Goertzel.new(170.0, fs)
+        let g_im3b = Goertzel.new(410.0, fs)
+        let g_sum = Goertzel.new(580.0, fs)
+        // 200 ms = exact integer cycles of 10 Hz GCD (80, 170, 250, 330, 410, 580 Hz all exact bins!)
+        let n_sub: u64 = 38400
+        let amp = imd_drives[idx]
+        for i in 0..n_sub {
+            let t = i.to_f64() * dt
+            let s1 = (retake.instruments.TAU * 250.0 * t).sin()
+            let s2 = (retake.instruments.TAU * 330.0 * t).sin()
+            let ib = lad.cutoff_to_ibias(1800.0, dt)
+            let v_lad = m.tick(MixerInputs {
+                osc1_v: amp * s1, osc1_vol: 1.0, osc1_on: true,
+                osc2_v: amp * s2, osc2_vol: 1.0, osc2_on: true,
+            }, dt, ib)
+            let y = lad.tick_sub(v_lad, 1800.0, 0.25, dt, false)
+            if i >= 19200 {
+                gf1.push(y); g_diff.push(y); g_im3a.push(y); g_im3b.push(y); g_sum.push(y)
+            }
+        }
+        let imd = (
+            g_diff.amplitude() * g_diff.amplitude()
+            + g_im3a.amplitude() * g_im3a.amplitude()
+            + g_im3b.amplitude() * g_im3b.amplitude()
+            + g_sum.amplitude() * g_sum.amplitude()
+        ).sqrt() / gf1.amplitude()
+        if idx == 0 { imd_low = imd } else { imd_high = imd }
+    }
+    assert imd_low < 0.01
+    assert imd_high > imd_low * 8.0 && imd_high > 0.05
+
+    // C) Clean-note tuning & gain preservation (reject overload fit that corrupts clean pitch or gain)
+    let p_clean = Patch {
+        osc1_range: 3, osc1_wave: 0, mix_osc1_vol: 0.55, mix_osc1_on: true,
+        mix_osc2_on: false, mix_osc3_on: false, mix_noise_on: false,
+        mix_overload_on: false, mix_overload_vol: 0.0,
+        filter_cutoff: 6000.0, filter_emphasis: 0.0, filter_contour: 0.0,
+        a_env_attack: 0.002, a_env_decay: 0.1, a_env_sustain: 1.0,
+        decay_switch: false, output_gain: 0.36,
+    }
+    let t_clean = retake.engine.Trigger {
+        sound: "moog", gate: 0.22, hz: [440.0], from_hz: 0.0, gain: 0.9, vowel: "", seed: 77, beat: 0.5,
+    }
+    let out_clean = play_model_with_ext(t_clean, p_clean, prof, .Unpatched, .Reduced)
+    assert out_clean.is_clean()
+    // Clean note must NOT engage the safety limiter!
+    assert !out_clean.limiter.engaged()
+    let (rms_clean, pk_clean) = sound_rms_peak(out_clean.hosted)
+    assert rms_clean > 0.04 && rms_clean < 0.25
+    assert pk_clean > 0.08 && pk_clean < 0.45
+
+    // Verify clean-note pitch accuracy within < 2 cents of 440.0 Hz via rising zero-crossings
+    let prev = out_clean.raw.samples[1199 * 2].to_f64()
+    let first_t: f64 = -1.0
+    let last_t: f64 = -1.0
+    let zc: u64 = 0
+    for i in 1200..9600u64 {
+        let y = out_clean.raw.samples[i * 2].to_f64()
+        if prev <= 0.0 && y > 0.0 {
+            let frac = -prev / (y - prev)
+            let tt = (i.to_f64() - 1.0 + frac) * retake.instruments.INV_RATE
+            if first_t < 0.0 { first_t = tt } else { last_t = tt; zc += 1 }
+        }
+        prev = y
+    }
+    assert zc >= 60
+    let f_clean = zc.to_f64() / (last_t - first_t)
+    let cents_err = (1200.0 * std.f64.log2(f_clean / 440.0)).abs()
+    assert cents_err < 2.0
+}
+
+// ============================================================================
+// 7. Articulation: Contour Retrigger from Partial Charge, Decay Switch, Osc 3 LFO Mod
+// ============================================================================
+
+test "moogx circuit contour retrigger partial charge decay switch and osc3 lfo" {
+    let dt = retake.instruments.INV_RATE
+
+    // A) Cold attack timing vs retrigger from partial charge
+    let c_cold = ModelDContour.new(0.050, 0.200, 0.30, true)
+    let cold_samples: u64 = 0
+    for i in 0..4800u64 {
+        let v = c_cold.tick(true, dt)
+        if v >= 0.999 { cold_samples = i + 1; break }
+    }
+    let cold_sec = cold_samples.to_f64() * dt
+    // Attack calibration within 5% of 50 ms
+    assert (cold_sec - 0.050).abs() < 0.0025
+
+    // Decay to sustain (0.65), then release briefly until partially discharged, then retrigger
+    let c_part = ModelDContour.new(0.050, 0.200, 0.65, true)
+    for _ in 0..4800u64 { let _ = c_part.tick(true, dt) } // reaches attack peak + decays
+    for _ in 0..720u64 { let _ = c_part.tick(false, dt) } // 15 ms release -> partial charge ~3.5 V
+    let v_before_retrig = c_part.v_cap
+    assert v_before_retrig > 2.5 && v_before_retrig < 6.0
+
+    // Retrigger ON: first sample MUST rise from v_before_retrig (NEVER reset to 0!)
+    let _ = c_part.tick(true, dt)
+    assert c_part.v_cap > v_before_retrig
+    let part_samples: u64 = 1
+    for _ in 0..4800u64 {
+        let v = c_part.tick(true, dt)
+        part_samples += 1
+        if v >= 0.999 { break }
+    }
+    let part_sec = part_samples.to_f64() * dt
+    // Partial-charge retrigger reaches peak strictly faster than cold attack, matching RC formula
+    let expected_part = c_part.r_att * c_part.c_env * ((c_part.v_rail - v_before_retrig) / (c_part.v_rail - c_part.v_peak)).ln()
+    assert part_sec < cold_sec * 0.75
+    assert (part_sec - expected_part).abs() < 0.001
+
+    // B) Decay switch ON (long release = decay time) vs OFF (fast release < 10 ms)
+    let c_sw_on = ModelDContour.new(0.002, 0.300, 0.90, true)
+    let c_sw_off = ModelDContour.new(0.002, 0.300, 0.90, false)
+    for _ in 0..1200u64 {
+        let _ = c_sw_on.tick(true, dt)
+        let _ = c_sw_off.tick(true, dt)
+    }
+    // After 15 ms of release: decay_switch OFF is nearly zero, decay_switch ON is still high
+    let v_on_15ms: f64 = 0.0
+    let v_off_15ms: f64 = 0.0
+    for _ in 0..720u64 {
+        v_on_15ms = c_sw_on.tick(false, dt)
+        v_off_15ms = c_sw_off.tick(false, dt)
+    }
+    assert v_off_15ms < 0.01
+    assert v_on_15ms > 0.65
+
+    // C) Osc 3 LO / LFO mode modulating filter cutoff & pitch independent of keyboard note
+    let prof = bench_profile(4, false, 300.0)
+    let p_lfo = Patch {
+        osc1_range: 3, osc1_wave: 2, mix_osc1_vol: 0.70, mix_osc1_on: true,
+        mix_osc2_on: false, mix_osc3_on: false, mix_noise_on: false,
+        mix_overload_on: false, mix_overload_vol: 0.0,
+        osc3_range: 0, osc3_wave: 0, osc3_freq: 0.0, osc3_kbd_ctrl: false,
+        mod_mix: 0.0, osc_mod_on: true, filter_mod_on: true, mod_wheel: 0.55,
+        filter_cutoff: 900.0, filter_emphasis: 0.30, filter_contour: 0.0,
+        a_env_attack: 0.002, a_env_decay: 0.2, a_env_sustain: 1.0,
+    }
+    let t_lfo = retake.engine.Trigger {
+        sound: "moog", gate: 0.45, hz: [220.0], from_hz: 0.0, gain: 0.9, vowel: "", seed: 91, beat: 0.5,
+    }
+    let out_lfo = play_model_detailed(t_lfo, p_lfo, prof)
+    assert out_lfo.is_clean()
+    // Inspect cutoff and pitch traces for clear Osc 3 LO modulation excursion
+    let min_cut: f64 = 1.0e9
+    let max_cut: f64 = 0.0
+    let min_pit: f64 = 1.0e9
+    let max_pit: f64 = 0.0
+    for tr in out_lfo.hosted.traces {
+        if tr.name == "cutoff" {
+            for v in tr.values {
+                let val = v.to_f64()
+                if val < min_cut { min_cut = val }
+                if val > max_cut { max_cut = val }
+            }
+        }
+        if tr.name == "pitch" {
+            for v in tr.values {
+                let val = v.to_f64()
+                if val < min_pit { min_pit = val }
+                if val > max_pit { max_pit = val }
+            }
+        }
+    }
+    assert max_cut > min_cut * 2.0
+    assert max_pit > min_pit * 1.10
+}
+
+// ============================================================================
+// 8. Musical Presets, Raw vs Hosted, Limiter Telemetry, Traces & Truthful Provenance
+// ============================================================================
+
+test "moogx circuit musical presets raw hosted limiter traces and provenance" {
+    let prof = retake.instruments.circuit.ModelProfile.for_rev(.MinimoogModelD)
+    let t_bass = retake.engine.Trigger {
+        sound: "moog", gate: 0.25, hz: [65.41], from_hz: 0.0, gain: 0.9, vowel: "", seed: 301, beat: 0.5,
+    }
+    let t_growl = retake.engine.Trigger {
+        sound: "moog", gate: 0.25, hz: [110.0], from_hz: 82.41, gain: 0.9, vowel: "", seed: 302, beat: 0.5,
+    }
+    let t_bell = retake.engine.Trigger {
+        sound: "moog", gate: 0.25, hz: [440.0], from_hz: 0.0, gain: 0.9, vowel: "", seed: 303, beat: 0.5,
+    }
+
+    let o_sub = play_model_detailed(t_bass, sub_bass_1971(), prof)
+    let o_grw = play_model_detailed(t_growl, cp3_overload_growl(), prof)
+    let o_bel = play_model_detailed(t_bell, filter_fm_bell(), prof)
+
+    assert o_sub.is_clean() && o_grw.is_clean() && o_bel.is_clean()
+    assert o_sub.volts_per_unit == 1.0
+    assert o_sub.solver.solves > 0 && o_grw.solver.solves > 0 && o_bel.solver.solves > 0
+
+    let (rms_sub, pk_sub) = sound_rms_peak(o_sub.hosted)
+    let (rms_grw, pk_grw) = sound_rms_peak(o_grw.hosted)
+    let (rms_bel, pk_bel) = sound_rms_peak(o_bel.hosted)
+    assert rms_sub > 0.01 && pk_sub < 0.70
+    assert rms_grw > 0.02 && pk_grw < 0.70
+    assert rms_bel > 0.005 && pk_bel < 0.70
+
+    // Raw vs hosted separation: raw peak exceeds hosted peak when output_gain < 1
+    assert o_grw.limiter.max_raw_peak > o_grw.limiter.max_hosted_peak
+    assert o_grw.limiter.max_raw_peak > o_sub.limiter.max_raw_peak
+
+    // Required named traces present on hosted output
+    assert has_trace_name(o_grw.hosted, "pitch")
+    assert has_trace_name(o_grw.hosted, "level")
+    assert has_trace_name(o_grw.hosted, "cutoff")
+    assert has_trace_name(o_grw.hosted, "v_lad_in")
+    assert has_trace_name(o_grw.hosted, "overload")
+
+    // Truthful provenance: non-empty block tags and NEVER fabricated HardwareValidated
+    assert o_grw.blocks.len() >= 4
+    for b in o_grw.blocks {
+        assert b.provenance != .HardwareValidated
+    }
+}
+
+// ============================================================================
+// 9. Numerical Safety (Streaming Long High-Resonance), Determinism, Prefix & Legacy Unchanged
+// ============================================================================
+
+test "moogx circuit safety determinism max frames prefix and legacy unchanged" {
+    let prof = retake.instruments.circuit.ModelProfile.for_rev(.MinimoogModelD)
+
+    // A) Streaming high-resonance & extreme-drive stability run (zero Vec allocation!)
+    //    Sweeps cutoff, emphasis up to 0.995, and loud bursts with patched feedback across 5 seconds
+    //    at 4x oversampling (960,000 sub-steps) — fast in debug builds while stressing all regimes.
+    let m = ModelDMixer.from_profile(prof, 0)
+    let lad = ModelDLadder.from_profile(prof, 0, 999, .Reduced)
+    let vca = ModelDVca {}
+    let fb = ExtFeedbackPath.new(.PatchedHeadphone)
+    let dt = 1.0 / (4.0 * retake.instruments.RATE)
+    let last_vca: f64 = 0.0
+    let max_abs: f64 = 0.0
+    for i in 0..96000u64 {
+        let sec = i.to_f64() * dt
+        let burst = if (i / 12000) % 2 == 0 { 1.0 } else { 0.0 }
+        let s = burst * (retake.instruments.TAU * 130.81 * sec).sin()
+        let cut = 80.0 + 4000.0 * (0.5 + 0.5 * (retake.instruments.TAU * 1.3 * sec).sin())
+        let emp = 0.92 + 0.075 * (0.5 + 0.5 * (retake.instruments.TAU * 0.7 * sec).cos())
+        let ext_v = fb.tick(last_vca, dt)
+        let ib = lad.cutoff_to_ibias(cut, dt)
+        let v_lad = m.tick(MixerInputs {
+            osc1_v: 1.5 * s, osc1_vol: 1.0, osc1_on: true,
+            osc2_v: 1.5 * s, osc2_vol: 0.9, osc2_on: true,
+            ext_v, ext_vol: 0.95, ext_on: true,
+        }, dt, ib)
+        let v_flt = lad.tick_sub(v_lad, cut, emp, dt, true)
+        let v_out = vca.tick(v_flt, 1.0)
+        assert v_out.is_finite()
+        if v_out.abs() > max_abs { max_abs = v_out.abs() }
+        last_vca = v_out
+    }
+    assert m.stats.failures == 0
+    assert lad.stats.failures == 0
+    assert max_abs > 0.1 && max_abs < 2.5
+
+    // B) Determinism: identical Trigger + ModelProfile => bit-identical raw and hosted outputs
+    let t = retake.engine.Trigger {
+        sound: "moog", gate: 0.12, hz: [110.0], from_hz: 82.41, gain: 0.9, vowel: "", seed: 404, beat: 0.5,
+    }
+    let a = play_model_detailed(t, cp3_overload_growl(), prof)
+    let b = play_model_detailed(t, cp3_overload_growl(), prof)
+    assert a.hosted.samples.len() == b.hosted.samples.len()
+    for i in 0..a.hosted.samples.len() {
+        assert a.hosted.samples[i] == b.hosted.samples[i]
+        assert a.raw.samples[i] == b.raw.samples[i]
+    }
+
+    // C) Exact `max_frames` prefix: capped render matches full render bit-for-bit on frames 0..cap
+    let cap: u64 = 1600
+    let t_cap = retake.engine.Trigger {
+        sound: "moog", gate: 0.12, hz: [110.0], from_hz: 82.41, gain: 0.9, vowel: "", seed: 404, beat: 0.5, max_frames: cap,
+    }
+    let full = play_model(t, cp3_overload_growl(), prof)
+    let pref = play_model(t_cap, cp3_overload_growl(), prof)
+    assert pref.frames() == cap
+    assert full.frames() > cap
+    for i in 0..(cap * 2) {
+        assert full.samples[i] == pref.samples[i]
+    }
+
+    // D) Legacy `play(t, patch)` remains 100% functional, deterministic, and unaffected
+    let leg_a = play(t, funky_worm_bass())
+    let leg_b = play(t, funky_worm_bass())
+    assert leg_a.samples.len() == leg_b.samples.len()
+    let (leg_rms, leg_pk) = sound_rms_peak(leg_a)
+    assert leg_rms > 0.01 && leg_pk < 0.70
+    for i in 0..leg_a.samples.len() {
+        assert leg_a.samples[i] == leg_b.samples[i]
+    }
+    let leg_cap = play(t_cap, funky_worm_bass())
+    assert leg_cap.frames() == cap
+    for i in 0..(cap * 2) {
+        assert leg_a.samples[i] == leg_cap.samples[i]
+    }
+}

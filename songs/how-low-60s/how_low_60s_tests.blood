@@ -8,35 +8,38 @@ priv fn folder() -> str needs { std.sys.Fs } {
     else { "." }
 }
 
-priv struct Opened { hits: Vec<retake.engine.Hit>, lines: Vec<str>, frames: u64 }
+priv struct Opened { hits: Vec<retake.engine.Hit>, lines: Vec<str>, frames: u64, kit: retake.instruments.WithBuiltins<Band> }
 
 priv fn open_song() -> Opened needs { std.sys.Fs } fails { retake.song.SongError } {
     let dir = folder()
     let loaded = retake.song.load_song(dir)?
-    let infos = retake.engine.Kit.sounds(Band {})
+    let lane_sounds = retake.engine.song_lane_sounds(dir)
+    let kit = retake.instruments.WithBuiltins.for_sounds(Band {}, lane_sounds.view_of())
+    let infos = retake.engine.Kit.sounds(kit)
     let sources = retake.engine.instrument_sources(dir, infos)
     let hits = retake.engine.plan(loaded, infos, sources)?
     let lines = retake.song.read_file_text(retake.song.song_path(dir))?.split("\n")
-    Opened { hits, lines, frames: loaded.song.length().frames() + 48000 }
+    Opened { hits, lines, frames: loaded.song.length().frames() + 48000, kit }
 }
 
-test "35 bars at 140 BPM are 60 s, in nine sections and six lanes" {
+test "29 bars at 140 BPM in eight sections and eight lanes" {
     provide { std.sys.Host } {
         let song = retake.song.load_song(folder())?.song
-        assert song.tempo == 140.0 && song.bars() == 35
-        assert std.f64.abs(song.length().s - 60.0) < 0.001
-        assert song.sections.len() == 9 && song.sections[6].name == "Future bass"
-        assert [l.id.clone() for l in song.lanes] == ["voice", "chords", "bass", "snare", "kick", "hats"]
+        assert song.tempo == 140.0 && song.bars() == 29
+        assert std.f64.abs(song.length().s - 49.714286) < 0.001
+        assert [s.name.clone() for s in song.sections] == ["Intro", "UK garage", "Breath", "Trap", "Build", "Future bass", "Finale", "Outro"]
+        assert [l.id.clone() for l in song.lanes] == ["voice", "chords", "bass", "snare", "kick", "hats", "lead", "synth"]
     }
 }
 
 test "every event points at its note line and at the function of its sound" {
     provide { std.sys.Host } {
         let take = open_song()?
-        assert take.hits.len() > 600
+        assert take.hits.len() > 500
         for h in take.hits {
             let line = std.num.parse_u64(h.event.source.replace("song.json:", ""))?
             assert take.lines[line - 1].contains("\"at\":")
+            if h.event.sound.starts_with("rt_") { continue }
             let .Some(code) = h.event.instrument_source else { assert false
                 return }
             let parts = code.split(":")
@@ -46,13 +49,13 @@ test "every event points at its note line and at the function of its sound" {
     }
 }
 
-// Render all six lanes at full length, including on slower CI runners.
+// Render all eight lanes at full length, including on slower CI runners.
 @timeout(ms: 120000)
 test "each lane is finite, keeps headroom and sounds in every note" {
     provide { std.sys.Host } {
         let take = open_song()?
-        for lane in ["voice", "chords", "bass", "snare", "kick", "hats"] {
-            let audio = retake.engine.render_lane(Band {}, take.hits, lane, take.frames)
+        for lane in ["voice", "chords", "bass", "snare", "kick", "hats", "lead", "synth"] {
+            let audio = retake.engine.render_lane(take.kit, take.hits, lane, take.frames)
             for x in audio { assert x > -0.7 && x < 0.7 }
             for h in take.hits {
                 if h.event.lane != lane { continue }
@@ -68,13 +71,15 @@ test "each lane is finite, keeps headroom and sounds in every note" {
     }
 }
 
+@timeout(ms: 120000)
 test "the same note gives the same samples, and every sound draws its level" {
     provide { std.sys.Host } {
+        let take = open_song()?
         let seen: Set<str> = Set.new()
-        for h in open_song()?.hits {
+        for h in take.hits {
             if !seen.insert(h.event.sound.clone()) { continue }
-            let a = retake.engine.Kit.play(Band {}, h.trigger)
-            let b = retake.engine.Kit.play(Band {}, h.trigger)
+            let a = retake.engine.Kit.play(take.kit, h.trigger)
+            let b = retake.engine.Kit.play(take.kit, h.trigger)
             for i in 0..a.samples.len() { assert a.samples[i].to_bits() == b.samples[i].to_bits() }
             let level = false
             for t in a.traces { if t.name == "level" { level = true } }
@@ -90,7 +95,10 @@ test "every event maps back to exactly one note, repeats and swing included" {
             else if retake.song.file_exists("retake/songs/how-low-60s/song.json") { "retake/songs/how-low-60s" }
             else { "." }
         let loaded = retake.song.load_song(dir)?
-        let hits = retake.engine.plan(loaded, retake.engine.Kit.sounds(Band {}), retake.engine.instrument_sources(dir, retake.engine.Kit.sounds(Band {})))?
+        let lane_sounds = retake.engine.song_lane_sounds(dir)
+        let kit = retake.instruments.WithBuiltins.for_sounds(Band {}, lane_sounds.view_of())
+        let infos = retake.engine.Kit.sounds(kit)
+        let hits = retake.engine.plan(loaded, infos, retake.engine.instrument_sources(dir, infos))?
         let places = retake.song.placed(loaded.song)?
         let count: u64 = 0
         for id in places.keys_view() { count += (places.lookup(id) ?? []).len() }

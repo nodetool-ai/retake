@@ -224,13 +224,25 @@ pub struct DriveOs4 {
     primed: bool = false,
 }
 
+// Integral of the clipped cubic from FableSynth DriveColor::fTape.
 @inline
-priv fn adaa1_step(a: f64, xp: f64, fp: f64, dg: f64, dcomp: f64, kf: f64, tiny: f64) -> (f64, f64) {
-    let fa = retake.instruments.adaa_tanh_f1(dg * a)
+priv fn drive_integral(z: f64, tape: bool) -> f64 {
+    if !tape { return retake.instruments.adaa_tanh_f1(z) }
+    if z.abs() >= 1.0 { return z.abs() - 0.375 }
+    let z2 = z * z
+    z2 * (0.75 - 0.125 * z2)
+}
+
+@inline
+priv fn adaa1_step(a: f64, xp: f64, fp: f64, dg: f64, dcomp: f64, kf: f64, tiny: f64, tape: bool) -> (f64, f64) {
+    let fa = drive_integral(dg * a, tape)
     let dx = a - xp
     let s = if dx.abs() <= tiny {
         let mid: f64 = dg * 0.5 * (a + xp)
-        dcomp * mid.tanh()
+        if tape {
+            let z = std.f64.clamp(mid, -1.0, 1.0)
+            dcomp * z * (1.5 - 0.5 * z * z)
+        } else { dcomp * mid.tanh() }
     } else {
         kf * (fa - fp) / dx
     }
@@ -238,7 +250,7 @@ priv fn adaa1_step(a: f64, xp: f64, fp: f64, dg: f64, dcomp: f64, kf: f64, tiny:
 }
 
 @inline
-pub fn DriveOs4.run(mut os: DriveOs4, x: f64, engage: bool, sat_on: bool, mix: f64, dg: f64, dcomp: f64) -> f64 {
+pub fn DriveOs4.run(mut os: DriveOs4, x: f64, engage: bool, sat_on: bool, mix: f64, dg: f64, dcomp: f64, tape: bool = false) -> f64 {
     let xc = if std.f64.is_finite(x) { std.f64.clamp(x, -16.0, 16.0) } else { 0.0 }
     if !engage {
         os.xp = xc
@@ -263,11 +275,11 @@ pub fn DriveOs4.run(mut os: DriveOs4, x: f64, engage: bool, sat_on: bool, mix: f
         let xp0 = if os.primed { os.xp } else { a0 }
         os.primed = true
         // Recompute previous sample's antiderivative at the CURRENT gain `dg`.
-        let fp0 = retake.instruments.adaa_tanh_f1(dg * xp0)
-        let (s0, fa0) = adaa1_step(a0, xp0, fp0, dg, dcomp, kf, tiny)
-        let (s1, fa1) = adaa1_step(a1, a0, fa0, dg, dcomp, kf, tiny)
-        let (s2, fa2) = adaa1_step(a2, a1, fa1, dg, dcomp, kf, tiny)
-        let (s3, _) = adaa1_step(a3, a2, fa2, dg, dcomp, kf, tiny)
+        let fp0 = drive_integral(dg * xp0, tape)
+        let (s0, fa0) = adaa1_step(a0, xp0, fp0, dg, dcomp, kf, tiny, tape)
+        let (s1, fa1) = adaa1_step(a1, a0, fa0, dg, dcomp, kf, tiny, tape)
+        let (s2, fa2) = adaa1_step(a2, a1, fa1, dg, dcomp, kf, tiny, tape)
+        let (s3, _) = adaa1_step(a3, a2, fa2, dg, dcomp, kf, tiny, tape)
         os.xp = a3
         o0 = a0 + mix * (s0 - a0)
         o1 = a1 + mix * (s1 - a1)
@@ -339,7 +351,7 @@ priv fn WtEnv.advance_block(mut e: WtEnv, n: u64) -> f64 {
     e.level
 }
 
-priv fn lfo_div_factor(div: i64) -> f64 {
+pub fn lfo_div_factor(div: i64) -> f64 {
     let f: [f64; 11] = [0.25, 0.5, 1.0, 0.6666666666666666, 1.5, 2.0, 1.3333333333333333, 3.0, 4.0, 6.0, 8.0]
     let i = std.num.clamp(div, 0i64, 10i64).to_u64()
     f[i]
@@ -1095,20 +1107,20 @@ priv fn WtFilter.process_chunk(
 // Post-Voice FX (Chorus + 3-band EQ + Drive)
 // =========================================================================
 
-struct StereoChorus {
+pub struct StereoChorus {
     dl_l: retake.instruments.DelayLine,
     dl_r: retake.instruments.DelayLine,
     phase: f64 = 0.0,
 }
 
-priv fn StereoChorus.new() -> StereoChorus {
+pub fn StereoChorus.new() -> StereoChorus {
     StereoChorus {
         dl_l: retake.instruments.DelayLine.new(2048),
         dl_r: retake.instruments.DelayLine.new(2048),
     }
 }
 
-priv fn StereoChorus.step(mut ch: StereoChorus, l: f64, r: f64, rate: f64, depth: f64, mix: f64) -> (f64, f64) {
+pub fn StereoChorus.step(mut ch: StereoChorus, l: f64, r: f64, rate: f64, depth: f64, mix: f64) -> (f64, f64) {
     ch.dl_l.write(l)
     ch.dl_r.write(r)
     ch.phase = retake.instruments.wrap_phase(ch.phase + rate * retake.instruments.INV_RATE)
@@ -2262,4 +2274,110 @@ pub fn festival_saw() -> Patch {
         fx_eq_on: true, fx_eq_high: 11.0, fx_eq_mid: 5.0, fx_eq_mfreq: 3600.0,
         output_gain: 0.56,
     }
+}
+
+/// Future bass center chord anchor. Tight spread keeps the mono core solid under wide saws.
+pub fn supersaw_core() -> Patch {
+    let p = drop_chord()
+    p.osc_a.unison = 5
+    p.osc_a.detune = 0.15
+    p.osc_a.spread = 0.34
+    p.osc_a.level = 0.80
+    p.osc_b.spread = 0.30
+    p.osc_b.level = 0.36
+    p.filter1.cutoff = 7200.0
+    p.filter1.env = 0.22
+    p.env1 = EnvPatch { a: 0.010, d: 0.55, s: 0.86, r: 0.24 }
+    p.fx_chorus_on = false
+    p.output_gain = 0.74
+    p
+}
+
+/// Future bass wide supersaw wall. 7-voice shimmer with LFO wave/cutoff motion and 5-12 kHz air.
+pub fn supersaw_wide() -> Patch {
+    let p = drop_chord()
+    p.osc_a.unison = 7
+    p.osc_a.detune = 0.28
+    p.osc_a.spread = 0.82
+    p.osc_a.level = 0.76
+    p.osc_b.oct = 1
+    p.osc_b.spread = 0.74
+    p.osc_b.level = 0.44
+    p.filter1.cutoff = 11500.0
+    p.filter1.env = 0.32
+    p.env1 = EnvPatch { a: 0.016, d: 0.48, s: 0.80, r: 0.28 }
+    p.fx_chorus_on = true
+    p.fx_chorus_mix = 0.22
+    p.output_gain = 0.72
+    p
+}
+
+/// Dark trap icy bell/pluck with crisp octave air and controlled stereo shimmer.
+pub fn ice_pluck() -> Patch {
+    let p = init()
+    p.osc_a.pos = 0.58
+    p.osc_a.level = 0.82
+    p.osc_a.unison = 4
+    p.osc_a.detune = 0.11
+    p.osc_a.spread = 0.56
+    p.osc_b.on = true
+    p.osc_b.table = 0
+    p.osc_b.pos = 0.38
+    p.osc_b.oct = 1
+    p.osc_b.fine = 5.0
+    p.osc_b.level = 0.52
+    p.filter1.cutoff = 11200.0
+    p.filter1.res = 0.08
+    p.env1 = EnvPatch { a: 0.006, d: 0.42, s: 0.38, r: 0.30 }
+    p.fx_chorus_on = true
+    p.fx_chorus_mix = 0.14
+    p.output_gain = 0.74
+    p
+}
+
+/// Warm octave-supported drift pad for trap and future-bass intros and verses.
+pub fn haze_pad() -> Patch {
+    let p = init()
+    p.osc_a.pos = 0.24
+    p.osc_a.level = 0.88
+    p.osc_a.unison = 5
+    p.osc_a.detune = 0.20
+    p.osc_a.spread = 0.66
+    p.osc_b.on = true
+    p.osc_b.table = 0
+    p.osc_b.pos = 0.25
+    p.osc_b.oct = 1
+    p.osc_b.fine = 4.0
+    p.osc_b.level = 0.24
+    p.sub_on = true
+    p.sub_shape = 0
+    p.sub_oct = -1
+    p.sub_level = 0.16
+    p.filter1.cutoff = 3500.0
+    p.filter1.res = 0.08
+    p.env1 = EnvPatch { a: 0.026, d: 0.74, s: 0.82, r: 0.60 }
+    p.fx_chorus_on = true
+    p.fx_chorus_mix = 0.20
+    p.output_gain = 0.84
+    p
+}
+
+/// Future bass harmonic mono sub with rich 2nd/4th harmonics and clean low-pass ceiling.
+pub fn sub_reese() -> Patch {
+    let p = init()
+    p.osc_a.pos = 0.34
+    p.osc_a.level = 0.90
+    p.osc_a.unison = 1
+    p.osc_a.spread = 0.0
+    p.osc_b.on = false
+    p.sub_on = true
+    p.sub_shape = 0
+    p.sub_oct = 0
+    p.sub_level = 0.45
+    p.filter1.cutoff = 420.0
+    p.filter1.res = 0.08
+    p.env1 = EnvPatch { a: 0.005, d: 0.35, s: 0.92, r: 0.055 }
+    p.fx_chorus_on = false
+    p.output_gain = 0.82
+    p
 }

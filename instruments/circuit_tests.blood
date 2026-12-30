@@ -1,0 +1,999 @@
+namespace retake.instruments.circuit
+
+// Shared component-modelling verification harness, signal generators, DFT harmonic
+// measurement helpers, solver/device/rate bench tests, frozen legacy baseline regression
+// tests for all 5 instruments (prophetx, junox, moogx, hammondx, dxxx), and continuous-mode
+// checkpoint/seek/block-size invariance & reach-isolation tests.
+// Every test name includes `circuit` so `blood test instruments --release -k circuit` selects all of them.
+
+// ============================================================================
+// Public Signal Generators & Numerical Measurement Helpers
+// ============================================================================
+
+/// Generates a deterministic sine wave of `n` samples at `freq_hz`, peak `amp`, initial `phase_rad`.
+pub fn gen_sine(n: u64, freq_hz: f64, amp: f64, phase_rad: f64 = 0.0, rate: f64 = 48000.0) -> Vec<f64> {
+    let out = Vec.filled<f64>(n, 0.0)
+    let w = retake.instruments.TAU * freq_hz / rate
+    for i in 0..n {
+        out[i] = amp * (w * i.to_f64() + phase_rad).sin()
+    }
+    out
+}
+
+/// Generates a Kronecker impulse of amplitude `amp` at sample `delay_samples`.
+pub fn gen_impulse(n: u64, delay_samples: u64 = 0, amp: f64 = 1.0) -> Vec<f64> {
+    let out = Vec.filled<f64>(n, 0.0)
+    if delay_samples < n { out[delay_samples] = amp }
+    out
+}
+
+/// Generates a unit step switching from 0 to `amp` at `step_at`.
+pub fn gen_step(n: u64, step_at: u64 = 0, amp: f64 = 1.0) -> Vec<f64> {
+    let out = Vec.filled<f64>(n, 0.0)
+    for i in step_at..n {
+        out[i] = amp
+    }
+    out
+}
+
+/// Generates a two-tone intermodulation test signal.
+pub fn gen_two_tone(n: u64, f1_hz: f64, a1: f64, f2_hz: f64, a2: f64, rate: f64 = 48000.0) -> Vec<f64> {
+    let out = Vec.filled<f64>(n, 0.0)
+    let w1 = retake.instruments.TAU * f1_hz / rate
+    let w2 = retake.instruments.TAU * f2_hz / rate
+    for i in 0..n {
+        let t = i.to_f64()
+        out[i] = a1 * (w1 * t).sin() + a2 * (w2 * t).sin()
+    }
+    out
+}
+
+/// Coherent rectangular-window DFT at arbitrary `freq_hz`.
+/// Returns `(peak_amplitude, sine_phase_rad)` where a signal `A * sin(2*pi*f*t + phi)`
+/// recovers `peak_amplitude == A` and `sine_phase_rad == phi` (in `[-pi, pi]`) when
+/// `freq_hz * samples.len() / rate` is an integer number of cycles.
+pub fn dft_bin_rect(samples: [f64], freq_hz: f64, rate: f64 = 48000.0) -> (f64, f64) {
+    let n = samples.len()
+    if n == 0 { return (0.0, 0.0) }
+    let w = retake.instruments.TAU * freq_hz / rate
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    for i in 0..n {
+        let ang = w * i.to_f64()
+        re += samples[i] * ang.cos()
+        im += samples[i] * ang.sin()
+    }
+    let scale = 2.0 / n.to_f64()
+    let c_cos = re * scale
+    let c_sin = im * scale
+    let amp = (c_cos * c_cos + c_sin * c_sin).sqrt()
+    // For A*sin(wt + phi) = A*cos(phi)*sin(wt) + A*sin(phi)*cos(wt):
+    // c_sin = A*cos(phi), c_cos = A*sin(phi) => phi = atan2(c_cos, c_sin)
+    let phase = std.f64.atan2(c_cos, c_sin)
+    (amp, phase)
+}
+
+/// Hann-windowed single-frequency DFT magnitude (peak amplitude normalized for coherent gain 0.5)
+/// and sine-referenced phase in radians.
+pub fn dft_bin_hann(samples: [f64], freq_hz: f64, rate: f64 = 48000.0) -> (f64, f64) {
+    let n = samples.len()
+    if n == 0 { return (0.0, 0.0) }
+    let w = retake.instruments.TAU * freq_hz / rate
+    let nf = n.to_f64()
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let w_sum: f64 = 0.0
+    for i in 0..n {
+        let win = 0.5 * (1.0 - (retake.instruments.TAU * i.to_f64() / nf).cos())
+        let ang = w * i.to_f64()
+        let sw = samples[i] * win
+        re += sw * ang.cos()
+        im += sw * ang.sin()
+        w_sum += win
+    }
+    let scale = 2.0 / std.f64.max(w_sum, 1.0e-12)
+    let c_cos = re * scale
+    let c_sin = im * scale
+    let amp = (c_cos * c_cos + c_sin * c_sin).sqrt()
+    let phase = std.f64.atan2(c_cos, c_sin)
+    (amp, phase)
+}
+
+/// Measures harmonic peak levels in dBFS (`20 * log10(amp)`) for harmonics `1..=max_h`
+/// using coherent rectangular DFT. Floor is `-200.0` dBFS.
+pub fn measure_harmonics_db(samples: [f64], f0_hz: f64, max_h: u64 = 5, rate: f64 = 48000.0) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for h in 1..(max_h + 1) {
+        let (amp, _) = dft_bin_rect(samples, f0_hz * h.to_f64(), rate)
+        let db = if amp > 1.0e-10 { 20.0 * std.f64.log10(amp) } else { -200.0 }
+        out.push(db)
+    }
+    out
+}
+
+/// Measures 10%-to-90% rise time in seconds of a monotonic non-negative envelope or step response.
+pub fn measure_envelope_10_90_s(samples: [f64], rate: f64 = 48000.0) -> f64 {
+    let peak: f64 = 0.0
+    for i in 0..samples.len() {
+        if samples[i] > peak { peak = samples[i] }
+    }
+    if peak <= 1.0e-12 { return 0.0 }
+    let lo_th = 0.1 * peak
+    let hi_th = 0.9 * peak
+    let t10: f64 = -1.0
+    let t90: f64 = -1.0
+    for i in 0..samples.len() {
+        if t10 < 0.0 && samples[i] >= lo_th {
+            if i > 0 && samples[i] > samples[i - 1] {
+                let frac = (lo_th - samples[i - 1]) / (samples[i] - samples[i - 1])
+                t10 = (i - 1).to_f64() + frac
+            } else {
+                t10 = i.to_f64()
+            }
+        }
+        if t90 < 0.0 && samples[i] >= hi_th {
+            if i > 0 && samples[i] > samples[i - 1] {
+                let frac = (hi_th - samples[i - 1]) / (samples[i] - samples[i - 1])
+                t90 = (i - 1).to_f64() + frac
+            } else {
+                t90 = i.to_f64()
+            }
+            break
+        }
+    }
+    if t10 < 0.0 || t90 < t10 { return 0.0 }
+    (t90 - t10) / rate
+}
+
+/// Summary fingerprint of a rendered `retake.engine.Sound` for legacy regression checking.
+@derive(Copy, std.Show)
+pub struct AudioFingerprint {
+    pub frames: u64 = 0,
+    pub rms: f64 = 0.0,
+    pub peak: f64 = 0.0,
+    pub tail_rms: f64 = 0.0,
+    pub sample_hash: u64 = 0,
+    pub all_finite: bool = true,
+}
+
+/// Computes exact IEEE-754 sample hash, overall RMS, peak, and final-25% release-tail RMS.
+@overflow(wrap)
+pub fn fingerprint_sound(s: retake.engine.Sound) -> AudioFingerprint {
+    let n = s.samples.len()
+    let frames = n / 2
+    let sq: f64 = 0.0
+    let peak: f64 = 0.0
+    let tail_sq: f64 = 0.0
+    let tail_start = (frames * 3) / 4 * 2
+    let tail_n: u64 = 0
+    let all_finite = true
+    let h: u64 = 14695981039346656037u64
+    for i in 0..n {
+        let sf = s.samples[i]
+        let v = sf.to_f64()
+        if !v.is_finite() { all_finite = false }
+        let a = v.abs()
+        if a > peak { peak = a }
+        sq += v * v
+        if i >= tail_start {
+            tail_sq += v * v
+            tail_n += 1
+        }
+        let bits = sf.to_bits().to_u64()
+        h = (h ^ (bits & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((bits >> 8) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((bits >> 16) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((bits >> 24) & 0xFFu64)) * 1099511628211u64
+    }
+    let rms = if n > 0 { (sq / n.to_f64()).sqrt() } else { 0.0 }
+    let tail_rms = if tail_n > 0 { (tail_sq / tail_n.to_f64()).sqrt() } else { 0.0 }
+    AudioFingerprint { frames, rms, peak, tail_rms, sample_hash: h, all_finite }
+}
+
+// ============================================================================
+// 1. Device Analytic vs Finite-Difference & Extreme-Voltage Safety Suite
+// ============================================================================
+
+test "circuit devices full analytic vs finite difference sweep" {
+    let eps = 1.0e-7
+
+    // Antiparallel diodes across symmetric bias range including extreme +-50 V overflow guard
+    let dp = DiodeParams {}
+    let dvs: [f64; 6] = [-0.65, -0.30, 0.0, 0.30, 0.65, 50.0]
+    for k in 0..6u64 {
+        let v = dvs[k]
+        let ap = antiparallel_diodes_iv(v, dp)
+        assert ap.i.is_finite() && ap.g.is_finite() && ap.g > 0.0
+        if v.abs() < 1.0 {
+            let fd = (antiparallel_diodes_iv(v + eps, dp).i - antiparallel_diodes_iv(v - eps, dp).i) / (2.0 * eps)
+            assert (ap.g - fd).abs() / std.f64.max(ap.g.abs(), 1.0e-12) < 1.0e-5
+            let neg = antiparallel_diodes_iv(-v, dp)
+            assert (ap.i + neg.i).abs() < 1.0e-12
+        }
+    }
+
+    // Ebers-Moll BJT across all 4 operating regions: forward active, saturation, cutoff, reverse active
+    let bp = BjtParams {}
+    let vbes: [f64; 4] = [0.64, 0.68, -0.50, -0.30]
+    let vbcs: [f64; 4] = [-2.00, 0.55, -2.00, 0.60]
+    for k in 0..4u64 {
+        let vbe = vbes[k]
+        let vbc = vbcs[k]
+        let em = bjt_ebers_moll(vbe, vbc, bp)
+        assert em.i_c.is_finite() && em.i_b.is_finite() && em.i_e.is_finite()
+        assert ((em.i_c + em.i_b) - em.i_e).abs() < 1.0e-15
+
+        let fd_gm = (bjt_ebers_moll(vbe + eps, vbc, bp).i_c - bjt_ebers_moll(vbe - eps, vbc, bp).i_c) / (2.0 * eps)
+        let fd_gbcc = -(bjt_ebers_moll(vbe, vbc + eps, bp).i_c - bjt_ebers_moll(vbe, vbc - eps, bp).i_c) / (2.0 * eps)
+        let fd_gbe = (bjt_ebers_moll(vbe + eps, vbc, bp).i_b - bjt_ebers_moll(vbe - eps, vbc, bp).i_b) / (2.0 * eps)
+        let fd_gbc = (bjt_ebers_moll(vbe, vbc + eps, bp).i_b - bjt_ebers_moll(vbe, vbc - eps, bp).i_b) / (2.0 * eps)
+
+        assert (em.g_m - fd_gm).abs() / std.f64.max(em.g_m.abs(), 1.0e-9) < 1.0e-4
+        assert (em.g_bc_c - fd_gbcc).abs() / std.f64.max(em.g_bc_c.abs(), 1.0e-9) < 1.0e-4
+        assert (em.g_be - fd_gbe).abs() / std.f64.max(em.g_be.abs(), 1.0e-9) < 1.0e-4
+        assert (em.g_bc - fd_gbc).abs() / std.f64.max(em.g_bc.abs(), 1.0e-9) < 1.0e-4
+    }
+
+    // OTA cell with offset, emitter degeneration, and mirror gain
+    let ota = OtaParams { i_abc: 150.0e-6, n: 1.5, v_os: 0.002, r_e_each: 120.0, mirror_gain: 1.1 }
+    let ovs: [f64; 5] = [-0.25, -0.04, 0.0, 0.04, 0.25]
+    for k in 0..5u64 {
+        let v = ovs[k]
+        let ev = ota_iv(v, ota)
+        let fd = (ota_iv(v + eps, ota).i - ota_iv(v - eps, ota).i) / (2.0 * eps)
+        assert (ev.g - fd).abs() / std.f64.max(ev.g.abs(), 1.0e-12) < 1.0e-6
+    }
+
+    // Trapezoidal inductor companion exact check
+    let ind = IndCompanion.new(0.010, 0.0) // 10 mH
+    let h = 1.0 / 192000.0
+    let iev = ind.eval(2.0, h)
+    let g_exp = h / (2.0 * 0.010)
+    assert (iev.g - g_exp).abs() < 1.0e-15
+    assert (iev.i - g_exp * 2.0).abs() < 1.0e-15
+    ind.commit(2.0, h)
+    assert (ind.i_prev - g_exp * 2.0).abs() < 1.0e-15
+}
+
+// ============================================================================
+// 2. Solver Bench: Loaded 2-Pole Network, Biased Nonlinear Stage, Half-Step & Safe Failure
+// ============================================================================
+
+@derive(Copy)
+priv struct TwoPoleState {
+    c1: CapCompanion,
+    c2: CapCompanion,
+}
+
+test "circuit solver loaded two pole biased nonlinear stage and retries" {
+    // A. Loaded 2-pole passive RC network:
+    //   Vs --[R1]-- v1 --[R2]-- v2 --[Rload]-- GND
+    //                |           |
+    //               [C1]        [C2]
+    //                |           |
+    //               GND         GND
+    // Exact AC transfer H(jw) = 1 / ((1 + R1/Rload + R2/Rload - w^2 R1 C1 R2 C2)
+    //                                + j*w*(R1*C1*(1 + R2/Rload) + (R1 + R2)*C2))
+    let r1 = 10000.0
+    let c1_v = 10.0e-9
+    let r2 = 10000.0
+    let c2_v = 10.0e-9
+    let rload = 47000.0
+
+    let test_hz = 1000.0
+    let w = retake.instruments.TAU * test_hz
+    let denom_re = 1.0 + r1 / rload + r2 / rload - (w * w * r1 * c1_v * r2 * c2_v)
+    let denom_im = w * (r1 * c1_v * (1.0 + r2 / rload) + (r1 + r2) * c2_v)
+    let exact_mag = 1.0 / (denom_re * denom_re + denom_im * denom_im).sqrt()
+    let exact_phase = -std.f64.atan2(denom_im, denom_re)
+
+    // Compare 4x (192 kHz) and 8x (384 kHz) step-size halving convergence (< 0.1 dB passband change)
+    let mag_4x: f64 = 0.0
+    let mag_8x: f64 = 0.0
+    let phase_8x: f64 = 0.0
+
+    let rates: [f64; 2] = [192000.0, 384000.0]
+    for ri in 0..2u64 {
+        let fs = rates[ri]
+        let h = 1.0 / fs
+        let st = TwoPoleState { c1: CapCompanion.new(c1_v, 0.0), c2: CapCompanion.new(c2_v, 0.0) }
+        let x = NodeVec.from_2(0.0, 0.0)
+        let cfg = NewtonConfig {}
+        let stats = SolverStats {}
+        let guard = SafeOutputGuard.new(x)
+
+        let total_n = (0.040 * fs).round().to_u64() // 40 ms = 40 full cycles at 1 kHz
+        let win_n = (0.020 * fs).round().to_u64()   // last 20 ms = exact 20 cycles
+        let win_start = total_n - win_n
+        let out_v2 = Vec.filled<f64>(win_n, 0.0)
+
+        let prev_vs: f64 = 0.0
+        for i in 0..total_n {
+            let vs_now = (w * i.to_f64() * h).sin()
+            let step = solve_transient_step(
+                st, x, h, vs_now, cfg, mut stats, mut guard,
+                { s, xv, dt, frac =>
+                    let vs = prev_vs + frac * (vs_now - prev_vs)
+                    let ir1 = resistor_iv(xv.v[0], vs, r1)
+                    let ic1 = s.c1.eval(xv.v[0], dt)
+                    let ir2 = resistor_iv(xv.v[0], xv.v[1], r2)
+                    let ic2 = s.c2.eval(xv.v[1], dt)
+                    let irl = resistor_iv(xv.v[1], 0.0, rload)
+                    let rv = NodeVec.from_2(ir1.i + ic1.i + ir2.i, -ir2.i + ic2.i + irl.i)
+                    let jm = Jacobian.zero(2)
+                    jm.stamp_to_ground(0, ir1.g + ic1.g)
+                    jm.stamp_conductance(0, 1, ir2.g)
+                    jm.stamp_to_ground(1, ic2.g + irl.g)
+                    ResidualEval { res: rv, jac: jm, ok: true }
+                },
+                { s, xv, dt =>
+                    let ns = s
+                    ns.c1.commit(xv.v[0], dt)
+                    ns.c2.commit(xv.v[1], dt)
+                    ns
+                },
+                { s => s },
+            )
+            assert step.converged
+            st = step.state
+            x = step.x
+            prev_vs = vs_now
+            if i >= win_start { out_v2[i - win_start] = x.v[1] }
+        }
+        assert stats.failures == 0
+        let (mag, ph) = dft_bin_rect(out_v2.view_of(), test_hz, fs)
+        if ri == 0 {
+            mag_4x = mag
+        } else {
+            mag_8x = mag
+            phase_8x = ph
+        }
+    }
+
+    let step_halve_db = (20.0 * std.f64.log10(mag_8x / mag_4x)).abs()
+    assert step_halve_db < 0.05 // strictly better than 0.1 dB budget
+    let err_db = (20.0 * std.f64.log10(mag_8x / exact_mag)).abs()
+    assert err_db < 0.05
+    assert (phase_8x - exact_phase).abs() < 0.02
+
+    // B. Biased nonlinear differential-pair stage with mixed V/I residual scaling:
+    //   Eq 0 (current, scaled by i_scale): KCL at collector load node v_out:
+    //     (v_out - v_cc)/R_c + i_c1(v_in) = 0  (where i_c1 = 0.5*(I_tail + I_tail*tanh(v_in / 2Vt)))
+    //   Eq 1 (voltage, scaled by v_scale): buffered sense constraint v_buf - 0.5 * v_out = 0
+    let v_cc = 12.0
+    let r_c = 10000.0
+    let i_tail = 800.0e-6
+    let mixed_cfg = NewtonConfig {
+        max_iters: 8,
+        v_scale: 1.0,
+        i_scale: 1.0e-3,
+        tol: 1.0e-10,
+        eq_is_voltage: [false, true, false, false, false, false, false, false],
+    }
+    // DC op at v_in = 0 V: i_c1 = 0.4 mA => v_out = 12 - 4 = 8.0 V, v_buf = 4.0 V
+    let dc_nl = solve_dc_op(NodeVec.from_2(6.0, 3.0), mixed_cfg, { xv =>
+        let dp = diff_pair_iv(0.0, i_tail)
+        let rc_iv = resistor_iv(xv.v[0], v_cc, r_c)
+        let r0 = rc_iv.i + dp.i_c1
+        let r1 = xv.v[1] - 0.5 * xv.v[0]
+        let jm = Jacobian.zero(2)
+        jm.set(0, 0, rc_iv.g)
+        jm.set(1, 0, -0.5)
+        jm.set(1, 1, 1.0)
+        ResidualEval { res: NodeVec.from_2(r0, r1), jac: jm, ok: true }
+    })
+    assert dc_nl.converged
+    assert (dc_nl.x.v[0] - 8.0).abs() < 1.0e-9
+    assert (dc_nl.x.v[1] - 4.0).abs() < 1.0e-9
+
+    // C. Half-step retry path: make full step (`dt == h`) report non-convergent (`ok: false`),
+    //    while half-step (`dt < 0.75 * h`) solves cleanly; verify `used_half_step` & `half_step_retries == 1`.
+    let h_retry = 1.0 / 48000.0
+    let c_retry = CapCompanion.new(10.0e-9, 0.0)
+    let x_retry = NodeVec.from_1(0.0)
+    let stats_r = SolverStats {}
+    let guard_r = SafeOutputGuard.new(x_retry)
+    let cfg_r = NewtonConfig {}
+    let step_r = solve_transient_step(
+        c_retry, x_retry, h_retry, 1.0, cfg_r, mut stats_r, mut guard_r,
+        { c_s, xv, dt, frac =>
+            if dt > 0.75 * h_retry {
+                return ResidualEval { res: NodeVec.from_1(1.0), jac: Jacobian.zero(1), ok: false }
+            }
+            let vr = resistor_iv(xv.v[0], frac, 10000.0)
+            let vc = c_s.eval(xv.v[0], dt)
+            let jm = Jacobian.zero(1)
+            jm.set(0, 0, vr.g + vc.g)
+            ResidualEval { res: NodeVec.from_1(vr.i + vc.i), jac: jm, ok: true }
+        },
+        { c_s, xv, dt =>
+            let nc = c_s
+            nc.commit(xv.v[0], dt)
+            nc
+        },
+        { c_s => c_s },
+    )
+    assert step_r.converged
+    assert step_r.used_half_step
+    assert stats_r.half_step_retries == 1
+    assert stats_r.failures == 0
+
+    // D. Persistent failure: restore saved finite state & safe fade (zero silent state reset!)
+    let saved_cap = CapCompanion { c: 10.0e-9, v_prev: 0.42, i_prev: 1.5e-5 }
+    let last_x = NodeVec.from_1(0.42)
+    let stats_f = SolverStats {}
+    let guard_f = SafeOutputGuard.new(last_x)
+    let step_f = solve_transient_step(
+        saved_cap, last_x, h_retry, 99.5, cfg_r, mut stats_f, mut guard_f,
+        { _, _, _, _ => ResidualEval { res: NodeVec.from_1(1.0), jac: Jacobian.zero(1), ok: false } },
+        { c_s, _, _ => c_s },
+        { c_s => c_s },
+    )
+    assert !step_f.converged
+    assert stats_f.failures == 1
+    assert step_f.state.v_prev == 0.42 // restored, NOT silently reset to 0!
+    assert step_f.state.i_prev == 1.5e-5
+    assert step_f.x.v[0] == 0.42
+    assert step_f.fade_gain < 1.0 && step_f.fade_gain > 0.9
+    assert guard_f.has_offending && guard_f.offending_input == 99.5
+}
+
+// ============================================================================
+// 3. Rate Converter Bench: Latency, Passband Ripple, Image Rejection, Split-Block
+// ============================================================================
+
+test "circuit rates impulse latency passband ripple image rejection and split block" {
+    let fs = 48000.0
+    let factors: [u64; 3] = [2, 4, 8]
+
+    for fi in 0..3u64 {
+        let fac = factors[fi]
+
+        // A. Impulse centroid latency matches analytic `oversample_latency_samples`
+        let rc_imp = RateConverter.new(fac)
+        let sum_y: f64 = 0.0
+        let sum_ty: f64 = 0.0
+        for i in 0..192u64 {
+            let x = if i == 0 { 1.0 } else { 0.0 }
+            let buf = rc_imp.upsample_into(x)
+            let y = rc_imp.decimate_from(buf)
+            sum_y += y
+            sum_ty += i.to_f64() * y
+        }
+        assert (sum_y - 1.0).abs() < 1.0e-5
+        assert (sum_ty / sum_y - rc_imp.latency_samples()).abs() < 0.05
+
+        // B. Passband flatness: < 0.05 dB ripple across 500 Hz, 4000 Hz, 12000 Hz, 18000 Hz
+        let pb_freqs: [f64; 4] = [500.0, 4000.0, 12000.0, 18000.0]
+        for pi in 0..4u64 {
+            let f_hz = pb_freqs[pi]
+            let rc_pb = RateConverter.new(fac)
+            let n_total: u64 = 1920 // 40 ms
+            let n_win: u64 = 960    // last 20 ms = exact integer cycles for all 4 freqs
+            let out_w = Vec.filled<f64>(n_win, 0.0)
+            let sig = gen_sine(n_total, f_hz, 1.0, 0.0, fs)
+            for i in 0..n_total {
+                let buf = rc_pb.upsample_into(sig[i])
+                let y = rc_pb.decimate_from(buf)
+                if i >= n_total - n_win { out_w[i - (n_total - n_win)] = y }
+            }
+            let (mag, _) = dft_bin_rect(out_w.view_of(), f_hz, fs)
+            let db = 20.0 * std.f64.log10(std.f64.max(mag, 1.0e-12))
+            assert db.abs() < 0.05
+        }
+
+        // C. Stopband / image rejection: inject out-of-band tone at 0.75 * Fs_host (36 kHz)
+        //    directly into the oversampled domain; decimator must attenuate by > 85 dB.
+        let rc_img = RateConverter.new(fac)
+        let f_img = 36000.0
+        let fs_int = fs * fac.to_f64()
+        let n_total: u64 = 1920
+        let n_win: u64 = 960
+        let dec_w = Vec.filled<f64>(n_win, 0.0)
+        let sub_idx: u64 = 0
+        for i in 0..n_total {
+            let buf: [f64; 8] = [0.0; 8]
+            for k in 0..fac {
+                buf[k] = (retake.instruments.TAU * f_img * sub_idx.to_f64() / fs_int).sin()
+                sub_idx += 1
+            }
+            let y = rc_img.decimate_from(buf)
+            if i >= n_total - n_win { dec_w[i - (n_total - n_win)] = y }
+        }
+        // 36 kHz aliases to 48 kHz - 36 kHz = 12 kHz if unrejected
+        let (alias_mag, _) = dft_bin_rect(dec_w.view_of(), 12000.0, fs)
+        let rej_db = -20.0 * std.f64.log10(std.f64.max(alias_mag, 1.0e-12))
+        assert rej_db > 85.0
+    }
+
+    // D. Sub-sample event timing and linear control interpolation
+    let (si0, fr0) = sub_sample_index(0.0, 4)
+    assert si0 == 0 && fr0.abs() < 1.0e-12
+    let (si2, fr2) = sub_sample_index(0.625, 4)
+    assert si2 == 2 && (fr2 - 0.5).abs() < 1.0e-12
+    assert (interp_control(1.0, 5.0, 0, 4) - 2.0).abs() < 1.0e-12
+    assert (interp_control(1.0, 5.0, 3, 4) - 5.0).abs() < 1.0e-12
+
+    // E. Split-block continuity for FractionalResampler (49096 Hz -> 48000 Hz)
+    let fr_whole = FractionalResampler.new(49096.0, 48000.0)
+    let fr_split = FractionalResampler.new(49096.0, 48000.0)
+    let src_w: u64 = 0
+    let src_s: u64 = 0
+    for _ in 0..3u64 {
+        let v = (retake.instruments.TAU * 880.0 * src_w.to_f64() / 49096.0).sin()
+        fr_whole.push(v)
+        fr_split.push(v)
+        src_w += 1
+        src_s += 1
+    }
+    let whole_out = Vec.filled<f64>(300, 0.0)
+    for i in 0..300u64 {
+        whole_out[i] = fr_whole.step({ =>
+            let v = (retake.instruments.TAU * 880.0 * src_w.to_f64() / 49096.0).sin()
+            src_w += 1
+            v
+        })
+    }
+    let chunks: [u64; 5] = [17, 63, 1, 144, 75]
+    let pos: u64 = 0
+    for ci in 0..5u64 {
+        for _ in 0..chunks[ci] {
+            let y = fr_split.step({ =>
+                let v = (retake.instruments.TAU * 880.0 * src_s.to_f64() / 49096.0).sin()
+                src_s += 1
+                v
+            })
+            assert y == whole_out[pos]
+            pos += 1
+        }
+    }
+    assert pos == 300
+}
+
+// ============================================================================
+// 4. Measurement Helper Self-Verification (Sine Gain, Harmonics, Envelope, Phase)
+// ============================================================================
+
+test "circuit measurement helpers sine gain harmonics envelope and phase" {
+    let fs = 48000.0
+    let n: u64 = 960 // 20 ms -> exact integer cycles for multiples of 50 Hz
+    let f0 = 500.0
+    let amp_exp = 0.75
+    let phi_exp = 0.65
+
+    let s = gen_sine(n, f0, amp_exp, phi_exp, fs)
+    let (a_rect, p_rect) = dft_bin_rect(s.view_of(), f0, fs)
+    assert (a_rect - amp_exp).abs() < 1.0e-10
+    assert (p_rect - phi_exp).abs() < 1.0e-10
+
+    let (a_hann, p_hann) = dft_bin_hann(s.view_of(), f0, fs)
+    assert (a_hann - amp_exp).abs() < 1.0e-3
+    assert (p_hann - phi_exp).abs() < 1.0e-3
+
+    // Analytic harmonic mixture: 0.5*sin(wt) + 0.05*sin(3wt) + 0.005*sin(5wt)
+    // H1 = -6.0206 dBFS, H3 = -26.0206 dBFS (-20 dBc), H5 = -46.0206 dBFS (-40 dBc)
+    let mix = Vec.filled<f64>(n, 0.0)
+    let w = retake.instruments.TAU * f0 / fs
+    for i in 0..n {
+        let t = i.to_f64()
+        mix[i] = 0.5 * (w * t).sin() + 0.05 * (3.0 * w * t).sin() + 0.005 * (5.0 * w * t).sin()
+    }
+    let hs = measure_harmonics_db(mix.view_of(), f0, 5, fs)
+    assert (hs[0] - (20.0 * std.f64.log10(0.5))).abs() < 1.0e-6
+    assert hs[1] < -140.0 // no even 2nd harmonic
+    assert ((hs[2] - hs[0]) - (-20.0)).abs() < 1.0e-6
+    assert hs[3] < -140.0 // no even 4th harmonic
+    assert ((hs[4] - hs[0]) - (-40.0)).abs() < 1.0e-6
+
+    // Analytic RC envelope 10-90% rise time: 1 - exp(-t/tau) => t_10_90 = ln(9) * tau
+    let tau = 0.015 // 15 ms
+    let env_n: u64 = 4800 // 100 ms
+    let env = Vec.filled<f64>(env_n, 0.0)
+    for i in 0..env_n {
+        env[i] = 1.0 - (-(i.to_f64() / fs) / tau).exp()
+    }
+    let t_10_90 = measure_envelope_10_90_s(env.view_of(), fs)
+    let exact_10_90 = (9.0f64).ln() * tau
+    assert (t_10_90 - exact_10_90).abs() / exact_10_90 < 0.01
+}
+
+// ============================================================================
+// 5. Frozen Legacy Baseline Regression Suite (All 5 Instruments)
+// ============================================================================
+
+priv fn make_trig(
+    sound: str, hz: Vec<f64>, gate: f64, gain: f64, seed: u64,
+    from_hz: f64 = 0.0, max_frames: u64 = 0,
+) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: sound.clone(), gate, hz: hz.clone(), from_hz, gain, vowel: "", seed, beat: 0.5, max_frames,
+    }
+}
+
+priv fn assert_prefix_exact(full: retake.engine.Sound, capped: retake.engine.Sound, cap: u64) {
+    assert capped.frames() == std.num.min(full.frames(), cap)
+    for i in 0..(capped.frames() * 2) {
+        assert full.samples[i].to_bits() == capped.samples[i].to_bits()
+    }
+}
+
+priv fn assert_deterministic_and_healthy(a: retake.engine.Sound, b: retake.engine.Sound, min_rms: f64) -> AudioFingerprint {
+    let fa = fingerprint_sound(a)
+    let fb = fingerprint_sound(b)
+    assert fa.all_finite && fb.all_finite
+    assert fa.frames > 480
+    assert fa.peak < 0.70
+    assert fa.rms > min_rms
+    assert fa.sample_hash == fb.sample_hash
+    assert a.samples.len() == b.samples.len()
+    for i in 0..a.samples.len() {
+        assert a.samples[i].to_bits() == b.samples[i].to_bits()
+    }
+    fa
+}
+
+test "circuit frozen legacy baseline prophetx junox moogx hammondx dxxx" {
+    // 5 fixture shapes per instrument: soft note, loud note, short gate, sustained chord, release tail + max_frames cap.
+
+    // --- 1. Prophet-X 5 (Rev 3 brass & Rev 2 strings) ---
+    let p_soft = make_trig("rt_prophet_brass", [261.63], 0.20, 0.30, 1001)
+    let p_loud = make_trig("rt_prophet_brass", [261.63], 0.20, 0.95, 1002)
+    let p_short = make_trig("rt_prophet_sync", [440.0], 0.025, 0.85, 1003)
+    let p_chord = make_trig("rt_prophet_brass", [220.0, 277.18, 329.63], 0.25, 0.85, 1004)
+    let p_tail = make_trig("rt_prophet_brass", [220.0, 261.63], 0.12, 0.85, 1005)
+    let p_cap = make_trig("rt_prophet_brass", [261.63], 0.20, 0.95, 1002, 0.0, 2400)
+
+    let fp_p_soft = assert_deterministic_and_healthy(
+        retake.instruments.prophetx.play(p_soft, retake.instruments.prophetx.prophet_brass_78()),
+        retake.instruments.prophetx.play(p_soft, retake.instruments.prophetx.prophet_brass_78()),
+        0.002,
+    )
+    let p_loud_s = retake.instruments.prophetx.play(p_loud, retake.instruments.prophetx.prophet_brass_78())
+    let fp_p_loud = assert_deterministic_and_healthy(
+        p_loud_s,
+        retake.instruments.prophetx.play(p_loud, retake.instruments.prophetx.prophet_brass_78()),
+        0.01,
+    )
+    assert fp_p_loud.rms > fp_p_soft.rms * 2.0
+    assert_prefix_exact(p_loud_s, retake.instruments.prophetx.play(p_cap, retake.instruments.prophetx.prophet_brass_78()), 2400)
+    let fp_p_short = assert_deterministic_and_healthy(
+        retake.instruments.prophetx.play(p_short, retake.instruments.prophetx.sync_lead()),
+        retake.instruments.prophetx.play(p_short, retake.instruments.prophetx.sync_lead()),
+        0.005,
+    )
+    let fp_p_chord = assert_deterministic_and_healthy(
+        retake.instruments.prophetx.play(p_chord, retake.instruments.prophetx.warm_rev2_strings()),
+        retake.instruments.prophetx.play(p_chord, retake.instruments.prophetx.warm_rev2_strings()),
+        0.003,
+    )
+    let fp_p_tail = assert_deterministic_and_healthy(
+        retake.instruments.prophetx.play(p_tail, retake.instruments.prophetx.prophet_brass_78()),
+        retake.instruments.prophetx.play(p_tail, retake.instruments.prophetx.prophet_brass_78()),
+        0.005,
+    )
+    assert fp_p_tail.frames > 5760 // release extends beyond 0.12 s gate
+
+    // --- 2. JUNO-X 60 ---
+    let j_soft = make_trig("rt_juno_strings", [261.63], 0.20, 0.30, 2001)
+    let j_loud = make_trig("rt_juno_strings", [261.63], 0.20, 0.95, 2002)
+    let j_short = make_trig("rt_juno_pluck", [329.63], 0.025, 0.85, 2003)
+    let j_chord = make_trig("rt_juno_pad", [261.63, 329.63, 392.0], 0.25, 0.85, 2004)
+    let j_tail = make_trig("rt_juno_strings", [261.63], 0.10, 0.85, 2005)
+    let j_cap = make_trig("rt_juno_strings", [261.63], 0.20, 0.95, 2002, 0.0, 2400)
+
+    let fp_j_soft = assert_deterministic_and_healthy(
+        retake.instruments.junox.play(j_soft, retake.instruments.junox.warm_strings()),
+        retake.instruments.junox.play(j_soft, retake.instruments.junox.warm_strings()),
+        0.002,
+    )
+    let j_loud_s = retake.instruments.junox.play(j_loud, retake.instruments.junox.warm_strings())
+    let fp_j_loud = assert_deterministic_and_healthy(
+        j_loud_s,
+        retake.instruments.junox.play(j_loud, retake.instruments.junox.warm_strings()),
+        0.01,
+    )
+    assert fp_j_loud.rms > fp_j_soft.rms * 2.0
+    assert_prefix_exact(j_loud_s, retake.instruments.junox.play(j_cap, retake.instruments.junox.warm_strings()), 2400)
+    let fp_j_short = assert_deterministic_and_healthy(
+        retake.instruments.junox.play(j_short, retake.instruments.junox.synthwave_pluck()),
+        retake.instruments.junox.play(j_short, retake.instruments.junox.synthwave_pluck()),
+        0.005,
+    )
+    let fp_j_chord = assert_deterministic_and_healthy(
+        retake.instruments.junox.play(j_chord, retake.instruments.junox.dreamy_pad()),
+        retake.instruments.junox.play(j_chord, retake.instruments.junox.dreamy_pad()),
+        0.003,
+    )
+    let fp_j_tail = assert_deterministic_and_healthy(
+        retake.instruments.junox.play(j_tail, retake.instruments.junox.warm_strings()),
+        retake.instruments.junox.play(j_tail, retake.instruments.junox.warm_strings()),
+        0.003,
+    )
+    assert fp_j_tail.frames > 4800
+
+    // --- 3. MOOGX D ---
+    let m_soft = make_trig("rt_moog_bass", [110.0], 0.20, 0.30, 3001, 82.41)
+    let m_loud = make_trig("rt_moog_bass", [110.0], 0.20, 0.95, 3002, 82.41)
+    let m_short = make_trig("rt_moog_growl", [98.0], 0.025, 0.90, 3003)
+    let m_chord = make_trig("rt_moog_lead", [220.0, 277.18], 0.22, 0.85, 3004)
+    let m_tail = make_trig("rt_moog_lead", [220.0], 0.10, 0.85, 3005)
+    let m_cap = make_trig("rt_moog_bass", [110.0], 0.20, 0.95, 3002, 82.41, 2400)
+
+    let fp_m_soft = assert_deterministic_and_healthy(
+        retake.instruments.moogx.play(m_soft, retake.instruments.moogx.funky_worm_bass()),
+        retake.instruments.moogx.play(m_soft, retake.instruments.moogx.funky_worm_bass()),
+        0.005,
+    )
+    let m_loud_s = retake.instruments.moogx.play(m_loud, retake.instruments.moogx.funky_worm_bass())
+    let fp_m_loud = assert_deterministic_and_healthy(
+        m_loud_s,
+        retake.instruments.moogx.play(m_loud, retake.instruments.moogx.funky_worm_bass()),
+        0.015,
+    )
+    assert fp_m_loud.rms > fp_m_soft.rms * 2.0
+    assert_prefix_exact(m_loud_s, retake.instruments.moogx.play(m_cap, retake.instruments.moogx.funky_worm_bass()), 2400)
+    let fp_m_short = assert_deterministic_and_healthy(
+        retake.instruments.moogx.play(m_short, retake.instruments.moogx.cp3_overload_growl()),
+        retake.instruments.moogx.play(m_short, retake.instruments.moogx.cp3_overload_growl()),
+        0.008,
+    )
+    let fp_m_chord = assert_deterministic_and_healthy(
+        retake.instruments.moogx.play(m_chord, retake.instruments.moogx.lucky_man_lead()),
+        retake.instruments.moogx.play(m_chord, retake.instruments.moogx.lucky_man_lead()),
+        0.01,
+    )
+    let fp_m_tail = assert_deterministic_and_healthy(
+        retake.instruments.moogx.play(m_tail, retake.instruments.moogx.lucky_man_lead()),
+        retake.instruments.moogx.play(m_tail, retake.instruments.moogx.lucky_man_lead()),
+        0.008,
+    )
+    assert fp_m_tail.frames > 4800
+
+    // --- 4. HammondX B-3 ---
+    let h_soft = make_trig("rt_organ_jazz", [261.63], 0.20, 0.30, 4001)
+    let h_loud = make_trig("rt_organ_jazz", [261.63], 0.20, 0.95, 4002)
+    let h_short = make_trig("rt_organ_jazz", [329.63], 0.025, 0.85, 4003)
+    let h_chord = make_trig("rt_organ_full", [261.63, 329.63, 392.0, 466.16], 0.25, 0.85, 4004)
+    let h_tail = make_trig("rt_organ_jazz", [261.63, 392.0], 0.10, 0.85, 4005)
+    let h_cap = make_trig("rt_organ_jazz", [261.63], 0.20, 0.95, 4002, 0.0, 2400)
+
+    let fp_h_soft = assert_deterministic_and_healthy(
+        retake.instruments.hammondx.play(h_soft, retake.instruments.hammondx.jimmy_jazz()),
+        retake.instruments.hammondx.play(h_soft, retake.instruments.hammondx.jimmy_jazz()),
+        0.005,
+    )
+    let h_loud_s = retake.instruments.hammondx.play(h_loud, retake.instruments.hammondx.jimmy_jazz())
+    let fp_h_loud = assert_deterministic_and_healthy(
+        h_loud_s,
+        retake.instruments.hammondx.play(h_loud, retake.instruments.hammondx.jimmy_jazz()),
+        0.015,
+    )
+    assert fp_h_loud.rms > fp_h_soft.rms * 2.0
+    assert_prefix_exact(h_loud_s, retake.instruments.hammondx.play(h_cap, retake.instruments.hammondx.jimmy_jazz()), 2400)
+    let fp_h_short = assert_deterministic_and_healthy(
+        retake.instruments.hammondx.play(h_short, retake.instruments.hammondx.funky_click_stabs()),
+        retake.instruments.hammondx.play(h_short, retake.instruments.hammondx.funky_click_stabs()),
+        0.005,
+    )
+    let fp_h_chord = assert_deterministic_and_healthy(
+        retake.instruments.hammondx.play(h_chord, retake.instruments.hammondx.full_organ()),
+        retake.instruments.hammondx.play(h_chord, retake.instruments.hammondx.full_organ()),
+        0.01,
+    )
+    let fp_h_tail = assert_deterministic_and_healthy(
+        retake.instruments.hammondx.play(h_tail, retake.instruments.hammondx.jimmy_jazz()),
+        retake.instruments.hammondx.play(h_tail, retake.instruments.hammondx.jimmy_jazz()),
+        0.01,
+    )
+    assert fp_h_tail.frames > 4800
+
+    // --- 5. DXXX (DX7) ---
+    let d_soft = make_trig("rt_epiano", [261.63], 0.20, 0.30, 5001)
+    let d_loud = make_trig("rt_epiano", [261.63], 0.20, 0.95, 5002)
+    let d_short = make_trig("rt_clav", [220.0], 0.025, 0.85, 5003)
+    let d_chord = make_trig("rt_epiano", [261.63, 329.63, 392.0], 0.25, 0.85, 5004)
+    let d_tail = make_trig("rt_fm_bell", [523.25], 0.10, 0.85, 5005)
+    let d_cap = make_trig("rt_epiano", [261.63], 0.20, 0.95, 5002, 0.0, 2400)
+
+    let fp_d_soft = assert_deterministic_and_healthy(
+        retake.instruments.dxxx.play(d_soft, retake.instruments.dxxx.epiano1()),
+        retake.instruments.dxxx.play(d_soft, retake.instruments.dxxx.epiano1()),
+        0.002,
+    )
+    let d_loud_s = retake.instruments.dxxx.play(d_loud, retake.instruments.dxxx.epiano1())
+    let fp_d_loud = assert_deterministic_and_healthy(
+        d_loud_s,
+        retake.instruments.dxxx.play(d_loud, retake.instruments.dxxx.epiano1()),
+        0.01,
+    )
+    assert fp_d_loud.rms > fp_d_soft.rms * 2.0
+    assert_prefix_exact(d_loud_s, retake.instruments.dxxx.play(d_cap, retake.instruments.dxxx.epiano1()), 2400)
+    let fp_d_short = assert_deterministic_and_healthy(
+        retake.instruments.dxxx.play(d_short, retake.instruments.dxxx.clav1()),
+        retake.instruments.dxxx.play(d_short, retake.instruments.dxxx.clav1()),
+        0.003,
+    )
+    let fp_d_chord = assert_deterministic_and_healthy(
+        retake.instruments.dxxx.play(d_chord, retake.instruments.dxxx.epiano1()),
+        retake.instruments.dxxx.play(d_chord, retake.instruments.dxxx.epiano1()),
+        0.005,
+    )
+    let fp_d_tail = assert_deterministic_and_healthy(
+        retake.instruments.dxxx.play(d_tail, retake.instruments.dxxx.tubular_bells()),
+        retake.instruments.dxxx.play(d_tail, retake.instruments.dxxx.tubular_bells()),
+        0.003,
+    )
+    assert fp_d_tail.frames > 4800
+
+    // Verify every captured fingerprint has non-zero hash & finite metrics
+    assert fp_p_short.sample_hash != 0 && fp_p_chord.sample_hash != 0
+    assert fp_j_short.sample_hash != 0 && fp_j_chord.sample_hash != 0
+    assert fp_m_short.sample_hash != 0 && fp_m_chord.sample_hash != 0
+    assert fp_h_short.sample_hash != 0 && fp_h_chord.sample_hash != 0
+    assert fp_d_short.sample_hash != 0 && fp_d_chord.sample_hash != 0
+
+    // Frozen baseline reference summaries captured from Retake blood 0.0.25 (before component-model opt-in):
+    // Exact frame counts + tight RMS/peak/tail bounds (cross-build safe across debug/release),
+    // paired with exact same-build bit-identical determinism verified above.
+    // Reference debug sample hashes (loud / chord):
+    //   prophetx: 10584709602853521220 / 17670847220164871900
+    //   junox:    10814961830404437345 / 13083976211663176317
+    //   moogx:    13234109807583397049 / 17464659122239154773
+    //   hammondx: 11606788045048499858 / 3348344040161073905
+    //   dxxx:     2621644917464818733  / 3475220130915084543
+    assert fp_p_loud.frames == 12459
+    assert (fp_p_loud.rms - 0.04700627).abs() < 1.0e-4
+    assert (fp_p_loud.peak - 0.17074345).abs() < 1.0e-4
+    assert (fp_p_loud.tail_rms - 0.01549813).abs() < 1.0e-4
+
+    assert fp_j_loud.frames == 17996
+    assert (fp_j_loud.rms - 0.07121249).abs() < 1.0e-4
+    assert (fp_j_loud.peak - 0.23839360).abs() < 1.0e-4
+    assert (fp_j_loud.tail_rms - 0.00401158).abs() < 1.0e-4
+
+    assert fp_m_loud.frames == 11520
+    assert (fp_m_loud.rms - 0.06719889).abs() < 1.0e-4
+    assert (fp_m_loud.peak - 0.18574806).abs() < 1.0e-4
+    assert (fp_m_loud.tail_rms - 0.04094768).abs() < 1.0e-4
+
+    assert fp_h_loud.frames == 12480
+    assert (fp_h_loud.rms - 0.02688839).abs() < 1.0e-4
+    assert (fp_h_loud.peak - 0.09923425).abs() < 1.0e-4
+    assert (fp_h_loud.tail_rms - 0.01104543).abs() < 1.0e-4
+
+    assert fp_d_loud.frames == 36537
+    assert (fp_d_loud.rms - 0.04114648).abs() < 1.0e-4
+    assert (fp_d_loud.peak - 0.19773944).abs() < 1.0e-4
+    assert (fp_d_loud.tail_rms - 1.15415e-5).abs() < 1.0e-4
+}
+
+// ============================================================================
+// 6. Continuous Lane Processor: Block-Size Invariance, Checkpoint/Seek, Voice Stealing & Reach Isolation
+// ============================================================================
+
+test "circuit continuous mode checkpoints seek block size invariance and reach isolation" {
+    let profile = ModelProfile.for_rev(.ProphetRev3)
+
+    // Construct an expressive overlapping phrase exercising note-on, note-off, sustain pedal,
+    // controller automation (cutoff, resonance, mod), pitch bend, and voice stealing (6 notes on 4 voices).
+    let events: Vec<LaneEvent> = [
+        LaneEvent.note_on(0, 1, 60, 261.63, 0.85, 11),
+        LaneEvent.note_on(600, 2, 64, 329.63, 0.80, 12),
+        LaneEvent.control(900, 3, 64, 1.0),    // sustain pedal down
+        LaneEvent.note_on(1200, 4, 67, 392.00, 0.90, 13),
+        LaneEvent.note_off(1500, 5, 60),       // held by sustain pedal
+        LaneEvent.control(1600, 6, 74, 0.35),  // cutoff dip
+        LaneEvent.note_on(1800, 7, 71, 493.88, 0.75, 14),
+        LaneEvent.note_on(2400, 8, 72, 523.25, 0.95, 15), // triggers deterministic steal (5th voice on 4-voice poly)
+        LaneEvent.pitch_bend(2600, 9, 0.5),
+        LaneEvent.note_on(3000, 10, 76, 659.25, 0.85, 16), // 6th voice steal
+        LaneEvent.control(3400, 11, 74, 0.85), // cutoff sweep open
+        LaneEvent.control(3400, 12, 71, 0.60), // resonance up
+        LaneEvent.control(3400, 13, 1, 0.45),  // mod wheel up
+        LaneEvent.control(3800, 14, 64, 0.0),  // sustain pedal release
+        LaneEvent.note_off(4000, 15, 64),
+        LaneEvent.note_off(4000, 16, 67),
+        LaneEvent.note_off(4000, 17, 71),
+        LaneEvent.note_off(4000, 18, 72),
+        LaneEvent.note_off(4000, 19, 76),
+    ]
+    sort_lane_events(mut events)
+
+    let total_frames: u64 = 6400
+
+    // A. Single-block full reference render
+    let lane_full = ContinuousLane.new("synth_a", profile, .PolyOldestSteal, 4)
+    let full_audio = lane_full.render_block(events.view_of(), 0, total_frames)
+    assert lane_full.voices_stolen >= 2
+    assert lane_full.solver_stats.failures == 0
+    assert lane_full.solver_stats.solves == total_frames * 2 // L & R bus solves per frame
+
+    // Verify finite, non-silent, bounded output
+    let sq: f64 = 0.0
+    let peak: f64 = 0.0
+    for i in 0..full_audio.len() {
+        let v = full_audio[i].to_f64()
+        assert v.is_finite()
+        if v.abs() > peak { peak = v.abs() }
+        sq += v * v
+    }
+    assert peak > 0.05 && peak < 0.70
+    assert (sq / full_audio.len().to_f64()).sqrt() > 0.01
+
+    // B. Random/irregular block-size invariance: MUST be bit-identical to single-block render!
+    let lane_chunked = ContinuousLane.new("synth_a", profile, .PolyOldestSteal, 4)
+    let block_sizes: [u64; 12] = [1, 7, 64, 13, 255, 17, 512, 91, 1024, 333, 2000, 2083]
+    let pos: u64 = 0
+    for bi in 0..12u64 {
+        let sz = block_sizes[bi]
+        let blk = lane_chunked.render_block(events.view_of(), pos, sz)
+        for j in 0..(sz * 2) {
+            assert blk[j].to_bits() == full_audio[pos * 2 + j].to_bits()
+        }
+        pos += sz
+    }
+    assert pos == total_frames
+    assert lane_chunked.voices_stolen == lane_full.voices_stolen
+
+    // C. Checkpoint save & seek/replay invariance (in-memory bit-identical AND JSON roundtrip!)
+    let seek_frame: u64 = 2500
+    let lane_cp = ContinuousLane.new("synth_a", profile, .PolyOldestSteal, 4)
+    let _ = lane_cp.render_block(events.view_of(), 0, seek_frame)
+    let cp = lane_cp.checkpoint()
+    assert cp.frame == seek_frame
+    assert cp.sustain_pedal
+    assert cp.profile_cache_key == profile.cache_key()
+
+    // Continue past seek_frame, then seek back and replay from in-memory checkpoint
+    let _ = lane_cp.render_block(events.view_of(), seek_frame, 1000)
+    assert lane_cp.restore(cp)
+    let replay_mem = lane_cp.render_block(events.view_of(), seek_frame, total_frames - seek_frame)
+    for j in 0..((total_frames - seek_frame) * 2) {
+        assert replay_mem[j].to_bits() == full_audio[seek_frame * 2 + j].to_bits()
+    }
+
+    // Serialise checkpoint to JSON, decode into a fresh lane, and verify replay equivalence
+    let json_text = cp.to_json()
+    let cp_decoded = ContinuousCheckpoint.from_json(json_text)?
+    let lane_json = ContinuousLane.new("synth_a", profile, .PolyOldestSteal, 4)
+    assert lane_json.restore(cp_decoded)
+    let replay_json = lane_json.render_block(events.view_of(), seek_frame, total_frames - seek_frame)
+    let max_diff: f64 = 0.0
+    for j in 0..((total_frames - seek_frame) * 2) {
+        let d = (replay_json[j].to_f64() - full_audio[seek_frame * 2 + j].to_f64()).abs()
+        if d > max_diff { max_diff = d }
+    }
+    assert max_diff < 1.0e-5
+
+    // Cache invalidation: changing model_version or trim_id MUST reject stale checkpoint
+    let profile_v2 = ModelProfile { model_version: profile.model_version + 1, ..profile }
+    let lane_v2 = ContinuousLane.new("synth_a", profile_v2, .PolyOldestSteal, 4)
+    assert !lane_v2.restore(cp)
+    let profile_trim = ModelProfile { trim_id: profile.trim_id + 1, ..profile }
+    let lane_trim = ContinuousLane.new("synth_a", profile_trim, .PolyOldestSteal, 4)
+    assert !lane_trim.restore(cp)
+
+    // D. Reach-safe isolation:
+    //   1. Unrelated Lane B is bit-identical regardless of edits made to Lane A.
+    //   2. Earlier samples on Lane A strictly before an edit at frame 3000 are bit-identical.
+    //   3. Audible dependency interval check refuses continuous mode when tail exceeds authorised reach.
+    let lane_b_before = ContinuousLane.new("lane_b", ModelProfile.for_rev(.Juno60), .PolyOldestSteal, 4)
+    let audio_b_before = lane_b_before.render_block(events.view_of(), 0, 3200)
+
+    let edited_events = events.clone()
+    edited_events.push(LaneEvent.note_on(3000, 99, 84, 1046.50, 0.99, 777))
+    sort_lane_events(mut edited_events)
+
+    let lane_a_edited = ContinuousLane.new("synth_a", profile, .PolyOldestSteal, 4)
+    let audio_a_edited = lane_a_edited.render_block(edited_events.view_of(), 0, total_frames)
+    assert lane_isolation_equal(full_audio.view_of(), audio_a_edited.view_of(), 3000)
+
+    let lane_b_after = ContinuousLane.new("lane_b", ModelProfile.for_rev(.Juno60), .PolyOldestSteal, 4)
+    let audio_b_after = lane_b_after.render_block(events.view_of(), 0, 3200)
+    assert lane_isolation_equal(audio_b_before.view_of(), audio_b_after.view_of(), 3200)
+
+    let dep = audible_dependency_interval(3000, 4000, 24000)
+    assert dep.from_frame == 3000 && dep.to_frame == 28000
+    assert continuous_allowed_for_edit(dep, 2000, 30000)
+    assert !continuous_allowed_for_edit(dep, 2000, 10000) // tail exceeds authorised reach -> continuous mode off!
+}

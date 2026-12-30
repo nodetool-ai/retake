@@ -1,0 +1,1115 @@
+namespace retake.instruments.dxxx
+
+// Original Yamaha DX7 Mk1 (YM21280 OPS + BA9221 DAC output board) integer operator arithmetic,
+// explicit 32-algorithm slot-ordered routing reference, fast bit-identical per-voice path,
+// BA9221 12-bit pseudo-floating-point DAC with external gain-scaling switches, sample-and-hold,
+// analog reconstruction low-pass filter, and stateful 49,096.354 Hz -> 48,000 Hz resampler.
+//
+// Provenance per block (references/component-modelling.md Section 5):
+// - Log-sine & exponential lookup arithmetic, quadrant reflection, barrel shift, sign restoration:
+//   [Digital reconstruction] based on Ken Shirriff's YM21280 OPS die analysis & Yamaha FM ROM equations.
+//   Note: YM21280 silicon stores 1024 quarter-wave points delta-compressed from 256 base groups;
+//   this reference uses explicit 256-entry quarter-wave log-sine (4.8 fixed-point, 12-bit) and
+//   256-entry fractional exp tables indexed via 10-bit phase extracted from 14-bit modulated phase
+//   and 24-bit phase accumulator wrap. Table provenance and quantization boundaries are explicit.
+// - 32-algorithm explicit 6-slot schedule (OP6..OP1), carrier accumulator, 2-stage feedback delay:
+//   [Digital reconstruction] matching Yamaha DX7 Algorithm ROM topology (including Alg 4 & Alg 6 loops).
+// - BA9221 12-bit DAC + 2-bit SF external gain-scaling switches (1x/2x/4x/8x) + 3-bit Vref volume +
+//   SH1/SH2 sample-and-hold + analog 2nd-order reconstruction LPF:
+//   [Circuit-derived / Digital reconstruction] per Ken Shirriff Part V & DX7 Mk1 output schematic
+//   (no specimen measurements yet -> Hardware-validated: unverified).
+// - 49,096.354 Hz -> 48,000 Hz polyphase Blackman-Harris windowed-sinc resampler:
+//   [Approximation] transparent stateful sample-rate converter for Retake's 48 kHz host contract.
+
+// --- Register Widths & Masks ---
+
+/// 14-bit modulated phase register width [0..16383] (2*pi = 16384).
+pub const OPS_PHASE14_BITS: u64 = 14
+pub const OPS_PHASE14_MASK: u64 = 0x3FFFu64
+
+/// 10-bit sine-table phase address [0..1023] (bit 9 = sign, bit 8 = mirror, bits 7..0 = quarter-wave index).
+pub const OPS_PHASE10_BITS: u64 = 10
+pub const OPS_PHASE10_MASK: u64 = 0x3FFu64
+
+/// 12-bit unsigned attenuation width [0..4095] in 4.8 log2 fixed-point (256 = 1 octave = 6.0206 dB).
+pub const OPS_ATTEN12_BITS: u64 = 12
+pub const OPS_ATTEN12_MASK: i64 = 0xFFFi64
+
+/// 14-bit signed operator output register range [-8192..+8191].
+pub const OPS_OUT_BITS: u64 = 14
+pub const OPS_OUT_MIN: i64 = -8192
+pub const OPS_OUT_MAX: i64 = 8191
+
+/// 15-bit signed pre-DAC carrier bus range [-16384..+16383] matching BA9221 12-bit + 2-bit SF (0..3) dynamic range.
+pub const DAC_IN15_MIN: i64 = -16384
+pub const DAC_IN15_MAX: i64 = 16383
+
+/// BA9221 12-bit signed DAC word range [-2048..+2047] (offset binary 0..4095).
+pub const DAC_WORD_MIN: i64 = -2048
+pub const DAC_WORD_MAX: i64 = 2047
+
+/// Explicit two's-complement register-width truncation with sign extension (wide i64 intermediate).
+@inline
+pub fn truncate_signed(x: i64, bits: u64) -> i64 {
+    if bits == 0 || bits >= 63 { return x }
+    let mask = (1u64 << bits) - 1u64
+    let sign_bit = 1u64 << (bits - 1u64)
+    let raw = (x.to_u64()) & mask
+    if (raw & sign_bit) != 0u64 {
+        (raw | (mask ^ 0xFFFFFFFFFFFFFFFFu64)).to_i64()
+    } else {
+        raw.to_i64()
+    }
+}
+
+/// Explicit signed saturation to `bits`-bit two's-complement range [-(1<<(bits-1)), (1<<(bits-1))-1].
+@inline
+pub fn saturate_signed(x: i64, bits: u64) -> i64 {
+    if bits == 0 || bits >= 63 { return x }
+    let sh = (bits - 1u64).to_i64()
+    let hi = (1i64 << sh) - 1i64
+    let lo = -(1i64 << sh)
+    std.num.clamp(x, lo, hi)
+}
+
+/// Explicit unsigned bit extraction `[lo_bit .. lo_bit + width - 1]`.
+@inline
+pub fn extract_bits_u64(word: u64, lo_bit: u64, width: u64) -> u64 {
+    if width == 0 { return 0u64 }
+    if width >= 64 { return word >> lo_bit }
+    (word >> lo_bit) & ((1u64 << width) - 1u64)
+}
+
+// ============================================================================
+// Subsystem 1: Integer Operator Arithmetic (Log-Sine ROM + Exp ROM + Shifter)
+// ============================================================================
+
+/// 256-entry quarter-wave log-sine ROM (4.8 fixed-point, 12-bit) and
+/// 256-entry fractional exponential ROM (10-bit fractional mantissa + implicit 1024 leading bit).
+@derive(Copy)
+pub struct Dx7OpsTables {
+    /// logsin[i] = round(-log2(sin((i + 0.5) * pi / 512.0)) * 256.0), i in 0..255 (range 0..2137).
+    pub logsin: [i64; 256] = [0; 256],
+    /// exp[f] = round((2^((255 - f) / 256.0) - 1.0) * 1024.0), f in 0..255 (range 0..1018).
+    pub exp: [i64; 256] = [0; 256],
+}
+
+/// Generates the YM21280-derived 256-entry log-sine and 256-entry exponential tables from exact equations.
+pub fn Dx7OpsTables.new() -> Dx7OpsTables {
+    let ls: [i64; 256] = [0; 256]
+    let ex: [i64; 256] = [0; 256]
+    for i in 0..256u64 {
+        let angle = (i.to_f64() + 0.5) * (retake.instruments.PI / 512.0)
+        let s = angle.sin()
+        let v = (-std.f64.log2(s) * 256.0 + 0.5).floor().to_i64()
+        ls[i] = std.num.clamp(v, 0, 4095)
+
+        let p = (255u64 - i).to_f64() / 256.0
+        let ev = ((std.f64.exp2(p) - 1.0) * 1024.0 + 0.5).floor().to_i64()
+        ex[i] = std.num.clamp(ev, 0, 1023)
+    }
+    Dx7OpsTables { logsin: ls, exp: ex }
+}
+
+/// Full intermediate digital register trace for a single operator evaluation (for digital vector tests).
+@derive(Copy)
+pub struct OpsEvalTrace {
+    pub phase_14: u64 = 0,
+    pub phase_10: u64 = 0,
+    pub sign_bit: u64 = 0,
+    pub mirror_bit: u64 = 0,
+    pub lut_idx: u64 = 0,
+    pub logsin_val: i64 = 0,
+    pub atten_12: i64 = 0,
+    pub total_log: i64 = 0,
+    pub shift: u64 = 0,
+    pub frac: u64 = 0,
+    pub exp_val: i64 = 0,
+    pub mantissa_13: i64 = 0,
+    pub magnitude: i64 = 0,
+    pub output_14: i64 = 0,
+}
+
+/// Evaluates one DX7 operator from a 10-bit phase [0..1023] and 12-bit attenuation [0..4095],
+/// returning every intermediate digital register value.
+pub fn ops_eval_phase10_traced(tbl: Dx7OpsTables, phase_10_in: u64, atten_12_in: i64) -> OpsEvalTrace {
+    let phase_10 = phase_10_in & OPS_PHASE10_MASK
+    let sign_bit = extract_bits_u64(phase_10, 9, 1)
+    let mirror_bit = extract_bits_u64(phase_10, 8, 1)
+    let raw_q = extract_bits_u64(phase_10, 0, 8)
+    let lut_idx = if mirror_bit != 0u64 { 255u64 - raw_q } else { raw_q }
+
+    let logsin_val = tbl.logsin[lut_idx]
+    let atten_12 = std.num.clamp(atten_12_in, 0, OPS_ATTEN12_MASK)
+    let total_log = logsin_val + atten_12
+
+    let shift = (total_log >> 8).to_u64()
+    let frac = (total_log & 0xFFi64).to_u64()
+    let exp_val = tbl.exp[frac]
+    // Leading implicit 1-bit (1024) + 10-bit exp ROM -> 11-bit mantissa [1024..2042], shifted << 2 to 13-bit [4096..8168].
+    let mantissa_13 = (1024i64 + exp_val) << 2
+    let magnitude = if shift >= 14u64 { 0i64 } else { mantissa_13 >> shift.to_i64() }
+    // Two's-complement sign restoration -> signed 14-bit [-8168..+8168] within [-8192..+8191].
+    let output_14 = truncate_signed(if sign_bit != 0u64 { -magnitude } else { magnitude }, OPS_OUT_BITS)
+
+    OpsEvalTrace {
+        phase_14: (phase_10 << 4) & OPS_PHASE14_MASK,
+        phase_10,
+        sign_bit,
+        mirror_bit,
+        lut_idx,
+        logsin_val,
+        atten_12,
+        total_log,
+        shift,
+        frac,
+        exp_val,
+        mantissa_13,
+        magnitude,
+        output_14,
+    }
+}
+
+/// Fast inline operator evaluation from 10-bit phase [0..1023] and 12-bit attenuation [0..4095].
+@inline
+pub fn ops_eval_phase10(tbl: Dx7OpsTables, phase_10_in: u64, atten_12_in: i64) -> i64 {
+    let phase_10 = phase_10_in & OPS_PHASE10_MASK
+    let sign_bit = (phase_10 >> 9) & 1u64
+    let mirror_bit = (phase_10 >> 8) & 1u64
+    let raw_q = phase_10 & 0xFFu64
+    let lut_idx = if mirror_bit != 0u64 { 255u64 - raw_q } else { raw_q }
+
+    let atten_12 = std.num.clamp(atten_12_in, 0, OPS_ATTEN12_MASK)
+    let total_log = tbl.logsin[lut_idx] + atten_12
+    let shift = (total_log >> 8).to_u64()
+    if shift >= 14u64 { return 0i64 }
+    let frac = (total_log & 0xFFi64).to_u64()
+    let mantissa_13 = (1024i64 + tbl.exp[frac]) << 2
+    let mag = mantissa_13 >> shift.to_i64()
+    if sign_bit != 0u64 { -mag } else { mag }
+}
+
+/// Evaluates one DX7 operator from 14-bit base phase [0..16383], signed phase modulation input
+/// (wrapped to 14-bit), and 12-bit attenuation [0..4095] -> signed 14-bit output [-8191..+8191].
+@inline
+@overflow(wrap)
+pub fn ops_eval_phase14(tbl: Dx7OpsTables, phase_14: u64, mod_phase_14: i64, atten_12: i64) -> i64 {
+    let eff_phase_14 = (phase_14 + mod_phase_14.to_u64()) & OPS_PHASE14_MASK
+    let phase_10 = (eff_phase_14 >> 4) & OPS_PHASE10_MASK
+    ops_eval_phase10(tbl, phase_10, atten_12)
+}
+
+/// Computes the 2-stage feedback modulation shift in 14-bit phase units.
+/// Hardware barrel shifter: fb=0 -> 0; fb=1..7 -> (fb1 + fb2) >> (9 - fb).
+/// Wide i64 arithmetic preserves sign (arithmetic right shift on signed sum).
+@inline
+pub fn ops_feedback_mod_14(fb1: i64, fb2: i64, fb_level: i64) -> i64 {
+    let fb = std.num.clamp(fb_level, 0, 7)
+    if fb == 0 { return 0i64 }
+    let shift = 9i64 - fb
+    (fb1 + fb2) >> shift
+}
+
+/// Converts summed 14-bit modulator outputs to 14-bit phase deviation.
+/// Full-scale modulator (±8168) << 2 = ±32672 phase14 units ≈ ±2.0 cycles (±4*pi rad),
+/// matching documented Yamaha DX7 maximum FM modulation index.
+@inline
+pub fn ops_mod_sum_to_phase14(mod_sum_14: i64) -> i64 {
+    mod_sum_14 << 2
+}
+
+// ============================================================================
+// Subsystem 1B: Ken Shirriff Die-Level 1024-Entry YM21280 OPS Tables (Option A)
+// Matches references/hardware/dxxx/mk1/arithmetic.md & offline/dxxx_mk1_ref.py bit-for-bit.
+// ============================================================================
+
+/// 12-bit phase mask [0..4095] (bit 11 = sign, bit 10 = mirror, bits 9..0 = 10-bit quarter-wave).
+pub const OPS_PHASE12_BITS: u64 = 12
+pub const OPS_PHASE12_MASK: u64 = 0xFFFu64
+
+/// Ken Shirriff die-level YM21280 OPS lookup tables:
+/// - 1024-entry 14-bit Q4.10 log-sine ROM: `round(-log2(sin((i + 0.5) * pi / 2048)) * 1024)` (0..10597)
+/// - 1024-entry exp residual ROM: `round((2^(1 - (f + 1) / 1024) - 1) * 1024)` (0..1023)
+pub struct Dx7DieOpsTables {
+    pub logsin: Vec<i64>,
+    pub exp: Vec<i64>,
+}
+
+pub fn Dx7DieOpsTables.new() -> Dx7DieOpsTables {
+    let ls = Vec.filled<i64>(1024, 0)
+    let ex = Vec.filled<i64>(1024, 0)
+    for i in 0..1024u64 {
+        let angle = (i.to_f64() + 0.5) * (retake.instruments.PI / 2048.0)
+        let s = angle.sin()
+        ls[i] = (-std.f64.log2(s) * 1024.0 + 0.5).floor().to_i64()
+
+        let p = 1.0 - (i + 1u64).to_f64() / 1024.0
+        ex[i] = ((std.f64.exp2(p) - 1.0) * 1024.0 + 0.5).floor().to_i64()
+    }
+    Dx7DieOpsTables { logsin: ls, exp: ex }
+}
+
+/// Evaluates one die-level YM21280 OPS operator from 12-bit phase [0..4095] and 12-bit Q4.8 attenuation
+/// [0..4095] -> signed 14-bit output [-8188..+8188], matching `dxxx_mk1_ref.py` bit-for-bit.
+@inline
+pub fn ops_die_eval_phase12(tbl: Dx7DieOpsTables, phase_12_in: u64, atten_12_in: i64) -> i64 {
+    let p12 = phase_12_in & OPS_PHASE12_MASK
+    let sign_bit = (p12 >> 11) & 1u64
+    let mirror_bit = (p12 >> 10) & 1u64
+    let q = p12 & 0x3FFu64
+    let idx = if mirror_bit != 0u64 { 1023u64 - q } else { q }
+
+    let att12 = std.num.clamp(atten_12_in, 0, OPS_ATTEN12_MASK)
+    let total_log = tbl.logsin[idx] + (att12 << 2)
+    let int_part = (total_log >> 10).to_u64()
+    if int_part >= 13u64 { return 0i64 }
+    let frac = (total_log & 0x3FFi64).to_u64()
+    let mant_13 = (1024i64 + tbl.exp[frac]) << 2
+    let mag = mant_13 >> int_part.to_i64()
+    if sign_bit != 0u64 { -mag } else { mag }
+}
+
+/// Traced die-level 12-bit phase operator evaluation returning every intermediate register.
+pub fn ops_die_eval_phase12_traced(tbl: Dx7DieOpsTables, phase_12_in: u64, atten_12_in: i64) -> OpsEvalTrace {
+    let p12 = phase_12_in & OPS_PHASE12_MASK
+    let sign_bit = extract_bits_u64(p12, 11, 1)
+    let mirror_bit = extract_bits_u64(p12, 10, 1)
+    let q = extract_bits_u64(p12, 0, 10)
+    let lut_idx = if mirror_bit != 0u64 { 1023u64 - q } else { q }
+
+    let logsin_val = tbl.logsin[lut_idx]
+    let atten_12 = std.num.clamp(atten_12_in, 0, OPS_ATTEN12_MASK)
+    let total_log = logsin_val + (atten_12 << 2)
+    let shift = (total_log >> 10).to_u64()
+    let frac = (total_log & 0x3FFi64).to_u64()
+    let exp_val = tbl.exp[frac]
+    let mantissa_13 = (1024i64 + exp_val) << 2
+    let magnitude = if shift >= 13u64 { 0i64 } else { mantissa_13 >> shift.to_i64() }
+    let output_14 = truncate_signed(if sign_bit != 0u64 { -magnitude } else { magnitude }, OPS_OUT_BITS)
+
+    OpsEvalTrace {
+        phase_14: p12,
+        phase_10: (p12 >> 2) & OPS_PHASE10_MASK,
+        sign_bit,
+        mirror_bit,
+        lut_idx,
+        logsin_val,
+        atten_12,
+        total_log,
+        shift,
+        frac,
+        exp_val,
+        mantissa_13,
+        magnitude,
+        output_14,
+    }
+}
+
+/// Executes ONE die-level 6-slot frame directly in 12-bit phase arithmetic matching
+/// `references/hardware/offline/dxxx_mk1_ref.py`:
+/// `phase_12[op] = (phase_12[op] + phase_incs_12[op]) & 0xFFF`, `mod_phase_12 = mod_sum >> 1`,
+/// `fb_tap_12 = (fb1 + fb2) >> (9 - fb)`.
+@overflow(wrap)
+pub fn Dx7SlotVoiceState.step_die_reference_traced(
+    mut st: Dx7SlotVoiceState,
+    tbl: Dx7DieOpsTables,
+    sched: AlgSchedule,
+    fb_level: i64,
+    phase_incs_12: [u64; 6],
+    attens_12: [i64; 6],
+    muted: [bool; 6],
+) -> SlotCycleTrace {
+    let trace = SlotCycleTrace {}
+    for s in 0..6u64 {
+        let ins = sched.slots[s]
+        let op = ins.op_idx
+        if ins.clear_out_acc {
+            st.out_acc = 0i64
+        }
+        let mod_sum: i64 = 0
+        if ins.read_mod_mask != 0u64 {
+            for src in 0..6u64 {
+                if (ins.read_mod_mask & (1u64 << src)) != 0u64 {
+                    mod_sum += st.mod_regs[src]
+                }
+            }
+        }
+        let mod_phase_12 = mod_sum >> 1
+        let fb_tap_12: i64 = if ins.read_fb {
+            ops_feedback_mod_14(st.fb1, st.fb2, fb_level)
+        } else {
+            0i64
+        }
+        st.phase_acc[op] = (st.phase_acc[op] + phase_incs_12[op]) & OPS_PHASE12_MASK
+        let eff_phase_12 = (st.phase_acc[op] + (mod_phase_12 + fb_tap_12).to_u64()) & OPS_PHASE12_MASK
+        let op_out_14: i64 = if muted[op] || attens_12[op] >= OPS_ATTEN12_MASK {
+            0i64
+        } else {
+            ops_die_eval_phase12(tbl, eff_phase_12, attens_12[op])
+        }
+        if ins.write_reg { st.mod_regs[op] = op_out_14 }
+        if ins.write_fb {
+            st.fb2 = st.fb1
+            st.fb1 = op_out_14
+        }
+        if ins.sum_to_out { st.out_acc += op_out_14 }
+        trace.steps[s] = SlotStepTrace {
+            slot: s,
+            op_idx: op,
+            mod_bus_14: mod_sum,
+            fb_tap_14: fb_tap_12,
+            eff_phase_14: eff_phase_12,
+            op_out_14,
+            out_acc_after: st.out_acc,
+            fb1_after: st.fb1,
+            fb2_after: st.fb2,
+        }
+    }
+    trace.final_out_acc = st.out_acc
+    trace.final_dac_in15 = normalize_carrier_acc_to_15(st.out_acc, sched.carrier_count)
+    trace
+}
+
+// ============================================================================
+// Subsystem 2: Explicit Slot-Ordered Schedule for All 32 DX7 Algorithms
+// ============================================================================
+
+/// One micro-instruction in the 6-slot YM21280 OPS execution schedule (slot 0 = OP6 .. slot 5 = OP1).
+@derive(Copy)
+pub struct SlotInstruction {
+    /// Hardware execution slot index (0..5).
+    pub slot: u64 = 0,
+    /// Operator index in 0..5 (5 = OP6, 4 = OP5, 3 = OP4, 2 = OP3, 1 = OP2, 0 = OP1).
+    pub op_idx: u64 = 5,
+    /// True on slot 0: clears the voice carrier output accumulator before evaluating OP6.
+    pub clear_out_acc: bool = false,
+    /// Bitmask of previously-computed operator register slots (1 << src_op_idx) read and summed into mod_bus.
+    pub read_mod_mask: u64 = 0,
+    /// True if this slot reads the 2-stage feedback delay tap (fb1 + fb2) >> (9 - fb) into mod_bus.
+    pub read_fb: bool = false,
+    /// True if this slot writes its 14-bit output into the modulation register bank for downstream slots.
+    pub write_reg: bool = false,
+    /// True if this slot pushes its 14-bit output into the 2-stage feedback shift register (fb2 = fb1; fb1 = out).
+    pub write_fb: bool = false,
+    /// True if this slot is a carrier summing its 14-bit output into `out_acc`.
+    pub sum_to_out: bool = false,
+}
+
+/// Complete 6-slot schedule for one Yamaha DX7 algorithm (0..31 = Algorithms 1..32).
+@derive(Copy)
+pub struct AlgSchedule {
+    pub alg: i64 = 0,
+    pub carrier_mask: u64 = 0,
+    pub carrier_count: u64 = 1,
+    pub fb_dest: u64 = 5,
+    pub fb_src: u64 = 5,
+    /// Carrier bus normalization right-shift metadata (COM field analogue).
+    pub com_scale_num: i64 = 1,
+    pub slots: [SlotInstruction; 6] = [
+        SlotInstruction {}, SlotInstruction {}, SlotInstruction {},
+        SlotInstruction {}, SlotInstruction {}, SlotInstruction {},
+    ],
+}
+
+/// Builds the explicit 6-slot YM21280 OPS execution schedule for DX7 algorithm `alg_in` (0..31 = Alg 1..32).
+pub fn build_alg_schedule(alg_in: i64) -> AlgSchedule {
+    let a = std.num.clamp(alg_in, 0, 31)
+    let o1: u64 = 1; let o2: u64 = 2; let o3: u64 = 4
+    let o4: u64 = 8; let o5: u64 = 16; let o6: u64 = 32
+
+    let carrier_mask: u64 = 0
+    let fb_dest: u64 = 5
+    let fb_src: u64 = 5
+    let mod_mask: [u64; 6] = [0; 6]
+
+    if a == 0 { carrier_mask = o1 | o3; fb_dest = 5; fb_src = 5; mod_mask = [o2, 0, o4, o5, o6, 0] }
+    else if a == 1 { carrier_mask = o1 | o3; fb_dest = 1; fb_src = 1; mod_mask = [o2, 0, o4, o5, o6, 0] }
+    else if a == 2 { carrier_mask = o1 | o4; fb_dest = 5; fb_src = 5; mod_mask = [o2, o3, 0, o5, o6, 0] }
+    else if a == 3 { carrier_mask = o1 | o4; fb_dest = 5; fb_src = 3; mod_mask = [o2, o3, 0, o5, o6, 0] }
+    else if a == 4 { carrier_mask = o1 | o3 | o5; fb_dest = 5; fb_src = 5; mod_mask = [o2, 0, o4, 0, o6, 0] }
+    else if a == 5 { carrier_mask = o1 | o3 | o5; fb_dest = 5; fb_src = 4; mod_mask = [o2, 0, o4, 0, o6, 0] }
+    else if a == 6 { carrier_mask = o1 | o3; fb_dest = 5; fb_src = 5; mod_mask = [o2, 0, o4 | o5, 0, o6, 0] }
+    else if a == 7 { carrier_mask = o1 | o3; fb_dest = 3; fb_src = 3; mod_mask = [o2, 0, o4 | o5, 0, o6, 0] }
+    else if a == 8 { carrier_mask = o1 | o3; fb_dest = 1; fb_src = 1; mod_mask = [o2, 0, o4 | o5, 0, o6, 0] }
+    else if a == 9 { carrier_mask = o1 | o4; fb_dest = 2; fb_src = 2; mod_mask = [o2, o3, 0, o5 | o6, 0, 0] }
+    else if a == 10 { carrier_mask = o1 | o4; fb_dest = 5; fb_src = 5; mod_mask = [o2, o3, 0, o5 | o6, 0, 0] }
+    else if a == 11 { carrier_mask = o1 | o3; fb_dest = 1; fb_src = 1; mod_mask = [o2, 0, o4 | o5 | o6, 0, 0, 0] }
+    else if a == 12 { carrier_mask = o1 | o3; fb_dest = 5; fb_src = 5; mod_mask = [o2, 0, o4 | o5 | o6, 0, 0, 0] }
+    else if a == 13 { carrier_mask = o1 | o3; fb_dest = 5; fb_src = 5; mod_mask = [o2, 0, o4, o5 | o6, 0, 0] }
+    else if a == 14 { carrier_mask = o1 | o3; fb_dest = 1; fb_src = 1; mod_mask = [o2, 0, o4, o5 | o6, 0, 0] }
+    else if a == 15 { carrier_mask = o1; fb_dest = 5; fb_src = 5; mod_mask = [o2 | o3 | o5, 0, o4, 0, o6, 0] }
+    else if a == 16 { carrier_mask = o1; fb_dest = 1; fb_src = 1; mod_mask = [o2 | o3 | o5, 0, o4, 0, o6, 0] }
+    else if a == 17 { carrier_mask = o1; fb_dest = 2; fb_src = 2; mod_mask = [o2 | o3 | o4, 0, 0, o5, o6, 0] }
+    else if a == 18 { carrier_mask = o1 | o4 | o5; fb_dest = 5; fb_src = 5; mod_mask = [o2, o3, 0, o6, o6, 0] }
+    else if a == 19 { carrier_mask = o1 | o2 | o4; fb_dest = 2; fb_src = 2; mod_mask = [o3, o3, 0, o5 | o6, 0, 0] }
+    else if a == 20 { carrier_mask = o1 | o2 | o4 | o5; fb_dest = 2; fb_src = 2; mod_mask = [o3, o3, 0, o6, o6, 0] }
+    else if a == 21 { carrier_mask = o1 | o3 | o4 | o5; fb_dest = 5; fb_src = 5; mod_mask = [o2, 0, o6, o6, o6, 0] }
+    else if a == 22 { carrier_mask = o1 | o2 | o4 | o5; fb_dest = 5; fb_src = 5; mod_mask = [0, o3, 0, o6, o6, 0] }
+    else if a == 23 { carrier_mask = o1 | o2 | o3 | o4 | o5; fb_dest = 5; fb_src = 5; mod_mask = [0, 0, o6, o6, o6, 0] }
+    else if a == 24 { carrier_mask = o1 | o2 | o3 | o4 | o5; fb_dest = 5; fb_src = 5; mod_mask = [0, 0, 0, o6, o6, 0] }
+    else if a == 25 { carrier_mask = o1 | o2 | o4; fb_dest = 5; fb_src = 5; mod_mask = [0, o3, 0, o5 | o6, 0, 0] }
+    else if a == 26 { carrier_mask = o1 | o2 | o4; fb_dest = 2; fb_src = 2; mod_mask = [0, o3, 0, o5 | o6, 0, 0] }
+    else if a == 27 { carrier_mask = o1 | o3 | o6; fb_dest = 4; fb_src = 4; mod_mask = [o2, 0, o4, o5, 0, 0] }
+    else if a == 28 { carrier_mask = o1 | o2 | o3 | o5; fb_dest = 5; fb_src = 5; mod_mask = [0, 0, o4, 0, o6, 0] }
+    else if a == 29 { carrier_mask = o1 | o2 | o3 | o6; fb_dest = 4; fb_src = 4; mod_mask = [0, 0, o4, o5, 0, 0] }
+    else if a == 30 { carrier_mask = o1 | o2 | o3 | o4 | o5; fb_dest = 5; fb_src = 5; mod_mask = [0, 0, 0, 0, o6, 0] }
+    else { carrier_mask = o1 | o2 | o3 | o4 | o5 | o6; fb_dest = 5; fb_src = 5; mod_mask = [0, 0, 0, 0, 0, 0] }
+
+    // Determine which operators are read as modulators by any downstream slot
+    let used_as_mod: u64 = 0
+    for op in 0..6u64 {
+        used_as_mod = used_as_mod | mod_mask[op]
+    }
+
+    let c_count: u64 = 0
+    for op in 0..6u64 {
+        if (carrier_mask & (1u64 << op)) != 0u64 { c_count += 1u64 }
+    }
+
+    let slots: [SlotInstruction; 6] = [
+        SlotInstruction {}, SlotInstruction {}, SlotInstruction {},
+        SlotInstruction {}, SlotInstruction {}, SlotInstruction {},
+    ]
+    for slot in 0..6u64 {
+        let op_idx = 5u64 - slot
+        let bit = 1u64 << op_idx
+        slots[slot] = SlotInstruction {
+            slot,
+            op_idx,
+            clear_out_acc: slot == 0u64,
+            read_mod_mask: mod_mask[op_idx],
+            read_fb: op_idx == fb_dest,
+            write_reg: (used_as_mod & bit) != 0u64,
+            write_fb: op_idx == fb_src,
+            sum_to_out: (carrier_mask & bit) != 0u64,
+        }
+    }
+
+    AlgSchedule {
+        alg: a,
+        carrier_mask,
+        carrier_count: std.num.max(c_count, 1u64),
+        fb_dest,
+        fb_src,
+        com_scale_num: std.num.max(c_count, 1u64).to_i64(),
+        slots,
+    }
+}
+
+/// Intermediate integer register snapshot after executing one slot in a cycle.
+@derive(Copy)
+pub struct SlotStepTrace {
+    pub slot: u64 = 0,
+    pub op_idx: u64 = 0,
+    pub mod_bus_14: i64 = 0,
+    pub fb_tap_14: i64 = 0,
+    pub eff_phase_14: u64 = 0,
+    pub op_out_14: i64 = 0,
+    pub out_acc_after: i64 = 0,
+    pub fb1_after: i64 = 0,
+    pub fb2_after: i64 = 0,
+}
+
+/// Complete 6-slot execution trace for one chip frame (for algorithm vector verification).
+@derive(Copy)
+pub struct SlotCycleTrace {
+    pub steps: [SlotStepTrace; 6] = [
+        SlotStepTrace {}, SlotStepTrace {}, SlotStepTrace {},
+        SlotStepTrace {}, SlotStepTrace {}, SlotStepTrace {},
+    ],
+    pub final_out_acc: i64 = 0,
+    pub final_dac_in15: i64 = 0,
+}
+
+/// Explicit slot-ordered YM21280 OPS voice state (reference implementation).
+@derive(Copy)
+pub struct Dx7SlotVoiceState {
+    /// 24-bit unsigned phase accumulators for OP1..OP6 (indexed by op_idx 0..5).
+    pub phase_acc: [u64; 6] = [0; 6],
+    /// Modulation register bank written by modulator slots (signed 14-bit).
+    pub mod_regs: [i64; 6] = [0; 6],
+    /// 2-stage feedback delay shift register (signed 14-bit: fb1 = 1 frame old, fb2 = 2 frames old).
+    pub fb1: i64 = 0,
+    pub fb2: i64 = 0,
+    /// Carrier output accumulator (wide i64 intermediate, cleared at slot 0).
+    pub out_acc: i64 = 0,
+}
+
+/// Normalizes a voice's raw carrier accumulator (sum of 1..6 signed 14-bit carriers, max ±6*8168)
+/// into the signed 15-bit pre-DAC bus [-16384..+16383] using exact integer scaling.
+@inline
+pub fn normalize_carrier_acc_to_15(out_acc: i64, carrier_count: u64) -> i64 {
+    // Integer COM compensation: keep single carrier near ±8168 (mid-high BA9221 range) and
+    // prevent 4..6 carrier chords from hard-clipping the 15-bit bus.
+    let scaled = if carrier_count <= 1u64 {
+        out_acc
+    } else if carrier_count == 2u64 {
+        (out_acc * 181i64) >> 8       // ≈ 1 / sqrt(2)
+    } else if carrier_count == 3u64 {
+        (out_acc * 148i64) >> 8       // ≈ 1 / sqrt(3)
+    } else if carrier_count == 4u64 {
+        out_acc >> 1                  // = 1 / sqrt(4)
+    } else if carrier_count == 5u64 {
+        (out_acc * 114i64) >> 8       // ≈ 1 / sqrt(5)
+    } else {
+        (out_acc * 105i64) >> 8       // ≈ 1 / sqrt(6)
+    }
+    saturate_signed(scaled, 15)
+}
+
+/// Executes ONE full 6-slot chip frame in strict hardware slot order (slot 0 = OP6 .. slot 5 = OP1),
+/// recording every intermediate register value in `SlotCycleTrace`.
+/// `phase_incs_24`: 24-bit phase increments per op (indexed 0..5).
+/// `attens_12`: 12-bit attenuation per op (0 = full, 4095 = silent/muted, indexed 0..5).
+/// `muted`: per-op mute flag (true forces op output to exact 0 without advancing mod regs).
+@overflow(wrap)
+pub fn Dx7SlotVoiceState.step_reference_traced(
+    mut st: Dx7SlotVoiceState,
+    tbl: Dx7OpsTables,
+    sched: AlgSchedule,
+    fb_level: i64,
+    phase_incs_24: [u64; 6],
+    attens_12: [i64; 6],
+    muted: [bool; 6],
+) -> SlotCycleTrace {
+    let trace = SlotCycleTrace {}
+    for s in 0..6u64 {
+        let ins = sched.slots[s]
+        let op = ins.op_idx
+
+        // 1. Explicit accumulator clear at start of voice frame
+        if ins.clear_out_acc {
+            st.out_acc = 0i64
+        }
+
+        // 2. Explicit modulation register reads (strictly from previously written slots in this frame)
+        let mod_sum: i64 = 0
+        if ins.read_mod_mask != 0u64 {
+            for src in 0..6u64 {
+                if (ins.read_mod_mask & (1u64 << src)) != 0u64 {
+                    mod_sum += st.mod_regs[src]
+                }
+            }
+        }
+        let mod_phase_14 = ops_mod_sum_to_phase14(mod_sum)
+
+        // 3. Explicit 2-stage feedback tap read (BEFORE feedback write in this slot)
+        let fb_tap_14: i64 = if ins.read_fb {
+            ops_feedback_mod_14(st.fb1, st.fb2, fb_level)
+        } else {
+            0i64
+        }
+
+        // 4. Advance 24-bit phase accumulator & extract 14-bit phase
+        st.phase_acc[op] = (st.phase_acc[op] + phase_incs_24[op]) & DX7_PHASE_MASK
+        let base_phase_14 = (st.phase_acc[op] >> 10) & OPS_PHASE14_MASK
+        let total_mod_14 = mod_phase_14 + fb_tap_14
+        let eff_phase_14 = (base_phase_14 + total_mod_14.to_u64()) & OPS_PHASE14_MASK
+
+        // 5. Evaluate integer log-sine -> atten -> exp -> shift -> sign restoration
+        let op_out_14: i64 = if muted[op] || attens_12[op] >= OPS_ATTEN12_MASK {
+            0i64
+        } else {
+            let p10 = (eff_phase_14 >> 4) & OPS_PHASE10_MASK
+            ops_eval_phase10(tbl, p10, attens_12[op])
+        }
+
+        // 6. Explicit modulation register write
+        if ins.write_reg {
+            st.mod_regs[op] = op_out_14
+        }
+
+        // 7. Explicit 2-stage feedback shift register push
+        if ins.write_fb {
+            st.fb2 = st.fb1
+            st.fb1 = op_out_14
+        }
+
+        // 8. Explicit carrier accumulator sum
+        if ins.sum_to_out {
+            st.out_acc += op_out_14
+        }
+
+        trace.steps[s] = SlotStepTrace {
+            slot: s,
+            op_idx: op,
+            mod_bus_14: mod_sum,
+            fb_tap_14,
+            eff_phase_14,
+            op_out_14,
+            out_acc_after: st.out_acc,
+            fb1_after: st.fb1,
+            fb2_after: st.fb2,
+        }
+    }
+
+    trace.final_out_acc = st.out_acc
+    trace.final_dac_in15 = normalize_carrier_acc_to_15(st.out_acc, sched.carrier_count)
+    trace
+}
+
+/// Executes ONE full 6-slot chip frame in slot-ordered reference mode and returns the raw carrier accumulator.
+@inline
+pub fn Dx7SlotVoiceState.step_reference(
+    mut st: Dx7SlotVoiceState,
+    tbl: Dx7OpsTables,
+    sched: AlgSchedule,
+    fb_level: i64,
+    phase_incs_24: [u64; 6],
+    attens_12: [i64; 6],
+    muted: [bool; 6],
+) -> i64 {
+    let tr = st.step_reference_traced(tbl, sched, fb_level, phase_incs_24, attens_12, muted)
+    tr.final_out_acc
+}
+
+/// Synthetic-input slot executor for testing every routing edge of all 32 algorithms:
+/// instead of sine lookup, each operator outputs `synth_bias[op] + truncate_signed(mod_bus + fb_tap, 14)`
+/// (or 0 if muted), exposing every single modulation edge, sum, feedback tap, and accumulator clear
+/// as exact, analytically predictable integers over arbitrary scheduling cycles!
+pub fn Dx7SlotVoiceState.step_synthetic_traced(
+    mut st: Dx7SlotVoiceState,
+    sched: AlgSchedule,
+    fb_level: i64,
+    synth_bias: [i64; 6],
+    muted: [bool; 6],
+) -> SlotCycleTrace {
+    let trace = SlotCycleTrace {}
+    for s in 0..6u64 {
+        let ins = sched.slots[s]
+        let op = ins.op_idx
+
+        if ins.clear_out_acc {
+            st.out_acc = 0i64
+        }
+
+        let mod_sum: i64 = 0
+        if ins.read_mod_mask != 0u64 {
+            for src in 0..6u64 {
+                if (ins.read_mod_mask & (1u64 << src)) != 0u64 {
+                    mod_sum += st.mod_regs[src]
+                }
+            }
+        }
+        let fb_tap_14: i64 = if ins.read_fb {
+            ops_feedback_mod_14(st.fb1, st.fb2, fb_level)
+        } else {
+            0i64
+        }
+
+        let op_out_14: i64 = if muted[op] {
+            0i64
+        } else {
+            saturate_signed(synth_bias[op] + mod_sum + fb_tap_14, OPS_OUT_BITS)
+        }
+
+        if ins.write_reg {
+            st.mod_regs[op] = op_out_14
+        }
+        if ins.write_fb {
+            st.fb2 = st.fb1
+            st.fb1 = op_out_14
+        }
+        if ins.sum_to_out {
+            st.out_acc += op_out_14
+        }
+
+        trace.steps[s] = SlotStepTrace {
+            slot: s,
+            op_idx: op,
+            mod_bus_14: mod_sum,
+            fb_tap_14,
+            eff_phase_14: 0u64,
+            op_out_14,
+            out_acc_after: st.out_acc,
+            fb1_after: st.fb1,
+            fb2_after: st.fb2,
+        }
+    }
+    trace.final_out_acc = st.out_acc
+    trace.final_dac_in15 = normalize_carrier_acc_to_15(st.out_acc, sched.carrier_count)
+    trace
+}
+
+// ============================================================================
+// Fast Per-Voice Path (Verified Bit-Exact Identical to Slot-Ordered Reference)
+// ============================================================================
+
+/// Compact per-voice OPS state for the optimized synthesis loop.
+/// Uses direct pre-decoded per-operator masks and avoids trace struct construction
+/// while preserving 100% bit-identical integer arithmetic with `Dx7SlotVoiceState.step_reference`.
+@derive(Copy)
+pub struct Dx7FastVoiceState {
+    pub phase_acc: [u64; 6] = [0; 6],
+    pub op_out: [i64; 6] = [0; 6],
+    pub fb1: i64 = 0,
+    pub fb2: i64 = 0,
+}
+
+/// Fast per-voice OPS step — must produce bit-identical `out_acc`, `fb1`, `fb2`, and `phase_acc`
+/// to `Dx7SlotVoiceState.step_reference` for all 32 algorithms and all inputs.
+@inline
+@overflow(wrap)
+pub fn Dx7FastVoiceState.step_fast(
+    mut v: Dx7FastVoiceState,
+    tbl: Dx7OpsTables,
+    sched: AlgSchedule,
+    fb_level: i64,
+    phase_incs_24: [u64; 6],
+    attens_12: [i64; 6],
+    muted: [bool; 6],
+) -> i64 {
+    let out_acc: i64 = 0
+    let fb_shift_active = fb_level > 0
+    let fb_shift = if fb_shift_active { 9i64 - std.num.clamp(fb_level, 1, 7) } else { 0i64 }
+
+    // Unrolled reverse operator order (OP6=5 down to OP1=0) matching slots 0..5.
+    for s in 0..6u64 {
+        let ins = sched.slots[s]
+        let op = ins.op_idx
+
+        // Sum only active modulator sources (strictly > op, already computed in earlier slots).
+        let mm = ins.read_mod_mask
+        let mod_sum: i64 = 0
+        if mm != 0u64 {
+            if (mm & 2u64) != 0u64 { mod_sum += v.op_out[1] }
+            if (mm & 4u64) != 0u64 { mod_sum += v.op_out[2] }
+            if (mm & 8u64) != 0u64 { mod_sum += v.op_out[3] }
+            if (mm & 16u64) != 0u64 { mod_sum += v.op_out[4] }
+            if (mm & 32u64) != 0u64 { mod_sum += v.op_out[5] }
+        }
+        let total_mod = (mod_sum << 2) + if ins.read_fb && fb_shift_active { (v.fb1 + v.fb2) >> fb_shift } else { 0i64 }
+
+        let next_acc = (v.phase_acc[op] + phase_incs_24[op]) & DX7_PHASE_MASK
+        v.phase_acc[op] = next_acc
+
+        let out_14: i64 = if muted[op] || attens_12[op] >= OPS_ATTEN12_MASK {
+            0i64
+        } else {
+            let eff_p14 = ((next_acc >> 10) + total_mod.to_u64()) & OPS_PHASE14_MASK
+            ops_eval_phase10(tbl, (eff_p14 >> 4) & OPS_PHASE10_MASK, attens_12[op])
+        }
+
+        v.op_out[op] = out_14
+        if ins.write_fb {
+            v.fb2 = v.fb1
+            v.fb1 = out_14
+        }
+        if ins.sum_to_out {
+            out_acc += out_14
+        }
+    }
+    out_acc
+}
+
+// ============================================================================
+// Subsystem 3: BA9221 12-Bit DAC + Gain-Scaling Switches + S&H + Analog LPF
+// ============================================================================
+
+/// Emitted digital & analog word at the BA9221 12-bit DAC + external SF resistor network boundary.
+@derive(Copy)
+pub struct Ba9221Word {
+    /// Clamped 15-bit signed pre-DAC integer sample [-16384..+16383].
+    pub input_15: i64 = 0,
+    /// 12-bit signed word sent to BA9221 [-2048..+2047].
+    pub dac_word: i64 = 0,
+    /// 12-bit offset-binary pin code [0..4095] (2048 = 0 V bipolar zero).
+    pub offset_binary: u64 = 2048,
+    /// 2-bit SF external gain-scaling switch exponent [0..3] -> analog gain 1/8, 2/8, 4/8, 8/8.
+    pub sf_exp: u64 = 0,
+    /// 3-bit reference voltage volume ladder setting [0..7] (7 = 0 dB full reference).
+    pub vol_step: u64 = 7,
+    /// Reconstructed analog voltage at the sample-and-hold output (nominal full-scale ±2.5 V).
+    pub analog_volts: f64 = 0.0,
+}
+
+/// Emits the BA9221 12-bit DAC word and 2-bit external SF gain-scaling switch state from a
+/// signed 15-bit integer sample `x_in` ([-16384..+16383]), plus optional per-band analog
+/// resistor-network mismatch trims (`sf_trims`, nominally `[1.0, 1.0, 1.0, 1.0]`).
+///
+/// Exact scaling boundaries (Ken Shirriff Part V — pseudo-floating-point 12-bit + 2-bit exponent):
+/// - |x| < 2048  -> sf_exp = 0 (shift 0, analog weight 1/8): 1-LSB resolution around zero crossing!
+/// - |x| < 4096  -> sf_exp = 1 (shift 1, analog weight 2/8): 2-LSB quantization step
+/// - |x| < 8192  -> sf_exp = 2 (shift 2, analog weight 4/8): 4-LSB quantization step
+/// - |x| >= 8192 -> sf_exp = 3 (shift 3, analog weight 8/8): 8-LSB quantization step
+pub fn ba9221_encode(
+    x_in: i64,
+    vol_step_in: u64,
+    sf_trims: [f64; 4],
+    zero_offset_lsb: f64,
+) -> Ba9221Word {
+    let x15 = std.num.clamp(x_in, DAC_IN15_MIN, DAC_IN15_MAX)
+    let ax = x15.abs()
+    let sf_exp: u64 = if ax < 2048i64 {
+        0u64
+    } else if ax < 4096i64 {
+        1u64
+    } else if ax < 8192i64 {
+        2u64
+    } else {
+        3u64
+    }
+    let dac_word = std.num.clamp(x15 >> sf_exp.to_i64(), DAC_WORD_MIN, DAC_WORD_MAX)
+    let offset_binary = (dac_word + 2048i64).to_u64() & 0xFFFu64
+
+    // 3-bit BA9221 reference voltage volume ladder (7 = 0 dB, ~-4.5 dB/step down to 0 ≈ -31.5 dB)
+    let v_step = std.num.min(vol_step_in, 7u64)
+    let vol_table: [f64; 8] = [
+        0.026607, 0.044668, 0.074989, 0.125893,
+        0.211349, 0.354813, 0.595662, 1.0,
+    ]
+    let vref_scale = vol_table[v_step]
+
+    // Nominal full-scale ±16384 maps to ±2.5 V line level before host gain scaling
+    let band_gain = (1u64 << sf_exp).to_f64() * sf_trims[sf_exp]
+    let analog_volts = ((dac_word.to_f64() + zero_offset_lsb) * band_gain / 16384.0) * 2.5 * vref_scale
+
+    Ba9221Word {
+        input_15: x15,
+        dac_word,
+        offset_binary,
+        sf_exp,
+        vol_step: v_step,
+        analog_volts,
+    }
+}
+
+/// Complete DX7 Mk1 BA9221 DAC + SH1/SH2 Sample-and-Hold + 2nd-order Sallen-Key Reconstruction LPF
+/// + output AC-coupling DC blocker, clocked at the native DX7 chip rate (49,096.354 Hz).
+@derive(Copy)
+pub struct Dx7Ba9221Dac {
+    pub vol_step: u64 = 7,
+    /// Per-exponent resistor-network ratio trims (1.0 = ideal, small ±0.2% spread for unit variation).
+    pub sf_trims: [f64; 4] = [1.0, 1.0, 1.0, 1.0],
+    /// Tiny bipolar DAC zero-crossing trim offset in LSBs (0.0 = ideal).
+    pub zero_offset_lsb: f64 = 0.0,
+    /// Zero-order sample-and-hold latch state (SH1/SH2 alternating hold in volts).
+    pub sh_hold_v: f64 = 0.0,
+    /// 2nd-order Butterworth/Sallen-Key analog reconstruction LPF biquad at DX7_CHIP_RATE_HZ (~14.5 kHz).
+    pub lpf_b0: f64 = 1.0,
+    pub lpf_b1: f64 = 0.0,
+    pub lpf_b2: f64 = 0.0,
+    pub lpf_a1: f64 = 0.0,
+    pub lpf_a2: f64 = 0.0,
+    pub lpf_z1: f64 = 0.0,
+    pub lpf_z2: f64 = 0.0,
+    /// Output coupling capacitor high-pass DC blocker (~10 Hz at DX7_CHIP_RATE_HZ).
+    pub dc_coeff: f64 = 0.9987,
+    pub dc_prev_in: f64 = 0.0,
+    pub dc_prev_out: f64 = 0.0,
+    /// Diagnostic counters for DAC boundary verification.
+    pub last_word: Ba9221Word = Ba9221Word {},
+    pub sf_transitions: u64 = 0,
+    pub prev_sf_exp: u64 = 0,
+}
+
+pub fn Dx7Ba9221Dac.new(
+    vol_step: u64,
+    lpf_cutoff_hz: f64,
+    sf_trims: [f64; 4],
+    zero_offset_lsb: f64,
+) -> Dx7Ba9221Dac {
+    let fc = std.f64.clamp(lpf_cutoff_hz, 4000.0, 0.45 * DX7_CHIP_RATE_HZ)
+    let w0 = retake.instruments.TAU * fc * DX7_INV_CHIP_RATE
+    let cosw = w0.cos()
+    let sinw = w0.sin()
+    // Butterworth Q = 1/sqrt(2) = 0.70710678 (classic Sallen-Key reconstruction filter)
+    let alpha = sinw / (2.0 * 0.7071067811865476)
+    let a0 = 1.0 + alpha
+    let b0 = ((1.0 - cosw) * 0.5) / a0
+    let b1 = (1.0 - cosw) / a0
+    let b2 = b0
+    let a1 = (-2.0 * cosw) / a0
+    let a2 = (1.0 - alpha) / a0
+    let dc_coeff = (-retake.instruments.TAU * 10.0 * DX7_INV_CHIP_RATE).exp()
+
+    Dx7Ba9221Dac {
+        vol_step: std.num.min(vol_step, 7u64),
+        sf_trims,
+        zero_offset_lsb,
+        sh_hold_v: 0.0,
+        lpf_b0: b0, lpf_b1: b1, lpf_b2: b2,
+        lpf_a1: a1, lpf_a2: a2,
+        lpf_z1: 0.0, lpf_z2: 0.0,
+        dc_coeff,
+        dc_prev_in: 0.0,
+        dc_prev_out: 0.0,
+        last_word: Ba9221Word {},
+        sf_transitions: 0,
+        prev_sf_exp: 0,
+    }
+}
+
+/// Filters a summed analog sample-and-hold voltage (volts) at the native DX7 chip rate through
+/// the 2nd-order Sallen-Key reconstruction LPF and AC coupling cap, returning normalized mono audio
+/// where ±2.5 V nominal full scale = ±1.0.
+@inline
+pub fn Dx7Ba9221Dac.tick_chip_volts(mut d: Dx7Ba9221Dac, hold_volts: f64) -> f64 {
+    d.sh_hold_v = hold_volts
+
+    // 2nd-order analog reconstruction low-pass filter (Direct-Form II Transposed at chip rate)
+    let x = d.sh_hold_v
+    let y_lp = d.lpf_b0 * x + d.lpf_z1
+    d.lpf_z1 = retake.instruments.flush_denormal(d.lpf_b1 * x - d.lpf_a1 * y_lp + d.lpf_z2)
+    d.lpf_z2 = retake.instruments.flush_denormal(d.lpf_b2 * x - d.lpf_a2 * y_lp)
+
+    // AC output coupling cap (removes any DAC zero-crossing DC offset)
+    let y_ac = retake.instruments.flush_denormal(y_lp - d.dc_prev_in + d.dc_coeff * d.dc_prev_out)
+    d.dc_prev_in = y_lp
+    d.dc_prev_out = y_ac
+
+    // Convert volts (±2.5 V nominal) to normalized Retake raw mono signal (±1.0)
+    y_ac / 2.5
+}
+
+/// Processes ONE chip-rate 15-bit signed integer sample through BA9221 DAC -> external SF switches ->
+/// SH1/SH2 sample-and-hold -> 2nd-order Sallen-Key reconstruction LPF -> AC coupling.
+/// Returns normalized line audio sample (where ±2.5 V nominal full scale = ±1.0).
+@inline
+pub fn Dx7Ba9221Dac.tick_chip(mut d: Dx7Ba9221Dac, x_in_15: i64) -> f64 {
+    let w = ba9221_encode(x_in_15, d.vol_step, d.sf_trims, d.zero_offset_lsb)
+    if w.sf_exp != d.prev_sf_exp {
+        d.sf_transitions += 1u64
+        d.prev_sf_exp = w.sf_exp
+    }
+    d.last_word = w
+    d.tick_chip_volts(w.analog_volts)
+}
+
+// ============================================================================
+// Subsystem 4: Stateful Polyphase Sinc Resampler (49,096.354 Hz -> 48,000 Hz)
+// ============================================================================
+
+/// Number of FIR taps in the windowed-sinc chip-to-host resampler.
+pub const RESAMP_TAPS: u64 = 24
+/// Number of precomputed fractional phases in the polyphase bank (linearly interpolated -> >95 dB SNR).
+pub const RESAMP_PHASES: u64 = 64
+/// Exact chip-samples-per-host-sample ratio: (9,426,500 / 192) / 48,000 ≈ 1.0228407118055555.
+pub const DX7_CHIP_PER_HOST: f64 = DX7_CHIP_RATE_HZ / retake.instruments.RATE
+/// Documented group latency of the 24-tap linear-phase FIR resampler in chip samples (11.5 samples ≈ 0.234 ms).
+pub const RESAMP_LATENCY_CHIP_SAMPLES: f64 = 11.5
+/// Documented group latency in 48 kHz host samples (~11.243 samples).
+pub const RESAMP_LATENCY_HOST_SAMPLES: f64 = 11.5 / DX7_CHIP_PER_HOST
+
+/// Precomputed polyphase Blackman-Harris windowed-sinc filter bank (65 phases x 24 taps).
+/// Passband flat (<0.05 dB) to 18 kHz; stopband / aliasing rejection > 80 dB above 24 kHz.
+pub struct Dx7ResamplerBank {
+    /// Stored as [phase * RESAMP_TAPS + tap] for phase in 0..=RESAMP_PHASES (65 * 24 = 1560 floats).
+    pub coeffs: Vec<f64>,
+}
+
+pub fn Dx7ResamplerBank.new() -> Dx7ResamplerBank {
+    let n_rows = RESAMP_PHASES + 1u64
+    let coeffs = Vec.filled<f64>(n_rows * RESAMP_TAPS, 0.0)
+    // Cutoff slightly below host Nyquist relative to chip rate: 0.455 * (48000 / 49096.354) ≈ 0.4448 cycles/chip
+    let fc = 0.455 / DX7_CHIP_PER_HOST
+    let half = (RESAMP_TAPS.to_f64() - 1.0) * 0.5 // 11.5
+    let span = RESAMP_TAPS.to_f64()
+
+    for ph in 0..n_rows {
+        let frac = ph.to_f64() / RESAMP_PHASES.to_f64() // [0.0 .. 1.0]
+        let sum: f64 = 0.0
+        for k in 0..RESAMP_TAPS {
+            // Delay relative to center tap: sample index k represents age (RESAMP_TAPS - 1 - k),
+            // centered around `half + frac`.
+            let u = k.to_f64() - half - frac
+            let sinc = if u.abs() < 1.0e-12 {
+                2.0 * fc
+            } else {
+                let x = retake.instruments.TAU * fc * u
+                x.sin() / (retake.instruments.PI * u)
+            }
+            // 4-term Blackman-Harris window centered on the kernel span [-half..+half]
+            let w_pos = (k.to_f64() - frac + 0.5) / span
+            let win = if w_pos <= 0.0 || w_pos >= 1.0 {
+                0.0
+            } else {
+                let a = retake.instruments.TAU * w_pos
+                0.35875 - 0.48829 * a.cos() + 0.14128 * (2.0 * a).cos() - 0.01168 * (3.0 * a).cos()
+            }
+            let c = sinc * win
+            coeffs[ph * RESAMP_TAPS + k] = c
+            sum += c
+        }
+        // Normalize DC gain to exact 1.0 for every fractional phase
+        if sum.abs() > 1.0e-12 {
+            let inv = 1.0 / sum
+            for k in 0..RESAMP_TAPS {
+                coeffs[ph * RESAMP_TAPS + k] = coeffs[ph * RESAMP_TAPS + k] * inv
+            }
+        }
+    }
+    Dx7ResamplerBank { coeffs }
+}
+
+/// Stateful streaming resampler converting DX7 chip clock (49,096.354 Hz) to Retake 48,000 Hz.
+/// Fixed-size 32-sample ring buffer (power-of-two bitmask wrap, zero heap allocations in sample loops).
+@derive(Copy)
+pub struct Dx7ChipResampler {
+    pub ring: [f64; 32] = [0.0; 32],
+    pub write_pos: u64 = 0,
+    /// Fractional chip-sample offset within [0.0, 1.0) for the next host output sample.
+    pub frac_pos: f64 = 0.0,
+    /// Total chip samples pushed so far.
+    pub chip_samples_pushed: u64 = 0,
+    /// Total 48 kHz host samples emitted so far.
+    pub host_samples_emitted: u64 = 0,
+}
+
+pub fn Dx7ChipResampler.new() -> Dx7ChipResampler {
+    Dx7ChipResampler {
+        ring: [0.0; 32],
+        write_pos: 0,
+        frac_pos: 0.0,
+        chip_samples_pushed: 0,
+        host_samples_emitted: 0,
+    }
+}
+
+/// Pushes ONE new chip-clock sample into the resampler ring buffer.
+@inline
+pub fn Dx7ChipResampler.push_chip(mut r: Dx7ChipResampler, x: f64) {
+    r.ring[r.write_pos & 31u64] = x
+    r.write_pos += 1u64
+    r.chip_samples_pushed += 1u64
+}
+
+/// Evaluates the interpolated output sample at current `r.frac_pos` without advancing `frac_pos`.
+/// Note: `frac_pos` in [0, 1) represents fractional offset ahead of the oldest aligned tap.
+@inline
+@overflow(wrap)
+pub fn Dx7ChipResampler.eval_host(r: Dx7ChipResampler, bank: Dx7ResamplerBank) -> f64 {
+    let f = std.f64.clamp(r.frac_pos, 0.0, 0.999999999)
+    let scaled = f * RESAMP_PHASES.to_f64()
+    let ph0 = std.num.min(scaled.floor().to_u64(), RESAMP_PHASES - 1u64)
+    let ph1 = ph0 + 1u64
+    let alpha = scaled - ph0.to_f64()
+    let off0 = ph0 * RESAMP_TAPS
+    let off1 = ph1 * RESAMP_TAPS
+
+    // Sample index k = 0 is oldest (age = RESAMP_TAPS - 1), k = RESAMP_TAPS - 1 is newest (age = 0).
+    let base = r.write_pos - RESAMP_TAPS
+    let acc: f64 = 0.0
+    for k in 0..RESAMP_TAPS {
+        let c = bank.coeffs[off0 + k] * (1.0 - alpha) + bank.coeffs[off1 + k] * alpha
+        acc += c * r.ring[(base + k) & 31u64]
+    }
+    acc
+}
+
+/// Computes how many chip samples must be pushed before evaluating the next 48 kHz host sample,
+/// and advances `frac_pos` by `DX7_CHIP_PER_HOST` modulo 1.0.
+/// Usage per host sample:
+/// ```
+/// let need = resampler.advance_host_step()
+/// for _ in 0..need { resampler.push_chip(next_chip_sample()) }
+/// let y_host = resampler.eval_host(bank)
+/// ```
+@inline
+pub fn Dx7ChipResampler.advance_host_step(mut r: Dx7ChipResampler) -> u64 {
+    let next_pos = r.frac_pos + DX7_CHIP_PER_HOST
+    let whole = next_pos.floor().to_u64()
+    r.frac_pos = next_pos - whole.to_f64()
+    r.host_samples_emitted += 1u64
+    whole
+}

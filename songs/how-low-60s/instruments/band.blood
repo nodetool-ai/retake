@@ -12,7 +12,7 @@ impl retake.engine.Kit for Band {
             out.push(info(w, "voice", "lead"))
             for style in ["close", "harm", "chop", "stop", "monster", "flow", "reverse", "clear"] { out.push(info("${w}_${style}", "voice", style)) }
         }
-        for s in ["pad", "keys", "bell", "swell", "swell_short", "swell_fast", "swell_even", "swell_soft", "swell_last", "build1", "build2", "riser"] { out.push(info(s, "chords", s)) }
+        for s in ["pad", "keys", "bell", "pluck", "swell", "swell_short", "swell_fast", "swell_even", "swell_soft", "swell_last", "build1", "build2", "riser"] { out.push(info(s, "chords", s)) }
         for s in ["organ", "sweep", "sweep_slow", "sweep_fast", "growl", "growl2", "growl3", "yoi", "eight", "floor"] { out.push(info(s, "bass", s)) }
         for s in ["snare", "crack", "crack_far", "snare_soft", "roll", "rim", "clap", "tom"] { out.push(info(s, "snare", s)) }
         for s in ["kick", "kick_soft", "kick_far"] { out.push(info(s, "kick", s)) }
@@ -24,6 +24,7 @@ impl retake.engine.Kit for Band {
         if t.sound == "pad" { pad(t) }
         else if t.sound == "keys" { keys(t) }
         else if t.sound == "bell" { bell(t) }
+        else if t.sound == "pluck" { pluck(t) }
         else if t.sound == "swell" { swell(t) }
         else if t.sound == "swell_short" { swell_short(t) }
         else if t.sound == "swell_fast" { swell_fast(t) }

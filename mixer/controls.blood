@@ -159,7 +159,7 @@ pub fn Control.spec(c: Control) -> Spec {
         .LaneClip | .SoftClip => row(c, "soft_clip", "Soft clip", scope, .Percent, 0.0, 100.0, .None, 0.0, 5.0, 1.0, false),
         .LaneTrim | .Trim => row(c, "trim", "Trim", scope, .TiltDb, -12.0, 6.0, .None, 0.0, 0.5, 0.1, false),
         .SatOn | .MasterSatOn => row(c, "sat_on", "Saturator", scope, .Toggle, 0.0, 1.0, .None, 0.0, 1.0, 1.0, false),
-        .SatDrive | .MasterSatDrive => row(c, "sat_drive", "Drive", scope, .Db, 0.0, 24.0, .None, 6.0, 1.0, 0.1, false),
+        .SatDrive | .MasterSatDrive => row(c, "sat_drive", "Drive", scope, .Db, 0.0, 36.0, .None, 6.0, 1.0, 0.1, false),
         .SatMode | .MasterSatMode => row(c, "sat_mode", "Mode", scope, .SatMode, 0.0, 2.0, .None, 0.0, 1.0, 1.0, false),
         .SatTone | .MasterSatTone => row(c, "sat_tone", "Tone", scope, .TiltDb, -6.0, 6.0, .None, 0.0, 0.5, 0.1, false),
         .SatHiCut | .MasterSatHiCut => row(c, "sat_hi_cut", "High cut", scope, .Hertz, 800.0, 20000.0, .None, 20000.0, 50.0, 1.0, false),

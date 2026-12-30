@@ -1,0 +1,14 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+U_VCF,CEM3320,4-pole OTA VCF IC,unverified,IC lot spread,26.85,Circuit-derived (pinout) / Approximation (internal cells),fixed,Curtis 4-stage filter IC on PCB 4; internal V_T = 25.85 mV at 300 K
+C_P1..C_P4,Polystyrene capacitor,300 pF,unverified,+-2.5%,26.85,Circuit-derived,fixed,4 filter integrating capacitors (330 pF datasheet variant noted; Pro-One uses 150 pF)
+R_IN_A..N,Metal film resistor,100 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Osc A / Osc B / Noise audio summing resistors into CEM3320 Pin 1
+R_F1..R_F4,Metal film resistor,100 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Stage feedback resistors; in parallel with 1 MOhm IC input gives R_EQ = 90.909 kOhm
+R_IC_IN,CEM3320 internal,1.0 MOhm,unverified,+-20%,26.85,Circuit-derived (S2 datasheet),fixed,Internal cell input resistance documented in CEM3320 datasheet
+R_LEAK,Effective pole shunt,20 MOhm,unverified,est.,26.85,Approximation,fitted,Models finite capacitor/buffer DC leakage on pole nodes; shifts k_osc at low f_c
+R_RES_IN,Pin 8/9 res OTA input,3.6 kOhm,unverified,datasheet nominal,26.85,Circuit-derived (S2 datasheet),fixed,Resonance VCA input impedance; compliance current ~75 uA
+R_FB_RES,Metal film resistor,100 kOhm - 200 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Resonance return scaling path from Pin 10 output to Pin 8/9 VCA
+V_LIN_OTA,CEM3320 internal cell,0.28 V,unverified,macro-model,26.85,Approximation,fitted,Effective linearized OTA saturation knee (higher headroom than unlinearized SSM2040)
+V_ASYM_OTA,CEM3320 cell offset,1.5 mV,unverified,macro-model,26.85,Approximation,fitted,Residual even-harmonic asymmetry before Pin 13 feedthrough trim
+U_VCO_A_B,CEM3340,VCO IC (2 per voice),unverified,IC lot spread,26.85,Circuit-derived,fixed,Dual VCOs per voice with hard-sync input on Osc A
+U_EG_F_A,CEM3310,ADSR EG IC (2 per voice),unverified,IC lot spread,26.85,Circuit-derived,fixed,Exponential RC filter and amplitude envelope generators
+U_VCA,CA3280 / SSM2020-class,Voice VCA IC,unverified,IC lot spread,26.85,Approximation,fixed,Voice output amplitude stage feeding 5-voice summing bus

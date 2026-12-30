@@ -8,6 +8,7 @@ pub struct WithBuiltins<K: retake.engine.Kit> {
     pub song: K,
     pub grainy_bank: Option<grainy.GrainyBank> = .None,
     pub wt_bank: Option<fablesynth.Bank> = .None,
+    pub breakbeat_bank: Option<sampler.Bank> = .None,
     pub audio_bank: Option<sampler.Bank> = .None,
     pub sampler_bank: Option<sampler.BuiltinBank> = .None,
 }
@@ -71,10 +72,20 @@ pub fn WithBuiltins.for_sounds<K: retake.engine.Kit>(move song: K, sounds: [str]
     for s in sounds {
         if !overridden.contains(s) { needed.push(s.clone()) }
     }
+    // Reuse the FFT tables across a bass line and any WT-1 notes in the same kit.
+    let wt_bank: Option<fablesynth.Bank> = .None
+    for s in needed {
+        if s.starts_with("rt_bl1_") {
+            wt_bank = .Some(fablesynth.Bank.new())
+            break
+        }
+    }
+    let breaks = breakbeat.load(needed.view_of())
     WithBuiltins {
         song,
+        breakbeat_bank: if breaks.names.is_empty() { .None } else { .Some(move breaks) },
         grainy_bank: grainy_bank_for_sounds(needed.view_of()),
-        wt_bank: .None,
+        wt_bank,
         sampler_bank: sampler_bank_for_sounds(needed.view_of()),
     }
 }
@@ -105,23 +116,60 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_choir_ooh", "instruments/choirx.blood", "play", false),
         binfo("rt_strata_horizon", "instruments/grainy.blood", "play", false),
         binfo("rt_strata_glass", "instruments/grainy.blood", "play", false),
+        binfo("rt_bl1_acid_line", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_rubber_sub", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_neon_squelch", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_deep_dub", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_warehouse", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_roundhouse", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_metal_pulse", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_tape_bass", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_reese_mono", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_plucked_wire", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_dark_current", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_clean_sub", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_soft_horizon", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_house_organ", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_dusty_felt", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_cinema_sub", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_sub_stab", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_808_glide", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_growl_wide", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_upright_felt", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_stepper_root", "instruments/bl1.blood", "play", true),
+        binfo("rt_bl1_techno_sub", "instruments/bl1.blood", "play", true),
         binfo("rt_wt_velvet", "instruments/fablesynth.blood", "play", false),
         binfo("rt_wt_acid", "instruments/fablesynth.blood", "play", true),
         binfo("rt_wt_crystal", "instruments/fablesynth.blood", "play", false),
         binfo("rt_wt_twin_sky", "instruments/fablesynth.blood", "play", false),
         binfo("rt_wt_reese", "instruments/fablesynth.blood", "play", true),
         binfo("rt_wt_lead", "instruments/fablesynth.blood", "play", true),
+        binfo("rt_brk_kick", "instruments/breakbeat.blood", "strike", false),
+        binfo("rt_brk_clap", "instruments/breakbeat.blood", "strike", false),
+        binfo("rt_brk_ghost", "instruments/breakbeat.blood", "strike", false),
+        binfo("rt_brk_hat", "instruments/breakbeat.blood", "strike", false),
+        binfo("rt_brk_hat_open", "instruments/breakbeat.blood", "strike", false),
+        binfo("rt_brk_bass", "instruments/breakbeat.blood", "bass_voice", true),
+        binfo("rt_brk_clav", "instruments/breakbeat.blood", "pluck_voice", false),
+        binfo("rt_brk_ep", "instruments/breakbeat.blood", "chords_voice", false),
         binfo("rt_kick_knock", "instruments/modern.blood", "kick", false),
         binfo("rt_kick_club", "instruments/modern.blood", "kick", false),
         binfo("rt_kick_felt", "instruments/modern.blood", "kick", false),
         binfo("rt_kick_crush", "instruments/modern.blood", "kick", false),
+        binfo("rt_kick_trap", "instruments/modern.blood", "kick", false),
+        binfo("rt_kick_future", "instruments/modern.blood", "kick", false),
         binfo("rt_snare_break", "instruments/modern.blood", "backbeat", false),
         binfo("rt_snare_stack", "instruments/modern.blood", "backbeat", false),
         binfo("rt_snare_dust", "instruments/modern.blood", "backbeat", false),
+        binfo("rt_snare_future", "instruments/modern.blood", "backbeat", false),
         binfo("rt_rim", "instruments/modern.blood", "backbeat", false),
         binfo("rt_clap_pop", "instruments/modern.blood", "backbeat", false),
+        binfo("rt_clap_trap", "instruments/modern.blood", "backbeat", false),
         binfo("rt_hat_tick", "instruments/drumx.blood", "hat_closed", false),
         binfo("rt_hat_silk", "instruments/drumx.blood", "hat_closed", false),
+        binfo("rt_hat_trap", "instruments/modern.blood", "hat", false),
+        binfo("rt_hat_trap_open", "instruments/modern.blood", "hat", false),
+        binfo("rt_hat_shaker", "instruments/modern.blood", "hat", false),
         binfo("rt_bass_808", "instruments/modern.blood", "bass808", true),
         binfo("rt_keys_tape", "instruments/dxxx.blood", "play_tape", false),
         binfo("rt_wt_garage_organ", "instruments/fablesynth.blood", "play", true),
@@ -137,6 +185,11 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_wt_donk", "instruments/fablesynth.blood", "play", false),
         binfo("rt_wt_neuro", "instruments/fablesynth.blood", "play", true),
         binfo("rt_wt_glass", "instruments/fablesynth.blood", "play", false),
+        binfo("rt_wt_supersaw_core", "instruments/fablesynth.blood", "play", false),
+        binfo("rt_wt_supersaw_wide", "instruments/fablesynth.blood", "play", false),
+        binfo("rt_wt_ice_pluck", "instruments/fablesynth.blood", "play", false),
+        binfo("rt_wt_haze_pad", "instruments/fablesynth.blood", "play", false),
+        binfo("rt_wt_sub_reese", "instruments/fablesynth.blood", "play", true),
         binfo("rt_kick", "instruments/drumx.blood", "kick", false),
         binfo("rt_snare", "instruments/drumx.blood", "snare", false),
         binfo("rt_clap", "instruments/drumx.blood", "clap", false),
@@ -186,9 +239,11 @@ pub fn play_builtin_with_banks(
     grainy_bank: Option<grainy.GrainyBank>,
     wt_bank: Option<fablesynth.Bank>,
     sampler_bank: Option<sampler.BuiltinBank> = .None,
+    breakbeat_bank: Option<sampler.Bank> = .None,
 ) -> Option<retake.engine.Sound> {
     let s = t.sound
     if !s.starts_with("rt_") { return .None }
+    if s.starts_with("rt_brk_") { return breakbeat.play(t, breakbeat_bank) }
     if s == "rt_moog_bass" { return .Some(moogx.play(t, moogx.funky_worm_bass())) }
     if s == "rt_moog_growl" { return .Some(moogx.play(t, moogx.cp3_overload_growl())) }
     if s == "rt_moog_lead" { return .Some(moogx.play(t, moogx.lucky_man_lead())) }
@@ -219,6 +274,28 @@ pub fn play_builtin_with_banks(
             grainy.play(t, grainy.glass_cathedral())
         })
     }
+    if s == "rt_bl1_acid_line" { return .Some(play_bl1(t, bl1.acid_line(), wt_bank)) }
+    if s == "rt_bl1_rubber_sub" { return .Some(play_bl1(t, bl1.rubber_sub(), wt_bank)) }
+    if s == "rt_bl1_neon_squelch" { return .Some(play_bl1(t, bl1.neon_squelch(), wt_bank)) }
+    if s == "rt_bl1_deep_dub" { return .Some(play_bl1(t, bl1.deep_dub(), wt_bank)) }
+    if s == "rt_bl1_warehouse" { return .Some(play_bl1(t, bl1.warehouse(), wt_bank)) }
+    if s == "rt_bl1_roundhouse" { return .Some(play_bl1(t, bl1.roundhouse(), wt_bank)) }
+    if s == "rt_bl1_metal_pulse" { return .Some(play_bl1(t, bl1.metal_pulse(), wt_bank)) }
+    if s == "rt_bl1_tape_bass" { return .Some(play_bl1(t, bl1.tape_bass(), wt_bank)) }
+    if s == "rt_bl1_reese_mono" { return .Some(play_bl1(t, bl1.reese_mono(), wt_bank)) }
+    if s == "rt_bl1_plucked_wire" { return .Some(play_bl1(t, bl1.plucked_wire(), wt_bank)) }
+    if s == "rt_bl1_dark_current" { return .Some(play_bl1(t, bl1.dark_current(), wt_bank)) }
+    if s == "rt_bl1_clean_sub" { return .Some(play_bl1(t, bl1.clean_sub(), wt_bank)) }
+    if s == "rt_bl1_soft_horizon" { return .Some(play_bl1(t, bl1.soft_horizon(), wt_bank)) }
+    if s == "rt_bl1_house_organ" { return .Some(play_bl1(t, bl1.house_organ(), wt_bank)) }
+    if s == "rt_bl1_dusty_felt" { return .Some(play_bl1(t, bl1.dusty_felt(), wt_bank)) }
+    if s == "rt_bl1_cinema_sub" { return .Some(play_bl1(t, bl1.cinema_sub(), wt_bank)) }
+    if s == "rt_bl1_sub_stab" { return .Some(play_bl1(t, bl1.sub_stab(), wt_bank)) }
+    if s == "rt_bl1_808_glide" { return .Some(play_bl1(t, bl1.glide_808(), wt_bank)) }
+    if s == "rt_bl1_growl_wide" { return .Some(play_bl1(t, bl1.growl_wide(), wt_bank)) }
+    if s == "rt_bl1_upright_felt" { return .Some(play_bl1(t, bl1.upright_felt(), wt_bank)) }
+    if s == "rt_bl1_stepper_root" { return .Some(play_bl1(t, bl1.stepper_root(), wt_bank)) }
+    if s == "rt_bl1_techno_sub" { return .Some(play_bl1(t, bl1.techno_sub(), wt_bank)) }
     if s == "rt_wt_velvet" {
         return .Some(play_wt(t, fablesynth.velvet_pad(), wt_bank))
     }
@@ -241,13 +318,20 @@ pub fn play_builtin_with_banks(
     if s == "rt_kick_club" { return .Some(modern.kick(t, modern.Kick { hz: 53.0, tail: 0.096, sweep: 72.0, bite: 0.54, drive: 1.22 })) }
     if s == "rt_kick_felt" { return .Some(modern.kick(t, modern.Kick { hz: 59.0, tail: 0.074, sweep: 43.0, bite: 0.16, drive: 1.15 })) }
     if s == "rt_kick_crush" { return .Some(modern.kick(t, modern.Kick { hz: 48.0, tail: 0.112, sweep: 91.0, bite: 1.02, drive: 1.85 })) }
+    if s == "rt_kick_trap" { return .Some(modern.kick(t, modern.Kick { hz: 52.0, tail: 0.115, sweep: 76.0, bite: 0.36, drive: 1.40 })) }
+    if s == "rt_kick_future" { return .Some(modern.kick(t, modern.Kick { hz: 64.0, tail: 0.105, sweep: 96.0, bite: 0.55, drive: 1.48 })) }
     if s == "rt_snare_break" { return .Some(modern.backbeat(t, modern.Backbeat { hz: 205.0, tail: 0.052, wire: 0.75, width: 0.11, tone: 4050.0, flam: false })) }
     if s == "rt_snare_stack" { return .Some(modern.backbeat(t, modern.Backbeat { hz: 182.0, tail: 0.065, wire: 0.85, width: 0.53, tone: 3400.0, flam: true })) }
     if s == "rt_snare_dust" { return .Some(modern.backbeat(t, modern.Backbeat { hz: 162.0, tail: 0.052, wire: 0.65, width: 0.16, tone: 1850.0, flam: false })) }
+    if s == "rt_snare_future" { return .Some(modern.backbeat(t, modern.Backbeat { hz: 215.0, tail: 0.088, wire: 0.82, width: 0.28, tone: 2800.0, flam: true })) }
     if s == "rt_rim" { return .Some(modern.backbeat(t, modern.Backbeat { hz: 398.0, tail: 0.027, wire: 0.29, width: 0.05, tone: 3250.0, flam: false })) }
     if s == "rt_clap_pop" { return .Some(modern.backbeat(t, modern.Backbeat { hz: 270.0, tail: 0.047, wire: 1.0, width: 0.38, tone: 3200.0, flam: true })) }
+    if s == "rt_clap_trap" { return .Some(modern.backbeat(t, modern.Backbeat { hz: 260.0, tail: 0.038, wire: 0.98, width: 0.17, tone: 1650.0, flam: true })) }
     if s == "rt_hat_tick" { return .Some(drumx.hat_closed(t, drumx.VoicePatch { decay: 0.04, tone: 0.83, snap: 0.88, tune: 2.0, ..drumx.hat_closed_crisp() })) }
     if s == "rt_hat_silk" { return .Some(drumx.hat_closed(t, drumx.VoicePatch { decay: 0.19, tone: 0.24, snap: 0.31, tune: -4.0, ..drumx.hat_closed_crisp() })) }
+    if s == "rt_hat_trap" { return .Some(modern.hat(t, modern.Hat { hp_hz: 7400.0, air_hz: 12200.0, decay: 0.029, choke: 0.029, width: 0.0, metal: 0.14, level: 0.26 })) }
+    if s == "rt_hat_trap_open" { return .Some(modern.hat(t, modern.Hat { hp_hz: 6200.0, air_hz: 8600.0, decay: 0.145, choke: 0.022, width: 0.56, metal: 0.13, level: 0.25 })) }
+    if s == "rt_hat_shaker" { return .Some(modern.hat(t, modern.Hat { hp_hz: 3800.0, air_hz: 9600.0, decay: 0.042, choke: 0.042, width: 0.30, metal: 0.0, level: 0.25 })) }
     if s == "rt_bass_808" { return .Some(modern.bass808(t)) }
     if s == "rt_keys_tape" { return .Some(dxxx.play_tape(t)) }
     if s == "rt_wt_garage_organ" {
@@ -288,6 +372,21 @@ pub fn play_builtin_with_banks(
     }
     if s == "rt_wt_glass" {
         return .Some(play_wt(t, fablesynth.glass_morph(), wt_bank))
+    }
+    if s == "rt_wt_supersaw_core" {
+        return .Some(play_wt(t, fablesynth.supersaw_core(), wt_bank))
+    }
+    if s == "rt_wt_supersaw_wide" {
+        return .Some(play_wt(t, fablesynth.supersaw_wide(), wt_bank))
+    }
+    if s == "rt_wt_ice_pluck" {
+        return .Some(play_wt(t, fablesynth.ice_pluck(), wt_bank))
+    }
+    if s == "rt_wt_haze_pad" {
+        return .Some(play_wt(t, fablesynth.haze_pad(), wt_bank))
+    }
+    if s == "rt_wt_sub_reese" {
+        return .Some(play_wt(t, fablesynth.sub_reese(), wt_bank))
     }
     if s == "rt_kick" { return .Some(drumx.kick(t, drumx.kick_acoustic())) }
     if s == "rt_snare" { return .Some(drumx.snare(t, drumx.snare_maple())) }
@@ -380,11 +479,15 @@ impl<K: retake.engine.Kit> retake.engine.Kit for WithBuiltins<K> {
             if s.sound == t.sound { return retake.engine.Kit.play(kit.song, t) }
         }
         if t.sound == "rt_audio" && kit.audio_bank is .Some(bank) { return play_audio(t, bank) }
-        match play_builtin_with_banks(t, kit.grainy_bank, kit.wt_bank, kit.sampler_bank) {
+        match play_builtin_with_banks(t, kit.grainy_bank, kit.wt_bank, kit.sampler_bank, kit.breakbeat_bank) {
             .Some(sound) => sound,
             .None => retake.engine.Kit.play(kit.song, t),
         }
     }
+}
+
+priv fn play_bl1(t: retake.engine.Trigger, patch: bl1.Patch, bank: Option<fablesynth.Bank>) -> retake.engine.Sound {
+    if bank is .Some(wb) { bl1.play_bank(t, patch, wb) } else { bl1.play(t, patch) }
 }
 
 priv fn play_wt(t: retake.engine.Trigger, patch: fablesynth.Patch, bank: Option<fablesynth.Bank>) -> retake.engine.Sound {

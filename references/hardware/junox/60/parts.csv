@@ -1,0 +1,14 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+IC_BBD_L_R,MN3009 (x2),256-stage BBD,unverified,datasheet spec,26.85,Circuit-derived (S1/S2),fixed,Dual 256-stage analog bucket-brigade lines on OPH189; delay = 128 / f_clk
+IC_CLK_L_R,MN3101 (x2),CMOS BBD clock driver,unverified,datasheet spec,26.85,Circuit-derived (S1/S2),fixed,Generates complementary two-phase clocks Phi1/Phi2 and VGG bias for MN3009
+IC_VCF,IR3109 (x6),Quad-OTA 4-pole VCF IC,unverified,custom IC,26.85,Circuit-derived (S1) / Approximation (internals),fixed,Roland custom quad OTA with on-chip expo converter
+IC_EG,IR3R01 (x6),Hardware ADSR EG IC,unverified,custom IC,26.85,Circuit-derived (S1) / Approximation (internals),fixed,Dedicated per-voice analog ADSR (down to ~1.2 ms attack)
+IC_VCA,BA662A (x6),OTA VCA IC,unverified,custom IC,26.85,Circuit-derived (S1),fixed,Per-voice VCA supporting ENV or fast GATE mode
+IC_OPAMP,TA75558S / M5218L,Dual op-amp,unverified,standard,26.85,Circuit-derived (S1),fixed,Chorus anti-aliasing LPF; reconstruction LPF; LFO triangle generator; dry/wet summing
+Q_SW,2SK30A,N-channel JFET switch,unverified,standard,26.85,Circuit-derived (S1),fixed,Audio path & mode switching for Chorus Off / I / II / I+II
+LPF_AA,2nd-order active LPF,fc ~ 10.5 kHz Q=0.707,unverified,+-5%,26.85,Measured equivalent (S3),fitted,Pre-BBD anti-aliasing low-pass filter on OPH189
+LPF_RECON,3rd-order active LPF,fc ~ 10.2 kHz (2+1 pole),unverified,+-5%,26.85,Measured equivalent (S3),fitted,Post-BBD clock-removal reconstruction filter per stereo channel
+LFO_MOD1,Chorus I triangle LFO,0.513 Hz (1.66-5.35 ms),unverified,+-5%,26.85,Measured equivalent (S3),fitted,Clock sweep 23.93 kHz to 77.11 kHz
+LFO_MOD2,Chorus II triangle LFO,0.863 Hz (1.54-5.15 ms),unverified,+-5%,26.85,Measured equivalent (S3),fitted,Clock sweep 24.85 kHz to 83.12 kHz
+LFO_MOD3,Chorus I+II combined,9.75 Hz (2.75-3.65 ms),unverified,+-10%,26.85,Measured equivalent (S3),fitted,Clock sweep 35.07 kHz to 46.55 kHz (fast rotary-style vibrato)
+CTE_LOSS,MN3009 transfer inefficiency,0.0004 per transfer,unverified,est.,26.85,Approximation,fitted,Models cumulative HF smearing across 256 transfers (0.0 in clean test mode)

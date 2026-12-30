@@ -1,0 +1,805 @@
+namespace retake.instruments.hammondx
+
+// Comprehensive bench & integration tests for HammondX B-3 component model (Section 4).
+// All test names include `circuit` so `blood test instruments -k circuit` selects every test.
+
+priv fn test_trig(hz: Vec<f64>, gate: f64, seed: u64) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: "hammondx_circuit",
+        gate,
+        hz: hz.clone(),
+        from_hz: 0.0,
+        gain: 1.0,
+        vowel: "",
+        seed,
+        beat: 0.5,
+    }
+}
+
+/// Computes single-frequency complex DFT magnitude & phase `(amp, phase_rad)` over `[start..end)`.
+priv fn dft_bin(sig: Vec<f64>, start: u64, end: u64, freq_hz: f64) -> (f64, f64) {
+    let n = end - start
+    if n == 0 { return (0.0, 0.0) }
+    let w = retake.instruments.TAU * freq_hz * retake.instruments.INV_RATE
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    for i in start..end {
+        let ph = w * i.to_f64()
+        let x = sig[i]
+        re += x * ph.cos()
+        im -= x * ph.sin()
+    }
+    let scale = 2.0 / n.to_f64()
+    let c_re = re * scale
+    let c_im = im * scale
+    ((c_re * c_re + c_im * c_im).sqrt(), std.f64.atan2(c_im, c_re))
+}
+
+/// Hann-windowed single-frequency DFT amplitude (suppresses close-in sidelobe leakage for FM sideband measurement).
+priv fn dft_bin_hann(sig: Vec<f64>, start: u64, end: u64, freq_hz: f64) -> f64 {
+    let n = end - start
+    if n < 2 { return 0.0 }
+    let w = retake.instruments.TAU * freq_hz * retake.instruments.INV_RATE
+    let inv_nm1 = 1.0 / (n - 1).to_f64()
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let wsum: f64 = 0.0
+    for i in start..end {
+        let win = 0.5 - 0.5 * (retake.instruments.TAU * (i - start).to_f64() * inv_nm1).cos()
+        let ph = w * i.to_f64()
+        let x = sig[i] * win
+        re += x * ph.cos()
+        im -= x * ph.sin()
+        wsum += win
+    }
+    let scale = 2.0 / std.f64.max(wsum, 1.0e-12)
+    ((re * scale) * (re * scale) + (im * scale) * (im * scale)).sqrt()
+}
+
+priv fn rms_range(sig: Vec<f64>, start: u64, end: u64) -> f64 {
+    let n = end - start
+    if n == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in start..end {
+        let v = sig[i]
+        sum += v * v
+    }
+    (sum / n.to_f64()).sqrt()
+}
+
+priv fn peak_range(sig: Vec<f64>, start: u64, end: u64) -> f64 {
+    let pk: f64 = 0.0
+    for i in start..end {
+        let a = sig[i].abs()
+        if a > pk { pk = a }
+    }
+    pk
+}
+
+// ============================================================================
+// 1. Separate Tap Verification & Truthful Provenance
+// ============================================================================
+
+test "hammondx circuit: separate tap verification from generator to stereo mics" {
+    let t = test_trig([261.63, 329.63, 392.0], 0.22, 1001)
+    let p = jimmy_jazz()
+    let prof = retake.instruments.circuit.ModelProfile.for_rev(.HammondB3Leslie122)
+    let out = play_model_probed(t, p, prof, HammondModelConfig.default_b3())
+
+    assert out.frames > 10560
+    assert out.circuit.is_clean()
+    assert out.circuit.solver.failures == 0
+    assert out.circuit.limiter.non_finite_count == 0
+
+    // Every physical tap has identical length and non-trivial finite energy
+    assert out.generator.len() == out.frames
+    assert out.manual_bus.len() == out.frames
+    assert out.scanner.len() == out.frames
+    assert out.organ_line_out.len() == out.frames
+    assert out.cabinet_amp_out.len() == out.frames
+    assert out.crossover_horn.len() == out.frames
+    assert out.crossover_drum.len() == out.frames
+    assert out.mic_left.len() == out.frames
+    assert out.mic_right.len() == out.frames
+
+    let s0: u64 = 1200
+    let s1: u64 = 9600
+    let r_gen = rms_range(out.generator, s0, s1)
+    let r_bus = rms_range(out.manual_bus, s0, s1)
+    let r_scan = rms_range(out.scanner, s0, s1)
+    let r_line = rms_range(out.organ_line_out, s0, s1)
+    let r_cab = rms_range(out.cabinet_amp_out, s0, s1)
+    let r_horn = rms_range(out.crossover_horn, s0, s1)
+    let r_drum = rms_range(out.crossover_drum, s0, s1)
+    let r_ml = rms_range(out.mic_left, s0, s1)
+    let r_mr = rms_range(out.mic_right, s0, s1)
+
+    assert r_gen > 0.01 && r_bus > 0.01 && r_scan > 0.01
+    assert r_line > 0.01 && r_cab > 0.01
+    assert r_horn > 0.002 && r_drum > 0.01
+    assert r_ml > 0.01 && r_mr > 0.01
+
+    // Stereo capture produces genuine L/R difference when Leslie is active
+    let diff_sq: f64 = 0.0
+    for i in s0..s1 {
+        let d = out.mic_left[i] - out.mic_right[i]
+        diff_sq += d * d
+    }
+    assert (diff_sq / (s1 - s0).to_f64()).sqrt() > 0.005
+
+    // With Leslie bypassed, signal stays strictly mono all the way to the mics
+    let p_dry = Patch { leslie_bypass: true, ..p }
+    let out_dry = play_model_probed(t, p_dry, prof, HammondModelConfig.clean_bench())
+    let dry_diff: f64 = 0.0
+    for i in s0..s1 {
+        let d = (out_dry.mic_left[i] - out_dry.mic_right[i]).abs()
+        if d > dry_diff { dry_diff = d }
+    }
+    assert dry_diff < 1.0e-12
+
+    // Truthful provenance tags: never claim HardwareValidated without physical captures
+    assert out.circuit.blocks.len() >= 7
+    for b in out.circuit.blocks {
+        assert b.provenance != .HardwareValidated
+    }
+}
+
+// ============================================================================
+// 2. Tonewheel Gear Ratios, 60/50 Hz Mains, Foldback & Isolated Drawbar Levels
+// ============================================================================
+
+test "hammondx circuit: tonewheel gear ratios 60Hz and 50Hz mains and foldback" {
+    // Exact 60 Hz synchronous gear ratios: A4 (wheel 45) = 440.0000 Hz exact, C4 (wheel 36) = 261.5385 Hz
+    let a4_60 = tonewheel_freq_for_mains(45, .Hz60, 0.0)
+    let c4_60 = tonewheel_freq_for_mains(36, .Hz60, 0.0)
+    let fs8_60 = tonewheel_freq_for_mains(90, .Hz60, 0.0)
+    assert (a4_60 - 440.0).abs() < 1.0e-9
+    assert (c4_60 - 320.0 * (85.0 / 104.0)).abs() < 1.0e-9
+    assert (fs8_60 - 5920.0).abs() < 1.0e-9
+
+    // Factory 50 Hz export generator: 1500 RPM motor with 4:5 reduction keeps A4 = 440.0 Hz, flutter = 25 Hz
+    let a4_50exp = tonewheel_freq_for_mains(45, .Hz50Export, 0.0)
+    let mech_50exp = mains_mechanics(.Hz50Export, 0.0)
+    assert (a4_50exp - 440.0).abs() < 1.0e-9
+    assert (mech_50exp.1 - 25.0).abs() < 1.0e-9
+
+    // Unconverted 60 Hz motor on 50 Hz mains drops strictly by 5/6
+    let a4_50dir = tonewheel_freq_for_mains(45, .Hz50Direct60HzMotor, 0.0)
+    assert (a4_50dir - (440.0 * 5.0 / 6.0)).abs() < 1.0e-9
+
+    // Foldback verification:
+    // Lower manual foldback folds C2 (MIDI 36) 16' (offset -12 => wheel 0) up to wheel 12 when enabled
+    assert folded_wheel_for_model(36, 0, true) == 12
+    assert folded_wheel_for_model(36, 0, false) == 0
+    // Upper foldback folds C6 (MIDI 84) 1' (offset +36 => wheel 96) down by 12 to wheel 84
+    assert folded_wheel_for_model(84, 8, true) == 84
+    // Extreme top key C7 (MIDI 96) 1' folds down twice to wheel 84
+    assert folded_wheel_for_model(96, 8, true) == 84
+    // All combinations stay strictly within physical wheels 0..90
+    for midi in 24..97i64 {
+        for d in 0..9u64 {
+            let w_t = folded_wheel_for_model(midi, d, true)
+            let w_f = folded_wheel_for_model(midi, d, false)
+            assert w_t >= 12 && w_t <= 90
+            assert w_f >= 0 && w_f <= 90
+        }
+    }
+}
+
+test "hammondx circuit: isolated drawbar levels and frequencies" {
+    let prof = retake.instruments.circuit.ModelProfile.nominal(.HammondB3Leslie122)
+    let cfg = HammondModelConfig { enable_contact_bounce: false, ..HammondModelConfig.clean_bench() }
+    let t = test_trig([261.625565], 0.14, 2001)
+
+    // Test isolated 8' drawbar (d=2) at settings 0, 1, 4, 8 on the clean generator tap
+    let p_base = Patch {
+        drawbars: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        perc_on: false, vibrato_mode: 0, key_click: 0.0, generator_age: 0.0,
+        leslie_bypass: true,
+    }
+    let out0 = play_model_probed(t, p_base, prof, cfg)
+    assert rms_range(out0.generator, 1200, 6000) < 1.0e-12
+
+    let out1 = play_model_probed(t, Patch { drawbars: [0, 0, 1, 0, 0, 0, 0, 0, 0], ..p_base }, prof, cfg)
+    let out4 = play_model_probed(t, Patch { drawbars: [0, 0, 4, 0, 0, 0, 0, 0, 0], ..p_base }, prof, cfg)
+    let out8 = play_model_probed(t, Patch { drawbars: [0, 0, 8, 0, 0, 0, 0, 0, 0], ..p_base }, prof, cfg)
+
+    let a1 = dft_bin(out1.generator, 1200, 6000, tonewheel_freq_for_mains(36, .Hz60, 0.0)).0
+    let a4 = dft_bin(out4.generator, 1200, 6000, tonewheel_freq_for_mains(36, .Hz60, 0.0)).0
+    let a8 = dft_bin(out8.generator, 1200, 6000, tonewheel_freq_for_mains(36, .Hz60, 0.0)).0
+
+    // Setting 4 vs 1 is +9 dB (minus small shared-bus loading ~0.3 dB)
+    let db_4_1 = 20.0 * std.f64.log10(a4 / a1)
+    // Setting 8 vs 4 is +12 dB (minus shared-bus loading ~0.9 dB at unity)
+    let db_8_4 = 20.0 * std.f64.log10(a8 / a4)
+    assert db_4_1 > 8.2 && db_4_1 < 9.3
+    assert db_8_4 > 10.5 && db_8_4 < 12.2
+
+    // Verify 2-2/3' drawbar (d=4, offset +19) on C4 produces exact wheel 55 (G5 ~= 784.00 Hz)
+    let out_5th = play_model_probed(t, Patch { drawbars: [0, 0, 0, 0, 8, 0, 0, 0, 0], ..p_base }, prof, cfg)
+    let f_g5 = tonewheel_freq_for_mains(55, .Hz60, 0.0)
+    let a_g5 = dft_bin(out_5th.generator, 1200, 6000, f_g5).0
+    let a_c4_leak = dft_bin(out_5th.generator, 1200, 6000, tonewheel_freq_for_mains(36, .Hz60, 0.0)).0
+    assert a_g5 > 0.05
+    assert a_c4_leak < a_g5 * 0.02
+}
+
+// ============================================================================
+// 3. Shared-Wheel Phase Coherence & Independent Per-Key Contact Bounce
+// ============================================================================
+
+test "hammondx circuit: shared wheel phase coherence across two keys with independent contact bounce" {
+    // Key 1 = C4 (MIDI 60) with 4' drawbar (d=3, offset +12) -> physical wheel 48 (C5)
+    // Key 2 = C5 (MIDI 72) with 8' drawbar (d=2, offset  +0) -> SAME physical wheel 48 (C5)!
+    assert folded_wheel_for_model(60, 3, true) == 48
+    assert folded_wheel_for_model(72, 2, true) == 48
+
+    let prof = retake.instruments.circuit.ModelProfile.nominal(.HammondB3Leslie122)
+    let cfg = HammondModelConfig { enable_contact_bounce: true, ..HammondModelConfig.clean_bench() }
+    // Enable ONLY 8' and 4' drawbars so wheel 48 is shared across Key 1 (4') and Key 2 (8')
+    let p = Patch {
+        drawbars: [0, 0, 8, 8, 0, 0, 0, 0, 0],
+        perc_on: false, vibrato_mode: 0, key_click: 0.80, generator_age: 0.0,
+        leslie_bypass: true,
+    }
+    let events: Vec<KeyEvent> = [
+        KeyEvent { midi_note: 60, onset_frame: 0, release_frame: 9600, velocity: 1.0 },
+        KeyEvent { midi_note: 72, onset_frame: 4800, release_frame: 9600, velocity: 1.0 },
+    ]
+    let out = render_key_schedule_probed(events, 0.22, 3001, 1.0, p, prof, cfg)
+    let f_w48 = tonewheel_freq_for_mains(48, .Hz60, 0.0)
+
+    // Measure wheel 48 before Key 2 presses [1200..4400) and after Key 2 presses [6000..9200)
+    let bin_before = dft_bin(out.generator, 1200, 4400, f_w48)
+    let bin_after = dft_bin(out.generator, 6000, 9200, f_w48)
+
+    // Coherent addition on the single physical wheel: amplitude MUST increase strongly (~1.75x with bus loading)
+    // and phase MUST remain locked (zero random phase jump between windows!)
+    assert bin_after.0 > bin_before.0 * 1.55
+    let dphi = bin_after.1 - bin_before.1
+    while dphi > retake.instruments.PI { dphi -= retake.instruments.TAU }
+    while dphi < -retake.instruments.PI { dphi += retake.instruments.TAU }
+    assert dphi.abs() < 0.08
+
+    // Independent contact bounce / click on Key 2 even though wheel 48 was already sounding:
+    // Measure high-frequency click difference (manual_bus - generator) during Key 2 onset [4800..5150)
+    // vs steady state right before Key 2 [4200..4550), AND compare bounce=true vs bounce=false.
+    let click_pre: f64 = 0.0
+    let click_k2: f64 = 0.0
+    for i in 4200..4550u64 {
+        let d = (out.manual_bus[i] - out.generator[i]).abs()
+        if d > click_pre { click_pre = d }
+    }
+    for i in 4800..5150u64 {
+        let d = (out.manual_bus[i] - out.generator[i]).abs()
+        if d > click_k2 { click_k2 = d }
+    }
+    assert click_k2 > click_pre * 10.0 + 0.002
+
+    let cfg_nobounce = HammondModelConfig { enable_contact_bounce: false, ..cfg }
+    let out_nb = render_key_schedule_probed(events, 0.22, 3001, 1.0, p, prof, cfg_nobounce)
+    let bounce_diff_sq: f64 = 0.0
+    for i in 4800..5150u64 {
+        let d = out.manual_bus[i] - out_nb.manual_bus[i]
+        bounce_diff_sq += d * d
+    }
+    assert (bounce_diff_sq / 350.0).sqrt() > 1.0e-4
+}
+
+// ============================================================================
+// 4. Percussion 1' Stealing & Single-Trigger Latch Retrigger
+// ============================================================================
+
+test "hammondx circuit: percussion 1ft stealing and single-trigger retrigger while key held" {
+    let prof = retake.instruments.circuit.ModelProfile.nominal(.HammondB3Leslie122)
+    let cfg = HammondModelConfig { enable_contact_bounce: false, ..HammondModelConfig.clean_bench() }
+
+    // Part A: 1' drawbar (d=8) is stolen when perc_on = true
+    let p_1ft_off = Patch {
+        drawbars: [0, 0, 0, 0, 0, 0, 0, 0, 8],
+        perc_on: false, vibrato_mode: 0, key_click: 0.0, generator_age: 0.0, leslie_bypass: true,
+    }
+    let p_1ft_on = Patch { perc_on: true, perc_third: true, ..p_1ft_off }
+    let t_steal = test_trig([261.625565], 0.12, 4001)
+    let out_no_perc = play_model_probed(t_steal, p_1ft_off, prof, cfg)
+    let out_with_perc = play_model_probed(t_steal, p_1ft_on, prof, cfg)
+
+    let f_1ft = tonewheel_freq_for_mains(folded_wheel_for_model(60, 8, true), .Hz60, 0.0)
+    let a_1ft_off = dft_bin(out_no_perc.manual_bus, 1200, 4800, f_1ft).0
+    let a_1ft_on = dft_bin(out_with_perc.manual_bus, 1200, 4800, f_1ft).0
+    assert a_1ft_off > 0.05
+    assert a_1ft_on < a_1ft_off * 0.01 // 1' drawbar completely stolen!
+
+    // Part B: Single-trigger percussion stealing & retrigger while another key is held:
+    // Key 1 (C4): 0..240 ms (0..11520) -> triggers percussion (#1)
+    // Key 2 (E4): 170..260 ms (8160..12480) WHILE Key 1 is held -> MUST NOT retrigger!
+    // Silence gap: 260..320 ms (12480..15360) -> ALL keys released, latch resets!
+    // Key 3 (G4): 320..460 ms (15360..22080) -> MUST retrigger percussion (#2)!
+    let p_perc = Patch {
+        drawbars: [0, 0, 8, 0, 0, 0, 0, 0, 0], // Only 8' on manual bus; percussion is 3rd harmonic (+19)
+        perc_on: true, perc_soft: false, perc_fast: true, perc_third: true,
+        vibrato_mode: 0, key_click: 0.0, generator_age: 0.0, leslie_bypass: true,
+    }
+    let events: Vec<KeyEvent> = [
+        KeyEvent { midi_note: 60, onset_frame: 0, release_frame: 11520, velocity: 1.0 },
+        KeyEvent { midi_note: 64, onset_frame: 8160, release_frame: 12480, velocity: 1.0 },
+        KeyEvent { midi_note: 67, onset_frame: 15360, release_frame: 22080, velocity: 1.0 },
+    ]
+    let out = render_key_schedule_probed(events, 0.48, 4002, 1.0, p_perc, prof, cfg)
+
+    // Exactly 2 percussion triggers (Key 1 and Key 3; Key 2 suppressed while Key 1 held!)
+    assert out.percussion_triggers == 2
+
+    // Check 3rd-harmonic percussion energy at each key's onset:
+    // Key 1 (C4) 3rd harmonic = wheel 55 (G5)
+    let f_k1_p = tonewheel_freq_for_mains(folded_wheel_for_model(60, 4, true), .Hz60, 0.0)
+    // Key 2 (E4) 3rd harmonic = wheel 59 (B5)
+    let f_k2_p = tonewheel_freq_for_mains(folded_wheel_for_model(64, 4, true), .Hz60, 0.0)
+    // Key 3 (G4) 3rd harmonic = wheel 62 (D6)
+    let f_k3_p = tonewheel_freq_for_mains(folded_wheel_for_model(67, 4, true), .Hz60, 0.0)
+
+    let amp_k1_onset = dft_bin(out.manual_bus, 240, 1440, f_k1_p).0
+    let amp_k2_onset = dft_bin(out.manual_bus, 8400, 9600, f_k2_p).0
+    let amp_k3_onset = dft_bin(out.manual_bus, 15600, 16800, f_k3_p).0
+
+    assert amp_k1_onset > 0.08
+    assert amp_k2_onset < amp_k1_onset * 0.22 // Decayed old envelope, did NOT retrigger!
+    assert amp_k3_onset > 0.08                // Clean full-strength retrigger after all keys released!
+}
+
+// ============================================================================
+// 5. Scanner LC Per-Tap Group Delay & Amplitude (Before Rotation)
+// ============================================================================
+
+test "hammondx circuit: scanner LC per-tap group delay and amplitude before rotation" {
+    let spec = ScannerLineSpec.default_b3()
+    let prev_gd: f64 = -1.0
+    for tap in 0..10u64 {
+        let r = bench_scanner_tap(spec, tap, 440.0)
+        // Amplitude across all 10 taps stays well-matched around unity (~0.88..1.10)
+        assert r.amplitude > 0.85 && r.amplitude < 1.12
+        // Group delay increases monotonically at every LC tap!
+        assert r.group_delay_s > prev_gd
+        if tap > 0 {
+            let step_gd = r.group_delay_s - prev_gd
+            // Each tapped LC section = 2 Pi sub-sections ~= 145 us
+            assert step_gd > 120.0e-6 && step_gd < 175.0e-6
+        }
+        prev_gd = r.group_delay_s
+    }
+    // Total 9-section group delay at 440 Hz ~= 1.305 ms
+    assert prev_gd > 1.22e-3 && prev_gd < 1.42e-3
+
+    // Verify passive LC ladder cutoff (~4.39 kHz): strong low-pass rolloff well above fc (9 kHz)
+    let pass_t9 = bench_scanner_tap(spec, 9, 500.0)
+    let stop_t9 = bench_scanner_tap(spec, 9, 9000.0)
+    let atten_db = 20.0 * std.f64.log10(std.f64.max(stop_t9.amplitude, 1.0e-9) / pass_t9.amplitude)
+    assert atten_db < -25.0
+}
+
+// ============================================================================
+// 6. Scanner V1-V3 / C1-C3 Sidebands, Depth & Dry+Wet Mixing
+// ============================================================================
+
+test "hammondx circuit: scanner V1-V3 and C1-C3 sidebands depth and dry mix" {
+    // Verify tap weights sum strictly to 1.0 across rotor rotation for all modes
+    for mode in 0..7i64 {
+        for step in 0..16u64 {
+            let w = scanner_tap_weights(mode, step.to_f64() / 16.0)
+            let s: f64 = 0.0
+            for t in 0..10u64 {
+                assert w[t] >= 0.0
+                s += w[t]
+            }
+            assert (s - 1.0).abs() < 1.0e-9
+        }
+    }
+
+    // Feed 440 Hz pure sine through Off, V1, V2, V3, C1, C2, C3 and measure carrier + FM sidebands
+    // at f0 +- k*f_scan (k=1,2; f_scan = 6.875 Hz) over 0.8 s (5.5 scanner cycles -> Hann sidelobe < -54 dB).
+    // At 440 Hz, phase modulation index beta = 2*pi*440*dtau stays strictly below the J0 null (2.405 rad),
+    // so J1/J0 and total sideband depth increase monotonically across V1 < V2 < V3!
+    let f0 = 440.0
+    let f_scan = 6.875
+    let n_total: u64 = 43200 // 0.9 s total (0.1 s settle + 0.8 s measure)
+    let n_start: u64 = 4800  // skip 100 ms settle
+
+    let ratios_v: [f64; 4] = [0.0; 4] // Off, V1, V2, V3
+    let carriers_v: [f64; 4] = [0.0; 4]
+    let side_v: [f64; 4] = [0.0; 4]
+    let carriers_c: [f64; 3] = [0.0; 3] // C1, C2, C3
+    let side_c: [f64; 3] = [0.0; 3]
+
+    for mode in 0..7i64 {
+        let sc = ScannerVibratoModel.new(mode, 0.0, f_scan, ScannerLineSpec.default_b3())
+        let buf: Vec<f64> = Vec.with_capacity(n_total)
+        for i in 0..n_total {
+            let x = (retake.instruments.TAU * f0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+            buf.push(sc.tick(x))
+        }
+        let c0 = dft_bin_hann(buf, n_start, n_total, f0)
+        let sb1_lo = dft_bin_hann(buf, n_start, n_total, f0 - f_scan)
+        let sb1_hi = dft_bin_hann(buf, n_start, n_total, f0 + f_scan)
+        let sb2_lo = dft_bin_hann(buf, n_start, n_total, f0 - 2.0 * f_scan)
+        let sb2_hi = dft_bin_hann(buf, n_start, n_total, f0 + 2.0 * f_scan)
+        let sb_rms = (0.5 * (sb1_lo * sb1_lo + sb1_hi * sb1_hi + sb2_lo * sb2_lo + sb2_hi * sb2_hi)).sqrt()
+        if mode == 0 {
+            ratios_v[0] = sb_rms / std.f64.max(c0, 1.0e-9)
+            carriers_v[0] = c0; side_v[0] = sb_rms
+        } else if mode == 1 {
+            ratios_v[1] = sb_rms / std.f64.max(c0, 1.0e-9)
+            carriers_v[1] = c0; side_v[1] = sb_rms
+        } else if mode == 3 {
+            ratios_v[2] = sb_rms / std.f64.max(c0, 1.0e-9)
+            carriers_v[2] = c0; side_v[2] = sb_rms
+        } else if mode == 5 {
+            ratios_v[3] = sb_rms / std.f64.max(c0, 1.0e-9)
+            carriers_v[3] = c0; side_v[3] = sb_rms
+        } else if mode == 2 {
+            carriers_c[0] = c0; side_c[0] = sb_rms
+        } else if mode == 4 {
+            carriers_c[1] = c0; side_c[1] = sb_rms
+        } else if mode == 6 {
+            carriers_c[2] = c0; side_c[2] = sb_rms
+        }
+    }
+
+    // Off mode has near-zero modulation sidebands
+    assert ratios_v[0] < 0.005
+    // Vibrato modulation depth strictly increases V1 < V2 < V3!
+    assert ratios_v[1] > 0.10
+    assert ratios_v[2] > ratios_v[1] * 1.4
+    assert ratios_v[3] > ratios_v[2] * 1.4
+
+    // Chorus C1/C2/C3 have active increasing sidebands matching wet_mix=0.52 of V1/V2/V3
+    // AND clearly mix in the dry unmodulated carrier (carrier exceeds pure 0.52*wet_carrier)
+    assert side_c[0] > 0.04 && side_c[1] > side_c[0] * 1.3 && side_c[2] > side_c[1] * 1.2
+    assert (side_c[2] / std.f64.max(side_v[3], 1.0e-9) - 0.52).abs() < 0.03
+    assert carriers_c[2] > 0.52 * carriers_v[3] * 1.25
+}
+
+// ============================================================================
+// 7. AO-28 Tube Preamp Operating Points, Swell RC Contour & Distortion
+// ============================================================================
+
+test "hammondx circuit: AO-28 preamp operating points swell RC and harmonic distortion" {
+    // Verify DC operating point load-line accuracy for 12AX7 and 12AU7
+    let op_12ax7 = solve_tube_dc_op(tube_12ax7(), 260.0, 150000.0, 1800.0)
+    assert op_12ax7.converged
+    assert op_12ax7.vp_q > 110.0 && op_12ax7.vp_q < 190.0
+    assert op_12ax7.vk_q > 0.7 && op_12ax7.vk_q < 2.2
+    assert ((op_12ax7.b_plus - op_12ax7.vp_q) / op_12ax7.r_plate - op_12ax7.ip_q).abs() < 1.0e-8
+
+    let op_12au7 = solve_tube_dc_op(tube_12au7(), 275.0, 33000.0, 2200.0)
+    assert op_12au7.converged
+    assert op_12au7.vp_q > 120.0 && op_12au7.vp_q < 210.0
+    assert op_12au7.vk_q > 4.0 && op_12au7.vk_q < 10.0
+
+    // Verify Swell Pedal RC loudness contour: low swell preserves higher bass/treble ratio than full swell
+    let sw_open = SwellPedalRc.new(1.0, retake.instruments.RATE)
+    let sw_low = SwellPedalRc.new(0.25, retake.instruments.RATE)
+    let n_sw: u64 = 9600
+    let lo_open: Vec<f64> = Vec.with_capacity(n_sw)
+    let hi_open: Vec<f64> = Vec.with_capacity(n_sw)
+    let lo_low: Vec<f64> = Vec.with_capacity(n_sw)
+    let hi_low: Vec<f64> = Vec.with_capacity(n_sw)
+    let sw_open2 = SwellPedalRc.new(1.0, retake.instruments.RATE)
+    let sw_low2 = SwellPedalRc.new(0.25, retake.instruments.RATE)
+    for i in 0..n_sw {
+        let t_s = i.to_f64() * retake.instruments.INV_RATE
+        let x_lo = (retake.instruments.TAU * 120.0 * t_s).sin()
+        let x_hi = (retake.instruments.TAU * 3500.0 * t_s).sin()
+        lo_open.push(sw_open.tick(x_lo))
+        lo_low.push(sw_low.tick(x_lo))
+        hi_open.push(sw_open2.tick(x_hi))
+        hi_low.push(sw_low2.tick(x_hi))
+    }
+    let ratio_open = rms_range(lo_open, 2400, n_sw) / rms_range(hi_open, 2400, n_sw)
+    let ratio_low = rms_range(lo_low, 2400, n_sw) / rms_range(hi_low, 2400, n_sw)
+    assert ratio_low > ratio_open * 1.25
+    assert rms_range(hi_low, 2400, n_sw) < rms_range(hi_open, 2400, n_sw) * 0.25
+
+    // Verify AO-28 preamp distortion rises cleanly with drive and keeps DC offset < -45 dBFS
+    let pre_clean = Ao28Preamp.new(0.90, 0.05)
+    let pre_hot = Ao28Preamp.new(0.95, 0.90)
+    let n_p: u64 = 14400
+    let buf_clean: Vec<f64> = Vec.with_capacity(n_p)
+    let buf_hot: Vec<f64> = Vec.with_capacity(n_p)
+    for i in 0..n_p {
+        let x = 0.75 * (retake.instruments.TAU * 220.0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+        buf_clean.push(pre_clean.tick(x))
+        buf_hot.push(pre_hot.tick(x))
+    }
+    assert pre_clean.solver_failures() == 0
+    assert pre_hot.solver_failures() == 0
+
+    let f1_c = dft_bin(buf_clean, 4800, n_p, 220.0).0
+    let f2_c = dft_bin(buf_clean, 4800, n_p, 440.0).0
+    let f3_c = dft_bin(buf_clean, 4800, n_p, 660.0).0
+    let thd_clean = (f2_c * f2_c + f3_c * f3_c).sqrt() / std.f64.max(f1_c, 1.0e-9)
+
+    let f1_h = dft_bin(buf_hot, 4800, n_p, 220.0).0
+    let f2_h = dft_bin(buf_hot, 4800, n_p, 440.0).0
+    let f3_h = dft_bin(buf_hot, 4800, n_p, 660.0).0
+    let thd_hot = (f2_h * f2_h + f3_h * f3_h).sqrt() / std.f64.max(f1_h, 1.0e-9)
+
+    assert thd_hot > thd_clean * 2.5
+    assert thd_hot > 0.04
+
+    // Steady-state DC offset after coupling caps < -45 dBFS
+    let dc_sum: f64 = 0.0
+    for i in 4800..n_p { dc_sum += buf_hot[i] }
+    let dc_db = 20.0 * std.f64.log10(std.f64.max((dc_sum / (n_p - 4800).to_f64()).abs(), 1.0e-12))
+    assert dc_db < -45.0
+}
+
+// ============================================================================
+// 8. Leslie 122 vs 147 Cabinet Amp, Provisional Sag Toggle & 800 Hz Crossover
+// ============================================================================
+
+test "hammondx circuit: Leslie 122 vs 147 distortion provisional sag toggle and 800Hz crossover" {
+    // Verify 6550 push-pull quiescent bias matches Leslie 122/147 service chart (Vk ~= 25V @ B+ = 430V)
+    let op6550 = solve_pushpull_6550_dc_op(tube_6550(), 430.0, 140.0, 150.0)
+    assert op6550.converged
+    assert op6550.vk_q > 22.0 && op6550.vk_q < 28.0
+    assert op6550.ip_q > 0.072 && op6550.ip_q < 0.095
+
+    // Clean electrical bench mode (enable_provisional_sag_core = false): compare Leslie 122 vs 147
+    let amp122 = LeslieCabinetAmp.new(.Leslie122, 0.55, 0.5, false)
+    let amp147 = LeslieCabinetAmp.new(.Leslie147, 0.55, 0.5, false)
+    let amp122_sag = LeslieCabinetAmp.new(.Leslie122, 0.85, 0.65, true)
+    let amp122_nosag = LeslieCabinetAmp.new(.Leslie122, 0.85, 0.65, false)
+
+    let n_a: u64 = 14400
+    let b122: Vec<f64> = Vec.with_capacity(n_a)
+    let b147: Vec<f64> = Vec.with_capacity(n_a)
+    for i in 0..n_a {
+        let x = 0.85 * (retake.instruments.TAU * 220.0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+        b122.push(amp122.tick(x))
+        b147.push(amp147.tick(x))
+        let _ = amp122_sag.tick(x * 1.4)
+        let _ = amp122_nosag.tick(x * 1.4)
+    }
+    assert amp122.total_solver_failures() == 0
+    assert amp147.total_solver_failures() == 0
+    assert amp122_sag.total_solver_failures() == 0
+
+    // Leslie 147 unbalanced input is hotter / clips earlier than balanced Leslie 122
+    let h1_122 = dft_bin(b122, 4800, n_a, 220.0).0
+    let h2_122 = dft_bin(b122, 4800, n_a, 440.0).0
+    let h3_122 = dft_bin(b122, 4800, n_a, 660.0).0
+    let thd_122 = (h2_122 * h2_122 + h3_122 * h3_122).sqrt() / std.f64.max(h1_122, 1.0e-9)
+
+    let h1_147 = dft_bin(b147, 4800, n_a, 220.0).0
+    let h2_147 = dft_bin(b147, 4800, n_a, 440.0).0
+    let h3_147 = dft_bin(b147, 4800, n_a, 660.0).0
+    let thd_147 = (h2_147 * h2_147 + h3_147 * h3_147).sqrt() / std.f64.max(h1_147, 1.0e-9)
+
+    assert thd_147 > thd_122 * 1.20
+
+    // Provisional sag toggle check: disabled holds B+ strictly stiff at 430.0 V, enabled sags under burst
+    assert (amp122_nosag.b_plus_curr - 430.0).abs() < 1.0e-12
+    assert amp122_sag.b_plus_curr < 425.0
+
+    // Passive 800 Hz LC crossover with speaker load:
+    // Measure at 200 Hz (bass band), 800 Hz (crossover), and 3200 Hz (horn band)
+    let freqs: [f64; 3] = [200.0, 800.0, 3200.0]
+    let horn_rms: [f64; 3] = [0.0; 3]
+    let drum_rms: [f64; 3] = [0.0; 3]
+    for fi in 0..3u64 {
+        let xo = LeslieCrossover.new()
+        let h_sq: f64 = 0.0
+        let d_sq: f64 = 0.0
+        let n_x: u64 = 9600
+        for i in 0..n_x {
+            let x = (retake.instruments.TAU * freqs[fi] * i.to_f64() * retake.instruments.INV_RATE).sin()
+            let (hb, db) = xo.tick(x)
+            if i >= 2400 {
+                h_sq += hb * hb
+                d_sq += db * db
+            }
+        }
+        horn_rms[fi] = (h_sq / 7200.0).sqrt()
+        drum_rms[fi] = (d_sq / 7200.0).sqrt()
+    }
+    // At 200 Hz: drum dominates horn by > 16 dB
+    assert 20.0 * std.f64.log10(drum_rms[0] / std.f64.max(horn_rms[0], 1.0e-9)) > 16.0
+    // At 3200 Hz: horn dominates drum by > 16 dB
+    assert 20.0 * std.f64.log10(horn_rms[2] / std.f64.max(drum_rms[2], 1.0e-9)) > 16.0
+    // At 800 Hz: crossover intersection within 3.5 dB
+    assert (20.0 * std.f64.log10(horn_rms[1] / std.f64.max(drum_rms[1], 1.0e-9))).abs() < 3.5
+}
+
+// ============================================================================
+// 9. Leslie Stationary Directional Response, Rotor Speed Inertia & Optional Room
+// ============================================================================
+
+test "hammondx circuit: Leslie stationary directional response rotor speed curves and room layer" {
+    // Part A: Stationary horn directional response (on-axis 0 rad vs off-axis pi rad) at unseen mic geometry
+    let ac_front = LeslieAcoustics.new(false, 0, 0.6, 0.3, 0.0, 0.0, 1.0, false)
+    let ac_back = LeslieAcoustics.new(false, 0, 0.6, 0.3, 0.0, 0.0, 1.0, false)
+    ac_front.set_mic_geometry(0.75, 0.0)
+    ac_back.set_mic_geometry(0.75, 0.0)
+    ac_front.set_stationary_angles(0.0, 0.0)
+    ac_back.set_stationary_angles(retake.instruments.PI, retake.instruments.PI)
+
+    let front_sq: f64 = 0.0
+    let back_sq: f64 = 0.0
+    for i in 0..4800u64 {
+        let x = (retake.instruments.TAU * 2400.0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+        let (fl, _) = ac_front.tick(x, 0.0)
+        let (bl, _) = ac_back.tick(x, 0.0)
+        if i >= 1200 {
+            front_sq += fl * fl
+            back_sq += bl * bl
+        }
+    }
+    // On-axis horn is substantially louder and brighter than off-axis 180 deg
+    assert front_sq > back_sq * 4.0
+
+    // Geometric propagation delay check: off-axis (cos=-1) is farther by 2*r_horn = 0.37 m => ~1.079 ms (~51.8 samples)
+    let (_, d_near) = rotor_propagation_delay_samples(0.75, 0.185, 1.0)
+    let (_, d_far) = rotor_propagation_delay_samples(0.75, 0.185, -1.0)
+    let expected_delta = (2.0 * 0.185 / 343.0) * retake.instruments.RATE
+    assert ((d_far - d_near) - expected_delta).abs() < 0.05
+
+    // Part B: Rotor speed vs time curves (Slow -> Fast acceleration, then Fast -> Slow deceleration)
+    let motor = LeslieRotorMotor.new(1, 0.0, 0.0, 1.0)
+    assert (motor.horn_hz - 0.80).abs() < 1.0e-9
+    assert (motor.drum_hz - 0.67).abs() < 1.0e-9
+
+    motor.set_target_speed(2) // Slow -> Fast
+    let prev_h = motor.horn_hz
+    let prev_d = motor.drum_hz
+    let horn_at_1s: f64 = 0.0
+    let drum_at_1s: f64 = 0.0
+    for step in 1..121u64 {
+        motor.step(0.05) // 6.0 s total
+        assert motor.horn_hz >= prev_h - 1.0e-9
+        assert motor.drum_hz >= prev_d - 1.0e-9
+        prev_h = motor.horn_hz
+        prev_d = motor.drum_hz
+        if step == 20 {
+            horn_at_1s = motor.horn_hz
+            drum_at_1s = motor.drum_hz
+        }
+    }
+    // Lightweight horn accelerates a much larger fraction toward Fast by t = 1.0 s than heavy wooden drum
+    let horn_frac = (horn_at_1s - 0.80) / (6.67 - 0.80)
+    let drum_frac = (drum_at_1s - 0.67) / (5.70 - 0.67)
+    assert horn_frac > 0.70 && drum_frac < 0.40 && horn_frac > drum_frac * 2.0
+    assert (motor.horn_hz - 6.67).abs() < 0.05
+    assert (motor.drum_hz - 5.70).abs() < 0.65
+
+    // Fast -> Slow deceleration
+    motor.set_target_speed(1)
+    prev_h = motor.horn_hz
+    prev_d = motor.drum_hz
+    let horn_dec_1s: f64 = 0.0
+    let drum_dec_1s: f64 = 0.0
+    for step in 1..161u64 {
+        motor.step(0.05) // 8.0 s total
+        assert motor.horn_hz <= prev_h + 1.0e-9
+        assert motor.drum_hz <= prev_d + 1.0e-9
+        prev_h = motor.horn_hz
+        prev_d = motor.drum_hz
+        if step == 20 {
+            horn_dec_1s = motor.horn_hz
+            drum_dec_1s = motor.drum_hz
+        }
+    }
+    // Horn decelerates strictly faster than heavy bass drum
+    let h_rem = (horn_dec_1s - 0.80) / (6.67 - 0.80)
+    let d_rem = (drum_dec_1s - 0.67) / (5.70 - 0.67)
+    assert h_rem < d_rem * 0.65
+
+    // Part C: Optional room layer adds early reflections > 5 ms while leaving direct dry onset clean
+    let room_off = LeslieRoomLayer.new(false, 0.0)
+    let room_on = LeslieRoomLayer.new(true, 0.22)
+    let early_energy_off: f64 = 0.0
+    let early_energy_on: f64 = 0.0
+    for i in 0..2400u64 {
+        let imp = if i == 0 { 1.0 } else { 0.0 }
+        let (l0, r0) = room_off.tick(imp, imp)
+        let (l1, r1) = room_on.tick(imp, imp)
+        if i >= 200 {
+            early_energy_off += l0 * l0 + r0 * r0
+            early_energy_on += l1 * l1 + r1 * r1
+        }
+    }
+    assert early_energy_off < 1.0e-18
+    assert early_energy_on > 0.004
+}
+
+// ============================================================================
+// 10. Measured Decay Tail, Determinism, max_frames Prefix, Safety & Legacy Play
+// ============================================================================
+
+test "hammondx circuit: measured decay tail determinism max_frames prefix and unchanged legacy play" {
+    let chord = test_trig([261.63, 329.63, 392.0], 0.18, 9001)
+    let p = jimmy_jazz()
+    let prof122 = retake.instruments.circuit.ModelProfile.for_rev(.HammondB3Leslie122)
+
+    // Physically measured decay tail (with room on -> clearly longer than legacy 60 ms, yet bounded!)
+    let cfg_room = HammondModelConfig { enable_room: true, max_tail_sec: 1.2, ..HammondModelConfig.default_b3() }
+    let probed = play_model_probed(chord, p, prof122, cfg_room)
+    assert probed.measured_tail_sec > 0.065
+    assert probed.measured_tail_sec <= 1.21
+
+    // Bit-identical determinism across repeated calls
+    let s1 = play_model(chord, p, prof122)
+    let s2 = play_model(chord, p, prof122)
+    assert s1.frames() == s2.frames()
+    for i in 0..s1.samples.len() {
+        assert s1.samples[i] == s2.samples[i]
+    }
+
+    // Exact max_frames prefix invariance
+    let cap: u64 = 4096
+    let chord_cap = retake.engine.Trigger { max_frames: cap, ..chord.clone() }
+    let s_cap = play_model(chord_cap, p, prof122)
+    assert s_cap.frames() == cap
+    for i in 0..(cap * 2) {
+        assert s_cap.samples[i] == s1.samples[i]
+    }
+
+    // Legacy profile routes directly to unchanged legacy play(t, p)
+    let leg_direct = play(chord, p)
+    let leg_via_model = play_model(chord, p, retake.instruments.circuit.ModelProfile.for_rev(.Legacy))
+    assert leg_direct.frames() == leg_via_model.frames()
+    for i in 0..leg_direct.samples.len() {
+        assert leg_direct.samples[i] == leg_via_model.samples[i]
+    }
+
+    // Leslie 147 profile also renders cleanly and differs from 122
+    let prof147 = retake.instruments.circuit.ModelProfile.for_rev(.HammondB3Leslie147)
+    let s147 = play_model(chord, deep_purple_growl(), prof147)
+    assert s147.frames() > 8640
+    let max_abs: f64 = 0.0
+    for i in 0..s147.samples.len() {
+        let v = s147.samples[i].to_f64()
+        assert v.is_finite()
+        if v.abs() > max_abs { max_abs = v.abs() }
+    }
+    assert max_abs > 0.05 && max_abs < 0.70
+}
+
+test "hammondx circuit: streaming numerical safety over silence DC bursts and extreme drive" {
+    // Streaming 10-second stress check (fixed O(1) memory, zero sample vectors stored!)
+    let sc = ScannerVibratoModel.new(6, 0.2, 6.875, ScannerLineSpec.default_b3())
+    let pre = Ao28Preamp.new(1.0, 1.0)
+    let cab122 = LeslieCabinetAmp.new(.Leslie122, 1.0, 1.0, true)
+    let cab147 = LeslieCabinetAmp.new(.Leslie147, 1.0, 1.0, true)
+    let xo = LeslieCrossover.new()
+    let ac = LeslieAcoustics.new(false, 2, 0.7, 0.25, 0.9, 0.3, 1.0, true)
+
+    let peak_out: f64 = 0.0
+    let n_stream: u64 = 480000 // 10 seconds at 48 kHz
+    for i in 0..n_stream {
+        // Cycle through silence, DC step, hot tone burst, and overdrive impulse
+        let phase_s = (i % 96000).to_f64() * retake.instruments.INV_RATE
+        let x: f64 = if phase_s < 0.3 {
+            0.0 // silence
+        } else if phase_s < 0.6 {
+            0.6 // DC step
+        } else if phase_s < 1.3 {
+            2.2 * (retake.instruments.TAU * 196.0 * phase_s).sin() + 1.1 * (retake.instruments.TAU * 588.0 * phase_s).sin()
+        } else {
+            if i % 4800 == 0 { 3.5 } else { 0.0 } // burst impulse
+        }
+        let s1 = sc.tick(x)
+        let s2 = pre.tick(s1)
+        let s3a = cab122.tick(s2)
+        let s3b = cab147.tick(s2)
+        let (hb, db) = xo.tick(0.5 * (s3a + s3b))
+        let (ml, mr) = ac.tick(hb, db)
+        assert s1.is_finite() && s2.is_finite() && s3a.is_finite() && s3b.is_finite()
+        assert hb.is_finite() && db.is_finite() && ml.is_finite() && mr.is_finite()
+        let pk = std.f64.max(ml.abs(), mr.abs())
+        if pk > peak_out { peak_out = pk }
+    }
+    assert pre.solver_failures() == 0
+    assert cab122.total_solver_failures() == 0
+    assert cab147.total_solver_failures() == 0
+    assert peak_out > 0.05 && peak_out < 25.0
+}

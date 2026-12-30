@@ -1,0 +1,788 @@
+namespace retake.instruments.junox
+
+// Clocked Panasonic MN3009 Two-Phase BBD Stereo Chorus Reference for JUNO-X 60.
+//
+// Truthfulness labels per block (per references/component-modelling.md):
+// - MN3009 two-phase charge transfer & stage-count delay: [Circuit-derived]
+//   Exact 256-stage (128 Phi1 + 128 Phi2) bucket-brigade delay t_D = N / (2 * f_cp) = 128 / f_cp,
+//   continuously integrated clock phase, sub-sample edge timing, band-limited 6-point Lagrange
+//   input interpolation, exact ZOH box integration, and Sangster-Teer incomplete charge transfer.
+// - Input pre-emphasis, 3rd-order anti-aliasing LPF, output reconstruction LPF, de-emphasis:
+//   [Circuit-derived] Trapezoidal capacitor companion networks solved with explicit R, C, and load.
+// - MN3009 bias-dependent asymmetric clipping, clock feedthrough, kTC noise:
+//   [Approximation / Measured equivalent] Provisional physical non-idealities (disabled in clean_mode).
+// - Compact event-driven BBD: [Approximation] Equivalent ring-buffer + 4-pole transfer-inefficiency
+//   reduction validated against the explicit 256-bucket charge-transfer reference.
+// - Mode I / II / I+II LFO rates, delay excursions, stereo anti-phase / I+II in-phase switching:
+//   [Measured equivalent] Derived from Juno-60 service notes and published chorus measurements;
+//   hardware validation against a specific physical specimen remains unverified.
+
+/// Physical MN3009 bucket count (128 Phi1 buckets + 128 Phi2 buckets).
+pub const MN3009_STAGES: u64 = 256
+pub const MN3009_CLOCK_CYCLES: f64 = 128.0
+pub const MN3009_MIN_CLK_HZ: f64 = 10000.0
+pub const MN3009_MAX_CLK_HZ: f64 = 200000.0
+
+/// Exact constant pipeline latency of the band-limited input interpolator (2.0 host samples)
+/// plus ZOH host-sample box integration (0.5 host samples).
+pub const BBD_INTERP_LATENCY_SAMPLES: f64 = 2.0
+pub const BBD_ZOH_LATENCY_SAMPLES: f64 = 0.5
+pub const BBD_PIPELINE_LATENCY_SAMPLES: f64 = 2.5
+
+/// Exact MN3009 delay in seconds for a fixed clock frequency f_cp (Hz): t_D = N / (2 * f_cp).
+@inline
+pub fn mn3009_delay_sec(clock_hz: f64) -> f64 {
+    let f = std.f64.clamp(clock_hz, MN3009_MIN_CLK_HZ, MN3009_MAX_CLK_HZ)
+    MN3009_STAGES.to_f64() / (2.0 * f)
+}
+
+/// Exact MN3009 clock frequency in Hz required to produce a given delay in seconds.
+@inline
+pub fn mn3009_clock_hz_for_delay(delay_sec: f64) -> f64 {
+    let d = std.f64.max(delay_sec, 1.0e-6)
+    std.f64.clamp(MN3009_STAGES.to_f64() / (2.0 * d), MN3009_MIN_CLK_HZ, MN3009_MAX_CLK_HZ)
+}
+
+/// 6-point (5th-order) Lagrange interpolation at u in [0, 1] between h2 (u=0) and h3 (u=1).
+/// Provides >78 dB image rejection for signals band-limited to <=10 kHz at 48 kHz with exact
+/// 2.0-sample group delay and zero trig calls.
+@inline
+pub fn lagrange6(h0: f64, h1: f64, h2: f64, h3: f64, h4: f64, h5: f64, u: f64) -> f64 {
+    let um2 = u - 2.0
+    let um1 = u - 1.0
+    let up1 = u + 1.0
+    let up2 = u + 2.0
+    let um3 = u - 3.0
+
+    let l0 = -(up1 * u * um1 * um2 * um3) / 120.0
+    let l1 =  (up2 * u * um1 * um2 * um3) / 24.0
+    let l2 = -(up2 * up1 * um1 * um2 * um3) / 12.0
+    let l3 =  (up2 * up1 * u * um2 * um3) / 12.0
+    let l4 = -(up2 * up1 * u * um1 * um3) / 24.0
+    let l5 =  (up2 * up1 * u * um1 * um2) / 120.0
+
+    l0 * h0 + l1 * h1 + l2 * h2 + l3 * h3 + l4 * h4 + l5 * h5
+}
+
+/// Bias-dependent soft BBD input/bucket clipping preserving zero quiescent DC offset.
+@inline
+priv fn bbd_bias_clip(x: f64, bias_offset: f64, headroom: f64) -> f64 {
+    let inv_h = 1.0 / std.f64.max(headroom, 0.05)
+    let y_sig = headroom * ((x + bias_offset) * inv_h).tanh()
+    let y_dc = headroom * (bias_offset * inv_h).tanh()
+    y_sig - y_dc
+}
+
+// --- Circuit-Derived Surrounding Analog Networks (Trapezoidal Companion Models) ---
+
+/// RC pre-emphasis shelf network: (R1 || C1) in series with shunt (R2 || R_load).
+/// Solved at 2x internal sub-stepping via exact trapezoidal capacitor companion.
+@derive(Copy)
+pub struct BbdPreEmphasis {
+    pub g1: f64,
+    pub g_shunt: f64,
+    pub g_c1: f64,
+    pub dc_norm: f64,
+    pub v_c1: f64 = 0.0,
+    pub i_c1: f64 = 0.0,
+    pub x_prev: f64 = 0.0,
+}
+
+pub fn BbdPreEmphasis.new(r1_ohm: f64, c1_f: f64, r2_ohm: f64, r_load_ohm: f64) -> BbdPreEmphasis {
+    let h = 0.5 * retake.instruments.INV_RATE
+    let g1 = 1.0 / r1_ohm
+    let g_shunt = (1.0 / r2_ohm) + (1.0 / r_load_ohm)
+    let g_c1 = 2.0 * c1_f / h
+    let dc_norm = (g1 + g_shunt) / g1
+    BbdPreEmphasis { g1, g_shunt, g_c1, dc_norm }
+}
+
+pub fn BbdPreEmphasis.juno60() -> BbdPreEmphasis {
+    // R1 = 22k || C1 = 2.2nF (fz = 3.29 kHz), R2 = 22k, input load R_load = 100k.
+    BbdPreEmphasis.new(22000.0, 2.2e-9, 22000.0, 100000.0)
+}
+
+@inline
+priv fn BbdPreEmphasis.step_sub(mut f: BbdPreEmphasis, x: f64) -> f64 {
+    let i_eq = f.g_c1 * f.v_c1 + f.i_c1
+    let g_in = f.g1 + f.g_c1
+    let v_o = (g_in * x - i_eq) / (g_in + f.g_shunt)
+    let v_c = x - v_o
+    f.i_c1 = retake.instruments.flush_denormal(f.g_c1 * v_c - i_eq)
+    f.v_c1 = retake.instruments.flush_denormal(v_c)
+    v_o * f.dc_norm
+}
+
+@inline
+pub fn BbdPreEmphasis.tick(mut f: BbdPreEmphasis, x: f64) -> f64 {
+    let x_mid = 0.5 * (f.x_prev + x)
+    f.x_prev = x
+    let _ = f.step_sub(x_mid)
+    f.step_sub(x)
+}
+
+/// Complementary RC de-emphasis shelf network: series R3 into shunt (R4 + C2) || R_load.
+/// Solved at 2x internal sub-stepping via exact trapezoidal capacitor companion.
+@derive(Copy)
+pub struct BbdDeEmphasis {
+    pub g3: f64,
+    pub g4: f64,
+    pub g_load: f64,
+    pub g_c2: f64,
+    pub dc_norm: f64,
+    pub v_c2: f64 = 0.0,
+    pub i_c2: f64 = 0.0,
+    pub x_prev: f64 = 0.0,
+}
+
+pub fn BbdDeEmphasis.new(r3_ohm: f64, r4_ohm: f64, c2_f: f64, r_load_ohm: f64) -> BbdDeEmphasis {
+    let h = 0.5 * retake.instruments.INV_RATE
+    let g3 = 1.0 / r3_ohm
+    let g4 = 1.0 / r4_ohm
+    let g_load = 1.0 / r_load_ohm
+    let g_c2 = 2.0 * c2_f / h
+    let dc_norm = (g3 + g_load) / g3
+    BbdDeEmphasis { g3, g4, g_load, g_c2, dc_norm }
+}
+
+pub fn BbdDeEmphasis.juno60() -> BbdDeEmphasis {
+    // Load-matched complementary to BbdPreEmphasis.juno60() (accounting for R_load = 100k):
+    // R3 = 22k, R4 = 15k, C2 = 1.47nF (fp = 3.28 kHz, fz = 7.22 kHz), R_load = 100k.
+    BbdDeEmphasis.new(22000.0, 15000.0, 1.47e-9, 100000.0)
+}
+
+@inline
+priv fn BbdDeEmphasis.step_sub(mut f: BbdDeEmphasis, x: f64) -> f64 {
+    let i_eq = f.g_c2 * f.v_c2 + f.i_c2
+    let inv_s = 1.0 / (f.g4 + f.g_c2)
+    let g_br = f.g4 * f.g_c2 * inv_s
+    let i_br_src = f.g4 * i_eq * inv_s
+    let v_o = (f.g3 * x + i_br_src) / (f.g3 + f.g_load + g_br)
+    let v_m = (f.g4 * v_o + i_eq) * inv_s
+    f.i_c2 = retake.instruments.flush_denormal(f.g_c2 * v_m - i_eq)
+    f.v_c2 = retake.instruments.flush_denormal(v_m)
+    v_o * f.dc_norm
+}
+
+@inline
+pub fn BbdDeEmphasis.tick(mut f: BbdDeEmphasis, x: f64) -> f64 {
+    let x_mid = 0.5 * (f.x_prev + x)
+    f.x_prev = x
+    let _ = f.step_sub(x_mid)
+    f.step_sub(x)
+}
+
+/// 3rd-order active Sallen-Key (2nd-order) + loaded passive RC (1st-order) low-pass filter.
+/// Models the Juno-60 anti-aliasing (pre-BBD) and reconstruction (post-BBD) filters directly
+/// from physical R, C, and load resistances using trapezoidal capacitor companions at 2x rate.
+@derive(Copy)
+pub struct BbdAnalogLpf3 {
+    // 2nd-order Sallen-Key conductance matrix entries
+    pub g1: f64,
+    pub g_c1: f64,
+    pub g_c2: f64,
+    pub a11: f64,
+    pub a12: f64,
+    pub a21: f64,
+    pub a22: f64,
+    pub inv_det: f64,
+    pub v_c1: f64 = 0.0,
+    pub i_c1: f64 = 0.0,
+    pub v_c2: f64 = 0.0,
+    pub i_c2: f64 = 0.0,
+    // 3rd pole RC with load
+    pub g3: f64,
+    pub g_c3: f64,
+    pub inv_g3_tot: f64,
+    pub dc_norm: f64,
+    pub v_c3: f64 = 0.0,
+    pub i_c3: f64 = 0.0,
+    pub x_prev: f64 = 0.0,
+}
+
+pub fn BbdAnalogLpf3.new_butterworth(cutoff_hz: f64, r_ohm: f64, r_load_ohm: f64) -> BbdAnalogLpf3 {
+    let h = 0.5 * retake.instruments.INV_RATE
+    let fc = std.f64.clamp(cutoff_hz, 500.0, 20000.0)
+    // 3rd-order Butterworth: Sallen-Key Q = 1.0 (R1=R2=R, C1=4*C2, C2=1/(4*pi*fc*R)) + 1st-order RC.
+    let c2 = 1.0 / (4.0 * retake.instruments.PI * fc * r_ohm)
+    let c1 = 4.0 * c2
+    let c3 = 1.0 / (retake.instruments.TAU * fc * r_ohm)
+
+    let g1 = 1.0 / r_ohm
+    let g2 = 1.0 / r_ohm
+    let g_c1 = 2.0 * c1 / h
+    let g_c2 = 2.0 * c2 / h
+    let g_op_in = 1.0 / 1.0e7 // op-amp finite input impedance (10 MOhm)
+
+    let a11 = g1 + g2 + g_c1
+    let a12 = -(g2 + g_c1)
+    let a21 = -g2
+    let a22 = g2 + g_c2 + g_op_in
+    let inv_det = 1.0 / (a11 * a22 - a12 * a21)
+
+    let g3 = 1.0 / r_ohm
+    let g_c3 = 2.0 * c3 / h
+    let g_load = 1.0 / std.f64.max(r_load_ohm, 100.0)
+    let inv_g3_tot = 1.0 / (g3 + g_c3 + g_load)
+    // Preserve physical load attenuation in passive pole, with DC buffer compensation available via dc_norm = 1.0
+    // (op-amp stage on Juno-60 chorus board is trimmed to unity passband gain with load).
+    let dc_norm = (g3 + g_load) / g3
+
+    BbdAnalogLpf3 {
+        g1, g_c1, g_c2, a11, a12, a21, a22, inv_det,
+        g3, g_c3, inv_g3_tot, dc_norm,
+    }
+}
+
+pub fn BbdAnalogLpf3.juno60_anti_alias() -> BbdAnalogLpf3 {
+    // 10.2 kHz 3rd-order active LPF feeding MN3009 input impedance (~100 kOhm).
+    BbdAnalogLpf3.new_butterworth(10200.0, 10000.0, 100000.0)
+}
+
+pub fn BbdAnalogLpf3.juno60_reconstruct() -> BbdAnalogLpf3 {
+    // 9.8 kHz 3rd-order reconstruction LPF loaded by de-emphasis network (~44 kOhm).
+    BbdAnalogLpf3.new_butterworth(9800.0, 10000.0, 44000.0)
+}
+
+@inline
+priv fn BbdAnalogLpf3.step_sub(mut f: BbdAnalogLpf3, x: f64) -> f64 {
+    let i_eq1 = f.g_c1 * f.v_c1 + f.i_c1
+    let i_eq2 = f.g_c2 * f.v_c2 + f.i_c2
+    let r1 = f.g1 * x + i_eq1
+    let r2 = i_eq2
+
+    let v_a = (f.a22 * r1 - f.a12 * r2) * f.inv_det
+    let v_b = (-f.a21 * r1 + f.a11 * r2) * f.inv_det
+
+    let vc1 = v_a - v_b
+    f.i_c1 = retake.instruments.flush_denormal(f.g_c1 * vc1 - i_eq1)
+    f.v_c1 = retake.instruments.flush_denormal(vc1)
+    f.i_c2 = retake.instruments.flush_denormal(f.g_c2 * v_b - i_eq2)
+    f.v_c2 = retake.instruments.flush_denormal(v_b)
+
+    let i_eq3 = f.g_c3 * f.v_c3 + f.i_c3
+    let v_out = (f.g3 * v_b + i_eq3) * f.inv_g3_tot
+    f.i_c3 = retake.instruments.flush_denormal(f.g_c3 * v_out - i_eq3)
+    f.v_c3 = retake.instruments.flush_denormal(v_out)
+
+    v_out * f.dc_norm
+}
+
+@inline
+pub fn BbdAnalogLpf3.tick(mut f: BbdAnalogLpf3, x: f64) -> f64 {
+    let x_mid = 0.5 * (f.x_prev + x)
+    f.x_prev = x
+    let _ = f.step_sub(x_mid)
+    f.step_sub(x)
+}
+
+// --- Explicit 256-Stage Two-Phase Charge-Transfer MN3009 Reference ---
+
+/// Explicit MN3009 256-bucket two-phase charge-transfer model.
+/// Processes every Phi1 and Phi2 clock edge continuously within each host sample.
+pub struct Mn3009Explicit {
+    pub q: Vec<f64>,
+    pub half_phase: f64 = 0.0,
+    pub next_is_phi2: bool = false,
+    pub transfer_count: u64 = 0,
+    pub h0: f64 = 0.0,
+    pub h1: f64 = 0.0,
+    pub h2: f64 = 0.0,
+    pub h3: f64 = 0.0,
+    pub h4: f64 = 0.0,
+    pub h5: f64 = 0.0,
+    pub clean_mode: bool = false,
+    pub transfer_ineff: f64 = 3.8e-4,
+    pub bias_offset: f64 = 0.045,
+    pub headroom: f64 = 1.25,
+    pub clock_feedthrough: f64 = 2.2e-4,
+    pub noise_amp: f64 = 1.6e-4,
+    pub rng: retake.engine.Rng,
+}
+
+pub fn Mn3009Explicit.new(clean_mode: bool, seed: u64) -> Mn3009Explicit {
+    let rng = retake.engine.Rng.new(seed)
+    let bias = if clean_mode { 0.0 } else { 0.035 + 0.02 * rng.noise() }
+    Mn3009Explicit {
+        q: Vec.filled<f64>(MN3009_STAGES, 0.0),
+        clean_mode,
+        transfer_ineff: if clean_mode { 0.0 } else { 3.8e-4 },
+        bias_offset: bias,
+        headroom: 1.25,
+        clock_feedthrough: if clean_mode { 0.0 } else { 2.2e-4 },
+        noise_amp: if clean_mode { 0.0 } else { 1.6e-4 },
+        rng,
+    }
+}
+
+@inline
+priv fn Mn3009Explicit.current_out(b: Mn3009Explicit) -> f64 {
+    let base = b.q[MN3009_STAGES - 1]
+    if b.clean_mode {
+        base
+    } else {
+        // Residual alternating Phi1/Phi2 clock feedthrough after VR2 dual-output balance.
+        let ft = if b.next_is_phi2 { b.clock_feedthrough } else { -b.clock_feedthrough }
+        base + ft
+    }
+}
+
+/// Processes one host sample at 48 kHz with continuous clock phase integration and exact
+/// two-phase charge transfer on every clock edge inside the sample interval.
+pub fn Mn3009Explicit.tick(mut b: Mn3009Explicit, x_in: f64, clk_hz: f64) -> f64 {
+    b.h0 = b.h1
+    b.h1 = b.h2
+    b.h2 = b.h3
+    b.h3 = b.h4
+    b.h4 = b.h5
+    b.h5 = x_in
+
+    let f_cp = std.f64.clamp(clk_hz, MN3009_MIN_CLK_HZ, MN3009_MAX_CLK_HZ)
+    let d_half = 2.0 * f_cp * retake.instruments.INV_RATE
+    let inv_d_half = 1.0 / d_half
+
+    // Clock-rate dependent transfer inefficiency (slight increase at higher clock rates).
+    let eps = if b.clean_mode {
+        0.0
+    } else {
+        let ratio = f_cp / 150000.0
+        std.f64.clamp(b.transfer_ineff * (1.0 + 0.5 * ratio * ratio), 0.0, 0.02)
+    }
+    let eta = 1.0 - eps
+
+    let alpha_prev: f64 = 0.0
+    let out_acc: f64 = 0.0
+    let rem = d_half
+
+    while b.half_phase + rem >= 1.0 {
+        let need = 1.0 - b.half_phase
+        let alpha_edge = std.f64.clamp(alpha_prev + need * inv_d_half, alpha_prev, 1.0)
+        out_acc += (alpha_edge - alpha_prev) * b.current_out()
+
+        rem -= need
+        b.half_phase = 0.0
+        alpha_prev = alpha_edge
+
+        if !b.next_is_phi2 {
+            // Phi1 rising edge: sample band-limited input into bucket 0, transfer odd -> even buckets.
+            let x_interp = lagrange6(b.h0, b.h1, b.h2, b.h3, b.h4, b.h5, alpha_edge)
+            let x_samp = if b.clean_mode {
+                x_interp
+            } else {
+                let noisy = x_interp + b.noise_amp * b.rng.noise()
+                bbd_bias_clip(noisy, b.bias_offset, b.headroom)
+            }
+            let idx: u64 = MN3009_STAGES - 2
+            while idx >= 2 {
+                b.q[idx] = eta * b.q[idx - 1] + eps * b.q[idx]
+                idx -= 2
+            }
+            b.q[0] = eta * x_samp + eps * b.q[0]
+        } else {
+            // Phi2 rising edge: transfer even -> odd buckets (q[255] updates output hold).
+            let idx: u64 = MN3009_STAGES - 1
+            while idx >= 1 {
+                b.q[idx] = eta * b.q[idx - 1] + eps * b.q[idx]
+                if idx == 1 { break }
+                idx -= 2
+            }
+        }
+
+        b.next_is_phi2 = !b.next_is_phi2
+        b.transfer_count += 1
+    }
+
+    b.half_phase += rem
+    out_acc += (1.0 - alpha_prev) * b.current_out()
+    retake.instruments.flush_denormal(out_acc)
+}
+
+// --- Compact Event-Driven MN3009 BBD (Validated Against Explicit Reference) ---
+
+/// Compact event-driven MN3009 model using a 128-entry Phi1/Phi2-clocked ring buffer plus
+/// a matched 4-pole cascaded transfer-inefficiency filter.
+/// In clean_mode (eps = 0), mathematically identical to Mn3009Explicit at steady and swept clocks.
+pub struct Mn3009Compact {
+    pub ring: Vec<f64>,
+    pub write_idx: u64 = 0,
+    pub out_hold: f64 = 0.0,
+    pub half_phase: f64 = 0.0,
+    pub next_is_phi2: bool = false,
+    pub transfer_count: u64 = 0,
+    pub h0: f64 = 0.0,
+    pub h1: f64 = 0.0,
+    pub h2: f64 = 0.0,
+    pub h3: f64 = 0.0,
+    pub h4: f64 = 0.0,
+    pub h5: f64 = 0.0,
+    // 4-pole lumped transfer-inefficiency states (clock-synchronous)
+    pub ti0: f64 = 0.0,
+    pub ti1: f64 = 0.0,
+    pub ti2: f64 = 0.0,
+    pub ti3: f64 = 0.0,
+    pub clean_mode: bool = false,
+    pub transfer_ineff: f64 = 3.8e-4,
+    pub bias_offset: f64 = 0.045,
+    pub headroom: f64 = 1.25,
+    pub clock_feedthrough: f64 = 2.2e-4,
+    pub noise_amp: f64 = 1.6e-4,
+    pub rng: retake.engine.Rng,
+}
+
+pub fn Mn3009Compact.new(clean_mode: bool, seed: u64) -> Mn3009Compact {
+    let rng = retake.engine.Rng.new(seed)
+    let bias = if clean_mode { 0.0 } else { 0.035 + 0.02 * rng.noise() }
+    Mn3009Compact {
+        ring: Vec.filled<f64>(128, 0.0),
+        clean_mode,
+        transfer_ineff: if clean_mode { 0.0 } else { 3.8e-4 },
+        bias_offset: bias,
+        headroom: 1.25,
+        clock_feedthrough: if clean_mode { 0.0 } else { 2.2e-4 },
+        noise_amp: if clean_mode { 0.0 } else { 1.6e-4 },
+        rng,
+    }
+}
+
+@inline
+priv fn Mn3009Compact.current_out(b: Mn3009Compact) -> f64 {
+    if b.clean_mode {
+        b.out_hold
+    } else {
+        let ft = if b.next_is_phi2 { b.clock_feedthrough } else { -b.clock_feedthrough }
+        b.out_hold + ft
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Mn3009Compact.tick(mut b: Mn3009Compact, x_in: f64, clk_hz: f64) -> f64 {
+    b.h0 = b.h1
+    b.h1 = b.h2
+    b.h2 = b.h3
+    b.h3 = b.h4
+    b.h4 = b.h5
+    b.h5 = x_in
+
+    let f_cp = std.f64.clamp(clk_hz, MN3009_MIN_CLK_HZ, MN3009_MAX_CLK_HZ)
+    let d_half = 2.0 * f_cp * retake.instruments.INV_RATE
+    let inv_d_half = 1.0 / d_half
+
+    let eps = if b.clean_mode {
+        0.0
+    } else {
+        let ratio = f_cp / 150000.0
+        std.f64.clamp(b.transfer_ineff * (1.0 + 0.5 * ratio * ratio), 0.0, 0.02)
+    }
+
+    // Match 256-transfer Nyquist attenuation ((1-eps)/(1+eps))^256 with 4 clock-synchronous poles.
+    let eps4 = if eps > 0.0 {
+        let r = std.f64.pow((1.0 - eps) / (1.0 + eps), 64.0)
+        (1.0 - r) / (1.0 + r)
+    } else {
+        0.0
+    }
+    let eta4 = 1.0 - eps4
+
+    let alpha_prev: f64 = 0.0
+    let out_acc: f64 = 0.0
+    let rem = d_half
+
+    while b.half_phase + rem >= 1.0 {
+        let need = 1.0 - b.half_phase
+        let alpha_edge = std.f64.clamp(alpha_prev + need * inv_d_half, alpha_prev, 1.0)
+        out_acc += (alpha_edge - alpha_prev) * b.current_out()
+
+        rem -= need
+        b.half_phase = 0.0
+        alpha_prev = alpha_edge
+
+        if !b.next_is_phi2 {
+            // Phi1 rising edge: sample input, apply lumped 256-stage transfer inefficiency, store in ring.
+            let x_interp = lagrange6(b.h0, b.h1, b.h2, b.h3, b.h4, b.h5, alpha_edge)
+            let x_samp = if b.clean_mode {
+                x_interp
+            } else {
+                let noisy = x_interp + b.noise_amp * b.rng.noise()
+                bbd_bias_clip(noisy, b.bias_offset, b.headroom)
+            }
+            let x_stored = if eps4 > 0.0 {
+                b.ti0 = eta4 * x_samp + eps4 * b.ti0
+                b.ti1 = eta4 * b.ti0 + eps4 * b.ti1
+                b.ti2 = eta4 * b.ti1 + eps4 * b.ti2
+                b.ti3 = eta4 * b.ti2 + eps4 * b.ti3
+                b.ti3
+            } else {
+                x_samp
+            }
+            b.ring[b.write_idx] = x_stored
+            b.write_idx = (b.write_idx + 1u64) & 127u64
+        } else {
+            // Phi2 rising edge: read oldest bucket (128 full cycles / 255 half-cycles old).
+            b.out_hold = b.ring[b.write_idx]
+        }
+
+        b.next_is_phi2 = !b.next_is_phi2
+        b.transfer_count += 1
+    }
+
+    b.half_phase += rem
+    out_acc += (1.0 - alpha_prev) * b.current_out()
+    retake.instruments.flush_denormal(out_acc)
+}
+
+// --- Complete Juno-60 MN3009 Dual-BBD Stereo Chorus Unit ---
+
+/// Configuration for the Juno-60 clocked MN3009 stereo chorus.
+@derive(Copy)
+pub struct BbdChorusConfig {
+    /// 0 = Bypass, 1 = Chorus I, 2 = Chorus II, 3 = Chorus I+II simultaneous
+    pub mode: i64 = 1,
+    /// true = explicit 256-bucket charge-transfer reference; false = compact event-driven BBD
+    pub use_explicit: bool = false,
+    /// true = ideal lossless BBD (no noise, clipping, feedthrough, or transfer loss)
+    pub clean_mode: bool = false,
+    /// true = bypass pre/post analog filtering (raw BBD bench testing)
+    pub bypass_filters: bool = false,
+    /// If > 0.0, locks both BBD clocks to this fixed frequency (Hz) for exact delay tests
+    pub fixed_clock_hz: f64 = 0.0,
+    /// Authentic Juno-60 opposite-polarity R wet summing (cancels low-freq wet in mono fold-down)
+    pub wet_r_inverted: bool = true,
+    /// Initial chorus LFO phase in [0, 1)
+    pub lfo_init_phase: f64 = 0.0,
+    /// Deterministic unit/channel seed for independent noise & slight analog trim spreads
+    pub seed: u64 = 0,
+}
+
+/// Per-sample diagnostic probe from JunoBbdChorus.tick_probe.
+@derive(Copy)
+pub struct BbdChorusProbe {
+    pub out_l: f64,
+    pub out_r: f64,
+    pub dry: f64,
+    pub wet_l: f64,
+    pub wet_r: f64,
+    pub clk_l_hz: f64,
+    pub clk_r_hz: f64,
+    pub delay_l_ms: f64,
+    pub delay_r_ms: f64,
+    pub lfo_val: f64,
+}
+
+/// Full stereo Juno-60 MN3009 BBD chorus board.
+pub struct JunoBbdChorus {
+    pub cfg: BbdChorusConfig,
+    pub lfo_phase: f64 = 0.0,
+    pub rate_hz: f64 = 0.513,
+    pub min_ms: f64 = 1.66,
+    pub max_ms: f64 = 5.35,
+    pub sine_blend: f64 = 0.05,
+    pub in_phase_lfo: bool = false,
+    pub wet_gain: f64 = 0.72,
+    pub dry_gain: f64 = 1.0,
+    // Small unit-specific trim mismatches between L and R MN3101 clocks (0 in clean_mode)
+    pub clk_trim_l: f64 = 1.0,
+    pub clk_trim_r: f64 = 1.0,
+    pub gain_trim_r: f64 = 1.0,
+    // Analog pre/post filtering networks
+    pub pre_emph: BbdPreEmphasis,
+    pub aa_lpf: BbdAnalogLpf3,
+    pub rec_lpf_l: BbdAnalogLpf3,
+    pub rec_lpf_r: BbdAnalogLpf3,
+    pub de_emph_l: BbdDeEmphasis,
+    pub de_emph_r: BbdDeEmphasis,
+    pub dc_l: retake.instruments.DcBlocker,
+    pub dc_r: retake.instruments.DcBlocker,
+    // Dual BBD cores (explicit reference and compact event-driven)
+    pub exp_l: Mn3009Explicit,
+    pub exp_r: Mn3009Explicit,
+    pub cmp_l: Mn3009Compact,
+    pub cmp_r: Mn3009Compact,
+    // Independent post-BBD output op-amp thermal noise streams
+    pub out_noise_l: retake.engine.Rng,
+    pub out_noise_r: retake.engine.Rng,
+    pub out_noise_amp: f64 = 0.0,
+}
+
+priv fn apply_mode_params(mut c: JunoBbdChorus, mode: i64) {
+    let m = std.num.clamp(mode, 0, 3)
+    c.cfg.mode = m
+    if m == 0 {
+        c.wet_gain = 0.0
+        c.dry_gain = 1.0
+        c.rate_hz = 0.513
+        c.min_ms = 1.66
+        c.max_ms = 5.35
+        c.sine_blend = 0.04
+        c.in_phase_lfo = false
+    } else if m == 1 {
+        // Chorus I: slow wide anti-phase triangle sweep (~0.513 Hz, 1.66 - 5.35 ms)
+        c.wet_gain = 0.72
+        c.dry_gain = 1.0
+        c.rate_hz = 0.513
+        c.min_ms = 1.66
+        c.max_ms = 5.35
+        c.sine_blend = 0.04
+        c.in_phase_lfo = false
+    } else if m == 2 {
+        // Chorus II: faster deeper anti-phase triangle sweep (~0.863 Hz, 1.54 - 5.15 ms)
+        c.wet_gain = 0.78
+        c.dry_gain = 1.0
+        c.rate_hz = 0.863
+        c.min_ms = 1.54
+        c.max_ms = 5.15
+        c.sine_blend = 0.06
+        c.in_phase_lfo = false
+    } else {
+        // Chorus I+II simultaneous: fast ~9.75 Hz narrow sweep (3.22 - 3.68 ms), in-phase LFO (Leslie/vibrato)
+        c.wet_gain = 0.76
+        c.dry_gain = 1.0
+        c.rate_hz = 9.75
+        c.min_ms = 3.22
+        c.max_ms = 3.68
+        c.sine_blend = 0.65
+        c.in_phase_lfo = true
+    }
+}
+
+pub fn JunoBbdChorus.new(cfg: BbdChorusConfig) -> JunoBbdChorus {
+    let trim_rng = retake.engine.Rng.new(retake.instruments.mix_seed(cfg.seed, 0x4A30u64))
+    let clk_trim_l = if cfg.clean_mode || cfg.fixed_clock_hz > 0.0 { 1.0 } else { 1.0 + 0.004 * trim_rng.noise() }
+    let clk_trim_r = if cfg.clean_mode || cfg.fixed_clock_hz > 0.0 { 1.0 } else { 1.0 + 0.004 * trim_rng.noise() }
+    let gain_trim_r = if cfg.clean_mode { 1.0 } else { 1.0 + 0.008 * trim_rng.noise() }
+
+    let seed_l = retake.instruments.mix_seed(cfg.seed, 0xBB01u64)
+    let seed_r = retake.instruments.mix_seed(cfg.seed, 0xBB02u64)
+    let seed_nl = retake.instruments.mix_seed(cfg.seed, 0xBB03u64)
+    let seed_nr = retake.instruments.mix_seed(cfg.seed, 0xBB04u64)
+
+    let c = JunoBbdChorus {
+        cfg,
+        lfo_phase: retake.instruments.wrap_phase(cfg.lfo_init_phase),
+        clk_trim_l,
+        clk_trim_r,
+        gain_trim_r,
+        pre_emph: BbdPreEmphasis.juno60(),
+        aa_lpf: BbdAnalogLpf3.juno60_anti_alias(),
+        rec_lpf_l: BbdAnalogLpf3.juno60_reconstruct(),
+        rec_lpf_r: BbdAnalogLpf3.juno60_reconstruct(),
+        de_emph_l: BbdDeEmphasis.juno60(),
+        de_emph_r: BbdDeEmphasis.juno60(),
+        dc_l: retake.instruments.DcBlocker.new(10.0),
+        dc_r: retake.instruments.DcBlocker.new(10.0),
+        exp_l: Mn3009Explicit.new(cfg.clean_mode, seed_l),
+        exp_r: Mn3009Explicit.new(cfg.clean_mode, seed_r),
+        cmp_l: Mn3009Compact.new(cfg.clean_mode, seed_l),
+        cmp_r: Mn3009Compact.new(cfg.clean_mode, seed_r),
+        out_noise_l: retake.engine.Rng.new(seed_nl),
+        out_noise_r: retake.engine.Rng.new(seed_nr),
+        out_noise_amp: if cfg.clean_mode { 0.0 } else { 7.5e-5 },
+    }
+    apply_mode_params(mut c, cfg.mode)
+    c
+}
+
+/// Switches chorus mode dynamically while preserving continuous LFO phase and BBD charge state.
+pub fn JunoBbdChorus.set_mode(mut c: JunoBbdChorus, mode: i64) {
+    apply_mode_params(mut c, mode)
+}
+
+@inline
+priv fn JunoBbdChorus.eval_lfo(c: JunoBbdChorus) -> f64 {
+    let p = c.lfo_phase
+    let tri = if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p }
+    let sv = (retake.instruments.TAU * (p - 0.25)).sin()
+    (1.0 - c.sine_blend) * tri + c.sine_blend * sv
+}
+
+/// Returns current instantaneous (delay_l_ms, delay_r_ms) derived from BBD clock frequencies.
+pub fn JunoBbdChorus.current_delays_ms(c: JunoBbdChorus) -> (f64, f64) {
+    let clks = c.current_clocks_hz()
+    (mn3009_delay_sec(clks.0) * 1000.0, mn3009_delay_sec(clks.1) * 1000.0)
+}
+
+/// Returns current instantaneous (clk_l_hz, clk_r_hz) driving the left and right MN3009 BBDs.
+pub fn JunoBbdChorus.current_clocks_hz(c: JunoBbdChorus) -> (f64, f64) {
+    if c.cfg.fixed_clock_hz > 0.0 {
+        let f = std.f64.clamp(c.cfg.fixed_clock_hz, MN3009_MIN_CLK_HZ, MN3009_MAX_CLK_HZ)
+        return (f, f)
+    }
+    let lfo = c.eval_lfo()
+    let center_ms = 0.5 * (c.min_ms + c.max_ms)
+    let depth_ms = 0.5 * (c.max_ms - c.min_ms)
+    let d_l_sec = (center_ms + depth_ms * lfo) * 0.001
+    let r_lfo = if c.in_phase_lfo { lfo } else { -lfo }
+    let d_r_sec = (center_ms + depth_ms * r_lfo) * 0.001
+    let clk_l = std.f64.clamp(mn3009_clock_hz_for_delay(d_l_sec) * c.clk_trim_l, MN3009_MIN_CLK_HZ, MN3009_MAX_CLK_HZ)
+    let clk_r = std.f64.clamp(mn3009_clock_hz_for_delay(d_r_sec) * c.clk_trim_r, MN3009_MIN_CLK_HZ, MN3009_MAX_CLK_HZ)
+    (clk_l, clk_r)
+}
+
+/// Processes one mono bus sample and returns full internal diagnostics (dry, wet L/R, clocks, delays).
+pub fn JunoBbdChorus.tick_probe(mut c: JunoBbdChorus, x: f64) -> BbdChorusProbe {
+    // Advance LFO continuously even in bypass so mode switching preserves phase (as on hardware).
+    c.lfo_phase = retake.instruments.wrap_phase(c.lfo_phase + c.rate_hz * retake.instruments.INV_RATE)
+    let lfo = c.eval_lfo()
+    let clks = c.current_clocks_hz()
+    let clk_l = clks.0
+    let clk_r = clks.1
+    let delay_l_ms = mn3009_delay_sec(clk_l) * 1000.0
+    let delay_r_ms = mn3009_delay_sec(clk_r) * 1000.0
+
+    if c.cfg.mode == 0 && c.cfg.fixed_clock_hz <= 0.0 {
+        // Hardware bypass: FET mutes wet path, exact unity dry gain.
+        return BbdChorusProbe {
+            out_l: x, out_r: x, dry: x, wet_l: 0.0, wet_r: 0.0,
+            clk_l_hz: clk_l, clk_r_hz: clk_r, delay_l_ms, delay_r_ms, lfo_val: lfo,
+        }
+    }
+
+    let bbd_in = if c.cfg.bypass_filters {
+        x
+    } else {
+        c.aa_lpf.tick(c.pre_emph.tick(x))
+    }
+
+    let raw_l = if c.cfg.use_explicit {
+        c.exp_l.tick(bbd_in, clk_l)
+    } else {
+        c.cmp_l.tick(bbd_in, clk_l)
+    }
+    let raw_r = if c.cfg.use_explicit {
+        c.exp_r.tick(bbd_in, clk_r)
+    } else {
+        c.cmp_r.tick(bbd_in, clk_r)
+    }
+
+    let wet_l = if c.cfg.bypass_filters {
+        raw_l
+    } else {
+        let f_l = c.de_emph_l.tick(c.rec_lpf_l.tick(raw_l))
+        c.dc_l.process(f_l) + c.out_noise_amp * c.out_noise_l.noise()
+    }
+    let wet_r_uninv = if c.cfg.bypass_filters {
+        raw_r
+    } else {
+        let f_r = c.de_emph_r.tick(c.rec_lpf_r.tick(raw_r))
+        (c.dc_r.process(f_r) + c.out_noise_amp * c.out_noise_r.noise()) * c.gain_trim_r
+    }
+    let wet_r = if c.cfg.wet_r_inverted { -wet_r_uninv } else { wet_r_uninv }
+
+    // Normalize dry/wet summing so perceived loudness stays balanced vs bypass.
+    let dry_g = if c.cfg.mode == 0 { 1.0 } else { 0.78 * c.dry_gain }
+    let wet_g = if c.cfg.mode == 0 { 1.0 } else { 0.72 * c.wet_gain }
+    let out_l = dry_g * x + wet_g * wet_l
+    let out_r = dry_g * x + wet_g * wet_r
+
+    BbdChorusProbe {
+        out_l, out_r, dry: x, wet_l, wet_r,
+        clk_l_hz: clk_l, clk_r_hz: clk_r, delay_l_ms, delay_r_ms, lfo_val: lfo,
+    }
+}
+
+/// Processes one mono bus sample into stereo (L, R) output.
+@inline
+pub fn JunoBbdChorus.tick(mut c: JunoBbdChorus, x: f64) -> (f64, f64) {
+    let p = c.tick_probe(x)
+    (p.out_l, p.out_r)
+}

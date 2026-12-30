@@ -38,6 +38,7 @@ This section wins over the sections below where they differ.
 - **Clips:** a rounded box in the lane hue with a 15 pt name bar. The name loses the lane name. Notes stay below the name bar. A row under 44 pt has no name bar.
 - **Grid:** bars and beats behind the notes. The step follows the zoom: at least 18 pt between lines.
 - **Automation lanes:** the curves of an open track stand directly below it, 44 pt each, with a faint fill. The timeline and the playhead run through them.
+- **Piano roll:** a double click on a clip, `P`, or Notes beside Mark. It uses the full width, shows one clip and never edits. The keys stand in the track column and the bar ruler keeps the song's bar numbers. An edit key says that the roll is read-only. A command for the timeline or the side panel closes the roll first.
 - **Channel strip:** the sliders of the open track stand below all tracks. They are still hidden by default, and they never cut the timeline in two.
 - **Transport:** to the start, play, Loop, then one field with bar.beat, time, tempo and meter. Zoom keys at the right.
 - **Loop:** a band in the bar ruler.

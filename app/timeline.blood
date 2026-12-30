@@ -539,7 +539,10 @@ pub fn timeline_with_shown(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layou
     }
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
         match e.kind {
-            .Down { button: _, clicks: _ } => .Send(timeline_msg(.Down { x: e.x, y: e.y, w: e.rect.w }, e.mods)),
+            // A double click on a clip opens its notes. Above the tracks it stays a normal press.
+            .Down { button: _, clicks } => if clicks == 2 && e.y >= LANES_TOP && !e.mods.shift && !e.mods.cmd && !e.mods.opt {
+                .Send(Msg.Roll { action: .OpenAt { x: e.x, y: e.y, w: e.rect.w } })
+            } else { .Send(timeline_msg(.Down { x: e.x, y: e.y, w: e.rect.w }, e.mods)) },
             .Move => .Send(timeline_msg(.Move { x: e.x, y: e.y, w: e.rect.w }, e.mods)),
             .Leave => .Send(Msg.Timeline { p: .Leave }),
             .Cancel => .Send(Msg.Timeline { p: .Cancel }),

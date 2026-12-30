@@ -1,0 +1,255 @@
+namespace retake.instruments.bl1
+
+// Voice parameters from FableSynth BassParams.cpp and BassPatches.cpp (AGPL-3.0).
+// Times in seconds, tune in semitones, fine in cents, cutoff in Hz.
+// Filter types 0..4 are LP12, LP24, BP12, HP12, notch. Sub 0 sine, 1 square.
+@derive(Copy)
+pub struct Patch {
+    pub osc_table: i64 = 0,
+    pub osc_pos: f64 = 0.3,
+    pub osc_tune: f64 = 0.0,
+    pub osc_fine: f64 = 0.0,
+    pub osc_unison: i64 = 1,
+    pub osc_detune: f64 = 0.2,
+    pub osc_spread: f64 = 0.0,
+    pub osc_level: f64 = 0.8,
+    pub sub_shape: i64 = 0,
+    pub sub_oct: i64 = -1,
+    pub sub_level: f64 = 0.55,
+    pub flt_type: i64 = 1,
+    pub flt_cut: f64 = 340.0,
+    pub flt_res: f64 = 0.62,
+    pub flt_drive: f64 = 0.45,
+    pub flt_env: f64 = 0.7,
+    pub flt_track: f64 = 0.3,
+    pub fenv_att: f64 = 0.001,
+    pub fenv_dec: f64 = 0.18,
+    pub aenv_att: f64 = 0.001,
+    pub aenv_dec: f64 = 0.3,
+    pub aenv_sus: f64 = 0.5,
+    pub aenv_rel: f64 = 0.08,
+    pub acc_amt: f64 = 0.7,
+    pub slide_time: f64 = 0.06,
+    pub lfo_rate: i64 = 6,
+    pub lfo_shape: i64 = 0,
+    pub lfo_depth: f64 = 0.15,
+    pub fx_drive_on: bool = true,
+    pub fx_drive_tape: bool = false,
+    pub fx_drive_tone: f64 = 0.0,
+    pub fx_drive_amt: f64 = 0.35,
+    pub fx_drive_mix: f64 = 0.65,
+    pub fx_chorus_on: bool = false,
+    pub fx_chorus_rate: f64 = 0.6,
+    pub fx_chorus_depth: f64 = 0.3,
+    pub fx_chorus_mix: f64 = 0.12,
+}
+
+pub fn acid_line() -> Patch {
+    Patch {}
+}
+
+pub fn rubber_sub() -> Patch {
+    Patch {
+        fx_drive_tape: true, fx_drive_tone: -0.2,
+        osc_table: 2, osc_pos: 0.12, osc_level: 0.6, sub_shape: 1, sub_level: 0.8,
+        flt_cut: 210.0, flt_res: 0.35, flt_drive: 0.25, flt_env: 0.45, fenv_dec: 0.32,
+        aenv_sus: 0.72, acc_amt: 0.5, lfo_depth: 0.05, fx_drive_amt: 0.2,
+    }
+}
+
+pub fn neon_squelch() -> Patch {
+    Patch {
+        osc_pos: 0.55, osc_unison: 3, osc_detune: 0.3, osc_spread: 0.4, sub_level: 0.3,
+        flt_cut: 520.0, flt_res: 0.78, flt_env: 0.85, fenv_dec: 0.12, acc_amt: 0.85,
+        slide_time: 0.09, lfo_depth: 0.3, lfo_rate: 8, fx_chorus_on: true,
+    }
+}
+
+pub fn deep_dub() -> Patch {
+    Patch {
+        osc_pos: 0.18, osc_level: 0.62, sub_oct: -2, sub_level: 0.88, flt_cut: 145.0,
+        flt_res: 0.28, flt_drive: 0.22, flt_env: 0.32, fenv_dec: 0.55, aenv_dec: 0.7,
+        aenv_sus: 0.82, aenv_rel: 0.22, acc_amt: 0.38, slide_time: 0.13, lfo_depth: 0.04,
+        fx_drive_amt: 0.16,
+    }
+}
+
+pub fn warehouse() -> Patch {
+    Patch {
+        osc_table: 3, osc_pos: 0.72, osc_unison: 2, osc_detune: 0.18, osc_spread: 0.18,
+        sub_level: 0.38, flt_cut: 430.0, flt_res: 0.68, flt_drive: 0.72, flt_env: 0.76,
+        fenv_dec: 0.14, aenv_dec: 0.22, aenv_sus: 0.42, acc_amt: 0.9, slide_time: 0.055,
+        fx_drive_amt: 0.7,
+    }
+}
+
+pub fn roundhouse() -> Patch {
+    Patch {
+        fx_drive_tape: true, fx_drive_tone: -0.2,
+        osc_table: 1, osc_pos: 0.28, osc_level: 0.68, sub_level: 0.68, flt_type: 0,
+        flt_cut: 680.0, flt_res: 0.22, flt_drive: 0.34, flt_env: 0.48, flt_track: 0.45,
+        fenv_dec: 0.28, aenv_dec: 0.36, aenv_sus: 0.62, aenv_rel: 0.12, acc_amt: 0.52,
+        lfo_depth: 0.08, fx_drive_amt: 0.28, fx_chorus_on: true, fx_chorus_rate: 0.42,
+        fx_chorus_depth: 0.22, fx_chorus_mix: 0.1,
+    }
+}
+
+pub fn metal_pulse() -> Patch {
+    Patch {
+        osc_table: 4, osc_pos: 0.86, osc_fine: 9.0, osc_unison: 3, osc_detune: 0.12,
+        osc_spread: 0.32, osc_level: 1.0, sub_shape: 1, sub_level: 0.9, flt_type: 2,
+        flt_cut: 620.0, flt_res: 0.58, flt_drive: 0.38, flt_env: 0.62, fenv_dec: 0.19,
+        aenv_dec: 0.4, aenv_sus: 0.75, acc_amt: 0.72, lfo_rate: 8, lfo_shape: 2,
+        lfo_depth: 0.24, fx_chorus_on: true, fx_chorus_rate: 1.4, fx_chorus_depth: 0.5,
+        fx_chorus_mix: 0.22,
+    }
+}
+
+pub fn tape_bass() -> Patch {
+    Patch {
+        osc_pos: 0.38, osc_fine: -7.0, osc_unison: 2, osc_detune: 0.08, osc_spread: 0.12,
+        osc_level: 0.66, sub_level: 0.62, flt_type: 0, flt_cut: 510.0, flt_res: 0.18,
+        flt_drive: 0.3, flt_env: 0.38, fenv_att: 0.006, fenv_dec: 0.4, aenv_att: 0.008,
+        aenv_dec: 0.5, aenv_sus: 0.7, aenv_rel: 0.2, acc_amt: 0.44, slide_time: 0.1,
+        lfo_rate: 3, lfo_depth: 0.08, fx_drive_amt: 0.22, fx_chorus_on: true,
+        fx_chorus_rate: 0.18, fx_chorus_depth: 0.2,
+    }
+}
+
+pub fn reese_mono() -> Patch {
+    Patch {
+        osc_pos: 0.64, osc_unison: 7, osc_detune: 0.46, osc_spread: 0.18, osc_level: 0.72,
+        sub_level: 0.54, flt_cut: 360.0, flt_res: 0.3, flt_drive: 0.54, flt_env: 0.3,
+        flt_track: 0.22, fenv_dec: 0.65, aenv_dec: 0.4, aenv_sus: 0.88, aenv_rel: 0.16,
+        acc_amt: 0.5, slide_time: 0.085, lfo_rate: 2, lfo_depth: 0.1, fx_drive_amt: 0.48,
+        fx_chorus_on: true, fx_chorus_rate: 0.32, fx_chorus_depth: 0.26, fx_chorus_mix: 0.16,
+    }
+}
+
+pub fn plucked_wire() -> Patch {
+    Patch {
+        osc_table: 2, osc_pos: 0.62, osc_unison: 2, osc_detune: 0.1, osc_spread: 0.28,
+        osc_level: 1.0, sub_level: 0.18, flt_cut: 1500.0, flt_res: 0.42, flt_drive: 0.26,
+        flt_env: 0.88, flt_track: 0.62, fenv_dec: 0.075, aenv_dec: 0.11, aenv_rel: 0.05,
+        acc_amt: 0.8, slide_time: 0.035, lfo_depth: 0.0, fx_drive_amt: 0.24,
+    }
+}
+
+pub fn dark_current() -> Patch {
+    Patch {
+        osc_table: 5, osc_pos: 0.24, osc_unison: 4, osc_detune: 0.32, osc_spread: 0.36,
+        osc_level: 0.68, sub_shape: 1, sub_oct: -2, sub_level: 0.62, flt_cut: 260.0,
+        flt_res: 0.46, flt_drive: 0.62, flt_env: -0.38, flt_track: 0.18, fenv_att: 0.035,
+        fenv_dec: 0.8, aenv_att: 0.012, aenv_dec: 0.55, aenv_sus: 0.78, aenv_rel: 0.28,
+        acc_amt: 0.58, slide_time: 0.16, lfo_rate: 4, lfo_shape: 1, lfo_depth: 0.34,
+        fx_drive_amt: 0.56,
+    }
+}
+
+pub fn clean_sub() -> Patch {
+    Patch {
+        osc_table: 1, osc_pos: 0.0, osc_level: 0.36, sub_level: 0.92, flt_type: 0,
+        flt_cut: 780.0, flt_res: 0.08, flt_drive: 0.08, flt_env: 0.12, flt_track: 0.5,
+        fenv_dec: 0.45, aenv_att: 0.006, aenv_dec: 0.5, aenv_sus: 0.9, aenv_rel: 0.12,
+        acc_amt: 0.32, slide_time: 0.07, lfo_depth: 0.0, fx_drive_on: false,
+    }
+}
+
+pub fn soft_horizon() -> Patch {
+    Patch {
+        osc_table: 1, osc_pos: 0.34, osc_unison: 3, osc_detune: 0.14, osc_spread: 0.3,
+        osc_level: 0.62, sub_level: 0.78, flt_cut: 320.0, flt_res: 0.14, flt_drive: 0.12,
+        flt_env: 0.18, flt_track: 0.4, fenv_att: 0.06, fenv_dec: 1.2, aenv_att: 0.05,
+        aenv_dec: 0.9, aenv_sus: 0.9, aenv_rel: 0.45, acc_amt: 0.22, slide_time: 0.2,
+        lfo_rate: 1, lfo_depth: 0.12, fx_drive_amt: 0.1, fx_chorus_on: true,
+        fx_chorus_rate: 0.22, fx_chorus_depth: 0.34, fx_chorus_mix: 0.18,
+    }
+}
+
+pub fn house_organ() -> Patch {
+    Patch {
+        fx_drive_tape: true, fx_drive_tone: -0.2,
+        osc_table: 2, osc_pos: 0.42, osc_unison: 2, osc_detune: 0.12, osc_spread: 0.2,
+        osc_level: 0.72, sub_level: 0.7, flt_cut: 420.0, flt_res: 0.3, flt_drive: 0.4,
+        flt_env: 0.5, flt_track: 0.35, fenv_dec: 0.16, aenv_dec: 0.24, aenv_sus: 0.55,
+        aenv_rel: 0.09, acc_amt: 0.62, slide_time: 0.05, lfo_depth: 0.06, fx_drive_amt: 0.34,
+        fx_chorus_on: true, fx_chorus_rate: 0.7, fx_chorus_depth: 0.24, fx_chorus_mix: 0.14,
+    }
+}
+
+pub fn dusty_felt() -> Patch {
+    Patch {
+        osc_pos: 0.22, osc_fine: -5.0, osc_unison: 2, osc_detune: 0.1, osc_spread: 0.14,
+        osc_level: 0.6, sub_level: 0.74, flt_cut: 280.0, flt_res: 0.16, flt_drive: 0.26,
+        flt_env: 0.3, fenv_att: 0.012, fenv_dec: 0.34, aenv_att: 0.014, aenv_dec: 0.42,
+        aenv_sus: 0.66, aenv_rel: 0.18, acc_amt: 0.36, slide_time: 0.12, lfo_rate: 2,
+        lfo_depth: 0.07, fx_drive_amt: 0.24, fx_chorus_on: true, fx_chorus_rate: 0.14,
+        fx_chorus_depth: 0.26, fx_chorus_mix: 0.14,
+    }
+}
+
+pub fn cinema_sub() -> Patch {
+    Patch {
+        osc_pos: 0.1, osc_unison: 3, osc_spread: 0.24, osc_level: 0.44, sub_oct: -2,
+        sub_level: 0.95, flt_cut: 190.0, flt_res: 0.2, flt_drive: 0.3, flt_env: 0.24,
+        flt_track: 0.2, fenv_att: 0.09, fenv_dec: 1.6, aenv_att: 0.03, aenv_dec: 1.1,
+        aenv_sus: 0.92, aenv_rel: 0.5, acc_amt: 0.42, slide_time: 0.22, lfo_rate: 0,
+        lfo_depth: 0.1, fx_drive_amt: 0.4,
+    }
+}
+
+pub fn sub_stab() -> Patch {
+    Patch {
+        osc_pos: 0.1, osc_level: 0.34, sub_level: 1.0, flt_cut: 260.0, flt_res: 0.16,
+        flt_drive: 0.3, flt_env: 0.3, flt_track: 0.25, fenv_dec: 0.1, aenv_sus: 0.6,
+        aenv_rel: 0.09, acc_amt: 0.45, slide_time: 0.04, lfo_depth: 0.0, fx_drive_on: false,
+    }
+}
+
+pub fn glide_808() -> Patch {
+    Patch {
+        fx_drive_tape: true, fx_drive_tone: -0.2,
+        osc_pos: 0.06, osc_level: 0.3, sub_level: 1.0, flt_cut: 240.0, flt_res: 0.1,
+        flt_drive: 0.35, flt_env: 0.15, fenv_dec: 0.8, aenv_att: 0.003, aenv_dec: 1.4,
+        aenv_sus: 0.85, aenv_rel: 0.35, acc_amt: 0.5, slide_time: 0.14, lfo_depth: 0.0,
+        fx_drive_amt: 0.45,
+    }
+}
+
+pub fn growl_wide() -> Patch {
+    Patch {
+        osc_table: 5, osc_pos: 0.48, osc_unison: 5, osc_detune: 0.38, osc_spread: 0.42,
+        osc_level: 0.66, sub_level: 0.62, flt_cut: 300.0, flt_res: 0.4, flt_drive: 0.6,
+        flt_env: 0.5, flt_track: 0.25, fenv_dec: 0.3, aenv_dec: 0.5, aenv_sus: 0.8,
+        aenv_rel: 0.18, acc_amt: 0.6, slide_time: 0.08, lfo_rate: 5, lfo_shape: 1,
+        lfo_depth: 0.4, fx_drive_amt: 0.55, fx_chorus_on: true, fx_chorus_rate: 0.5,
+        fx_chorus_depth: 0.4, fx_chorus_mix: 0.2,
+    }
+}
+
+pub fn upright_felt() -> Patch {
+    Patch {
+        osc_table: 1, osc_pos: 0.16, osc_level: 0.7, sub_level: 0.8, flt_cut: 250.0,
+        flt_res: 0.22, flt_drive: 0.28, flt_env: 0.42, flt_track: 0.42, fenv_att: 0.008,
+        fenv_dec: 0.22, aenv_att: 0.01, aenv_dec: 0.55, aenv_sus: 0.6, aenv_rel: 0.22,
+        acc_amt: 0.48, slide_time: 0.14, lfo_depth: 0.04, fx_drive_amt: 0.2,
+    }
+}
+
+pub fn stepper_root() -> Patch {
+    Patch {
+        osc_pos: 0.14, osc_level: 0.4, sub_level: 0.98, flt_cut: 165.0, flt_res: 0.18,
+        flt_drive: 0.3, flt_env: 0.28, flt_track: 0.25, fenv_att: 0.02, fenv_dec: 0.5,
+        aenv_att: 0.014, aenv_dec: 0.6, aenv_sus: 0.88, aenv_rel: 0.26, acc_amt: 0.4,
+        slide_time: 0.16, lfo_depth: 0.03, fx_drive_amt: 0.22,
+    }
+}
+
+pub fn techno_sub() -> Patch {
+    Patch {
+        osc_pos: 0.04, osc_level: 0.22, sub_level: 1.0, flt_cut: 210.0, flt_res: 0.1,
+        flt_drive: 0.24, flt_env: 0.16, flt_track: 0.22, fenv_dec: 0.4, aenv_att: 0.004,
+        aenv_dec: 0.7, aenv_sus: 0.88, aenv_rel: 0.16, acc_amt: 0.35, slide_time: 0.08,
+        lfo_depth: 0.0, fx_drive_amt: 0.2,
+    }
+}

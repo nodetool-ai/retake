@@ -1,0 +1,15 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,PCB 4 +15V rail / CEM3320 Pin 14,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,PCB 4 -15V rail / CEM3320 Pin 3 (via series R),none,N/A,Circuit-derived
+vco_a_out,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-5.0 to +5.0 Vpk,CEM3340 Osc A waveform mix out,pitch (freq_a Hz),0.5 unit/V (1.0 unit = 2.0 Vpk at VCF in),Approximation
+vco_b_out,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-5.0 to +5.0 Vpk,CEM3340 Osc B waveform mix out,poly_mod (when routed),0.5 unit/V (1.0 unit = 2.0 Vpk at VCF in),Approximation
+poly_mod_sum,AGND,V,0.0 V nominal,~100 kOhm,<100 Ohm,-5.0 to +5.0 V,Poly-Mod summing op-amp output,poly_mod,0.2 unit/V,Circuit-derived
+vcf_in_sum,AGND,V,0.0 V (virtual ground),100 kOhm,virtual gnd,-2.0 to +2.0 Vpk (nominal),CEM3320 Pin 1 audio summing node,none,1.0 Retake sample = 2.0 Vpk at VCF input,Circuit-derived
+vcf_cv_cutoff,AGND,V,0.0 to +10.0 V,~100 kOhm,<100 Ohm,0.0 to +10.0 V (1 V/oct),CEM3320 Pin 12 exponential cutoff CV,cutoff (Hz),1 V/oct mapped to Hz,Circuit-derived
+vcf_cv_res,AGND,V,0.0 to +5.0 V,~3.6 kOhm (Pin 8/9),<100 Ohm,0 to 75 uA control current,CEM3320 Pin 9 resonance CV input,none,normalized 0..1 -> k_res,Approximation
+vcf_pole1,AGND,V,0.0 V nominal,1 MOhm (IC internal),high-Z buffer,-2.4 to +2.4 Vpk,CEM3320 Stage 1 capacitor C_P1 (300 pF),none (internal/test bench),0.5 unit/V,Circuit-derived
+vcf_pole2,AGND,V,0.0 V nominal,1 MOhm (IC internal),high-Z buffer,-2.4 to +2.4 Vpk,CEM3320 Stage 2 capacitor C_P2 (300 pF),none (internal/test bench),0.5 unit/V,Circuit-derived
+vcf_pole3,AGND,V,0.0 V nominal,1 MOhm (IC internal),high-Z buffer,-2.4 to +2.4 Vpk,CEM3320 Stage 3 capacitor C_P3 (300 pF),none (internal/test bench),0.5 unit/V,Circuit-derived
+vcf_out_pole4,AGND,V,0.0 V nominal,1 MOhm (IC internal),~1 kOhm buffer,-2.4 to +2.4 Vpk,CEM3320 Pin 10 4-pole LP output,none (raw pre-VCA),0.5 unit/V,Circuit-derived
+vca_env_cv,AGND,V,0.0 to +5.0 V,~47 kOhm,<100 Ohm,0.0 to +5.0 V,CEM3310 Amp EG output,level,0.2 unit/V,Approximation
+voice_out_raw,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,Voice VCA output before host gain/limiter,raw Sound output,1.0 Retake sample = 2.0 Vpk,Approximation

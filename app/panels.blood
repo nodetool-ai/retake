@@ -603,6 +603,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             if s.scope_menu is .Some(_) { scope_backdrop(mut v) }
             if s.energy.take != 0 && s.cur is .Some(t) {
                 energy_editor(mut v, s, p, lay, t)
+            } else if roll_view(s) is .Some(roll) {
+                roll_editor(mut v, s, p, roll)
             } else if s.console {
                 console_view(mut v,s,p)
             } else {
@@ -691,6 +693,7 @@ priv fn global_keys(mut v: ui.View<Msg>) {
     v.key(ch('t'), cmd, Msg.SplitClips)
     v.key(ch('t'), ctrl, Msg.SplitClips)
     v.key(ch('a'), none, Msg.Energy { action: .Automate })
+    v.key(ch('p'), none, Msg.Roll { action: .Toggle })
     v.key(ch('a'), cmd, Msg.SelectAll)
     v.key(ch('a'), ctrl, Msg.SelectAll)
     v.key(ch(','), cmd, Msg.Settings)

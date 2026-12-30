@@ -212,18 +212,37 @@ fn wide_key(mut v: ui.View<Msg>, key: str, label: str, p: Palette, move m: Msg) 
 
 fn console_strip(mut v: ui.View<Msg>, s: State, p: Palette, g: ConsoleLayout, lane: u64, live: u64) {
     let master = lane == MASTER
+    let is_bus = !master && s.cur is .Some(t) && bus_lane(t, lane)
+    let grp = if !master && !is_bus && s.cur is .Some(t) { lane_group_name(t, lane) } else { "" }
     let width = g.strip_w(lane)
     let hue = if master { p.text } else { lane_hue(p,lane) }
     let id = lane_id(s,lane)
     let names = s.mix.chain(id)
-    let bg = if master { ui.Color.mix_srgb(p.panel,p.text,0.04) } else { p.panel }
+    let bg = if master { ui.Color.mix_srgb(p.panel,p.text,0.04) }
+        else if is_bus { ui.Color.mix_srgb(p.panel,hue,0.06) }
+        else { p.panel }
     v.col_ix(lane,ui.Box { w: .Fixed { pt: width },h: .Fill,style: fill_st(mut v,bg) }) { mut v =>
-        v.rect("color",ui.Box { w: .Fill,h: .Fixed { pt: 4.0 },style: fill_st(mut v,hue) })
-        v.row("title",ui.Box { w: .Fill,h: .Fixed { pt: g.name_h-4.0 },gap: 7.0,align: .Center }) { mut v =>
+        v.rect("color",ui.Box { w: .Fill,h: .Fixed { pt: if is_bus { 5.0 } else { 4.0 } },style: fill_st(mut v,hue) })
+        v.row("title",ui.Box { w: .Fill,h: .Fixed { pt: g.name_h - (if is_bus { 5.0 } else { 4.0 }) },gap: 5.0,align: .Center }) { mut v =>
             v.spacer("a",.Fixed { pt: 3.0 },.Hug)
-            if !master { v.text("number","${lane+1}",text_st(mut v,12.0,p.muted)) }
+            if is_bus {
+                let badge = v.style(ui.Style {
+                    font: ui.Font.sized(9.0,ui.FACE_SEMIBOLD),
+                    color: .Some(p.bg),
+                    bg: .Some(hue),
+                    radius: 4.0,
+                    pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0 },
+                })
+                v.text("bus","BUS",badge)
+            } else if !master {
+                v.text("number","${lane+1}",text_st(mut v,12.0,p.muted))
+            }
             let name = if master { "Master" } else { lane_name(s,lane) }
             v.text_box("name",name,.Fill,.Hug,v.style(ui.Style { font: ui.Font.sized(14.0,ui.FACE_SEMIBOLD),color: .Some(p.text) }))
+            if !grp.is_empty() {
+                v.text("grp","→ ${grp}",text_st(mut v,9.5,p.muted))
+                v.spacer("b",.Fixed { pt: 3.0 },.Hug)
+            }
         }
         v.col("slots",ui.Box { w: .Fill,h: .Fixed { pt: g.slot_h*8.0 } }) { mut v =>
             for k in 0..8u64 { insert_row(mut v,s,p,g,lane,k,names) }
@@ -241,7 +260,7 @@ fn console_strip(mut v: ui.View<Msg>, s: State, p: Palette, g: ConsoleLayout, la
                 wide_key(mut v,"send","Reverb",p,Msg.OpenPlugin { lane,slot: retake.mixer.Slot { kind: .Reverb } })
                 wide_key(mut v,"limit","Limiter",p,Msg.OpenPlugin { lane,slot: retake.mixer.Slot { kind: .Limiter } })
             } else {
-                if s.cur is .Some(t) && audio_lane(t,lane) { v.spacer("r",.Fixed { pt: 24.0 },.Hug) }
+                if s.cur is .Some(t) && (audio_lane(t,lane) || bus_lane(t,lane)) { v.spacer("r",.Fixed { pt: 24.0 },.Hug) }
                 else { arm_letter(mut v,s.armed == .Some(lane),p,Msg.Arm { lane }) }
                 letter(mut v,"m","M",s.mix.value(id,.Mute) > 0.5,p,Msg.Mute { lane },learn_state(s,lane,.Mute))
                 letter(mut v,"s","S",s.mix.value(id,.Solo) > 0.5,p,Msg.Solo { lane },learn_state(s,lane,.Solo))

@@ -29,9 +29,20 @@ pub fn Song.swing(s: Song, p: Pattern) -> f64 {
 pub struct Section { pub name: str, pub bars: u64 }
 
 /// `sounds` lists the sounds this lane may use; a note without `sound` uses the first.
+/// A bus lane (`bus: true`) has no notes of its own and sums member lanes whose `group` names its id.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-pub struct Lane { pub id: str, pub name: str, pub sounds: Vec<str> }
+pub struct Lane {
+    pub id: str,
+    pub name: str,
+    pub sounds: Vec<str>,
+    @std.Json(omit_empty)
+    pub bus: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub group: Option<str> = .None,
+}
+
+pub fn Lane.is_bus(l: Lane) -> bool { l.bus ?? false }
 
 /// One breakpoint of a recorded MIDI controller lane. `beat` is in pattern-local beats
 /// (0 to `bars * beats_per_bar`), `value` is 0..1 for CCs/aftertouch or -1..1 for pitch bend.
@@ -256,7 +267,8 @@ pub fn same_sections(a: Vec<Section>, b: Vec<Section>) -> bool {
 }
 
 pub fn same_lane(a: Lane, b: Lane) -> bool {
-    if a.id != b.id || a.name != b.name || a.sounds.len() != b.sounds.len() { return false }
+    if a.id != b.id || a.name != b.name || a.bus != b.bus || a.group != b.group
+        || a.sounds.len() != b.sounds.len() { return false }
     for i in 0..a.sounds.len() { if a.sounds[i] != b.sounds[i] { return false } }
     true
 }

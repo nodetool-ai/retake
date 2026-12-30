@@ -1,0 +1,1210 @@
+namespace retake.instruments.hammondx
+
+// HammondX B-3 AO-28 Organ Preamp, Leslie 122/147 Cabinet Amp, Crossover & Rotor Acoustics
+//
+// Truthfulness / Provenance Labels (per references/component-modelling.md):
+// - AO-28 Organ Tube Preamp (12AX7 + 12AU7 load lines, coupling/bypass caps, swell RC
+//   network, negative feedback):
+//     Circuit-derived topology & DC operating points; Approximation for Koren-style smooth
+//     triode curves fit to published 12AX7/12AU7 datasheet characteristics.
+// - Leslie 122 vs 147 Cabinet Power Amplifier (122 balanced vs 147 unbalanced input,
+//   12AU7 phase splitter, push-pull 6550 output stage with 150 Ohm cathode bias & 430V B+
+//   / 310V OC3 screen, output transformer load):
+//     Circuit-derived stage topology & quiescent bias; PROVISIONAL / Approximation for
+//     B+ supply sag and transformer iron core saturation (explicitly toggleable via
+//     `enable_provisional_sag_core` for clean electrical bench verification).
+// - Leslie 800 Hz Passive LC Crossover with Speaker Voice-Coil Load:
+//     Circuit-derived (trapezoidal companion LC + RLC driver load).
+// - Leslie Stationary-to-Rotating Horn/Drum Directional Response, Propagation Delay,
+//   Motor Inertia/Acceleration & Optional Room Layer:
+//     Measured equivalent / Approximation (geometric Doppler delay, directional radiation
+//     lobe, HF dispersion, asymmetric motor spin-up/spin-down inertia, optional early
+//     reflection room layer).
+// - Hardware comparison against a specific physical B-3 / Leslie 122 / 147 specimen:
+//     Unverified (no raw hardware capture in repository).
+
+/// Selectable Leslie cabinet amplifier configuration.
+@derive(Copy)
+pub enum CabinetModel {
+    /// Leslie 122: balanced differential input stage, warmer midrange, smoother overload onset.
+    Leslie122,
+    /// Leslie 147: unbalanced 12AU7 single-ended input, ~+3.5 dB hotter sensitivity, earlier asymmetric grit.
+    Leslie147,
+}
+
+/// Smooth Koren-style triode / beam-tetrode device parameters.
+@derive(Copy)
+pub struct TubeParams {
+    pub mu: f64,
+    pub ex: f64,
+    pub kg1: f64,
+    pub kp: f64,
+    pub kvb: f64,
+    pub r_grid_stop: f64,
+    /// Non-zero for beam power tetrode (6550) where screen voltage governs E1 and plate knee scales Ip.
+    pub v_screen: f64 = 0.0,
+    pub v_knee: f64 = 45.0,
+}
+
+pub fn tube_12ax7() -> TubeParams {
+    TubeParams {
+        mu: 100.0, ex: 1.40, kg1: 1060.0, kp: 600.0, kvb: 300.0,
+        r_grid_stop: 68000.0, v_screen: 0.0, v_knee: 0.0,
+    }
+}
+
+pub fn tube_12au7() -> TubeParams {
+    TubeParams {
+        mu: 17.5, ex: 1.35, kg1: 1370.0, kp: 84.0, kvb: 300.0,
+        r_grid_stop: 47000.0, v_screen: 0.0, v_knee: 0.0,
+    }
+}
+
+pub fn tube_6550() -> TubeParams {
+    // 6550 beam power tetrode at Vg2 = 310V (Leslie 122/147 OC3 regulated screen)
+    TubeParams {
+        mu: 7.9, ex: 1.35, kg1: 448.0, kp: 60.0, kvb: 24.0,
+        r_grid_stop: 10000.0, v_screen: 310.0, v_knee: 45.0,
+    }
+}
+
+/// Overflow-safe smooth log(1 + exp(x)) and its derivative sigmoid(x).
+@inline
+fn softplus_val_deriv(x: f64) -> (f64, f64) {
+    if x > 30.0 {
+        (x, 1.0)
+    } else if x < -30.0 {
+        let e = x.exp()
+        (e, e)
+    } else {
+        let e = x.exp()
+        (std.f64.log1p(e), e / (1.0 + e))
+    }
+}
+
+/// Evaluates plate current `ip` (Amps) and partial derivatives `(dip_dvg, dip_dvp)` (S)
+/// for a triode (`v_screen <= 0`) or beam tetrode (`v_screen > 0`).
+@inline
+pub fn tube_plate_current(p: TubeParams, vg: f64, vp_in: f64) -> (f64, f64, f64) {
+    let vp = std.f64.max(vp_in, 0.5)
+    if p.v_screen > 0.0 {
+        // Beam power tetrode: E1 controlled by screen voltage Vg2 and control grid Vg,
+        // multiplied by smooth plate-voltage knee factor tanh(Vp / Vknee) + mild Early slope.
+        let vs = p.v_screen
+        let denom = (p.kvb + vs * vs).sqrt()
+        let arg = p.kp * (1.0 / p.mu + vg / denom)
+        let sp = softplus_val_deriv(arg)
+        let e1 = (vs / p.kp) * sp.0
+        if e1 <= 1.0e-9 {
+            return (0.0, 0.0, 0.0)
+        }
+        let de1_dvg = (vs / denom) * sp.1
+        let base_ip = std.f64.pow(e1, p.ex) / p.kg1
+        let dbase_de1 = (p.ex * base_ip) / e1
+        let kn_arg = vp / p.v_knee
+        let th = kn_arg.tanh()
+        let sech2 = std.f64.max(0.0, 1.0 - th * th)
+        let early = 1.0 + 0.00025 * (vp - 300.0)
+        let plate_fac = th * early
+        let dplate_dvp = (sech2 / p.v_knee) * early + th * 0.00025
+        let ip = base_ip * plate_fac
+        let dip_dvg = dbase_de1 * de1_dvg * plate_fac
+        let dip_dvp = base_ip * dplate_dvp
+        (ip, dip_dvg, dip_dvp)
+    } else {
+        // Triode Koren model
+        let rad = (p.kvb + vp * vp).sqrt()
+        let arg = p.kp * (1.0 / p.mu + vg / rad)
+        let sp = softplus_val_deriv(arg)
+        let e1 = (vp / p.kp) * sp.0
+        if e1 <= 1.0e-9 {
+            return (0.0, 0.0, 0.0)
+        }
+        let de1_dvg = (vp / rad) * sp.1
+        let darg_dvp = -p.kp * vg * vp / (rad * rad * rad)
+        let de1_dvp = (sp.0 / p.kp) + (vp / p.kp) * sp.1 * darg_dvp
+        let ip = std.f64.pow(e1, p.ex) / p.kg1
+        let dip_de1 = (p.ex * ip) / e1
+        (ip, dip_de1 * de1_dvg, dip_de1 * de1_dvp)
+    }
+}
+
+/// Smooth grid-conduction clamp returning `(vg_clamped, dvg_dvg_raw)`.
+@inline
+fn grid_clamp_deriv(vg_unclamped: f64, r_stop: f64) -> (f64, f64) {
+    // Grid conducts softly above -0.25 V through series grid stopper resistor
+    let v_th = -0.25
+    let excess = vg_unclamped - v_th
+    if excess <= 0.0 {
+        return (vg_unclamped, 1.0)
+    }
+    let scale = 0.65 * (68000.0 / std.f64.max(r_stop, 1000.0))
+    let k = 0.45 + 0.35 * scale
+    let denom = 0.55 + excess * k
+    let clamped_excess = 0.55 * excess / denom
+    let deriv = (0.55 * 0.55) / (denom * denom)
+    (v_th + clamped_excess, deriv)
+}
+
+/// Solved quiescent DC operating point of a self-biased tube stage.
+@derive(Copy)
+pub struct TubeOpPoint {
+    pub b_plus: f64,
+    pub r_plate: f64,
+    pub r_cathode: f64,
+    pub vp_q: f64,
+    pub vk_q: f64,
+    pub vg_q: f64,
+    pub ip_q: f64,
+    pub gm_q: f64,
+    pub rp_q: f64,
+    pub converged: bool,
+}
+
+/// Solves DC quiescent operating point of a cathode-biased tube stage:
+///   F(vp) = (B+ - vp)/Rp - ip(-ip*Rk, vp) = 0
+/// using damped Newton iteration before sample 0.
+pub fn solve_tube_dc_op(p: TubeParams, b_plus: f64, r_plate: f64, r_cathode: f64) -> TubeOpPoint {
+    let vp = 0.58 * b_plus
+    let converged = false
+    for iter in 0..32u64 {
+        let ip_load = std.f64.max(0.0, (b_plus - vp) / r_plate)
+        let vg = -ip_load * r_cathode
+        let eval = tube_plate_current(p, vg, vp)
+        let res = ip_load - eval.0
+        if res.abs() < 1.0e-9 {
+            converged = true
+            break
+        }
+        // d(ip_load)/dvp = -1/Rp; d(vg)/dvp = +Rk/Rp
+        let dres_dvp = -1.0 / r_plate - (eval.2 + eval.1 * (r_cathode / r_plate))
+        let step = if dres_dvp.abs() > 1.0e-12 { -res / dres_dvp } else { 0.0 }
+        let clamped_step = std.f64.clamp(step, -40.0, 40.0)
+        vp = std.f64.clamp(vp + 0.85 * clamped_step, 5.0, b_plus - 0.5)
+    }
+    let ip_q = std.f64.max(0.0, (b_plus - vp) / r_plate)
+    let vk_q = ip_q * r_cathode
+    let vg_q = -vk_q
+    let eval = tube_plate_current(p, vg_q, vp)
+    let rp_q = if eval.2 > 1.0e-9 { 1.0 / eval.2 } else { 1.0e9 }
+    TubeOpPoint {
+        b_plus, r_plate, r_cathode,
+        vp_q: vp, vk_q, vg_q, ip_q,
+        gm_q: eval.1, rp_q, converged,
+    }
+}
+
+/// Solves DC quiescent operating point of a push-pull 6550 output pair sharing cathode resistor `r_k_shared`.
+/// Each tube sees `vk = 2 * ip * r_k_shared` and primary winding DC resistance `r_pri_dc`.
+pub fn solve_pushpull_6550_dc_op(p: TubeParams, b_plus: f64, r_pri_dc: f64, r_k_shared: f64) -> TubeOpPoint {
+    // Equivalent per-tube cathode resistor for DC is 2 * r_k_shared
+    let op = solve_tube_dc_op(p, b_plus, r_pri_dc, 2.0 * r_k_shared)
+    // Note: op.vk_q is already 2 * ip_q * r_k_shared = total shared cathode voltage!
+    TubeOpPoint { r_cathode: r_k_shared, ..op }
+}
+
+/// Single triode gain stage with shared trapezoidal `CapCompanion` cathode bypass (Rk || Ck),
+/// output coupling capacitor (Cc into Rload), damped Newton load-line solve with 2-half-step
+/// retry, and shared `SolverStats` diagnostics.
+@derive(Copy)
+pub struct TriodeStage {
+    pub params: TubeParams,
+    pub op: TubeOpPoint,
+    pub r_load_next: f64,
+    pub step_h: f64,
+    // Shared circuit_devices CapCompanion states initialized at DC operating point
+    pub cap_k: retake.instruments.circuit.CapCompanion,
+    pub cap_c: retake.instruments.circuit.CapCompanion,
+    // Last solved plate voltage and safe finite output for failure fade
+    pub v_p: f64,
+    pub last_out: f64 = 0.0,
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+}
+
+pub fn TriodeStage.new(
+    params: TubeParams,
+    b_plus: f64,
+    r_plate: f64,
+    r_cathode: f64,
+    c_cathode_f: f64,
+    c_coup_f: f64,
+    r_load_next: f64,
+    sample_rate: f64,
+) -> TriodeStage {
+    let op = solve_tube_dc_op(params, b_plus, r_plate, r_cathode)
+    let h = 1.0 / std.f64.max(sample_rate, 8000.0)
+    TriodeStage {
+        params,
+        op,
+        r_load_next,
+        step_h: h,
+        cap_k: retake.instruments.circuit.CapCompanion.new(c_cathode_f, op.vk_q),
+        cap_c: retake.instruments.circuit.CapCompanion.new(c_coup_f, op.vp_q),
+        v_p: op.vp_q,
+        last_out: 0.0,
+        stats: retake.instruments.circuit.SolverStats {},
+    }
+}
+
+/// Internal single-step Newton attempt for `TriodeStage` at step size `h`.
+/// Returns `(converged, vp_new, vk_new, v_out, v_cc_new, iters, damped)`.
+@inline
+fn TriodeStage.attempt_step(s: TriodeStage, v_in_ac: f64, h: f64) -> (bool, f64, f64, f64, f64, u64, u64) {
+    let g_p = 1.0 / s.op.r_plate
+    let g_k_dc = 1.0 / s.op.r_cathode
+    let g_load = 1.0 / s.r_load_next
+
+    let g_ck = s.cap_k.conductance(h)
+    let i_ck_hist = -s.cap_k.history_current(h)
+    let g_cc = s.cap_c.conductance(h)
+    let i_cc_hist = -s.cap_c.history_current(h)
+
+    // Output coupling branch (C_coup in series with R_load_next to ground):
+    let g_ac_load = (g_cc * g_load) / (g_cc + g_load)
+    let i_ac_hist = i_cc_hist * (g_load / (g_cc + g_load))
+    let g_k_tot = g_k_dc + g_ck
+
+    let vp = s.v_p
+    let vk = s.cap_k.v_prev
+    let converged = false
+    let iters: u64 = 0
+    let damped: u64 = 0
+
+    for iter in 0..8u64 {
+        iters = iter + 1
+        let gc = grid_clamp_deriv(v_in_ac - vk, s.params.r_grid_stop)
+        let eval = tube_plate_current(s.params, gc.0, vp)
+        let ip = eval.0
+        let gm_eff = eval.1 * gc.1
+
+        let f_p = (vp - s.op.b_plus) * g_p + g_ac_load * vp - i_ac_hist + ip
+        let f_k = g_k_tot * vk - i_ck_hist - ip
+        let norm = std.f64.max(f_p.abs(), f_k.abs())
+        if !norm.is_finite() {
+            return (false, vp, vk, 0.0, 0.0, iters, damped)
+        }
+        if norm < 1.0e-7 {
+            converged = true
+            break
+        }
+
+        let j11 = g_p + g_ac_load + eval.2
+        let j12 = -gm_eff
+        let j21 = -eval.2
+        let j22 = g_k_tot + gm_eff
+        let det = j11 * j22 - j12 * j21
+        if !det.is_finite() || det.abs() < 1.0e-18 {
+            return (false, vp, vk, 0.0, 0.0, iters, damped)
+        }
+        let dvp = -(j22 * f_p - j12 * f_k) / det
+        let dvk = -(-j21 * f_p + j11 * f_k) / det
+        let scale = std.f64.min(1.0, 45.0 / std.f64.max(45.0, dvp.abs()))
+        if scale < 1.0 { damped += 1 }
+        vp = std.f64.clamp(vp + dvp * scale, 1.0, s.op.b_plus + 40.0)
+        vk = std.f64.clamp(vk + dvk * scale, -5.0, 80.0)
+    }
+
+    let i_cc_new = g_ac_load * vp - i_ac_hist
+    let v_out = i_cc_new * s.r_load_next
+    let v_cc_new = vp - v_out
+    (converged && vp.is_finite() && vk.is_finite() && v_out.is_finite(), vp, vk, v_out, v_cc_new, iters, damped)
+}
+
+/// Solves one sample of the triode stage with input AC grid voltage `v_in_ac` (in Volts)
+/// and returns AC output voltage `v_out_ac` (in Volts) across `r_load_next` (inverted phase).
+/// Includes 2-half-step retry from saved state and safe finite restore+fade on persistent failure.
+@inline
+pub fn TriodeStage.tick(mut s: TriodeStage, v_in_ac: f64) -> f64 {
+    s.stats.solves += 1
+    let r = s.attempt_step(v_in_ac, s.step_h)
+    s.stats.total_iters += r.5
+    if r.5 > s.stats.max_iters_used { s.stats.max_iters_used = r.5 }
+    s.stats.damped_steps += r.6
+
+    if r.0 {
+        s.cap_k.commit(r.2, s.step_h)
+        s.cap_c.commit(r.4, s.step_h)
+        s.v_p = r.1
+        s.last_out = retake.instruments.flush_denormal(r.3)
+        return s.last_out
+    }
+
+    // Retry with two half-steps from saved state
+    s.stats.half_step_retries += 1
+    let saved = s
+    let hh = 0.5 * s.step_h
+    let h1 = s.attempt_step(v_in_ac, hh)
+    if h1.0 {
+        s.cap_k.commit(h1.2, hh)
+        s.cap_c.commit(h1.4, hh)
+        s.v_p = h1.1
+        let h2 = s.attempt_step(v_in_ac, hh)
+        if h2.0 {
+            s.cap_k.commit(h2.2, hh)
+            s.cap_c.commit(h2.4, hh)
+            s.v_p = h2.1
+            s.last_out = retake.instruments.flush_denormal(h2.3)
+            return s.last_out
+        }
+    }
+
+    // Persistent failure: restore saved finite state and fade output safely (zero silent reset)
+    let st_stats = s.stats
+    s = saved
+    s.stats = st_stats
+    s.stats.failures += 1
+    s.last_out = retake.instruments.flush_denormal(s.last_out * 0.995)
+    s.last_out
+}
+
+/// Hammond B-3 Expression Swell Pedal RC Network.
+/// Models the physical variable-capacitance / resistive loudness divider with
+/// bass-retention RC branch (~160 Hz) and treble-presence compensation (~2.6 kHz)
+/// using exact trapezoidal companion RC filters.
+@derive(Copy)
+pub struct SwellPedalRc {
+    pub swell: f64,
+    // Trapezoidal 1-pole LP states for bass branch (160 Hz) and treble branch (2600 Hz)
+    g_bass: f64,
+    s_bass: f64,
+    g_treb: f64,
+    s_treb: f64,
+}
+
+pub fn SwellPedalRc.new(swell: f64, sample_rate: f64) -> SwellPedalRc {
+    let fs = std.f64.max(sample_rate, 8000.0)
+    SwellPedalRc {
+        swell: std.f64.clamp(swell, 0.0, 1.0),
+        g_bass: (retake.instruments.PI * 160.0 / fs).tan(),
+        s_bass: 0.0,
+        g_treb: (retake.instruments.PI * 2600.0 / fs).tan(),
+        s_treb: 0.0,
+    }
+}
+
+/// Computes static broadband attenuation (linear) for swell position `0..1`.
+/// Physical B-3 expression box spans ~-32 dB (closed) to +2 dB (full open).
+pub fn swell_broadband_gain(swell: f64) -> f64 {
+    let s = std.f64.clamp(swell, 0.0, 1.0)
+    if s <= 0.001 {
+        return 0.0
+    }
+    retake.instruments.db_to_gain(-32.0 + 34.0 * std.f64.pow(s, 0.65))
+}
+
+@inline
+pub fn SwellPedalRc.tick(mut sw: SwellPedalRc, x: f64) -> f64 {
+    let y_bass = (sw.g_bass * x + sw.s_bass) / (1.0 + sw.g_bass)
+    sw.s_bass = retake.instruments.flush_denormal(2.0 * y_bass - sw.s_bass)
+
+    let y_treb_lp = (sw.g_treb * x + sw.s_treb) / (1.0 + sw.g_treb)
+    sw.s_treb = retake.instruments.flush_denormal(2.0 * y_treb_lp - sw.s_treb)
+    let y_treb = x - y_treb_lp
+
+    let s = sw.swell
+    let contour = (1.0 - s) * (1.0 - s)
+    let gain = swell_broadband_gain(s)
+    // Closed pedal retains proportionally more bass (Fletcher-Munson loudness contour)
+    // and gently rolls off upper highs before the V4 expression recovery stage.
+    let shaped = x + y_bass * (0.42 * contour) - y_treb * (0.30 * contour)
+    shaped * gain
+}
+
+/// Hammond B-3 AO-28 Organ Tube Preamp (Organ Line Output stage).
+/// Signal path (mono, 2x oversampled):
+///   Input (scanner/bus) -> Swell Pedal RC -> V1/V2 12AX7 Triode Stage ->
+///   Coupling RC -> V4 12AU7 Driver Stage with Negative Feedback -> Organ Line Output Transformer.
+@derive(Copy)
+pub struct Ao28Preamp {
+    pub swell: SwellPedalRc,
+    pub stage1_12ax7: TriodeStage,
+    pub stage2_12au7: TriodeStage,
+    pub input_drive_v: f64,
+    pub nfb_beta: f64,
+    pub output_scale: f64,
+    // Output transformer coupling HPF (~26 Hz) + winding LPF (~10.5 kHz)
+    g_xfmr_hp: f64,
+    s_xfmr_hp: f64,
+    g_xfmr_lp: f64,
+    s_xfmr_lp: f64,
+    // 2x oversampling rate converter (shared circuit_rates.Oversampler2x)
+    os2: retake.instruments.circuit.Oversampler2x,
+}
+
+pub fn Ao28Preamp.new(swell_pos: f64, drive: f64) -> Ao28Preamp {
+    let os_fs = 2.0 * retake.instruments.RATE
+    let d = std.f64.clamp(drive, 0.0, 1.0)
+    // Stage 1: 12AX7 (B+ = 260V, Rp = 150 kOhm, Rk = 1.8 kOhm, Ck = 20 uF, Cc = 0.047 uF -> 470 kOhm)
+    let st1 = TriodeStage.new(tube_12ax7(), 260.0, 150000.0, 1800.0, 20.0e-6, 0.047e-6, 470000.0, os_fs)
+    // Stage 2: 12AU7 driver (B+ = 275V, Rp = 33 kOhm, Rk = 2.2 kOhm, Ck = 25 uF, Cc = 0.1 uF -> 100 kOhm)
+    let st2 = TriodeStage.new(tube_12au7(), 275.0, 33000.0, 2200.0, 25.0e-6, 0.1e-6, 100000.0, os_fs)
+    // Input level mapping into Stage 1 grid (Volts peak for unity normalized organ bus):
+    // Clean organ sits ~0.25 Vpk at 12AX7 grid; high drive pushes into asymmetric grid/plate saturation.
+    let input_drive_v = 0.24 + 0.95 * d + 1.65 * d * d
+    // Stage 2 negative feedback factor (stabilizes clean gain and output impedance)
+    let nfb_beta = 0.045
+    // Calibrated nominal output scale so normalized organ line out sits around ~0.3-1.0 for normal playing
+    let small_sig_gain = (st1.op.gm_q * (st1.op.rp_q * st1.op.r_plate / (st1.op.rp_q + st1.op.r_plate)))
+    let st2_gain = (st2.op.gm_q * (st2.op.rp_q * st2.op.r_plate / (st2.op.rp_q + st2.op.r_plate))) / (1.0 + nfb_beta * 10.0)
+    let nominal_chain = std.f64.max(10.0, small_sig_gain * 0.09 * st2_gain * (0.24 + 0.35 * d))
+    let output_scale = 1.0 / nominal_chain
+
+    Ao28Preamp {
+        swell: SwellPedalRc.new(swell_pos, os_fs),
+        stage1_12ax7: st1,
+        stage2_12au7: st2,
+        input_drive_v,
+        nfb_beta,
+        output_scale,
+        g_xfmr_hp: (retake.instruments.PI * 26.0 / os_fs).tan(),
+        s_xfmr_hp: 0.0,
+        g_xfmr_lp: (retake.instruments.PI * 10500.0 / os_fs).tan(),
+        s_xfmr_lp: 0.0,
+        os2: retake.instruments.circuit.Oversampler2x {},
+    }
+}
+
+pub fn Ao28Preamp.solver_stats(a: Ao28Preamp) -> retake.instruments.circuit.SolverStats {
+    let st = a.stage1_12ax7.stats
+    st.merge(a.stage2_12au7.stats)
+    st
+}
+
+pub fn Ao28Preamp.solver_failures(a: Ao28Preamp) -> u64 {
+    a.stage1_12ax7.stats.failures + a.stage2_12au7.stats.failures
+}
+
+@inline
+fn Ao28Preamp.tick_sub(mut a: Ao28Preamp, x_sub: f64) -> f64 {
+    let sw_out = a.swell.tick(x_sub)
+    let v1_out = a.stage1_12ax7.tick(sw_out * a.input_drive_v)
+    // Interstage voltage divider (~0.09) feeding 12AU7 driver grid with instantaneous
+    // negative feedback solved via 2-step contraction (zero 1-sample loop delay)
+    let v2_in_base = v1_out * 0.09
+    let st2_saved = a.stage2_12au7
+    let v2_out = a.stage2_12au7.tick(v2_in_base)
+    let v2_in_fb = v2_in_base + a.nfb_beta * v2_out
+    a.stage2_12au7 = st2_saved
+    v2_out = a.stage2_12au7.tick(v2_in_fb)
+
+    // Output transformer coupling (HP ~26 Hz, LP ~10.5 kHz)
+    let hp_lp = (a.g_xfmr_hp * v2_out + a.s_xfmr_hp) / (1.0 + a.g_xfmr_hp)
+    a.s_xfmr_hp = retake.instruments.flush_denormal(2.0 * hp_lp - a.s_xfmr_hp)
+    let ac = v2_out - hp_lp
+
+    let lp = (a.g_xfmr_lp * ac + a.s_xfmr_lp) / (1.0 + a.g_xfmr_lp)
+    a.s_xfmr_lp = retake.instruments.flush_denormal(2.0 * lp - a.s_xfmr_lp)
+
+    // Restore positive polarity after two inverting stages
+    lp * a.output_scale
+}
+
+/// Processes one 48 kHz mono sample through the AO-28 organ preamp -> organ line out.
+@inline
+pub fn Ao28Preamp.tick(mut a: Ao28Preamp, x: f64) -> f64 {
+    let subs = a.os2.upsample(x)
+    let y0 = a.tick_sub(subs[0])
+    let y1 = a.tick_sub(subs[1])
+    a.os2.decimate([y0, y1])
+}
+
+// --- Leslie 122 vs 147 Cabinet Power Amplifier ---
+
+/// Separate Leslie 122 or 147 Cabinet Power Amplifier:
+///   Input stage (122 balanced vs 147 unbalanced) -> 12AU7 phase splitter ->
+///   Push-pull 6550 output stage (shared 150 Ohm cathode bias, 430V B+, 310V OC3 screen) ->
+///   Output transformer load (Zaa = 3.4 kOhm reflected 16 Ohm speaker load).
+///
+/// Provisional supply sag and transformer iron core saturation are explicitly
+/// labeled and toggleable via `enable_provisional_sag_core` for clean electrical bench checks.
+@derive(Copy)
+pub struct LeslieCabinetAmp {
+    pub model: CabinetModel,
+    pub enable_provisional_sag_core: bool,
+    pub input_gain_v: f64,
+    pub body_warmth: f64,
+    // Input / phase-splitter 12AU7 stage
+    pub input_stage: TriodeStage,
+    pub splitter_imbalance: f64,
+    // Push-pull 6550 parameters & DC operating point
+    pub p6550: TubeParams,
+    pub pp_op: TubeOpPoint,
+    pub r_cathode_shared: f64,
+    pub z_plate_ac: f64,
+    // Shared cathode bypass cap (Rk = 150 Ohm || Ck = 25 uF via shared CapCompanion)
+    pub step_h: f64,
+    pub cap_k_pp: retake.instruments.circuit.CapCompanion,
+    // Warm-start plate voltages for exact 3x3 coupled push-pull Newton solver
+    pub v_pa: f64,
+    pub v_pb: f64,
+    // PROVISIONAL (unmeasured): B+ supply sag reservoir state
+    pub b_plus_nom: f64,
+    pub b_plus_curr: f64,
+    sag_coeff: f64,
+    // PROVISIONAL (unmeasured): Output transformer core low-frequency flux state
+    core_flux: f64,
+    core_hp_g: f64,
+    core_hp_s: f64,
+    // Post-transformer speaker coupling filter
+    out_hp_g: f64,
+    out_hp_s: f64,
+    out_lp_g: f64,
+    out_lp_s: f64,
+    pub output_scale: f64,
+    pub last_out: f64 = 0.0,
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+    os2: retake.instruments.circuit.Oversampler2x,
+}
+
+pub fn LeslieCabinetAmp.new(
+    model: CabinetModel,
+    drive: f64,
+    body_warmth: f64,
+    enable_provisional_sag_core: bool,
+) -> LeslieCabinetAmp {
+    let os_fs = 2.0 * retake.instruments.RATE
+    let h = 1.0 / os_fs
+    let d = std.f64.clamp(drive, 0.0, 1.0)
+    let warmth = std.f64.clamp(body_warmth, 0.0, 1.0)
+
+    // Leslie 122 vs 147 input stage differences:
+    // 122: balanced input (lower gain, symmetrical rejection, slightly wider coupling cap)
+    // 147: unbalanced 12AU7 single-ended input (+3.5 dB hotter, asymmetric input overload)
+    let is_147 = match model {
+        CabinetModel.Leslie147 => true,
+        CabinetModel.Leslie122 => false,
+    }
+    let in_cc = if is_147 { 0.022e-6 } else { 0.047e-6 }
+    let in_stage = TriodeStage.new(tube_12au7(), 310.0, 47000.0, 1500.0, 20.0e-6, in_cc, 220000.0, os_fs)
+
+    // Input sensitivity in Volts driving the 12AU7 input/splitter grid
+    let base_sens = if is_147 { 1.48 } else { 1.0 }
+    let input_gain_v = base_sens * (0.48 + 1.35 * d + 1.80 * d * d)
+    // Subtle documented phase-splitter plate/cathode imbalance (147 slightly more asymmetric)
+    let splitter_imbalance = if is_147 { 0.055 } else { 0.028 }
+
+    // 6550 push-pull stage: B+ = 430V, Vg2 = 310V, Rk_shared = 150 Ohm, Zaa = 3400 Ohm (Zp_ac = 850 Ohm/tube)
+    let p6550 = tube_6550()
+    let b_plus_nom = 430.0
+    let r_k_shared = 150.0
+    let pp_op = solve_pushpull_6550_dc_op(p6550, b_plus_nom, 140.0, r_k_shared)
+
+    // Provisional PSU reservoir time constant (~45 ms)
+    let sag_coeff = 1.0 - (-1.0 / (os_fs * 0.045)).exp()
+
+    LeslieCabinetAmp {
+        model,
+        enable_provisional_sag_core,
+        input_gain_v,
+        body_warmth: warmth,
+        input_stage: in_stage,
+        splitter_imbalance,
+        p6550,
+        pp_op,
+        r_cathode_shared: r_k_shared,
+        z_plate_ac: 850.0,
+        step_h: h,
+        cap_k_pp: retake.instruments.circuit.CapCompanion.new(25.0e-6, pp_op.vk_q),
+        v_pa: b_plus_nom,
+        v_pb: b_plus_nom,
+        b_plus_nom,
+        b_plus_curr: b_plus_nom,
+        sag_coeff,
+        core_flux: 0.0,
+        core_hp_g: (retake.instruments.PI * 180.0 / os_fs).tan(),
+        core_hp_s: 0.0,
+        out_hp_g: (retake.instruments.PI * 24.0 / os_fs).tan(),
+        out_hp_s: 0.0,
+        out_lp_g: (retake.instruments.PI * 9500.0 / os_fs).tan(),
+        out_lp_s: 0.0,
+        // Calibrated voltage-to-normalized cabinet drive scale (16 Ohm speaker bus)
+        output_scale: 1.0 / (165.0 * (0.65 + 0.55 * d)),
+        last_out: 0.0,
+        stats: retake.instruments.circuit.SolverStats {},
+        os2: retake.instruments.circuit.Oversampler2x {},
+    }
+}
+
+pub fn LeslieCabinetAmp.solver_stats(c: LeslieCabinetAmp) -> retake.instruments.circuit.SolverStats {
+    let st = c.input_stage.stats
+    st.merge(c.stats)
+    st
+}
+
+pub fn LeslieCabinetAmp.total_solver_failures(c: LeslieCabinetAmp) -> u64 {
+    c.input_stage.stats.failures + c.stats.failures
+}
+
+/// Exact 3x3 Schur-complement damped Newton solve for push-pull 6550 output stage.
+/// Returns `(converged, vp_a, vp_b, vk, ip_a, ip_b, iters, damped)`.
+@inline
+fn LeslieCabinetAmp.attempt_pp_step(
+    c: LeslieCabinetAmp,
+    vg_drive_a: f64,
+    vg_drive_b: f64,
+    b_plus: f64,
+    h: f64,
+) -> (bool, f64, f64, f64, f64, f64, u64, u64) {
+    let g_k_dc = 1.0 / c.r_cathode_shared
+    let g_ck = c.cap_k_pp.conductance(h)
+    let g_k_tot = g_k_dc + g_ck
+    let i_ck_hist = -c.cap_k_pp.history_current(h)
+    let zp = c.z_plate_ac
+    let inv_zp = 1.0 / zp
+    let i_q = c.pp_op.ip_q
+    let vp_max = b_plus + zp * i_q + 80.0
+
+    let vk = c.cap_k_pp.v_prev
+    let vp_a = std.f64.clamp(c.v_pa, 0.5, vp_max)
+    let vp_b = std.f64.clamp(c.v_pb, 0.5, vp_max)
+    let ip_a = i_q
+    let ip_b = i_q
+    let converged = false
+    let iters: u64 = 0
+    let damped: u64 = 0
+
+    for iter in 0..8u64 {
+        iters = iter + 1
+        let gc_a = grid_clamp_deriv(vg_drive_a - vk, c.p6550.r_grid_stop)
+        let gc_b = grid_clamp_deriv(vg_drive_b - vk, c.p6550.r_grid_stop)
+        let ev_a = tube_plate_current(c.p6550, gc_a.0, vp_a)
+        let ev_b = tube_plate_current(c.p6550, gc_b.0, vp_b)
+        ip_a = ev_a.0
+        ip_b = ev_b.0
+
+        // KCL residuals (Amps)
+        let fa = (vp_a - b_plus) * inv_zp + (ip_a - i_q)
+        let fb = (vp_b - b_plus) * inv_zp + (ip_b - i_q)
+        let fk = g_k_tot * vk - i_ck_hist - (ip_a + ip_b)
+
+        let norm = std.f64.max(fa.abs(), std.f64.max(fb.abs(), fk.abs()))
+        if !norm.is_finite() {
+            return (false, vp_a, vp_b, vk, ip_a, ip_b, iters, damped)
+        }
+        if norm < 1.0e-6 {
+            converged = true
+            break
+        }
+
+        // Exact 3x3 coupled Schur-complement Newton step
+        let gma = ev_a.1 * gc_a.1
+        let gmb = ev_b.1 * gc_b.1
+        let gpa = ev_a.2
+        let gpb = ev_b.2
+        let a1 = inv_zp + gpa
+        let b1 = inv_zp + gpb
+        let s_k = g_k_tot + gma * (inv_zp / a1) + gmb * (inv_zp / b1)
+        let r_k = -(fk + (gpa * fa) / a1 + (gpb * fb) / b1)
+
+        let dvk = r_k / s_k
+        let dvp_a = -(fa - gma * dvk) / a1
+        let dvp_b = -(fb - gmb * dvk) / b1
+
+        // Backtracking step cap only if step exceeds safe jump
+        let max_v = std.f64.max(dvp_a.abs(), dvp_b.abs())
+        let alpha: f64 = 1.0
+        if max_v > 140.0 {
+            alpha = 140.0 / max_v
+            damped += 1
+        }
+        if dvk.abs() * alpha > 20.0 {
+            alpha = std.f64.min(alpha, 20.0 / dvk.abs())
+            damped += 1
+        }
+
+        vp_a = std.f64.clamp(vp_a + alpha * dvp_a, 0.5, vp_max)
+        vp_b = std.f64.clamp(vp_b + alpha * dvp_b, 0.5, vp_max)
+        vk = std.f64.clamp(vk + alpha * dvk, 0.0, 110.0)
+    }
+
+    (converged && vk.is_finite() && vp_a.is_finite() && vp_b.is_finite(), vp_a, vp_b, vk, ip_a, ip_b, iters, damped)
+}
+
+@inline
+fn LeslieCabinetAmp.tick_sub(mut c: LeslieCabinetAmp, x_sub: f64) -> f64 {
+    // 1. Input stage (122 balanced symmetric conditioning vs 147 unbalanced single-ended 12AU7)
+    let v_split_in = match c.model {
+        CabinetModel.Leslie122 => {
+            let v_pos = c.input_stage.tick(x_sub * c.input_gain_v * 0.72)
+            v_pos * 1.15
+        },
+        CabinetModel.Leslie147 => {
+            c.input_stage.tick(x_sub * c.input_gain_v)
+        },
+    }
+
+    // 2. 12AU7 Phase Splitter -> complementary push/pull grid drives for 6550 pair
+    let drive_scale = 2.65
+    let vg_drive_a = v_split_in * drive_scale * (1.0 + c.splitter_imbalance)
+    let vg_drive_b = -v_split_in * drive_scale * (1.0 - c.splitter_imbalance)
+
+    // 3. Push-Pull 6550 Output Stage solved via exact 3x3 coupled Newton + 2-half-step retry
+    c.stats.solves += 1
+    let b_plus = if c.enable_provisional_sag_core { c.b_plus_curr } else { c.b_plus_nom }
+    let i_q = c.pp_op.ip_q
+
+    let r = c.attempt_pp_step(vg_drive_a, vg_drive_b, b_plus, c.step_h)
+    c.stats.total_iters += r.6
+    if r.6 > c.stats.max_iters_used { c.stats.max_iters_used = r.6 }
+    c.stats.damped_steps += r.7
+
+    let vp_a = r.1
+    let vp_b = r.2
+    let vk = r.3
+    let ip_a = r.4
+    let ip_b = r.5
+    let ok = r.0
+
+    if !ok {
+        // Two half-step retries from saved state
+        c.stats.half_step_retries += 1
+        let saved = c
+        let hh = 0.5 * c.step_h
+        let h1 = c.attempt_pp_step(vg_drive_a, vg_drive_b, b_plus, hh)
+        if h1.0 {
+            c.cap_k_pp.commit(h1.3, hh)
+            c.v_pa = h1.1
+            c.v_pb = h1.2
+            let h2 = c.attempt_pp_step(vg_drive_a, vg_drive_b, b_plus, hh)
+            if h2.0 {
+                vp_a = h2.1; vp_b = h2.2; vk = h2.3; ip_a = h2.4; ip_b = h2.5
+                c.cap_k_pp.commit(vk, hh)
+                c.v_pa = vp_a
+                c.v_pb = vp_b
+                ok = true
+            }
+        }
+        if !ok {
+            let st_stats = c.stats
+            c = saved
+            c.stats = st_stats
+            c.stats.failures += 1
+            c.last_out = retake.instruments.flush_denormal(c.last_out * 0.995)
+            return c.last_out
+        }
+    } else {
+        // Commit shared cathode bypass capacitor via shared CapCompanion
+        c.cap_k_pp.commit(vk, c.step_h)
+        c.v_pa = vp_a
+        c.v_pb = vp_b
+    }
+
+    // Push-pull differential output transformer primary voltage (cancels common-mode even harmonics)
+    let v_pri_diff = 0.5 * (vp_b - vp_a)
+
+    // 4. PROVISIONAL supply sag & transformer core saturation (toggleable for clean electrical bench)
+    let v_xfmr = v_pri_diff
+    if c.enable_provisional_sag_core {
+        // PROVISIONAL B+ sag: droop proportional to excess total push-pull cathode current
+        let excess_i = std.f64.max(0.0, (ip_a + ip_b) - 2.0 * i_q)
+        let target_b = std.f64.max(330.0, c.b_plus_nom - excess_i * 195.0)
+        c.b_plus_curr = retake.instruments.flush_denormal(c.b_plus_curr + c.sag_coeff * (target_b - c.b_plus_curr))
+
+        // PROVISIONAL output transformer iron core low-frequency saturation
+        let lf = (c.core_hp_g * v_pri_diff + c.core_hp_s) / (1.0 + c.core_hp_g)
+        c.core_hp_s = retake.instruments.flush_denormal(2.0 * lf - c.core_hp_s)
+        let hf = v_pri_diff - lf
+        let sat_knee = std.f64.max(120.0, 290.0 - 110.0 * c.body_warmth)
+        let lf_sat = sat_knee * (lf / sat_knee).tanh()
+        v_xfmr = hf + lf_sat
+    }
+
+    // 5. Output transformer secondary coupling bandwidth (24 Hz .. 9.5 kHz)
+    let out_lp_dc = (c.out_hp_g * v_xfmr + c.out_hp_s) / (1.0 + c.out_hp_g)
+    c.out_hp_s = retake.instruments.flush_denormal(2.0 * out_lp_dc - c.out_hp_s)
+    let ac_out = v_xfmr - out_lp_dc
+
+    let band_out = (c.out_lp_g * ac_out + c.out_lp_s) / (1.0 + c.out_lp_g)
+    c.out_lp_s = retake.instruments.flush_denormal(2.0 * band_out - c.out_lp_s)
+
+    c.last_out = retake.instruments.flush_denormal(band_out * c.output_scale)
+    c.last_out
+}
+
+/// Processes one 48 kHz mono sample through the Leslie 122/147 cabinet power amplifier.
+@inline
+pub fn LeslieCabinetAmp.tick(mut c: LeslieCabinetAmp, x: f64) -> f64 {
+    let subs = c.os2.upsample(x)
+    let y0 = c.tick_sub(subs[0])
+    let y1 = c.tick_sub(subs[1])
+    c.os2.decimate([y0, y1])
+}
+
+// --- Leslie 800 Hz Passive LC Crossover with Speaker Load ---
+
+/// Physical 2nd-order 800 Hz LC passive crossover network loaded by the 15" woofer
+/// and Jensen V21 compression horn driver voice-coil impedances (16 Ohm nominal).
+/// Solved with exact trapezoidal companion equations at 48 kHz.
+@derive(Copy)
+pub struct LeslieCrossover {
+    // Low-pass branch (L_lo = 4.5 mH series, C_lo = 8.8 uF shunt, R_woofer = 14.5 Ohm)
+    lp_g_l: f64,
+    lp_alpha_l: f64,
+    lp_g_c: f64,
+    lp_g_load: f64,
+    lp_v_out: f64,
+    lp_i_l: f64,
+    lp_i_c: f64,
+    // High-pass branch (C_hi = 8.8 uF series, L_hi = 4.5 mH shunt, R_horn = 15.0 Ohm)
+    hp_g_c: f64,
+    hp_g_l: f64,
+    hp_alpha_l: f64,
+    hp_g_load: f64,
+    hp_v_in_prev: f64,
+    hp_v_out: f64,
+    hp_i_c: f64,
+    hp_i_l: f64,
+    // Physical Jensen V21 horn acoustic HF rolloff (~6.4 kHz) & 15" woofer voice-coil Le rolloff
+    horn_roll: retake.instruments.Biquad,
+    woofer_le: retake.instruments.OnePole,
+}
+
+pub fn LeslieCrossover.new() -> LeslieCrossover {
+    let h = retake.instruments.INV_RATE
+    // Classic Leslie 122/147 800 Hz 16-Ohm LC crossover:
+    //   fc = 1 / (2*pi*sqrt(L*C)) = 1 / (2*pi*sqrt(4.5e-3 * 8.8e-6)) = 800.1 Hz!
+    //   Z0 = sqrt(L/C) = 22.6 Ohm -> Q = R/Z0 ~= 0.68-0.71 with 15-16 Ohm speaker loads (Butterworth-like!)
+    let l_x = 4.5e-3
+    let c_x = 8.8e-6
+    let r_coil = 0.45
+
+    let two_l_h = 2.0 * l_x / h
+    let g_l = 1.0 / (r_coil + two_l_h)
+    let alpha_l = (two_l_h - r_coil) / (two_l_h + r_coil)
+    let g_c = 2.0 * c_x / h
+
+    let hr = retake.instruments.Biquad {}
+    hr.set_lowpass(6400.0, 0.72)
+
+    LeslieCrossover {
+        lp_g_l: g_l,
+        lp_alpha_l: alpha_l,
+        lp_g_c: g_c,
+        lp_g_load: 1.0 / 15.5,
+        lp_v_out: 0.0,
+        lp_i_l: 0.0,
+        lp_i_c: 0.0,
+        hp_g_c: g_c,
+        hp_g_l: g_l,
+        hp_alpha_l: alpha_l,
+        hp_g_load: 1.0 / 16.0,
+        hp_v_in_prev: 0.0,
+        hp_v_out: 0.0,
+        hp_i_c: 0.0,
+        hp_i_l: 0.0,
+        horn_roll: hr,
+        woofer_le: retake.instruments.OnePole.new(1800.0),
+    }
+}
+
+/// Splits mono cabinet amplifier output into `(horn_band, drum_band)` (both mono).
+@inline
+pub fn LeslieCrossover.tick(mut xover: LeslieCrossover, v_in: f64) -> (f64, f64) {
+    // 1. Low-pass LC branch (series L_lo -> shunt C_lo || R_woofer):
+    //    i_L[n] = g_l*(v_in - v_out) + i_l_hist
+    //    i_C[n] = g_c*v_out - i_c_hist
+    //    KCL at v_out: i_L = i_C + g_load*v_out
+    //    => (g_l + g_c + g_load)*v_out = g_l*v_in + i_l_hist + i_c_hist
+    let lp_i_l_hist = xover.lp_g_l * (xover.hp_v_in_prev - xover.lp_v_out) + xover.lp_alpha_l * xover.lp_i_l
+    let lp_i_c_hist = xover.lp_g_c * xover.lp_v_out + xover.lp_i_c
+    let lp_v = (xover.lp_g_l * v_in + lp_i_l_hist + lp_i_c_hist) / (xover.lp_g_l + xover.lp_g_c + xover.lp_g_load)
+    xover.lp_i_l = retake.instruments.flush_denormal(xover.lp_g_l * (v_in - lp_v) + lp_i_l_hist)
+    xover.lp_i_c = retake.instruments.flush_denormal(xover.lp_g_c * lp_v - lp_i_c_hist)
+    xover.lp_v_out = retake.instruments.flush_denormal(lp_v)
+
+    // 2. High-pass LC branch (series C_hi -> shunt L_hi || R_horn):
+    //    v_c = v_in - v_out; i_C[n] = g_c*(v_in - v_out) - i_c_hist
+    //    i_L[n] = g_l*v_out + i_l_hist
+    //    KCL at v_out: i_C = i_L + g_load*v_out
+    //    => (g_c + g_l + g_load)*v_out = g_c*v_in - i_c_hist - i_l_hist
+    let hp_vc_prev = xover.hp_v_in_prev - xover.hp_v_out
+    let hp_i_c_hist = xover.hp_g_c * hp_vc_prev + xover.hp_i_c
+    let hp_i_l_hist = xover.hp_g_l * xover.hp_v_out + xover.hp_alpha_l * xover.hp_i_l
+    let hp_v = (xover.hp_g_c * v_in - hp_i_c_hist - hp_i_l_hist) / (xover.hp_g_c + xover.hp_g_l + xover.hp_g_load)
+    xover.hp_i_c = retake.instruments.flush_denormal(xover.hp_g_c * (v_in - hp_v) - hp_i_c_hist)
+    xover.hp_i_l = retake.instruments.flush_denormal(xover.hp_g_l * hp_v + hp_i_l_hist)
+    xover.hp_v_out = retake.instruments.flush_denormal(hp_v)
+    xover.hp_v_in_prev = v_in
+
+    // Apply physical driver voice-coil / acoustic horn bandwidth
+    let drum_band = xover.woofer_le.lp(xover.lp_v_out)
+    let horn_band = xover.horn_roll.process(xover.hp_v_out)
+    (horn_band, drum_band)
+}
+
+// --- Leslie Rotor Motor Inertia & Acoustic / Microphone / Optional Room Stage ---
+
+/// Physical motor speed inertia dynamics for horn (lightweight) and bass drum (heavy).
+@derive(Copy)
+pub struct LeslieRotorMotor {
+    pub target_speed: i64, // 0=Stop, 1=Slow (Chorale), 2=Fast (Tremolo)
+    pub horn_hz: f64,
+    pub drum_hz: f64,
+    pub horn_phase: f64,
+    pub drum_phase: f64,
+    // Target speeds in Hz (cycles/sec)
+    pub horn_slow_hz: f64 = 0.80,
+    pub horn_fast_hz: f64 = 6.67,
+    pub drum_slow_hz: f64 = 0.67,
+    pub drum_fast_hz: f64 = 5.70,
+    // Asymmetric mechanical acceleration / deceleration time constants (seconds)
+    pub horn_tau_accel: f64 = 0.65,
+    pub horn_tau_decel: f64 = 1.15,
+    pub drum_tau_accel: f64 = 2.60,
+    pub drum_tau_decel: f64 = 4.20,
+}
+
+pub fn LeslieRotorMotor.new(initial_speed: i64, init_horn_phase: f64, init_drum_phase: f64, mains_scale: f64) -> LeslieRotorMotor {
+    let ms = std.f64.clamp(mains_scale, 0.5, 1.5)
+    let m = LeslieRotorMotor {
+        target_speed: std.num.clamp(initial_speed, 0, 2),
+        horn_hz: 0.0,
+        drum_hz: 0.0,
+        horn_phase: retake.instruments.wrap_phase(init_horn_phase),
+        drum_phase: retake.instruments.wrap_phase(init_drum_phase),
+        horn_slow_hz: 0.80 * ms,
+        horn_fast_hz: 6.67 * ms,
+        drum_slow_hz: 0.67 * ms,
+        drum_fast_hz: 5.70 * ms,
+    }
+    m.horn_hz = m.target_horn_hz()
+    m.drum_hz = m.target_drum_hz()
+    m
+}
+
+pub fn LeslieRotorMotor.target_horn_hz(m: LeslieRotorMotor) -> f64 {
+    if m.target_speed <= 0 { 0.0 } else if m.target_speed == 1 { m.horn_slow_hz } else { m.horn_fast_hz }
+}
+
+pub fn LeslieRotorMotor.target_drum_hz(m: LeslieRotorMotor) -> f64 {
+    if m.target_speed <= 0 { 0.0 } else if m.target_speed == 1 { m.drum_slow_hz } else { m.drum_fast_hz }
+}
+
+pub fn LeslieRotorMotor.set_target_speed(mut m: LeslieRotorMotor, speed: i64) {
+    m.target_speed = std.num.clamp(speed, 0, 2)
+}
+
+/// Advances rotor speeds (inertia/acceleration) by `dt` seconds without advancing phase.
+@inline
+pub fn LeslieRotorMotor.step_speed(mut m: LeslieRotorMotor, dt: f64) {
+    let th = m.target_horn_hz()
+    let tau_h = if th >= m.horn_hz { m.horn_tau_accel } else { m.horn_tau_decel }
+    m.horn_hz += (1.0 - (-dt / tau_h).exp()) * (th - m.horn_hz)
+
+    let td = m.target_drum_hz()
+    let tau_d = if td >= m.drum_hz { m.drum_tau_accel } else { m.drum_tau_decel }
+    m.drum_hz += (1.0 - (-dt / tau_d).exp()) * (td - m.drum_hz)
+}
+
+/// Advances rotor phases by `dt` seconds at current speeds.
+@inline
+pub fn LeslieRotorMotor.step_phase(mut m: LeslieRotorMotor, dt: f64) {
+    m.horn_phase = retake.instruments.wrap_phase(m.horn_phase + m.horn_hz * dt)
+    // Drum rotates counter to the treble horn in classic Leslie 122/147 cabinets
+    m.drum_phase = retake.instruments.wrap_phase(m.drum_phase - m.drum_hz * dt)
+}
+
+/// Advances both rotor speeds (inertia/acceleration) and phases by `dt` seconds.
+@inline
+pub fn LeslieRotorMotor.step(mut m: LeslieRotorMotor, dt: f64) {
+    m.step_speed(dt)
+    m.step_phase(dt)
+}
+
+/// Optional early-reflection studio room layer (cleanly bypassable for close-mic/electrical tests).
+pub struct LeslieRoomLayer {
+    pub enabled: bool,
+    pub wet_mix: f64,
+    del_l: retake.instruments.DelayLine,
+    del_r: retake.instruments.DelayLine,
+    lp_l: retake.instruments.OnePole,
+    lp_r: retake.instruments.OnePole,
+}
+
+pub fn LeslieRoomLayer.new(enabled: bool, wet_mix: f64) -> LeslieRoomLayer {
+    LeslieRoomLayer {
+        enabled,
+        wet_mix: std.f64.clamp(wet_mix, 0.0, 0.6),
+        del_l: retake.instruments.DelayLine.new(2048),
+        del_r: retake.instruments.DelayLine.new(2048),
+        lp_l: retake.instruments.OnePole.new(4200.0),
+        lp_r: retake.instruments.OnePole.new(3900.0),
+    }
+}
+
+@inline
+pub fn LeslieRoomLayer.tick(mut r: LeslieRoomLayer, in_l: f64, in_r: f64) -> (f64, f64) {
+    if !r.enabled || r.wet_mix <= 1.0e-6 {
+        return (in_l, in_r)
+    }
+    // 4 early studio cabinet-wall reflections (5.4 ms, 11.8 ms, 17.3 ms, 24.1 ms)
+    let fb_l = r.lp_l.lp(in_l + 0.32 * r.del_r.read_linear(830.0))
+    let fb_r = r.lp_r.lp(in_r + 0.32 * r.del_l.read_linear(1157.0))
+    r.del_l.write(fb_l)
+    r.del_r.write(fb_r)
+
+    let er_l = 0.45 * r.del_l.read_linear(259.0) + 0.35 * r.del_r.read_linear(566.0) + 0.25 * r.del_l.read_linear(1157.0)
+    let er_r = 0.45 * r.del_r.read_linear(298.0) + 0.35 * r.del_l.read_linear(612.0) + 0.25 * r.del_r.read_linear(1084.0)
+    (in_l + r.wet_mix * er_l, in_r + r.wet_mix * er_r)
+}
+
+/// Complete Leslie acoustic projection stage: takes mono `(horn_band, drum_band)` from the
+/// crossover and projects through stationary or rotating horn/drum directional lobes,
+/// geometric Doppler propagation delays, stereo microphone pair, and optional room layer.
+pub struct LeslieAcoustics {
+    pub bypass: bool,
+    pub motor: LeslieRotorMotor,
+    pub horn_level: f64,
+    pub mic_dist_m: f64,
+    pub mic_half_angle_rad: f64,
+    pub stereo_width: f64,
+    pub room: LeslieRoomLayer,
+    horn_del: retake.instruments.DelayLine,
+    drum_del: retake.instruments.DelayLine,
+    horn_disp_l: f64 = 0.0,
+    horn_disp_r: f64 = 0.0,
+    drum_disp_l: f64 = 0.0,
+    drum_disp_r: f64 = 0.0,
+    hc_l: f64 = 0.3,
+    hc_r: f64 = 0.3,
+    dc_l: f64 = 0.1,
+    dc_r: f64 = 0.1,
+    ctrl_cnt: u64 = 0,
+}
+
+pub fn LeslieAcoustics.new(
+    bypass: bool,
+    initial_speed: i64,
+    horn_level: f64,
+    mic_dist_norm: f64,
+    stereo_width: f64,
+    seed_phase: f64,
+    mains_scale: f64,
+    enable_room: bool,
+) -> LeslieAcoustics {
+    let md = std.f64.clamp(mic_dist_norm, 0.0, 1.0)
+    let sw = std.f64.clamp(stereo_width, 0.0, 1.0)
+    LeslieAcoustics {
+        bypass,
+        motor: LeslieRotorMotor.new(
+            initial_speed,
+            retake.instruments.wrap_phase(0.12 + seed_phase * 0.25),
+            retake.instruments.wrap_phase(0.67 + seed_phase * 0.25),
+            mains_scale,
+        ),
+        horn_level: std.f64.clamp(horn_level, 0.0, 1.0),
+        mic_dist_m: 0.42 + 0.95 * md,
+        mic_half_angle_rad: 0.15 + 1.05 * sw,
+        stereo_width: sw,
+        room: LeslieRoomLayer.new(enable_room, if enable_room { 0.18 } else { 0.0 }),
+        horn_del: retake.instruments.DelayLine.new(512),
+        drum_del: retake.instruments.DelayLine.new(512),
+    }
+}
+
+/// Sets stationary horn & drum angles in radians and stops motors (for stationary angular bench checks).
+pub fn LeslieAcoustics.set_stationary_angles(mut l: LeslieAcoustics, horn_rad: f64, drum_rad: f64) {
+    l.motor.target_speed = 0
+    l.motor.horn_hz = 0.0
+    l.motor.drum_hz = 0.0
+    l.motor.horn_phase = retake.instruments.wrap_phase(horn_rad / retake.instruments.TAU)
+    l.motor.drum_phase = retake.instruments.wrap_phase(drum_rad / retake.instruments.TAU)
+}
+
+/// Sets explicit microphone distance (meters) and stereo half-angle (radians) for unseen mic geometry tests.
+pub fn LeslieAcoustics.set_mic_geometry(mut l: LeslieAcoustics, dist_m: f64, half_angle_rad: f64) {
+    l.mic_dist_m = std.f64.clamp(dist_m, 0.28, 3.0)
+    l.mic_half_angle_rad = std.f64.clamp(half_angle_rad, 0.0, 1.55)
+}
+
+/// Computes geometric propagation distance (m) and sample delay from rotor radius `r_m` at relative angle `cos_th`.
+@inline
+pub fn rotor_propagation_delay_samples(mic_dist_m: f64, radius_m: f64, cos_th: f64) -> (f64, f64) {
+    let dist = (mic_dist_m * mic_dist_m + radius_m * radius_m - 2.0 * mic_dist_m * radius_m * cos_th).sqrt()
+    let base_dist = std.f64.max(0.05, mic_dist_m - radius_m)
+    let m2s = retake.instruments.RATE / 343.0
+    let delay_samples = (dist - base_dist) * m2s + 4.0
+    (dist, delay_samples)
+}
+
+/// Projects mono `(horn_band, drum_band)` into stereo microphone pair `(mic_left, mic_right)`.
+@inline
+pub fn LeslieAcoustics.tick(mut l: LeslieAcoustics, horn_band: f64, drum_band: f64) -> (f64, f64) {
+    if l.bypass {
+        let mono = horn_band + drum_band
+        return (mono, mono)
+    }
+
+    // Advance motor speed inertia every 8 samples, and rotor phases continuously every sample
+    if l.ctrl_cnt % 8 == 0 {
+        l.motor.step_speed(8.0 * retake.instruments.INV_RATE)
+    }
+    l.motor.step_phase(retake.instruments.INV_RATE)
+
+    l.horn_del.write(horn_band)
+    l.drum_del.write(drum_band)
+
+    let ha = l.motor.horn_phase * retake.instruments.TAU
+    let da = l.motor.drum_phase * retake.instruments.TAU
+    let mic_d = l.mic_dist_m
+    let half_a = l.mic_half_angle_rad
+
+    // Horn geometry (radius 0.185 m)
+    let cos_hl = (ha + half_a).cos()
+    let cos_hr = (ha - half_a).cos()
+    let g_hl = rotor_propagation_delay_samples(mic_d, 0.185, cos_hl)
+    let g_hr = rotor_propagation_delay_samples(mic_d, 0.185, cos_hr)
+    let on_hl = 0.5 + 0.5 * cos_hl
+    let on_hr = 0.5 + 0.5 * cos_hr
+
+    // Drum geometry (radius 0.215 m)
+    let cos_dl = (da + half_a * 0.85).cos()
+    let cos_dr = (da - half_a * 0.85).cos()
+    let g_dl = rotor_propagation_delay_samples(mic_d, 0.215, cos_dl)
+    let g_dr = rotor_propagation_delay_samples(mic_d, 0.215, cos_dr)
+    let on_dl = 0.5 + 0.5 * cos_dl
+    let on_dr = 0.5 + 0.5 * cos_dr
+
+    let h_l = l.horn_del.read_hermite(g_hl.1)
+    let h_r = l.horn_del.read_hermite(g_hr.1)
+    let dr_l = l.drum_del.read_hermite(g_dl.1)
+    let dr_r = l.drum_del.read_hermite(g_dr.1)
+
+    // Inverse-distance + directional radiation lobes (stronger directional focus closer to cabinet)
+    let dist_norm = std.f64.clamp((mic_d - 0.42) / 0.95, 0.0, 1.0)
+    let am_d = 1.0 - 0.40 * dist_norm
+    let inv_d_hl = mic_d / g_hl.0
+    let inv_d_hr = mic_d / g_hr.0
+    let inv_d_dl = mic_d / g_dl.0
+    let inv_d_dr = mic_d / g_dr.0
+
+    let hlobe_l = ((1.0 - 0.60 * am_d) + (0.60 * am_d) * (on_hl * on_hl * 0.84 + 0.16 * (1.0 - on_hl))) * inv_d_hl
+    let hlobe_r = ((1.0 - 0.60 * am_d) + (0.60 * am_d) * (on_hr * on_hr * 0.84 + 0.16 * (1.0 - on_hr))) * inv_d_hr
+    let dlobe_l = ((1.0 - 0.34 * am_d) + (0.34 * am_d) * on_dl) * inv_d_dl
+    let dlobe_r = ((1.0 - 0.34 * am_d) + (0.34 * am_d) * on_dr) * inv_d_dr
+
+    if l.ctrl_cnt % 8 == 0 {
+        l.hc_l = 1.0 - (-retake.instruments.TAU * (1900.0 + 8200.0 * on_hl * on_hl) * retake.instruments.INV_RATE).exp()
+        l.hc_r = 1.0 - (-retake.instruments.TAU * (1900.0 + 8200.0 * on_hr * on_hr) * retake.instruments.INV_RATE).exp()
+        l.dc_l = 1.0 - (-retake.instruments.TAU * (420.0 + 720.0 * on_dl) * retake.instruments.INV_RATE).exp()
+        l.dc_r = 1.0 - (-retake.instruments.TAU * (420.0 + 720.0 * on_dr) * retake.instruments.INV_RATE).exp()
+    }
+    l.ctrl_cnt += 1
+
+    l.horn_disp_l = retake.instruments.flush_denormal(l.horn_disp_l + l.hc_l * (h_l - l.horn_disp_l))
+    l.horn_disp_r = retake.instruments.flush_denormal(l.horn_disp_r + l.hc_r * (h_r - l.horn_disp_r))
+    l.drum_disp_l = retake.instruments.flush_denormal(l.drum_disp_l + l.dc_l * (dr_l - l.drum_disp_l))
+    l.drum_disp_r = retake.instruments.flush_denormal(l.drum_disp_r + l.dc_r * (dr_r - l.drum_disp_r))
+
+    let h_gain = (0.72 + 1.35 * l.horn_level) * 0.88
+    let d_gain = (1.18 - 0.52 * l.horn_level) * 0.80
+    let wl = l.drum_disp_l * dlobe_l * d_gain + l.horn_disp_l * hlobe_l * h_gain
+    let wr = l.drum_disp_r * dlobe_r * d_gain + l.horn_disp_r * hlobe_r * h_gain
+
+    let mid = 0.5 * (wl + wr)
+    let side = 0.5 * (wl - wr) * (0.15 + 0.95 * l.stereo_width)
+    let mic_l = mid + side
+    let mic_r = mid - side
+
+    l.room.tick(mic_l, mic_r)
+}

@@ -1,0 +1,178 @@
+namespace retake.instruments.breakbeat
+
+/// The factory kit must render in pure Kit.play, without filesystem access.
+priv fn digit(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return c - 65 }
+    if c >= 97 && c <= 122 { return c - 97 + 26 }
+    if c >= 48 && c <= 57 { return c - 48 + 52 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    0
+}
+
+pub fn add_wav(mut bank: retake.instruments.sampler.Bank, name: str, data: [u8]) {
+    let bytes: Vec<u8> = Vec.with_capacity(data.len() / 4 * 3)
+    for i in 0..(data.len() / 4) {
+        let j = 4 * i
+        let a = digit(data[j])
+        let b = digit(data[j + 1])
+        let c = digit(data[j + 2])
+        let d = digit(data[j + 3])
+        bytes.push((a << 2) | (b >> 4))
+        if data[j + 2] != 61 { bytes.push(((b & 15) << 4) | (c >> 2)) }
+        if data[j + 3] != 61 { bytes.push(((c & 3) << 6) | d) }
+    }
+    if retake.instruments.sampler.decode_wav(bytes) is .Some(hit) {
+        bank.insert(name, hit)
+    }
+}
+
+pub fn play(t: retake.engine.Trigger, cached: Option<retake.instruments.sampler.Bank>) -> Option<retake.engine.Sound> {
+    // Live preparation may cache only the first drum, then request the
+    // other keys of that lane. Decode the missing pair on demand.
+    if cached is .Some(bank) {
+        if sampled(t, bank) is .Some(hit) { return .Some(hit) }
+    }
+    sampled(t, load([t.sound.clone()]))
+}
+
+priv fn sampled(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> Option<retake.engine.Sound> {
+    if t.sound == "rt_brk_clav" && bank.find("clav_63") is .Some(_) { return .Some(pluck_voice(t, bank)) }
+    if t.sound == "rt_brk_ep" && bank.find("ep_46") is .Some(_) { return .Some(chords_voice(t, bank)) }
+    if t.sound == "rt_brk_kick" { return strike(t, bank, "kick", 0.98) }
+    if t.sound == "rt_brk_clap" { return strike(t, bank, "clap", 1.08) }
+    if t.sound == "rt_brk_ghost" { return strike(t, bank, "snare", 1.15) }
+    if t.sound == "rt_brk_hat" { return strike(t, bank, "hat", 1.16) }
+    if t.sound == "rt_brk_hat_open" { return strike(t, bank, "hat_open", 1.2) }
+    if t.sound == "rt_brk_bass" && bank.find("f_hold") is .Some(_) {
+        return .Some(bass_voice(t, bank))
+    }
+    .None
+}
+
+/// Keep the same performance on every render. Play at native rate so the
+/// kick sweep and stereo transients survive even on unpitched triggers.
+priv fn strike(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, name: str, trim: f64) -> Option<retake.engine.Sound> {
+    let variant = t.seed % 2
+    let .Some(idx) = bank.find("${name}_${variant}") else { return .None }
+    let hit = bank.samples[idx]
+    let out = retake.engine.Sound.new_capped(hit.seconds(), t.max_frames)
+    let gain = trim * t.gain
+    let peak: f64 = 0.0
+    for i in 0..out.frames() {
+        let left = hit.pcm[2 * i].to_f64() * gain
+        let right = hit.pcm[2 * i + 1].to_f64() * gain
+        out.set(i, left, right)
+        peak = std.f64.max(peak * 0.998, std.f64.max(left.abs(), right.abs()))
+        out.trace("level", "", i, peak)
+    }
+    .Some(out)
+}
+
+/// Choose the nearest recorded key. Downbeats swell into the kick, while
+/// offbeat notes start at full sustain. The upper register has its own plucks.
+priv fn bass_voice(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> retake.engine.Sound {
+    let key = retake.instruments.hz_to_midi(t.frequency(58.27)).round()
+    let beats = t.gate / std.f64.max(0.001, t.beat)
+    let push = t.gain > 0.65
+    let root: f64 = 29.0
+    let name = "f_hold"
+    if key <= 29.0 {
+        if push { name = "f_push" }
+        else if beats > 0.6 && t.gain < 0.58 { name = "f_touch" }
+    } else if key <= 31.0 {
+        root = 30.0
+        name = "fs_hold"
+        if push { name = "fs_push" }
+        else if beats > 0.6 {
+            name = if t.gain < 0.58 { "fs_soft" } else { "fs_turn" }
+        }
+    } else if key <= 33.0 {
+        root = 32.0
+        name = "gs"
+    } else if key == 34.0 {
+        root = 34.0
+        name = "as_hold"
+        if beats < 0.35 { name = "as_skip" }
+        else if push { name = if beats > 0.6 { "as_mute" } else { "as_push" } }
+        else if beats > 0.88 { name = "as_intro" }
+        else if beats > 0.6 { name = "as_soft" }
+    } else if key <= 38.0 {
+        root = 35.0
+        name = "b"
+    } else if key <= 44.0 {
+        root = 42.0
+        name = if t.gain > 0.73 { "fs_pop" } else { "fs_light" }
+    } else if key <= 46.0 {
+        root = 46.0
+        name = if t.gain > 0.73 { "as_pop" } else { "as_light" }
+    } else {
+        root = 47.0
+        name = "b_pop"
+    }
+    // Cuts end in phase with their midpoint after a 12 ms overlap.
+    let out = retake.instruments.sampler.play_bank(t, bank, name, retake.instruments.sampler.Patch {
+        root_hz: retake.instruments.midi_to_hz(root),
+        loop_mode: .Forward, loop_start: 0.5, loop_xfade_ms: 12.0,
+        attack: 0.0025, release: 0.025, output_gain: 0.986,
+    })
+    // The chosen cuts have less string attack than the full stem. Lift the
+    // residual above a 1.8 kHz low-pass, keeping the fundamental intact.
+    let alpha = 1.0 - (-std.f64.TAU * 1800.0 * retake.instruments.INV_RATE).exp()
+    let low_l: f64 = 0.0
+    let low_r: f64 = 0.0
+    for i in 0..out.frames() {
+        let l = out.samples[2 * i].to_f64()
+        let r = out.samples[2 * i + 1].to_f64()
+        low_l += alpha * (l - low_l)
+        low_r += alpha * (r - low_r)
+        out.set(i, l + 0.8 * (l - low_l), r + 0.8 * (r - low_r))
+    }
+    out
+}
+
+/// Use separate roots inside each chord so edits and live keys retain their pitch.
+pub fn pluck_voice(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> retake.engine.Sound {
+    keys(t, bank, "clav", [63, 65, 68, 70, 72, 73, 75, 77], false)
+}
+
+pub fn chords_voice(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> retake.engine.Sound {
+    keys(t, bank, "ep", [46, 54, 56, 60, 61, 63, 65, 68, 70, 72], true)
+}
+
+priv fn keys(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, prefix: str, roots: [u64], sustain: bool) -> retake.engine.Sound {
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let release = if sustain { 0.20 } else { 0.05 }
+    let out = retake.engine.Sound.new_capped(t.gate + release + 0.01, t.max_frames)
+    let norm = 1.0 / pitches.len().to_f64().sqrt()
+    let loudest: u64 = 1
+    for v in t.velocities { loudest = std.num.max(loudest, v) }
+    for k in 0..pitches.len() {
+        let hz = pitches[k]
+        let note = retake.instruments.hz_to_midi(hz)
+        let root = roots[0]
+        for r in roots {
+            if (r.to_f64() - note).abs() < (root.to_f64() - note).abs() { root = r }
+        }
+        let velocity = if k < t.velocities.len() { t.velocities[k].to_f64() / loudest.to_f64() } else { 1.0 }
+        let single = retake.engine.Trigger { hz: [hz], velocities: [], gain: t.gain * norm * velocity, ..t.clone() }
+        let sound = retake.instruments.sampler.play_bank(single, bank, "${prefix}_${root}", retake.instruments.sampler.Patch {
+            root_hz: retake.instruments.midi_to_hz(root.to_f64()),
+            loop_mode: if sustain { .Forward } else { .OneShot },
+            loop_start: 0.5, loop_xfade_ms: 25.0,
+            attack: 0.001, release, output_gain: if sustain { 0.956 } else { 0.994 },
+        })
+        for i in 0..std.num.min(out.frames(), sound.frames()) {
+            out.samples[2 * i] += sound.samples[2 * i]
+            out.samples[2 * i + 1] += sound.samples[2 * i + 1]
+            if pitches.len() == 1 { out.trace("pitch", "Hz", i, hz) }
+            else { out.trace_note(k, "pitch", "Hz", i, hz) }
+        }
+    }
+    let peak: f64 = 0.0
+    for i in 0..out.frames() {
+        peak = std.f64.max(peak * 0.998, std.f64.max(out.samples[2 * i].to_f64().abs(), out.samples[2 * i + 1].to_f64().abs()))
+        out.trace("level", "", i, peak)
+    }
+    out
+}

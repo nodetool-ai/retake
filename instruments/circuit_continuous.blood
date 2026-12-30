@@ -1,0 +1,752 @@
+namespace retake.instruments.circuit
+
+// Explicit continuous lane processor prototype (isolated from `engine/render.blood` and `checks/reach.blood`):
+// - Time-ordered note-on, note-off, controller, pitch-bend, and sustain events
+// - Stable physical voice allocation (fixed unit/voice component trims + deterministic voice stealing)
+// - Persistent shared nonlinear stereo bus & modulated delay/effect tail
+// - Serialisable checkpoint save/restore (`@derive(std.Json)`) for seek and replay
+// - Cache invalidation tied to `ModelProfile.cache_key()`
+// - Reach-safe isolation: zero global state; explicit audible dependency interval checks
+
+pub const CONTINUOUS_MAX_VOICES: u64 = 8
+pub const CONTINUOUS_BUS_DELAY_LEN: u64 = 2048 // ~42.7 ms stereo chorus/effect tail buffer
+
+/// Event kinds accepted by `ContinuousLane`.
+@derive(Copy, std.Eq)
+pub enum LaneEventKind {
+    NoteOn,
+    NoteOff,
+    /// MIDI CC change (`key` = CC number: 1 mod, 7 vol, 11 expr, 64 sustain, 71 res, 74 cutoff; `value` in [0, 1]).
+    Control,
+    /// Pitch bend (`value` in [-1, +1], default +-2 semitones).
+    PitchBend,
+    AllNotesOff,
+}
+
+/// Time-stamped performance event on a continuous instrument lane.
+@derive(Copy)
+pub struct LaneEvent {
+    /// Exact host sample index (48 kHz).
+    pub frame: u64 = 0,
+    /// Deterministic tie-breaker for simultaneous events at the same frame.
+    pub seq: u64 = 0,
+    pub kind: LaneEventKind = .NoteOn,
+    /// MIDI key number (for NoteOn/NoteOff) or CC number (for Control).
+    pub key: u64 = 60,
+    /// Target pitch in Hz (for NoteOn).
+    pub hz: f64 = 261.6255653005986,
+    /// Normalized note velocity in [0, 1] (for NoteOn).
+    pub velocity: f64 = 0.8,
+    /// Normalized controller value in [0, 1] or pitch bend in [-1, +1].
+    pub value: f64 = 0.0,
+    /// Event-specific seed (used only for event-local variation such as contact timing).
+    pub event_seed: u64 = 0,
+}
+
+pub fn LaneEvent.note_on(
+    frame: u64, seq: u64, key: u64, hz: f64, velocity: f64, event_seed: u64 = 0,
+) -> LaneEvent {
+    LaneEvent { frame, seq, kind: .NoteOn, key, hz, velocity: std.f64.clamp(velocity, 0.0, 1.0), event_seed }
+}
+
+pub fn LaneEvent.note_off(frame: u64, seq: u64, key: u64) -> LaneEvent {
+    LaneEvent { frame, seq, kind: .NoteOff, key }
+}
+
+pub fn LaneEvent.control(frame: u64, seq: u64, cc: u64, value: f64) -> LaneEvent {
+    LaneEvent { frame, seq, kind: .Control, key: cc, value: std.f64.clamp(value, 0.0, 1.0) }
+}
+
+pub fn LaneEvent.pitch_bend(frame: u64, seq: u64, value: f64) -> LaneEvent {
+    LaneEvent { frame, seq, kind: .PitchBend, value: std.f64.clamp(value, -1.0, 1.0) }
+}
+
+pub fn LaneEvent.all_notes_off(frame: u64, seq: u64) -> LaneEvent {
+    LaneEvent { frame, seq, kind: .AllNotesOff }
+}
+
+/// Sorts events strictly by `(frame, seq)` in deterministic ascending order.
+pub fn sort_lane_events(mut events: Vec<LaneEvent>) {
+    events.sort_by { a, b =>
+        if a.frame != b.frame {
+            a.frame.cmp(b.frame)
+        } else {
+            a.seq.cmp(b.seq)
+        }
+    }
+}
+
+/// Voice allocation policy for `ContinuousLane`.
+@derive(Copy, std.Eq)
+pub enum AllocMode {
+    /// Polyphonic allocation: reuse same key, else inactive voice, else oldest released, else oldest active.
+    PolyOldestSteal,
+    /// Monophonic last-note priority on physical voice 0.
+    MonoLastNote,
+}
+
+/// Explicit preview classification (per `component-modelling.md` Section C).
+@derive(Copy, std.Eq)
+pub enum PreviewLabel {
+    /// Isolated per-key prepared render (cannot reflect shared voice stealing or running rotor/bus phase).
+    IsolatedPreparedKey,
+    /// Rendered through the stateful `ContinuousLane` processor.
+    ContinuousStateful,
+}
+
+/// Audible dependency interval `[from_frame, to_frame)` of an edit on a continuous lane.
+@derive(Copy, std.Eq)
+pub struct DependencyInterval {
+    pub from_frame: u64 = 0,
+    pub to_frame: u64 = 0,
+}
+
+/// Computes the audible dependency interval for an edit spanning `[edit_from, edit_to)`
+/// on a continuous instrument whose maximum ring/effect tail is `max_tail_frames`.
+pub fn audible_dependency_interval(edit_from: u64, edit_to: u64, max_tail_frames: u64) -> DependencyInterval {
+    let hi = if edit_to >= edit_from { edit_to } else { edit_from }
+    DependencyInterval { from_frame: edit_from, to_frame: hi + max_tail_frames }
+}
+
+/// Returns true iff the edit's audible dependency interval stays strictly inside the authorised reach
+/// `[auth_from, auth_to)`. When false, continuous mode MUST remain off for that edit to preserve reach checks.
+pub fn continuous_allowed_for_edit(dep: DependencyInterval, auth_from: u64, auth_to: u64) -> bool {
+    dep.from_frame >= auth_from && dep.to_frame <= auth_to
+}
+
+/// Checks exact bit-for-bit equality of two interleaved stereo buffers across `[0, up_to_frames)`.
+pub fn lane_isolation_equal(a: [f32], b: [f32], up_to_frames: u64) -> bool {
+    let n = up_to_frames * 2
+    if a.len() < n || b.len() < n { return false }
+    for i in 0..n {
+        if a[i].to_bits() != b[i].to_bits() { return false }
+    }
+    true
+}
+
+// ============================================================================
+// Serialisable Checkpoint Snapshots
+// ============================================================================
+
+/// Serialisable snapshot of one physical voice slot (held keys, oscillator phase,
+/// clock fraction, envelope, filter capacitor history, and per-voice RNG state).
+@derive(std.Json)
+pub struct VoiceSnapshot {
+    pub voice_idx: u64 = 0,
+    pub active: bool = false,
+    pub held: bool = false,
+    pub sustained: bool = false,
+    pub key: u64 = 0,
+    pub age_frame: u64 = 0,
+    pub hz: f64 = 261.6255653005986,
+    pub velocity: f64 = 0.0,
+    pub phase: f64 = 0.0,
+    pub clock_frac: f64 = 0.0,
+    pub env_stage: i64 = 0,
+    pub env_level: f64 = 0.0,
+    pub cap_v: f64 = 0.0,
+    pub cap_i: f64 = 0.0,
+    pub rng_state: u64 = 1,
+}
+
+/// Serialisable snapshot of the persistent shared stereo bus, modulation/rotor phase,
+/// nonlinear bus capacitor history, and stereo effect delay tails.
+@derive(std.Json)
+pub struct BusSnapshot {
+    pub lfo_phase: f64 = 0.0,
+    pub rotor_speed: f64 = 0.0,
+    pub bus_cap_l_v: f64 = 0.0,
+    pub bus_cap_l_i: f64 = 0.0,
+    pub bus_cap_r_v: f64 = 0.0,
+    pub bus_cap_r_i: f64 = 0.0,
+    pub bus_x_l: f64 = 0.0,
+    pub bus_x_r: f64 = 0.0,
+    pub delay_l: Vec<f64> = [],
+    pub delay_r: Vec<f64> = [],
+    pub delay_write: u64 = 0,
+    pub bus_rng_state: u64 = 1,
+}
+
+/// Complete serialisable checkpoint of a `ContinuousLane` for transport seek and replay.
+@derive(std.Json)
+pub struct ContinuousCheckpoint {
+    pub frame: u64 = 0,
+    pub profile_cache_key: u64 = 0,
+    pub model_version: u32 = 1,
+    pub sustain_pedal: bool = false,
+    pub cutoff_cc: f64 = 0.65,
+    pub resonance_cc: f64 = 0.2,
+    pub mod_cc: f64 = 0.0,
+    pub volume_cc: f64 = 1.0,
+    pub expression_cc: f64 = 1.0,
+    pub pitch_bend: f64 = 0.0,
+    pub cutoff_smooth: f64 = 0.65,
+    pub res_smooth: f64 = 0.2,
+    pub vol_smooth: f64 = 1.0,
+    pub voices: Vec<VoiceSnapshot> = [],
+    pub bus: BusSnapshot = BusSnapshot {},
+    pub voices_stolen: u64 = 0,
+    pub solver_solves: u64 = 0,
+    pub solver_failures: u64 = 0,
+}
+
+pub fn ContinuousCheckpoint.to_json(cp: ContinuousCheckpoint) -> str {
+    std.json.encode(cp)
+}
+
+pub fn ContinuousCheckpoint.from_json(text: str) -> ContinuousCheckpoint fails { std.json.Bad } {
+    std.json.decode<ContinuousCheckpoint>(text)?
+}
+
+// ============================================================================
+// Internal Physical Voice & Persistent Shared Bus
+// ============================================================================
+
+@derive(Copy)
+priv struct ContinuousVoice {
+    voice_idx: u64 = 0,
+    active: bool = false,
+    held: bool = false,
+    sustained: bool = false,
+    key: u64 = 0,
+    age_frame: u64 = 0,
+    hz: f64 = 261.6255653005986,
+    velocity: f64 = 0.0,
+    phase: f64 = 0.0,
+    clock_frac: f64 = 0.0,
+    env_stage: i64 = 0, // 0=idle, 1=attack, 2=decay/sustain, 3=release
+    env_level: f64 = 0.0,
+    /// Fixed per-voice physical trims derived from (unit_seed, voice_idx, component_id).
+    pitch_trim: f64 = 1.0,
+    cutoff_trim: f64 = 1.0,
+    /// Voice filter trapezoidal capacitor companion (10 nF nominal).
+    cap: CapCompanion = CapCompanion { c: 10.0e-9, v_prev: 0.0, i_prev: 0.0 },
+    rng: retake.engine.Rng = retake.engine.Rng { state: 1 },
+}
+
+priv fn ContinuousVoice.new(profile: ModelProfile, voice_idx: u64) -> ContinuousVoice {
+    let pitch_trim = component_spread(profile.unit_seed, voice_idx, 101, 0.0025, profile.tolerance_scale)
+    let cutoff_trim = component_spread(profile.unit_seed, voice_idx, 102, 0.035, profile.tolerance_scale)
+    let c_val = 10.0e-9 * component_spread(profile.unit_seed, voice_idx, 103, 0.02, profile.tolerance_scale)
+    let rng = retake.engine.Rng.new(noise_stream_seed(profile.unit_seed, 0, 1000 + voice_idx))
+    ContinuousVoice {
+        voice_idx,
+        pitch_trim,
+        cutoff_trim,
+        cap: CapCompanion.new(c_val, 0.0),
+        rng,
+    }
+}
+
+priv fn ContinuousVoice.snapshot(v: ContinuousVoice) -> VoiceSnapshot {
+    VoiceSnapshot {
+        voice_idx: v.voice_idx,
+        active: v.active,
+        held: v.held,
+        sustained: v.sustained,
+        key: v.key,
+        age_frame: v.age_frame,
+        hz: v.hz,
+        velocity: v.velocity,
+        phase: v.phase,
+        clock_frac: v.clock_frac,
+        env_stage: v.env_stage,
+        env_level: v.env_level,
+        cap_v: v.cap.v_prev,
+        cap_i: v.cap.i_prev,
+        rng_state: v.rng.state,
+    }
+}
+
+priv fn ContinuousVoice.load(mut v: ContinuousVoice, s: VoiceSnapshot) {
+    v.active = s.active
+    v.held = s.held
+    v.sustained = s.sustained
+    v.key = s.key
+    v.age_frame = s.age_frame
+    v.hz = s.hz
+    v.velocity = s.velocity
+    v.phase = s.phase
+    v.clock_frac = s.clock_frac
+    v.env_stage = s.env_stage
+    v.env_level = s.env_level
+    v.cap.v_prev = s.cap_v
+    v.cap.i_prev = s.cap_i
+    v.rng.state = s.rng_state
+}
+
+/// Persistent stereo bus with nonlinear differential-pair saturation + trapezoidal smoothing
+/// and modulated stereo delay tail (simulates shared chorus/preamp/rotor continuity across notes).
+priv struct ContinuousBus {
+    lfo_phase: f64 = 0.0,
+    rotor_speed: f64 = 0.5,
+    cap_l: CapCompanion = CapCompanion { c: 4.7e-9, v_prev: 0.0, i_prev: 0.0 },
+    cap_r: CapCompanion = CapCompanion { c: 4.7e-9, v_prev: 0.0, i_prev: 0.0 },
+    x_l: NodeVec = NodeVec { n: 1, v: [0.0; 8] },
+    x_r: NodeVec = NodeVec { n: 1, v: [0.0; 8] },
+    guard_l: SafeOutputGuard = SafeOutputGuard { last_finite_x: NodeVec { n: 1, v: [0.0; 8] }, fade_gain: 1.0 },
+    guard_r: SafeOutputGuard = SafeOutputGuard { last_finite_x: NodeVec { n: 1, v: [0.0; 8] }, fade_gain: 1.0 },
+    delay_l: Vec<f64>,
+    delay_r: Vec<f64>,
+    delay_write: u64 = 0,
+    rng: retake.engine.Rng = retake.engine.Rng { state: 1 },
+}
+
+priv fn ContinuousBus.new(profile: ModelProfile) -> ContinuousBus {
+    let c_l = 4.7e-9 * component_spread(profile.unit_seed, 0, 201, 0.02, profile.tolerance_scale)
+    let c_r = 4.7e-9 * component_spread(profile.unit_seed, 1, 201, 0.02, profile.tolerance_scale)
+    let rng = retake.engine.Rng.new(noise_stream_seed(profile.unit_seed, 0, 2000))
+    ContinuousBus {
+        lfo_phase: 0.0,
+        rotor_speed: 0.5,
+        cap_l: CapCompanion.new(c_l, 0.0),
+        cap_r: CapCompanion.new(c_r, 0.0),
+        x_l: NodeVec.from_1(0.0),
+        x_r: NodeVec.from_1(0.0),
+        guard_l: SafeOutputGuard.new(NodeVec.from_1(0.0)),
+        guard_r: SafeOutputGuard.new(NodeVec.from_1(0.0)),
+        delay_l: Vec.filled<f64>(CONTINUOUS_BUS_DELAY_LEN, 0.0),
+        delay_r: Vec.filled<f64>(CONTINUOUS_BUS_DELAY_LEN, 0.0),
+        delay_write: 0,
+        rng,
+    }
+}
+
+priv fn ContinuousBus.snapshot(b: ContinuousBus) -> BusSnapshot {
+    BusSnapshot {
+        lfo_phase: b.lfo_phase,
+        rotor_speed: b.rotor_speed,
+        bus_cap_l_v: b.cap_l.v_prev,
+        bus_cap_l_i: b.cap_l.i_prev,
+        bus_cap_r_v: b.cap_r.v_prev,
+        bus_cap_r_i: b.cap_r.i_prev,
+        bus_x_l: b.x_l.v[0],
+        bus_x_r: b.x_r.v[0],
+        delay_l: b.delay_l.clone(),
+        delay_r: b.delay_r.clone(),
+        delay_write: b.delay_write,
+        bus_rng_state: b.rng.state,
+    }
+}
+
+priv fn ContinuousBus.load(mut b: ContinuousBus, s: BusSnapshot) {
+    b.lfo_phase = s.lfo_phase
+    b.rotor_speed = s.rotor_speed
+    b.cap_l.v_prev = s.bus_cap_l_v
+    b.cap_l.i_prev = s.bus_cap_l_i
+    b.cap_r.v_prev = s.bus_cap_r_v
+    b.cap_r.i_prev = s.bus_cap_r_i
+    b.x_l = NodeVec.from_1(s.bus_x_l)
+    b.x_r = NodeVec.from_1(s.bus_x_r)
+    b.guard_l = SafeOutputGuard.new(b.x_l)
+    b.guard_r = SafeOutputGuard.new(b.x_r)
+    if s.delay_l.len() == CONTINUOUS_BUS_DELAY_LEN { b.delay_l = s.delay_l.clone() }
+    if s.delay_r.len() == CONTINUOUS_BUS_DELAY_LEN { b.delay_r = s.delay_r.clone() }
+    b.delay_write = s.delay_write % CONTINUOUS_BUS_DELAY_LEN
+    b.rng.state = s.bus_rng_state
+}
+
+@inline
+@overflow(wrap)
+priv fn read_delay_linear(buf: [f64], write_idx: u64, delay_samples: f64) -> f64 {
+    let mask = CONTINUOUS_BUS_DELAY_LEN - 1
+    let d = std.f64.clamp(delay_samples, 1.0, (CONTINUOUS_BUS_DELAY_LEN - 4).to_f64())
+    let d_int = d.floor().to_u64()
+    let frac = d - d_int.to_f64()
+    let i0 = (write_idx - 1u64 - d_int) & mask
+    let i1 = (i0 - 1u64) & mask
+    buf[i0] * (1.0 - frac) + buf[i1] * frac
+}
+
+/// Nonlinear 1-pole OTA-RC bus stage solved via `solve_transient_step`.
+priv fn tick_bus_channel(
+    mut cap: CapCompanion,
+    mut x: NodeVec,
+    mut guard: SafeOutputGuard,
+    mut stats: SolverStats,
+    v_in: f64,
+    v_t: f64,
+    cfg: NewtonConfig,
+) -> f64 {
+    let h = retake.instruments.INV_RATE
+    let r_load = 22000.0
+    let i_tail = 400.0e-6
+    let step = solve_transient_step(
+        cap, x, h, v_in, cfg, mut stats, mut guard,
+        { c_s, xv, dt, _frac =>
+            // OTA driving parallel R_load || C_bus: i_cap + v/R_load - i_ota(v_in - v) = 0
+            let v_node = xv.v[0]
+            let dp = diff_pair_iv(v_in - v_node, i_tail, 2.0, v_t)
+            let rl = resistor_iv(v_node, 0.0, r_load)
+            let vc = c_s.eval(v_node, dt)
+            let res = vc.i + rl.i - dp.i_diff
+            let jac_v = vc.g + rl.g + dp.g_diff
+            let jm = Jacobian.zero(1)
+            jm.set(0, 0, jac_v)
+            ResidualEval { res: NodeVec.from_1(res), jac: jm, ok: true }
+        },
+        { c_s, xv, dt =>
+            let next_c = c_s
+            next_c.commit(xv.v[0], dt)
+            next_c
+        },
+        { c_s => c_s },
+    )
+    cap = step.state
+    x = step.x
+    step.x.v[0] * step.fade_gain
+}
+
+// ============================================================================
+// ContinuousLane Processor
+// ============================================================================
+
+/// Stateful, reach-isolated continuous instrument lane processor.
+/// Owns all voice, controller, solver, and shared bus state locally (zero globals).
+pub struct ContinuousLane {
+    pub lane_id: str,
+    pub profile: ModelProfile,
+    pub alloc_mode: AllocMode = .PolyOldestSteal,
+    pub polyphony: u64 = 6,
+    pub frame: u64 = 0,
+    pub sustain_pedal: bool = false,
+    pub cutoff_cc: f64 = 0.65,
+    pub resonance_cc: f64 = 0.2,
+    pub mod_cc: f64 = 0.0,
+    pub volume_cc: f64 = 1.0,
+    pub expression_cc: f64 = 1.0,
+    pub pitch_bend: f64 = 0.0,
+    pub cutoff_smooth: f64 = 0.65,
+    pub res_smooth: f64 = 0.2,
+    pub vol_smooth: f64 = 1.0,
+    pub voices_stolen: u64 = 0,
+    pub solver_stats: SolverStats = SolverStats {},
+    voices: Vec<ContinuousVoice>,
+    bus: ContinuousBus,
+}
+
+pub fn ContinuousLane.new(
+    lane_id: str,
+    profile: ModelProfile,
+    alloc_mode: AllocMode = .PolyOldestSteal,
+    polyphony: u64 = 6,
+) -> ContinuousLane {
+    let n_v = std.num.clamp(polyphony, 1, CONTINUOUS_MAX_VOICES)
+    let voices: Vec<ContinuousVoice> = []
+    for k in 0..n_v {
+        voices.push(ContinuousVoice.new(profile, k))
+    }
+    ContinuousLane {
+        lane_id: lane_id.clone(),
+        profile,
+        alloc_mode,
+        polyphony: n_v,
+        voices,
+        bus: ContinuousBus.new(profile),
+    }
+}
+
+/// Resets the lane to its known deterministic frame-0 initial state.
+pub fn ContinuousLane.reset(mut lane: ContinuousLane) {
+    let fresh = ContinuousLane.new(lane.lane_id, lane.profile, lane.alloc_mode, lane.polyphony)
+    lane = fresh
+}
+
+/// Counts currently active voices (attack, sustain, or release tail).
+pub fn ContinuousLane.active_voice_count(lane: ContinuousLane) -> u64 {
+    let count: u64 = 0
+    for v in lane.voices {
+        if v.active { count += 1 }
+    }
+    count
+}
+
+/// Captures a complete serialisable checkpoint at the current frame.
+pub fn ContinuousLane.checkpoint(lane: ContinuousLane) -> ContinuousCheckpoint {
+    let vs: Vec<VoiceSnapshot> = []
+    for v in lane.voices {
+        vs.push(v.snapshot())
+    }
+    ContinuousCheckpoint {
+        frame: lane.frame,
+        profile_cache_key: lane.profile.cache_key(),
+        model_version: lane.profile.model_version,
+        sustain_pedal: lane.sustain_pedal,
+        cutoff_cc: lane.cutoff_cc,
+        resonance_cc: lane.resonance_cc,
+        mod_cc: lane.mod_cc,
+        volume_cc: lane.volume_cc,
+        expression_cc: lane.expression_cc,
+        pitch_bend: lane.pitch_bend,
+        cutoff_smooth: lane.cutoff_smooth,
+        res_smooth: lane.res_smooth,
+        vol_smooth: lane.vol_smooth,
+        voices: vs,
+        bus: lane.bus.snapshot(),
+        voices_stolen: lane.voices_stolen,
+        solver_solves: lane.solver_stats.solves,
+        solver_failures: lane.solver_stats.failures,
+    }
+}
+
+/// Restores lane state from a checkpoint. Returns `false` (leaving state untouched)
+/// if `cp.profile_cache_key != lane.profile.cache_key()` or voice counts disagree,
+/// enforcing cache invalidation when model version, revision, or trim changes.
+pub fn ContinuousLane.restore(mut lane: ContinuousLane, cp: ContinuousCheckpoint) -> bool {
+    if cp.profile_cache_key != lane.profile.cache_key() { return false }
+    if cp.voices.len() != lane.voices.len() { return false }
+    lane.frame = cp.frame
+    lane.sustain_pedal = cp.sustain_pedal
+    lane.cutoff_cc = cp.cutoff_cc
+    lane.resonance_cc = cp.resonance_cc
+    lane.mod_cc = cp.mod_cc
+    lane.volume_cc = cp.volume_cc
+    lane.expression_cc = cp.expression_cc
+    lane.pitch_bend = cp.pitch_bend
+    lane.cutoff_smooth = cp.cutoff_smooth
+    lane.res_smooth = cp.res_smooth
+    lane.vol_smooth = cp.vol_smooth
+    for i in 0..lane.voices.len() {
+        lane.voices[i].load(cp.voices[i])
+    }
+    lane.bus.load(cp.bus)
+    lane.voices_stolen = cp.voices_stolen
+    lane.solver_stats.solves = cp.solver_solves
+    lane.solver_stats.failures = cp.solver_failures
+    true
+}
+
+/// Stable deterministic voice allocation:
+/// 1. In `MonoLastNote`, always uses physical voice 0.
+/// 2. In `PolyOldestSteal`: same key -> first inactive -> oldest releasing -> oldest active (records steal).
+priv fn ContinuousLane.allocate_voice(mut lane: ContinuousLane, key: u64) -> u64 {
+    if lane.alloc_mode == .MonoLastNote { return 0 }
+    let n = lane.voices.len()
+    for i in 0..n {
+        if lane.voices[i].active && lane.voices[i].key == key { return i }
+    }
+    for i in 0..n {
+        if !lane.voices[i].active { return i }
+    }
+    let best_rel: Option<u64> = .None
+    let best_rel_age: u64 = std.u64.MAX
+    for i in 0..n {
+        if !lane.voices[i].held && !lane.voices[i].sustained && lane.voices[i].age_frame < best_rel_age {
+            best_rel_age = lane.voices[i].age_frame
+            best_rel = .Some(i)
+        }
+    }
+    if best_rel is .Some(idx) { return idx }
+
+    let oldest: u64 = 0
+    let oldest_age = lane.voices[0].age_frame
+    for i in 1..n {
+        if lane.voices[i].age_frame < oldest_age {
+            oldest_age = lane.voices[i].age_frame
+            oldest = i
+        }
+    }
+    lane.voices_stolen += 1
+    oldest
+}
+
+/// Applies one performance event immediately at `lane.frame`.
+pub fn ContinuousLane.apply_event(mut lane: ContinuousLane, ev: LaneEvent) {
+    match ev.kind {
+        .NoteOn => {
+            let vi = lane.allocate_voice(ev.key)
+            let was_active = lane.voices[vi].active
+            lane.voices[vi].active = true
+            lane.voices[vi].held = true
+            lane.voices[vi].sustained = false
+            lane.voices[vi].key = ev.key
+            lane.voices[vi].age_frame = lane.frame
+            lane.voices[vi].hz = std.f64.max(ev.hz, 8.0)
+            lane.voices[vi].velocity = std.f64.clamp(ev.velocity, 0.01, 1.0)
+            lane.voices[vi].env_stage = 1
+            if !was_active {
+                // Event-specific micro contact phase offset only on fresh voice start
+                let ev_r = retake.engine.Rng.new(event_component_seed(ev.event_seed, vi, 1))
+                lane.voices[vi].clock_frac = ev_r.unit() * 0.01
+            }
+        }
+        .NoteOff => {
+            for i in 0..lane.voices.len() {
+                if lane.voices[i].active && lane.voices[i].held && lane.voices[i].key == ev.key {
+                    lane.voices[i].held = false
+                    if lane.sustain_pedal {
+                        lane.voices[i].sustained = true
+                    } else {
+                        lane.voices[i].env_stage = 3
+                    }
+                }
+            }
+        }
+        .Control => {
+            if ev.key == 64 {
+                let down = ev.value >= 0.5
+                if lane.sustain_pedal && !down {
+                    for i in 0..lane.voices.len() {
+                        if lane.voices[i].sustained {
+                            lane.voices[i].sustained = false
+                            if !lane.voices[i].held {
+                                lane.voices[i].env_stage = 3
+                            }
+                        }
+                    }
+                }
+                lane.sustain_pedal = down
+            } else if ev.key == 74 {
+                lane.cutoff_cc = ev.value
+            } else if ev.key == 71 {
+                lane.resonance_cc = ev.value
+            } else if ev.key == 1 {
+                lane.mod_cc = ev.value
+            } else if ev.key == 7 {
+                lane.volume_cc = ev.value
+            } else if ev.key == 11 {
+                lane.expression_cc = ev.value
+            }
+        }
+        .PitchBend => {
+            lane.pitch_bend = std.f64.clamp(ev.value, -1.0, 1.0)
+        }
+        .AllNotesOff => {
+            lane.sustain_pedal = false
+            for i in 0..lane.voices.len() {
+                lane.voices[i].held = false
+                lane.voices[i].sustained = false
+                if lane.voices[i].active { lane.voices[i].env_stage = 3 }
+            }
+        }
+    }
+}
+
+/// Renders `num_frames` interleaved stereo `f32` samples starting at `start_frame`,
+/// consuming all events in `events` whose `frame` lies in `[start_frame, start_frame + num_frames)`.
+/// Assumes `events` is sorted by `(frame, seq)` (use `sort_lane_events`).
+/// Output is strictly invariant to how `[0, total_frames)` is partitioned into blocks.
+pub fn ContinuousLane.render_block(
+    mut lane: ContinuousLane,
+    events: [LaneEvent],
+    start_frame: u64,
+    num_frames: u64,
+) -> Vec<f32> {
+    let out = Vec.filled<f32>(num_frames * 2, 0.0)
+    if num_frames == 0 { return out }
+
+    // Advance cursor to the first event at or after `start_frame`
+    let ev_idx: u64 = 0
+    while ev_idx < events.len() && events[ev_idx].frame < start_frame {
+        ev_idx += 1
+    }
+
+    let h = retake.instruments.INV_RATE
+    let smooth_alpha = 1.0 - (-1.0 / (0.005 * retake.instruments.RATE)).exp()
+    let att_c = 1.0 - (-1.0 / (0.008 * retake.instruments.RATE)).exp()
+    let dec_c = 1.0 - (-1.0 / (0.200 * retake.instruments.RATE)).exp()
+    let rel_c = 1.0 - (-1.0 / (0.180 * retake.instruments.RATE)).exp()
+    let v_t = thermal_voltage(lane.profile.temp_kelvin)
+    let bus_cfg = NewtonConfig { max_iters: 8, i_scale: 1.0e-3, v_scale: 1.0, tol: 1.0e-9 }
+    let inv_poly = 1.0 / std.f64.max(lane.polyphony.to_f64().sqrt(), 1.0)
+    let mask = CONTINUOUS_BUS_DELAY_LEN - 1
+
+    for i in 0..num_frames {
+        let f = start_frame + i
+        lane.frame = f
+
+        while ev_idx < events.len() && events[ev_idx].frame == f {
+            lane.apply_event(events[ev_idx])
+            ev_idx += 1
+        }
+
+        // Smooth continuous controller trajectories
+        lane.cutoff_smooth += smooth_alpha * (lane.cutoff_cc - lane.cutoff_smooth)
+        lane.res_smooth += smooth_alpha * (lane.resonance_cc - lane.res_smooth)
+        let vol_tgt = lane.volume_cc * lane.expression_cc
+        lane.vol_smooth += smooth_alpha * (vol_tgt - lane.vol_smooth)
+
+        let bend_mult = std.f64.exp2((lane.pitch_bend * 2.0) / 12.0)
+        let base_cut_hz = 120.0 * std.f64.pow(80.0, lane.cutoff_smooth)
+        let lfo_rate = 0.55 + lane.mod_cc * 4.5
+        lane.bus.lfo_phase = retake.instruments.wrap_phase(lane.bus.lfo_phase + lfo_rate * h)
+        let lfo = (retake.instruments.TAU * lane.bus.lfo_phase).sin()
+        let rotor_tgt = 0.4 + lane.mod_cc * 6.0
+        lane.bus.rotor_speed += 0.0002 * (rotor_tgt - lane.bus.rotor_speed)
+
+        let sum_l: f64 = 0.0
+        let sum_r: f64 = 0.0
+        let nv = lane.voices.len()
+
+        for vi in 0..nv {
+            if !lane.voices[vi].active { continue }
+            let stage = lane.voices[vi].env_stage
+            let env = lane.voices[vi].env_level
+            if stage == 1 {
+                env += att_c * (1.15 - env)
+                if env >= 1.0 {
+                    env = 1.0
+                    stage = 2
+                }
+            } else if stage == 2 {
+                env += dec_c * (0.72 - env)
+            } else if stage == 3 {
+                env += rel_c * (0.0 - env)
+                if env < 1.0e-5 {
+                    env = 0.0
+                    stage = 0
+                    lane.voices[vi].active = false
+                }
+            }
+            lane.voices[vi].env_stage = stage
+            lane.voices[vi].env_level = env
+            if !lane.voices[vi].active { continue }
+
+            let freq = lane.voices[vi].hz * lane.voices[vi].pitch_trim * bend_mult * (1.0 + 0.008 * lane.mod_cc * lfo)
+            let dt = std.f64.clamp(freq * h, 1.0e-6, 0.45)
+            let p = lane.voices[vi].phase
+            let saw = 2.0 * p - 1.0 - retake.instruments.poly_blep(p, dt)
+            lane.voices[vi].phase = retake.instruments.wrap_phase(p + dt)
+            lane.voices[vi].clock_frac = retake.instruments.wrap_phase(lane.voices[vi].clock_frac + dt * 0.5)
+
+            // Exact trapezoidal 1-pole voice filter using `CapCompanion`
+            let fc = std.f64.clamp(base_cut_hz * lane.voices[vi].cutoff_trim * (0.5 + 1.5 * env), 40.0, 14000.0)
+            let r_filt = 1.0 / (retake.instruments.TAU * fc * std.f64.max(lane.voices[vi].cap.c, 1.0e-12))
+            let g_r = 1.0 / r_filt
+            let g_c = lane.voices[vi].cap.conductance(h)
+            let i_eq = lane.voices[vi].cap.history_current(h)
+            let v_sig = saw * (0.25 + 0.75 * lane.voices[vi].velocity) * env
+            let v_cap = (g_r * v_sig - i_eq) / (g_r + g_c)
+            lane.voices[vi].cap.commit(v_cap, h)
+
+            let noise_v = if lane.profile.noise_enabled { lane.voices[vi].rng.noise() * 2.0e-5 } else { 0.0 }
+            let voice_out = (v_cap + noise_v) * inv_poly
+            // Deterministic physical voice stereo spread
+            let pan = if nv <= 1 { 0.0 } else { (vi.to_f64() / (nv - 1).to_f64() - 0.5) * 0.35 }
+            sum_l += voice_out * (1.0 - pan)
+            sum_r += voice_out * (1.0 + pan)
+        }
+
+        // Shared nonlinear OTA-RC stereo bus (solved via circuit_solver)
+        let bus_l = tick_bus_channel(mut lane.bus.cap_l, mut lane.bus.x_l, mut lane.bus.guard_l, mut lane.solver_stats, sum_l, v_t, bus_cfg)
+        let bus_r = tick_bus_channel(mut lane.bus.cap_r, mut lane.bus.x_r, mut lane.bus.guard_r, mut lane.solver_stats, sum_r, v_t, bus_cfg)
+
+        // Persistent modulated stereo chorus/effect tail
+        let d_l = 180.0 + 60.0 * lfo
+        let d_r = 180.0 - 60.0 * lfo
+        let wet_l = read_delay_linear(lane.bus.delay_l.view_of(), lane.bus.delay_write, d_l)
+        let wet_r = read_delay_linear(lane.bus.delay_r.view_of(), lane.bus.delay_write, d_r)
+        let fb = 0.25 * (0.2 + 0.8 * lane.res_smooth)
+        let bus_noise = if lane.profile.noise_enabled { lane.bus.rng.noise() * 1.0e-5 } else { 0.0 }
+        lane.bus.delay_l[lane.bus.delay_write] = retake.instruments.flush_denormal(bus_l + fb * wet_l + bus_noise)
+        lane.bus.delay_r[lane.bus.delay_write] = retake.instruments.flush_denormal(bus_r + fb * wet_r - bus_noise)
+        lane.bus.delay_write = (lane.bus.delay_write + 1) & mask
+
+        let out_l = (bus_l * 0.72 + wet_l * 0.32) * lane.vol_smooth * 0.55
+        let out_r = (bus_r * 0.72 + wet_r * 0.32) * lane.vol_smooth * 0.55
+        out[i * 2] = retake.instruments.soft_knee_limit(out_l, 0.56, 0.68).to_f32()
+        out[i * 2 + 1] = retake.instruments.soft_knee_limit(out_r, 0.56, 0.68).to_f32()
+    }
+    lane.frame = start_frame + num_frames
+    out
+}

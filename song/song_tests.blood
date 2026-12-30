@@ -299,3 +299,36 @@ test "jsontext handles tabs after scalars and blank input" {
     assert lines.lookup("a") == .Some(1) && lines.lookup("b") == .Some(1)
     assert pretty_json("   \n\t ") == "\n"
 }
+
+test "validate_song accepts valid bus and grouped lanes and rejects invalid routing" {
+    let good = with(
+        "{ \"id\": \"kick\", \"name\": \"Kick\", \"sounds\": [\"kick\"] }",
+        "{ \"id\": \"drums\", \"name\": \"Drum Bus\", \"sounds\": [], \"bus\": true }, { \"id\": \"kick\", \"name\": \"Kick\", \"sounds\": [\"kick\"], \"group\": \"drums\" }"
+    )
+    let s = decode_json<Song>("song.json", good)?
+    assert validate_song(s).is_empty()
+
+    let missing_bus = with(
+        "{ \"id\": \"kick\", \"name\": \"Kick\", \"sounds\": [\"kick\"] }",
+        "{ \"id\": \"kick\", \"name\": \"Kick\", \"sounds\": [\"kick\"], \"group\": \"nope\" }"
+    )
+    assert first_message(missing_bus).contains("no bus lane")
+
+    let self_group = with(
+        "{ \"id\": \"kick\", \"name\": \"Kick\", \"sounds\": [\"kick\"] }",
+        "{ \"id\": \"kick\", \"name\": \"Kick\", \"sounds\": [\"kick\"], \"group\": \"kick\" }"
+    )
+    assert first_message(self_group).contains("into itself")
+
+    let non_bus_target = with(
+        "{ \"id\": \"kick\", \"name\": \"Kick\", \"sounds\": [\"kick\"] }",
+        "{ \"id\": \"kick\", \"name\": \"Kick\", \"sounds\": [\"kick\"], \"group\": \"bass\" }"
+    )
+    assert first_message(non_bus_target).contains("must be a bus lane")
+
+    let pat_on_bus = with(
+        "{ \"id\": \"kick\", \"name\": \"Kick\", \"sounds\": [\"kick\"] }",
+        "{ \"id\": \"kick\", \"name\": \"Kick\", \"sounds\": [], \"bus\": true }"
+    )
+    assert first_message(pat_on_bus).contains("cannot hold patterns")
+}

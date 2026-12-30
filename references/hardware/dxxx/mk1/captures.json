@@ -1,0 +1,72 @@
+{
+  "engine": "dxxx",
+  "revision": "mk1",
+  "hardware_target": "Yamaha DX7 Mk1 (1983, YM21290 EGS + YM21280 OPS + BA9221 12-bit DAC)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Yamaha DX7 Mk1 digital bus logic-analyzer traces or analog line-out recordings exist in this repository. Offline digital reference vectors in references/hardware/offline/dxxx_mk1_vectors.json are an exact integer Digital reconstruction of Ken Shirriff's Option A specification.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "dac_word_12_sf2 (digital) / analog_lpf_out (mono line)",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_dxxx_mk1_integer_vectors",
+      "script": "references/hardware/offline/dxxx_mk1_ref.py",
+      "vectors_file": "references/hardware/offline/dxxx_mk1_vectors.json",
+      "status": "verified_offline_digital_reconstruction",
+      "provenance": "Digital reconstruction (Option A, Ken Shirriff YM21280 widths)",
+      "native_sample_rate_hz": 49096.354167,
+      "logsin_1024_sha256": "9331d4d3d927e3ff",
+      "exp_frac_1024_sha256": "f347fd3780087a70",
+      "fixtures": [
+        "single_op_12_boundary_and_4096_symmetry_check",
+        "attenuation_10_step_sweep",
+        "ba9221_15_boundary_code_transitions",
+        "feedback_0_to_7_alg1_16_samples",
+        "all_32_algorithms_first_2_cycles_and_8_samples"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "dx7mk1_cal_single_op_and_dac_steps",
+      "checksum": null,
+      "unit_id": "TBD_DX7_MK1_UNIT",
+      "revision": "DX7 Mk1 DM Board (BA9221)",
+      "tuning": "A4=440Hz (9.4265 MHz crystal)",
+      "patch_settings": "Single carrier Alg 32 (OP1 only) stepped levels 0..99, quiet exponential release tail crossing SF 8x/4x/2x/1x boundaries, dense 8-note chord",
+      "stimulus": "Mono direct line out + optional logic-analyzer capture on BA9221 pins",
+      "controller_timing": "Fixed MIDI velocity 64 & 100, timed gate-off during every EG stage (R1..R4)",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "15 min",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "dx7mk1_val_heldout_rom1a_and_algs",
+      "checksum": null,
+      "unit_id": "TBD_DX7_MK1_UNIT",
+      "revision": "DX7 Mk1 DM Board (BA9221)",
+      "tuning": "A4=440Hz",
+      "patch_settings": "ROM1A E.PIANO 1 (Alg 5), BRASS 1 (Alg 22), BASS 1 (Alg 16), TUB BELLS, Alg 4 (3-op FB), Alg 6 (2-op FB) at FB 0 & 7",
+      "stimulus": "Held-out MIDI sequences + velocity sweeps",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "15 min",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

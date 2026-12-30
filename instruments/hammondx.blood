@@ -614,3 +614,818 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
     }
     out
 }
+
+// ============================================================================
+// Component-Model Engine (Section 4 of references/component-modelling.md)
+// ============================================================================
+//
+// Legacy `play(t, patch)` above is frozen and untouched.
+// The opt-in component model (`play_model`, `play_model_circuit`, `play_model_probed`,
+// `render_key_schedule_probed`) decomposes the Hammond B-3 + Leslie 122/147 into
+// separately testable physical stages:
+//   1. Tonewheel Generator (91 physical wheels, single continuous phase per wheel,
+//      exact synchronous gear ratios, 60/50 Hz mains profile, foldback) -> Circuit-derived
+//   2. Keying & Manual Bus (independent per-key contact timing/bounce, 9 drawbars,
+//      1' percussion stealing & single-trigger latch/retrigger) -> Circuit-derived / Approximation
+//   3. Vibrato/Chorus Scanner (`hammondx_scanner.blood`: loaded 9-section LC ladder +
+//      16-plate capacitive rotary scanner + V1-V3/C1-C3 mixing) -> Circuit-derived
+//   4. AO-28 Organ Tube Preamp (`hammondx_amp.blood`: 12AX7/12AU7 load-line op points,
+//      coupling/bypass caps, expression swell RC network, NFB) -> Circuit-derived / Approximation
+//   5. Leslie 122 vs 147 Cabinet Amp (`hammondx_amp.blood`: balanced 122 vs unbalanced 147
+//      input, phase splitter, 6550 push-pull, transformer load, toggleable provisional
+//      sag & core saturation) -> Circuit-derived / Provisional Approximation
+//   6. Leslie 800 Hz Passive LC Crossover with 16-Ohm Speaker Load -> Circuit-derived
+//   7. Leslie Stationary-to-Rotating Horn/Drum Acoustics, Propagation Delay, Motor
+//      Inertia/Acceleration, Stereo Microphone Pair & Optional Room -> Measured equivalent / Approximation
+//   Hardware specimen comparison: Unverified (no physical recordings in repo).
+
+/// AC mains frequency & synchronous motor configuration for the Hammond B-3 generator.
+@derive(Copy, std.Eq)
+pub enum MainsProfile {
+    /// North America 60 Hz mains: 6-pole synchronous motor at 1200 RPM (20.0 RPS direct drive),
+    /// scanner at 412.5 RPM (6.875 Hz), A4 = 440.0000 Hz exact.
+    Hz60,
+    /// Factory 50 Hz export B-3: 4-pole synchronous motor at 1500 RPM (25.0 RPS) with 4:5
+    /// reduction gear -> 1200 RPM (20.0 RPS) main shaft (concert pitch A4 = 440.0000 Hz),
+    /// motor flutter at 25.0 Hz, 50 Hz scanner gear (6.875 Hz).
+    Hz50Export,
+    /// Unconverted 60 Hz US motor running directly on 50 Hz mains: 1000 RPM (16.6667 RPS = 5/6),
+    /// pitch shifts by 5/6 (-315.64 cents), scanner shifts to 5.729167 Hz.
+    Hz50Direct60HzMotor,
+}
+
+/// Returns `(main_shaft_rps, motor_flutter_hz, scanner_hz, leslie_mains_scale)` for `mains`.
+pub fn mains_mechanics(mains: MainsProfile, mains_hz_override: f64) -> (f64, f64, f64, f64) {
+    match mains {
+        .Hz60 => {
+            let f = if mains_hz_override > 10.0 { mains_hz_override } else { 60.0 }
+            let scale = f / 60.0
+            (20.0 * scale, 20.0 * scale, 6.875 * scale, scale)
+        },
+        .Hz50Export => {
+            let f = if mains_hz_override > 10.0 { mains_hz_override } else { 50.0 }
+            let scale = f / 50.0
+            // 4-pole motor at 1500 RPM (25 RPS) with 4:5 reduction -> 20.0 RPS concert pitch
+            (20.0 * scale, 25.0 * scale, 6.875 * scale, scale)
+        },
+        .Hz50Direct60HzMotor => {
+            let f = if mains_hz_override > 10.0 { mains_hz_override } else { 50.0 }
+            let scale = f / 60.0
+            (20.0 * scale, 20.0 * scale, 6.875 * scale, scale)
+        },
+    }
+}
+
+/// Exact physical tonewheel frequency (Hz) for wheel `0..90` under `mains` profile.
+/// Uses the documented 12 Hammond integer gear teeth ratios:
+///   C: 85/104, C#: 71/82, D: 67/73, D#: 105/108, E: 103/100, F: 84/77,
+///   F#: 74/64, G: 98/80, G#: 96/74, A: 88/64, A#: 67/46, B: 108/70.
+pub fn tonewheel_freq_for_mains(wheel: i64, mains: MainsProfile, mains_hz_override: f64) -> f64 {
+    let w = std.num.clamp(wheel, 0, 90)
+    let pc = (w % 12).to_u64()
+    let oct = (w / 12).to_u64()
+    let nums: [f64; 12] = [85.0, 71.0, 67.0, 105.0, 103.0, 84.0, 74.0, 98.0, 96.0, 88.0, 67.0, 108.0]
+    let dens: [f64; 12] = [104.0, 82.0, 73.0, 108.0, 100.0, 77.0, 64.0, 80.0, 74.0, 64.0, 46.0, 70.0]
+    let mech = mains_mechanics(mains, mains_hz_override)
+    let oct_mult = std.f64.exp2(oct.to_f64())
+    // Lowest wheel has 2 teeth => base_mult = 2 * shaft_rps (= 40.0 at 1200 RPM)
+    (2.0 * mech.0) * oct_mult * (nums[pc] / dens[pc])
+}
+
+/// Exact Hammond B-3 manual foldback mapping from `(midi_note, drawbar 0..8)` to wheel `0..90`.
+pub fn folded_wheel_for_model(midi_note: i64, drawbar: u64, lower_foldback: bool) -> i64 {
+    let d = std.num.min(drawbar, 8u64)
+    let offsets: [i64; 9] = [-12, 7, 0, 12, 19, 24, 28, 31, 36]
+    let w = (midi_note - 24) + offsets[d]
+    let lo = if lower_foldback { 12 } else { 0 }
+    while w < lo { w += 12 }
+    while w >= 91 { w -= 12 }
+    w
+}
+
+/// Drawbar attenuation law: 0 = off, 1..8 = -21 dB .. 0 dB in 3 dB steps.
+pub fn drawbar_gain_model(setting: i64) -> f64 {
+    let s = std.num.clamp(setting, 0, 8)
+    if s <= 0 { return 0.0 }
+    retake.instruments.db_to_gain(-21.0 + (s - 1).to_f64() * 3.0)
+}
+
+/// Configuration options for the HammondX B-3 component model (bench & production).
+@derive(Copy)
+pub struct HammondModelConfig {
+    pub mains: MainsProfile = .Hz60,
+    /// Optional explicit AC mains frequency in Hz (`0.0` = nominal 60.0 or 50.0 Hz).
+    pub mains_hz_override: f64 = 0.0,
+    /// Enables provisional Leslie B+ supply sag & output transformer core saturation.
+    /// Set `false` for clean electrical bench verification of tube/transformer linearity.
+    pub enable_provisional_sag_core: bool = true,
+    /// Enables optional early-reflection studio room layer after Leslie stereo mics.
+    pub enable_room: bool = false,
+    /// Enables per-key mechanical busbar contact bounce (chatter transient on key press).
+    pub enable_contact_bounce: bool = true,
+    /// Enables generator bin crosstalk leakage scaled by `patch.generator_age`.
+    pub enable_crosstalk: bool = true,
+    /// Hard upper bound on physically measured decay tail after last key release (seconds).
+    pub max_tail_sec: f64 = 1.5,
+    /// Bounded silence floor (dBFS) for measured tail termination.
+    pub silence_thresh_db: f64 = -78.0,
+    /// Continuous silence hold duration (seconds) required before stopping tail.
+    pub silence_hold_sec: f64 = 0.025,
+}
+
+pub fn HammondModelConfig.default_b3() -> HammondModelConfig {
+    HammondModelConfig {}
+}
+
+/// Clean electrical bench config: nominal 60 Hz mains, provisional sag/core off, room off.
+pub fn HammondModelConfig.clean_bench() -> HammondModelConfig {
+    HammondModelConfig {
+        enable_provisional_sag_core: false,
+        enable_room: false,
+        enable_crosstalk: false,
+    }
+}
+
+/// Single key press/release event for multi-key schedules (shared wheel & percussion tests).
+@derive(Copy)
+pub struct KeyEvent {
+    pub midi_note: i64,
+    pub onset_frame: u64,
+    pub release_frame: u64,
+    pub velocity: f64 = 1.0,
+}
+
+/// Physical 91-tonewheel generator bank: strictly ONE continuous phase per physical wheel (0..90).
+@derive(Copy)
+struct TonewheelBank {
+    phases: [f64; 91],
+    incs: [f64; 91],
+    calibs: [f64; 91],
+    waves: [f64; 91],
+    warm_blend: f64,
+    motor_phase: f64,
+    flutter_inc: f64,
+    flutter_depth: f64,
+}
+
+fn TonewheelBank.new(
+    age: f64,
+    mains: MainsProfile,
+    mains_hz_override: f64,
+    profile: retake.instruments.circuit.ModelProfile,
+    event_seed: u64,
+) -> TonewheelBank {
+    let mech = mains_mechanics(mains, mains_hz_override)
+    let phases: [f64; 91] = [0.0; 91]
+    let incs: [f64; 91] = [0.0; 91]
+    let calibs: [f64; 91] = [1.0; 91]
+    for w in 0..91u64 {
+        let wi = w.to_i64()
+        incs[w] = tonewheel_freq_for_mains(wi, mains, mains_hz_override) * retake.instruments.INV_RATE
+        // Free-running wheel initial phase derived deterministically per wheel from event seed
+        let ph_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(event_seed, w, 2))
+        phases[w] = ph_rng.unit()
+        // Unit-fixed physical wheel calibration & tolerance (independent of event seed!)
+        let base_c = if profile.tolerance_scale > 0.0 {
+            wheel_calib(wi, age) * retake.instruments.circuit.component_spread(profile.unit_seed, w, 1, 0.07 * (0.20 + 0.80 * age), profile.tolerance_scale)
+        } else {
+            1.0
+        }
+        calibs[w] = base_c
+    }
+    TonewheelBank {
+        phases,
+        incs,
+        calibs,
+        waves: [0.0; 91],
+        warm_blend: if profile.tolerance_scale > 0.0 { 0.35 + 0.65 * age } else { 0.0 },
+        motor_phase: 0.0,
+        flutter_inc: mech.1 * retake.instruments.INV_RATE,
+        flutter_depth: if profile.tolerance_scale > 0.0 { 0.00022 } else { 0.0 },
+    }
+}
+
+/// Advances ALL 91 physical wheel phases synchronously and evaluates waveforms for `active_mask`.
+@inline
+fn TonewheelBank.step(mut b: TonewheelBank, active_mask: [bool; 91]) {
+    b.motor_phase = retake.instruments.wrap_phase(b.motor_phase + b.flutter_inc)
+    let flutter = 1.0 + b.flutter_depth * (retake.instruments.TAU * b.motor_phase).sin()
+    for w in 0..91u64 {
+        b.phases[w] = retake.instruments.wrap_phase(b.phases[w] + b.incs[w] * flutter)
+        if active_mask[w] {
+            b.waves[w] = wheel_sample(w.to_i64(), b.phases[w], b.warm_blend) * b.calibs[w]
+        } else {
+            b.waves[w] = 0.0
+        }
+    }
+}
+
+/// Per-key physical busbar contact assembly (9 independent drawbar contacts per key,
+/// completely separated from physical tonewheel identity so two keys sharing a wheel
+/// retain independent contact timing, bounce, and release envelopes).
+@derive(Copy)
+struct KeyContactVoice {
+    midi_note: i64,
+    velocity: f64,
+    onset_frame: u64,
+    release_frame: u64,
+    wheels: [u64; 9],
+    contact_delay: [u64; 9],
+    bounce_start: [u64; 9],
+    bounce_len: [u64; 9],
+    rel_delay: [u64; 9],
+    env: [f64; 9],
+    closed_once: [bool; 9],
+    bounced_once: [bool; 9],
+    opened_once: [bool; 9],
+    is_held: bool,
+}
+
+fn KeyContactVoice.new(
+    key_idx: u64,
+    ev: KeyEvent,
+    lower_foldback: bool,
+    enable_bounce: bool,
+    event_seed: u64,
+) -> KeyContactVoice {
+    let wheels: [u64; 9] = [0; 9]
+    let contact_delay: [u64; 9] = [0; 9]
+    let bounce_start: [u64; 9] = [0; 9]
+    let bounce_len: [u64; 9] = [0; 9]
+    let rel_delay: [u64; 9] = [0; 9]
+
+    for d in 0..9u64 {
+        wheels[d] = folded_wheel_for_model(ev.midi_note, d, lower_foldback).to_u64()
+        let rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(event_seed, key_idx, 100 + d))
+        // Per-key, per-contact physical busbar strike stagger (0..2.1 ms)
+        let stagger_s = (d.to_f64() / 8.0 * 0.40 + rng.unit() * 0.60) * 0.0021
+        contact_delay[d] = (stagger_s * retake.instruments.RATE).round().to_u64()
+        // Mechanical contact bounce window ~0.35..0.85 ms after initial closure, lasting 0.25..0.55 ms
+        if enable_bounce {
+            let bs_s = 0.00035 + rng.unit() * 0.00050
+            let bl_s = 0.00025 + rng.unit() * 0.00030
+            bounce_start[d] = contact_delay[d] + (bs_s * retake.instruments.RATE).round().to_u64()
+            bounce_len[d] = (bl_s * retake.instruments.RATE).round().to_u64()
+        }
+        // Release opening stagger (0..1.4 ms)
+        rel_delay[d] = (rng.unit() * 0.0014 * retake.instruments.RATE).round().to_u64()
+    }
+
+    KeyContactVoice {
+        midi_note: ev.midi_note,
+        velocity: std.f64.clamp(ev.velocity, 0.1, 1.0),
+        onset_frame: ev.onset_frame,
+        release_frame: ev.release_frame,
+        wheels,
+        contact_delay,
+        bounce_start,
+        bounce_len,
+        rel_delay,
+        env: [0.0; 9],
+        closed_once: [false; 9],
+        bounced_once: [false; 9],
+        opened_once: [false; 9],
+        is_held: false,
+    }
+}
+
+/// Separate test-only probe/tap output struct exposing every physical boundary
+/// in Section 4.1 of `references/component-modelling.md`:
+/// mono from generator through crossover bands, stereo only from the microphone pair.
+pub struct HammondProbeOutput {
+    /// Raw tonewheel generator bus (mono, pre-keying click/percussion).
+    pub generator: Vec<f64>,
+    /// Manual bus after per-key contacts, drawbar weighting, click & percussion (mono).
+    pub manual_bus: Vec<f64>,
+    /// Post-LC scanner vibrato/chorus output (mono).
+    pub scanner: Vec<f64>,
+    /// Post-AO-28 tube preamp organ line output (mono).
+    pub organ_line_out: Vec<f64>,
+    /// Post-Leslie 122/147 cabinet power amplifier output (mono).
+    pub cabinet_amp_out: Vec<f64>,
+    /// Post-800 Hz crossover horn driver band (mono).
+    pub crossover_horn: Vec<f64>,
+    /// Post-800 Hz crossover bass drum band (mono).
+    pub crossover_drum: Vec<f64>,
+    /// Stereo microphone pair left channel (post-rotor acoustics + optional room).
+    pub mic_left: Vec<f64>,
+    /// Stereo microphone pair right channel (post-rotor acoustics + optional room).
+    pub mic_right: Vec<f64>,
+    /// Standard shared CircuitOutput (raw + hosted Sound, LimiterStats, SolverStats, BlockTags).
+    pub circuit: retake.instruments.circuit.CircuitOutput,
+    /// Physically measured decay tail duration after last key release (seconds).
+    pub measured_tail_sec: f64,
+    /// Number of single-trigger percussion firings during the render.
+    pub percussion_triggers: u64,
+    /// Number of rendered frames.
+    pub frames: u64,
+}
+
+fn hammond_block_tags(rev: retake.instruments.circuit.HardwareRev, cfg: HammondModelConfig) -> Vec<retake.instruments.circuit.BlockTag> {
+    let cab_note = match rev {
+        .HammondB3Leslie147 => "Leslie 147 unbalanced 12AU7 input + phase splitter + 6550 push-pull",
+        _ => "Leslie 122 balanced input + 12AU7 phase splitter + 6550 push-pull",
+    }
+    let sag_note = if cfg.enable_provisional_sag_core {
+        "Provisional B+ supply sag and transformer iron core saturation ENABLED (unmeasured)"
+    } else {
+        "Provisional B+ sag and core saturation DISABLED (clean electrical bench mode)"
+    }
+    [
+        retake.instruments.circuit.BlockTag.new("tonewheel_generator", .CircuitDerived, "91-wheel synchronous gear ratios, single phase per wheel, foldback"),
+        retake.instruments.circuit.BlockTag.new("keying_and_percussion", .CircuitDerived, "Independent per-key 9-contact timing/bounce, 1' steal, single-trigger latch"),
+        retake.instruments.circuit.BlockTag.new("lc_scanner", .CircuitDerived, "Loaded 9-section (18-Pi) LC delay line + 16-plate capacitive rotary scanner"),
+        retake.instruments.circuit.BlockTag.new("ao28_preamp", .CircuitDerived, "12AX7/12AU7 load-line DC op, coupling/bypass caps, swell RC, NFB (Koren curve approx)"),
+        retake.instruments.circuit.BlockTag.new("leslie_cabinet_amp", .CircuitDerived, cab_note),
+        retake.instruments.circuit.BlockTag.new("leslie_sag_core", .Approximation, sag_note),
+        retake.instruments.circuit.BlockTag.new("leslie_crossover", .CircuitDerived, "800 Hz 2nd-order passive LC crossover with 16-Ohm driver loads"),
+        retake.instruments.circuit.BlockTag.new("leslie_acoustics", .MeasuredEquivalent, "Horn/drum radiation lobes, Doppler propagation delay, motor inertia, stereo mics"),
+    ]
+}
+
+/// Core synthesis engine shared by `play_model`, `play_model_circuit`, `play_model_probed`,
+/// and `render_key_schedule_probed`. When `record_probes` is false, zero probe vectors are
+/// allocated (keeping runtime memory minimal per workspace guardrails).
+fn render_hammond_core(
+    events: Vec<KeyEvent>,
+    pitches_for_trace: Vec<f64>,
+    event_seed: u64,
+    gain: f64,
+    max_frames_cap: u64,
+    fixed_total_frames: u64,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+    cfg: HammondModelConfig,
+    record_probes: bool,
+) -> HammondProbeOutput {
+    let n_keys = events.len()
+    let age = std.f64.clamp(p.generator_age, 0.0, 1.0)
+    let mech = mains_mechanics(cfg.mains, cfg.mains_hz_override)
+    let steal_1ft = p.perc_on
+    let perc_db: u64 = if p.perc_third { 4 } else { 3 }
+
+    // Precompute drawbar gains (1' drawbar stolen when percussion is ON)
+    let db_gains: [f64; 9] = [0.0; 9]
+    for d in 0..9u64 {
+        db_gains[d] = if d == 8 && steal_1ft { 0.0 } else { drawbar_gain_model(p.drawbars[d]) }
+    }
+
+    // Build physical 91-wheel bank and per-key independent contact voices
+    let bank = TonewheelBank.new(age, cfg.mains, cfg.mains_hz_override, profile, event_seed)
+    let voices: Vec<KeyContactVoice> = []
+    let active_mask: [bool; 91] = [false; 91]
+    let last_release_frame: u64 = 0
+
+    for k in 0..n_keys {
+        let ev = events[k]
+        if ev.release_frame > last_release_frame { last_release_frame = ev.release_frame }
+        let v = KeyContactVoice.new(k, ev, p.lower_foldback, cfg.enable_contact_bounce, event_seed)
+        for d in 0..9u64 {
+            let w = v.wheels[d]
+            if db_gains[d] > 1.0e-5 || (p.perc_on && d == perc_db) {
+                active_mask[w] = true
+                if cfg.enable_crosstalk && age > 0.01 {
+                    if w > 0 { active_mask[w - 1] = true }
+                    if w + 1 < 91 { active_mask[w + 1] = true }
+                }
+            }
+        }
+        voices.push(v)
+    }
+
+    // Determine upper frame bound (bounded silence policy + exact max_frames cap)
+    let max_tail_frames = (std.f64.max(0.05, cfg.max_tail_sec) * retake.instruments.RATE).round().to_u64()
+    let natural_bound = if fixed_total_frames > 0 {
+        fixed_total_frames
+    } else {
+        last_release_frame + max_tail_frames
+    }
+    let loop_limit = if max_frames_cap > 0 {
+        std.num.min(natural_bound, max_frames_cap)
+    } else {
+        natural_bound
+    }
+
+    // Independent noise stream for contact-arc transients
+    let arc_rng = retake.engine.Rng.new(retake.instruments.circuit.noise_stream_seed(profile.unit_seed, event_seed, 1))
+    let scan_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(event_seed, 0, 50))
+    let leslie_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(event_seed, 0, 60))
+
+    // Signal chain blocks (strictly separate!)
+    let scanner = ScannerVibratoModel.new(p.vibrato_mode, scan_rng.unit(), mech.2, ScannerLineSpec.default_b3())
+    let preamp = Ao28Preamp.new(p.swell, p.drive)
+    let cab_model = match profile.rev {
+        .HammondB3Leslie147 => CabinetModel.Leslie147,
+        _ => CabinetModel.Leslie122,
+    }
+    let cab_amp = LeslieCabinetAmp.new(cab_model, p.drive, p.body_warmth, cfg.enable_provisional_sag_core)
+    let xover = LeslieCrossover.new()
+    let acoustics = LeslieAcoustics.new(
+        p.leslie_bypass,
+        p.leslie_speed,
+        p.leslie_horn_level,
+        p.leslie_mic_dist,
+        p.leslie_stereo_width,
+        leslie_rng.unit(),
+        mech.3,
+        cfg.enable_room,
+    )
+
+    // Keying & percussion time constants
+    let contact_rise = 1.0 - (-1.0 / (retake.instruments.RATE * 0.00020)).exp()
+    let contact_fall = 1.0 - (-1.0 / (retake.instruments.RATE * 0.00072)).exp()
+    let perc_att_c = 1.0 - (-1.0 / (retake.instruments.RATE * 0.0011)).exp()
+    let perc_dec_c = if p.perc_fast {
+        (-1.0 / (retake.instruments.RATE * 0.082)).exp()
+    } else {
+        (-1.0 / (retake.instruments.RATE * 0.295)).exp()
+    }
+    let perc_lvl = if p.perc_soft { 0.42 } else { 0.92 }
+    let main_atten = if p.perc_on && !p.perc_soft { 0.76 } else { 1.0 }
+    let bus_norm = 0.064 * 1.15 / (std.f64.max(1.0, n_keys.to_f64())).sqrt()
+    let leak_lvl = if cfg.enable_crosstalk && profile.tolerance_scale > 0.0 { 0.0018 + 0.0055 * age } else { 0.0 }
+
+    // Key-click busbar resonator (3.4 kHz contact arc bandpass + 380 Hz keybed thump)
+    let r_clk = (-retake.instruments.PI * (3400.0 / 2.1) * retake.instruments.INV_RATE).exp()
+    let w0_clk = retake.instruments.TAU * 3400.0 * retake.instruments.INV_RATE
+    let clk_a1 = -2.0 * r_clk * w0_clk.cos()
+    let clk_a2 = r_clk * r_clk
+    let clk_b0 = 1.0 - r_clk
+    let clk_lp_c = 1.0 - (-retake.instruments.TAU * 380.0 * retake.instruments.INV_RATE).exp()
+    let clk_z1: f64 = 0.0
+    let clk_z2: f64 = 0.0
+    let clk_lp: f64 = 0.0
+
+    // Percussion single-trigger latch state
+    let prev_held_count: u64 = 0
+    let perc_env: f64 = 0.0
+    let perc_att: f64 = 0.0
+    let percussion_triggers: u64 = 0
+
+    // Measured decay tail silence detector state (only used when fixed_total_frames == 0)
+    let silence_thresh = retake.instruments.db_to_gain(cfg.silence_thresh_db)
+    let silence_hold_frames = (std.f64.max(0.005, cfg.silence_hold_sec) * retake.instruments.RATE).round().to_u64()
+    let min_tail_frames = (0.012 * retake.instruments.RATE).round().to_u64()
+    let quiet_streak: u64 = 0
+
+    // Streaming output buffers (preallocate exact cap when recording probes or grow cleanly)
+    let raw_samples: Vec<f32> = Vec.with_capacity(loop_limit * 2)
+    let level_trace_frames: Vec<u32> = []
+    let level_trace_vals: Vec<f32> = []
+    let leslie_trace_frames: Vec<u32> = []
+    let leslie_trace_vals: Vec<f32> = []
+
+    let cap_probe = if record_probes { loop_limit } else { 0u64 }
+    let tap_gen: Vec<f64> = Vec.with_capacity(cap_probe)
+    let tap_bus: Vec<f64> = Vec.with_capacity(cap_probe)
+    let tap_scan: Vec<f64> = Vec.with_capacity(cap_probe)
+    let tap_line: Vec<f64> = Vec.with_capacity(cap_probe)
+    let tap_cab: Vec<f64> = Vec.with_capacity(cap_probe)
+    let tap_horn: Vec<f64> = Vec.with_capacity(cap_probe)
+    let tap_drum: Vec<f64> = Vec.with_capacity(cap_probe)
+    let tap_ml: Vec<f64> = Vec.with_capacity(cap_probe)
+    let tap_mr: Vec<f64> = Vec.with_capacity(cap_probe)
+
+    let rendered_frames: u64 = 0
+
+    for i in 0..loop_limit {
+        // 1. Advance all 91 physical tonewheels (single phase per physical wheel)
+        bank.step(active_mask)
+
+        // 2. Count held keys for authentic single-trigger percussion latch
+        let curr_held_count: u64 = 0
+        for k in 0..n_keys {
+            let held_k = i >= voices[k].onset_frame && i < voices[k].release_frame
+            voices[k].is_held = held_k
+            if held_k { curr_held_count += 1 }
+        }
+        if p.perc_on && prev_held_count == 0 && curr_held_count > 0 {
+            // Single-trigger percussion fires ONLY on 0 -> >0 held key transition!
+            perc_env = 1.0
+            perc_att = 0.0
+            percussion_triggers += 1
+        }
+        prev_held_count = curr_held_count
+
+        // 3. Evaluate per-key independent contacts, bounce, drawbars & percussion bus
+        let gen_raw_sum: f64 = 0.0
+        let upper_sum: f64 = 0.0
+        let perc_sum: f64 = 0.0
+        let click_exc: f64 = 0.0
+        let env_peak: f64 = 0.0
+        // Accumulate per-wheel bus loading compression (shared busbar impedance loading)
+        let wheel_bus_contrib: [f64; 91] = [0.0; 91]
+        let wheel_perc_contrib: [f64; 91] = [0.0; 91]
+
+        for k in 0..n_keys {
+            let v = voices[k]
+            let held = v.is_held
+            let since_on = if i >= v.onset_frame { i - v.onset_frame } else { 0u64 }
+            let since_off = if i >= v.release_frame { i - v.release_frame } else { 0u64 }
+
+            for d in 0..9u64 {
+                let g = db_gains[d]
+                let is_perc_tap = p.perc_on && d == perc_db
+                if g <= 1.0e-5 && !is_perc_tap {
+                    continue
+                }
+                let w = v.wheels[d]
+                let wave = bank.waves[w]
+
+                // Independent contact closure / mechanical bounce / release timing
+                let contact_closed = false
+                if held && since_on >= v.contact_delay[d] {
+                    // Check mechanical contact bounce window
+                    let in_bounce = cfg.enable_contact_bounce
+                        && v.bounce_len[d] > 0
+                        && since_on >= v.bounce_start[d]
+                        && since_on < v.bounce_start[d] + v.bounce_len[d]
+                    if !in_bounce {
+                        contact_closed = true
+                        if !v.closed_once[d] {
+                            v.closed_once[d] = true
+                            let cw = if g > 1.0e-5 { 0.35 + 0.65 * std.f64.min(g, 1.0) } else { 0.45 }
+                            let arc_n = if profile.noise_enabled { arc_rng.noise() * 0.40 } else { 0.0 }
+                            click_exc += (wave * 0.72 + arc_n) * cw * (0.65 + 0.35 * v.velocity)
+                        } else if v.bounced_once[d] && !v.opened_once[d] {
+                            // Re-closure after contact bounce injects secondary micro-arc transient
+                            v.opened_once[d] = true
+                            let arc_n = if profile.noise_enabled { arc_rng.noise() * 0.25 } else { 0.0 }
+                            click_exc += (wave * 0.42 + arc_n) * 0.45
+                        }
+                    } else {
+                        v.bounced_once[d] = true
+                    }
+                } else if !held && i >= v.release_frame && since_off < v.rel_delay[d] && v.closed_once[d] {
+                    // Staggered release contact opening
+                    contact_closed = true
+                }
+
+                let target = if contact_closed { 1.0 } else { 0.0 }
+                let coeff = if contact_closed { contact_rise } else { contact_fall }
+                v.env[d] = retake.instruments.flush_denormal(v.env[d] + coeff * (target - v.env[d]))
+                let ev = v.env[d]
+                if ev > env_peak { env_peak = ev }
+                if ev > 1.0e-6 {
+                    if g > 1.0e-5 {
+                        wheel_bus_contrib[w] += ev * g
+                    }
+                    if is_perc_tap {
+                        wheel_perc_contrib[w] += ev
+                    }
+                }
+            }
+            voices[k] = v
+        }
+
+        // Sum across physical wheels with shared busbar loading and optional generator crosstalk
+        for w in 0..91u64 {
+            if !active_mask[w] { continue }
+            let wave = bank.waves[w]
+            let bc = wheel_bus_contrib[w]
+            if bc > 1.0e-6 {
+                let loaded = bc / (1.0 + 0.16 * bc)
+                gen_raw_sum += loaded * wave
+                upper_sum += loaded * wave
+                if leak_lvl > 0.0 {
+                    if w > 0 { upper_sum += leak_lvl * loaded * bank.waves[w - 1] }
+                    if w + 1 < 91 { upper_sum += leak_lvl * loaded * bank.waves[w + 1] }
+                }
+            }
+            let pc = wheel_perc_contrib[w]
+            if pc > 1.0e-6 {
+                perc_sum += (pc / (1.0 + 0.20 * pc)) * wave
+            }
+        }
+
+        // Key-click busbar resonator
+        let c_band = retake.instruments.flush_denormal(clk_b0 * click_exc - clk_a1 * clk_z1 - clk_a2 * clk_z2)
+        clk_z2 = clk_z1
+        clk_z1 = c_band
+        clk_lp = retake.instruments.flush_denormal(clk_lp + clk_lp_c * (click_exc - clk_lp))
+        upper_sum += (c_band * 0.78 + clk_lp * 0.28) * (p.key_click * 0.24)
+
+        // Percussion envelope
+        let perc_out: f64 = 0.0
+        if p.perc_on && perc_env > 1.0e-6 {
+            perc_att += perc_att_c * (1.0 - perc_att)
+            perc_env = retake.instruments.flush_denormal(perc_env * perc_dec_c)
+            perc_out = perc_sum * perc_env * perc_att * perc_lvl
+        }
+
+        // Separate physical signal taps (mono from generator through crossover)
+        let gen_tap = gen_raw_sum * bus_norm * 3.2
+        let manual_bus_tap = (upper_sum * main_atten + perc_out * 1.45) * bus_norm * 3.2
+        let scanner_tap = scanner.tick(manual_bus_tap)
+        let organ_line_tap = preamp.tick(scanner_tap)
+        let cab_amp_tap = if p.leslie_bypass { organ_line_tap } else { cab_amp.tick(organ_line_tap) }
+        let (horn_tap, drum_tap): (f64, f64) = if p.leslie_bypass {
+            (cab_amp_tap, 0.0f64)
+        } else {
+            xover.tick(cab_amp_tap)
+        }
+        // Stereo split ONLY at the physical microphone capture stage
+        let (mic_l, mic_r) = acoustics.tick(horn_tap, drum_tap)
+
+        raw_samples.push(mic_l.to_f32())
+        raw_samples.push(mic_r.to_f32())
+
+        if record_probes {
+            tap_gen.push(gen_tap)
+            tap_bus.push(manual_bus_tap)
+            tap_scan.push(scanner_tap)
+            tap_line.push(organ_line_tap)
+            tap_cab.push(cab_amp_tap)
+            tap_horn.push(horn_tap)
+            tap_drum.push(drum_tap)
+            tap_ml.push(mic_l)
+            tap_mr.push(mic_r)
+        }
+
+        if i % 48 == 0 {
+            level_trace_frames.push(i.to_u32())
+            level_trace_vals.push((env_peak * gain).to_f32())
+            if !p.leslie_bypass {
+                leslie_trace_frames.push(i.to_u32())
+                leslie_trace_vals.push((retake.instruments.TAU * acoustics.motor.horn_phase).sin().to_f32())
+            }
+        }
+
+        rendered_frames = i + 1
+
+        // Physically measured decay tail with bounded silence policy
+        if fixed_total_frames == 0 && i >= last_release_frame + min_tail_frames {
+            let pk = std.f64.max(mic_l.abs(), mic_r.abs())
+            if pk < silence_thresh && env_peak < 1.0e-5 {
+                quiet_streak += 1
+                if quiet_streak >= silence_hold_frames {
+                    break
+                }
+            } else {
+                quiet_streak = 0
+            }
+        }
+    }
+
+    // Build raw Sound and Retake-hosted Sound (with explicit limiter diagnostics)
+    let raw = retake.engine.Sound { samples: raw_samples }
+    let g_out = p.output_gain * gain
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw,
+        g_out,
+        0.0,
+        0.45,
+        0.62,
+        profile.host_limit,
+    )
+
+    // Attach standard Retake traces ("pitch", "level", "leslie") to hosted output
+    if rendered_frames > 0 {
+        let last_f = (rendered_frames - 1).to_u32()
+        if pitches_for_trace.len() == 1 {
+            let pf: Vec<u32> = []
+            let pv: Vec<f32> = []
+            let f: u64 = 0
+            while f < rendered_frames {
+                pf.push(f.to_u32())
+                pv.push(pitches_for_trace[0].to_f32())
+                f += 48
+            }
+            if pf.len() == 0 || pf[pf.len() - 1] != last_f {
+                pf.push(last_f)
+                pv.push(pitches_for_trace[0].to_f32())
+            }
+            hosted.traces.push(retake.engine.Trace { name: "pitch", unit: "Hz", chord_note: .None, frames: pf, values: pv })
+        } else {
+            for k in 0..pitches_for_trace.len() {
+                let pf: Vec<u32> = []
+                let pv: Vec<f32> = []
+                let f: u64 = 0
+                while f < rendered_frames {
+                    pf.push(f.to_u32())
+                    pv.push(pitches_for_trace[k].to_f32())
+                    f += 48
+                }
+                if pf.len() == 0 || pf[pf.len() - 1] != last_f {
+                    pf.push(last_f)
+                    pv.push(pitches_for_trace[k].to_f32())
+                }
+                hosted.traces.push(retake.engine.Trace { name: "pitch", unit: "Hz", chord_note: .Some(k), frames: pf, values: pv })
+            }
+        }
+        hosted.traces.push(retake.engine.Trace { name: "level", unit: "", chord_note: .None, frames: level_trace_frames, values: level_trace_vals })
+        if !p.leslie_bypass {
+            hosted.traces.push(retake.engine.Trace { name: "leslie", unit: "", chord_note: .None, frames: leslie_trace_frames, values: leslie_trace_vals })
+        }
+    }
+
+    let solver = preamp.solver_stats()
+    if !p.leslie_bypass {
+        solver.merge(cab_amp.solver_stats())
+    }
+    let tail_frames = if rendered_frames > last_release_frame { rendered_frames - last_release_frame } else { 0u64 }
+    let measured_tail_sec = tail_frames.to_f64() * retake.instruments.INV_RATE
+
+    let circuit = retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver,
+        profile,
+        blocks: hammond_block_tags(profile.rev, cfg),
+        volts_per_unit: 1.0,
+    }
+
+    HammondProbeOutput {
+        generator: tap_gen,
+        manual_bus: tap_bus,
+        scanner: tap_scan,
+        organ_line_out: tap_line,
+        cabinet_amp_out: tap_cab,
+        crossover_horn: tap_horn,
+        crossover_drum: tap_drum,
+        mic_left: tap_ml,
+        mic_right: tap_mr,
+        circuit,
+        measured_tail_sec,
+        percussion_triggers,
+        frames: rendered_frames,
+    }
+}
+
+fn trigger_to_key_events(t: retake.engine.Trigger) -> (Vec<KeyEvent>, Vec<f64>) {
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let gate_frames = (std.f64.max(0.0, t.gate) * retake.instruments.RATE).round().to_u64()
+    let events: Vec<KeyEvent> = []
+    for k in 0..pitches.len() {
+        let midi = std.num.clamp(retake.instruments.hz_to_midi(pitches[k]).round().to_i64(), 24, 96)
+        let vel = if k < t.velocities.len() {
+            std.f64.clamp(t.velocities[k].to_f64() / 127.0, 0.1, 1.0)
+        } else {
+            1.0
+        }
+        events.push(KeyEvent { midi_note: midi, onset_frame: 0, release_frame: gate_frames, velocity: vel })
+    }
+    (events, pitches)
+}
+
+/// Opt-in HammondX B-3 component-model entry point (`play_model(t, patch, profile)`).
+/// Returns legacy `play(t, patch)` unchanged when `profile.rev == .Legacy`.
+pub fn play_model(t: retake.engine.Trigger, p: Patch, profile: retake.instruments.circuit.ModelProfile) -> retake.engine.Sound {
+    if profile.rev == .Legacy {
+        return play(t, p)
+    }
+    play_model_circuit(t, p, profile).hosted
+}
+
+/// Opt-in component-model entry point returning full `CircuitOutput` (raw + hosted Sound,
+/// limiter activity, solver stats, and truthful per-block provenance tags).
+pub fn play_model_circuit(t: retake.engine.Trigger, p: Patch, profile: retake.instruments.circuit.ModelProfile) -> retake.instruments.circuit.CircuitOutput {
+    let (events, pitches) = trigger_to_key_events(t)
+    let probed = render_hammond_core(
+        events,
+        pitches,
+        t.seed,
+        t.gain,
+        t.max_frames,
+        0,
+        p,
+        profile,
+        HammondModelConfig.default_b3(),
+        false,
+    )
+    probed.circuit
+}
+
+/// Test-only probe entry point exposing separate taps at generator, manual bus, scanner,
+/// organ line out, cabinet amp out, crossover bands (horn/drum), and stereo mic pair.
+pub fn play_model_probed(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+    cfg: HammondModelConfig,
+) -> HammondProbeOutput {
+    let (events, pitches) = trigger_to_key_events(t)
+    render_hammond_core(events, pitches, t.seed, t.gain, t.max_frames, 0, p, profile, cfg, true)
+}
+
+/// Test-only multi-key schedule probe entry point for testing overlapping keys,
+/// shared-wheel phase coherence with independent contact bounce, and single-trigger
+/// percussion stealing & retrigger while another key is held.
+pub fn render_key_schedule_probed(
+    events: Vec<KeyEvent>,
+    total_sec: f64,
+    event_seed: u64,
+    gain: f64,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+    cfg: HammondModelConfig,
+) -> HammondProbeOutput {
+    let pitches: Vec<f64> = []
+    for k in 0..events.len() {
+        pitches.push(retake.instruments.midi_to_hz(events[k].midi_note.to_f64()))
+    }
+    if pitches.is_empty() { pitches.push(261.625565) }
+    let fixed_frames = (std.f64.max(0.01, total_sec) * retake.instruments.RATE).round().to_u64()
+    render_hammond_core(events, pitches, event_seed, gain, 0, fixed_frames, p, profile, cfg, true)
+}

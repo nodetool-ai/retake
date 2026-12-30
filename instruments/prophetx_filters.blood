@@ -1,0 +1,844 @@
+namespace retake.instruments.prophetx
+
+// Component-derived circuit models for the Sequential Circuits Prophet-5 filter revisions,
+// built directly on `retake.instruments.circuit` (devices, damped Newton solver, multi-rate
+// oversampling, and deterministic component tolerance derivation):
+//
+// - Rev 3 (CEM3320): 4x current-controlled active integrators (C_p = 300 pF, R_in = R_f = 100 kOhm,
+//   R_leak = 500 MOhm, Pin 8 internal resonance OTA with 2*V_T differential limiting, +-15 V rails).
+//   Provenance: External network is Circuit-derived from Sequential Prophet-5 Rev 3 service manual
+//   & Curtis CEM3320 datasheet; internal transconductance cell & resonance OTA saturation are
+//   Circuit-derived macromodels (Hardware-validated: unverified pending bench recordings).
+//
+// - Rev 2 (SSM2040): 4x bipolar differential-pair OTA poles with Darlington emitter-follower pole
+//   buffers (C_p = 1.0 nF, R_buf = 200 MOhm, gamma_in = 0.048, 2*n*V_T = 51.7 mV, class-A buffer
+//   asymmetry, external CA3080/SSM2020 resonance VCA, +-15 V rails).
+//   Provenance: External network & differential-pair OTA physics are Circuit-derived from SSM2040
+//   datasheet & Rev 2 architecture; exact Rev 2 subrevision trims are provisional
+//   (Hardware-validated: unverified pending bench recordings).
+//
+// Single Volts <-> Retake sample boundary:
+//   1.0 Retake audio sample at VCF input == NOMINAL_AUDIO_VOLTS (2.0 V peak).
+// No artificial bass compensation is added in either filter circuit path.
+
+/// Volts corresponding to unity (1.0) Retake sample amplitude at the VCF input node.
+pub const NOMINAL_AUDIO_VOLTS: f64 = 2.0
+
+/// Component ID bases for deterministic per-voice filter trims.
+pub const COMP_VCF_CAP_BASE: u64 = 100
+pub const COMP_VCF_RF_BASE: u64 = 110
+pub const COMP_VCF_OFFSET_BASE: u64 = 120
+pub const COMP_VCF_CUTOFF_TRIM: u64 = 130
+pub const COMP_VCF_RES_TRIM: u64 = 131
+pub const COMP_VCF_THERMAL_STREAM: u64 = 140
+
+/// 4-capacitor reactive state for a 4-pole filter (zero heap allocation, Copy-safe).
+@derive(Copy)
+pub struct FourCapState {
+    pub c0: retake.instruments.circuit.CapCompanion,
+    pub c1: retake.instruments.circuit.CapCompanion,
+    pub c2: retake.instruments.circuit.CapCompanion,
+    pub c3: retake.instruments.circuit.CapCompanion,
+}
+
+priv fn FourCapState.new(
+    c0_f: f64, c1_f: f64, c2_f: f64, c3_f: f64,
+    v0_dc: f64, v1_dc: f64, v2_dc: f64, v3_dc: f64,
+) -> FourCapState {
+    FourCapState {
+        c0: retake.instruments.circuit.CapCompanion.new(c0_f, v0_dc),
+        c1: retake.instruments.circuit.CapCompanion.new(c1_f, v1_dc),
+        c2: retake.instruments.circuit.CapCompanion.new(c2_f, v2_dc),
+        c3: retake.instruments.circuit.CapCompanion.new(c3_f, v3_dc),
+    }
+}
+
+/// Evaluates `v_buf_limit` output compliance soft-limiting near the +-15 V supply rails.
+@inline
+priv fn buffer_compliance(v_ac: f64, v_lim: f64) -> f64 {
+    if v_ac.abs() > v_lim * 0.85 {
+        let (t, _) = retake.instruments.circuit.tanh_sech2(v_ac / v_lim)
+        v_lim * t
+    } else {
+        v_ac
+    }
+}
+
+// ============================================================================
+// REV 3: CEM3320 (Curtis 4-Pole Current-Controlled Active Filter)
+// ============================================================================
+
+/// Circuit parameters for the Prophet-5 Rev 3 CEM3320 4-pole filter (all SI units).
+@derive(Copy)
+pub struct Cem3320Params {
+    pub v_rail: f64 = 15.0,
+    pub r_in: f64 = 100000.0,
+    pub r_f0: f64 = 100000.0,
+    pub r_f1: f64 = 100000.0,
+    pub r_f2: f64 = 100000.0,
+    pub r_f3: f64 = 100000.0,
+    /// Polystyrene pole capacitors (300 pF nominal per CEM3320 datasheet).
+    pub c_p0: f64 = 300.0e-12,
+    pub c_p1: f64 = 300.0e-12,
+    pub c_p2: f64 = 300.0e-12,
+    pub c_p3: f64 = 300.0e-12,
+    /// Effective pole buffer input / leakage resistance (Ohms).
+    pub r_leak: f64 = 500.0e6,
+    /// Current-mode gain-cell linear compliance current (Amps; ~4 V across 100 kOhm).
+    pub i_comp: f64 = 40.0e-6,
+    /// Subtle diode-linearizer even-order asymmetry factor.
+    pub cell_asym: f64 = 0.010,
+    /// Per-stage input offset voltages (Volts).
+    pub v_off0: f64 = 0.0005,
+    pub v_off1: f64 = -0.0004,
+    pub v_off2: f64 = 0.0006,
+    pub v_off3: f64 = -0.0005,
+    /// Quiescent summing-node input bias current (Amps).
+    pub i_bias: f64 = 50.0e-9,
+    /// Pin 8 resonance OTA resistive attenuation (scales v4 into differential pair 2*V_T).
+    pub res_atten: f64 = 0.015,
+    /// Small Pin 8 resonance OTA input offset voltage (Volts).
+    pub res_v_off: f64 = 0.0005,
+    /// Thermal voltage V_T = kT/q (Volts).
+    pub v_t: f64 = retake.instruments.circuit.VT_NOMINAL,
+    /// Maximum small-signal resonance loop gain K = g_res * R_in at res01 = 1.0.
+    pub k_res_max: f64 = 4.55,
+    /// Output buffer compliance voltage headroom (Volts).
+    pub v_buf_limit: f64 = 10.5,
+}
+
+pub fn Cem3320Params.nominal() -> Cem3320Params {
+    Cem3320Params {}
+}
+
+/// Derives per-voice CEM3320 parameters deterministically from `ModelProfile` and `voice_idx`.
+pub fn Cem3320Params.for_voice(
+    profile: retake.instruments.circuit.ModelProfile,
+    voice_idx: u64,
+    vintage_scale: f64,
+) -> Cem3320Params {
+    let sc = std.f64.clamp(profile.tolerance_scale * vintage_scale, 0.0, 2.0)
+    let us = profile.unit_seed
+    let base = Cem3320Params {
+        v_t: retake.instruments.circuit.thermal_voltage(profile.temp_kelvin),
+        ..Cem3320Params {}
+    }
+    if sc <= 0.0 { return base }
+    Cem3320Params {
+        c_p0: base.c_p0 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 0, 0.020, sc),
+        c_p1: base.c_p1 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 1, 0.020, sc),
+        c_p2: base.c_p2 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 2, 0.020, sc),
+        c_p3: base.c_p3 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 3, 0.020, sc),
+        r_f0: base.r_f0 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_RF_BASE + 0, 0.010, sc),
+        r_f1: base.r_f1 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_RF_BASE + 1, 0.010, sc),
+        r_f2: base.r_f2 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_RF_BASE + 2, 0.010, sc),
+        r_f3: base.r_f3 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_RF_BASE + 3, 0.010, sc),
+        v_off0: base.v_off0 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 0, 0.0005, sc),
+        v_off1: base.v_off1 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 1, 0.0005, sc),
+        v_off2: base.v_off2 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 2, 0.0005, sc),
+        v_off3: base.v_off3 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 3, 0.0005, sc),
+        ..base
+    }
+}
+
+/// Computes CEM3320 current-gain ratio A_i = I_c / I_ref for target cutoff `cutoff_hz`.
+/// Nominal pole frequency satisfies `omega_c = A_i / (R_f_nom * C_p_nom)`.
+@inline
+pub fn Cem3320Params.control_gain(p: Cem3320Params, cutoff_hz: f64) -> f64 {
+    let fc = std.f64.clamp(cutoff_hz, 12.0, 26000.0)
+    retake.instruments.TAU * fc * 100000.0 * 300.0e-12
+}
+
+/// Evaluates one CEM3320 current-mode gain cell given summing current `i_sum` and control gain `ai`.
+/// Returns `(i_out, di_out / di_sum)`.
+@inline
+priv fn cem3320_cell_current(p: Cem3320Params, i_sum: f64, ai: f64) -> (f64, f64) {
+    let inv_ic = 1.0 / p.i_comp
+    let (t, s2) = retake.instruments.circuit.tanh_sech2(i_sum * inv_ic)
+    let d = std.f64.max(1.0e-12, s2)
+    let asym = p.cell_asym * t * t
+    let dasym = 2.0 * p.cell_asym * t * d
+    (ai * p.i_comp * (t + asym), ai * (d + dasym))
+}
+
+/// Single loaded CEM3320 pole bench helper (DC solve, step, sweep, overdrive, step-size convergence).
+@derive(Copy)
+pub struct Cem3320SinglePole {
+    pub params: Cem3320Params,
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub v_dc: f64 = 0.0,
+    pub v_prev_in: f64 = 0.0,
+    pub guard: retake.instruments.circuit.SafeOutputGuard,
+    pub stats: retake.instruments.circuit.SolverStats,
+}
+
+pub fn Cem3320SinglePole.new(params: Cem3320Params, init_cutoff_hz: f64) -> Cem3320SinglePole {
+    let pole = Cem3320SinglePole {
+        params,
+        cap: retake.instruments.circuit.CapCompanion.new(params.c_p0, 0.0),
+        guard: retake.instruments.circuit.SafeOutputGuard.new(retake.instruments.circuit.NodeVec.from_1(0.0)),
+        stats: retake.instruments.circuit.SolverStats {},
+    }
+    pole.solve_dc(0.0, init_cutoff_hz)
+    pole
+}
+
+/// Solves DC operating point (`G_C = 0, i_C = 0`) using shared `solve_dc_op` and initializes capacitor.
+pub fn Cem3320SinglePole.solve_dc(mut s: Cem3320SinglePole, v_in_dc: f64, cutoff_hz: f64) -> f64 {
+    let p = s.params
+    let ai = p.control_gain(cutoff_hz)
+    let g_leak = 1.0 / p.r_leak
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        v_scale: 1.0, i_scale: 1.0e-6, tol: 1.0e-10, step_tol: 1.0e-10, max_step_v: 2.0,
+    }
+    let dc = retake.instruments.circuit.solve_dc_op(
+        retake.instruments.circuit.NodeVec.from_1(v_in_dc),
+        cfg,
+        { xv =>
+            let v = xv.v[0]
+            let leak = retake.instruments.circuit.conductance_iv(v, 0.0, g_leak)
+            let i_sum = (v_in_dc / p.r_in) - ((v - p.v_off0) / p.r_f0) - p.i_bias
+            let (i_cell, di_disum) = cem3320_cell_current(p, i_sum, ai)
+            let jm = retake.instruments.circuit.Jacobian.zero(1)
+            jm.set(0, 0, leak.g + di_disum / p.r_f0)
+            retake.instruments.circuit.ResidualEval {
+                res: retake.instruments.circuit.NodeVec.from_1(leak.i - i_cell),
+                jac: jm,
+                ok: v.is_finite(),
+            }
+        },
+    )
+    let v_q = dc.x.v[0]
+    s.v_dc = v_q
+    s.cap = retake.instruments.circuit.CapCompanion.new(p.c_p0, v_q)
+    s.guard = retake.instruments.circuit.SafeOutputGuard.new(retake.instruments.circuit.NodeVec.from_1(v_q))
+    s.v_prev_in = v_in_dc
+    v_q
+}
+
+/// Steps the single loaded CEM3320 pole by `dt` seconds via shared `solve_transient_step`.
+pub fn Cem3320SinglePole.step_dt(mut s: Cem3320SinglePole, v_in: f64, cutoff_hz: f64, dt: f64) -> f64 {
+    let p = s.params
+    let ai = p.control_gain(cutoff_hz)
+    let g_leak = 1.0 / p.r_leak
+    let v0_in = s.v_prev_in
+    let gc_nom = s.cap.conductance(dt)
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        max_iters: 8,
+        v_scale: 1.0,
+        i_scale: std.f64.max(1.0e-6, gc_nom),
+        tol: 1.0e-8,
+        step_tol: 1.0e-8,
+        max_step_v: 4.0,
+    }
+    let step = retake.instruments.circuit.solve_transient_step(
+        s.cap,
+        retake.instruments.circuit.NodeVec.from_1(s.cap.v_prev),
+        dt,
+        v_in,
+        cfg,
+        mut s.stats,
+        mut s.guard,
+        { cap_s, xv, h_dt, frac =>
+            let v = xv.v[0]
+            let vin_f = v0_in + (v_in - v0_in) * frac
+            let cv = cap_s.eval(v, h_dt)
+            let lv = retake.instruments.circuit.conductance_iv(v, 0.0, g_leak)
+            let i_sum = (vin_f / p.r_in) - ((v - p.v_off0) / p.r_f0) - p.i_bias
+            let (i_cell, di_disum) = cem3320_cell_current(p, i_sum, ai)
+            let jm = retake.instruments.circuit.Jacobian.zero(1)
+            jm.set(0, 0, cv.g + lv.g + di_disum / p.r_f0)
+            retake.instruments.circuit.ResidualEval {
+                res: retake.instruments.circuit.NodeVec.from_1(cv.i + lv.i - i_cell),
+                jac: jm,
+                ok: v.is_finite(),
+            }
+        },
+        { cap_s, xv, h_dt =>
+            let next_c = cap_s
+            next_c.commit(xv.v[0], h_dt)
+            next_c
+        },
+        { cap_s => cap_s },
+    )
+    s.cap = step.state
+    s.v_prev_in = v_in
+    (step.x.v[0] - s.v_dc) * step.fade_gain
+}
+
+/// Evaluates all 4 CEM3320 stage currents and stamps the 4x4 KCL Jacobian (with instantaneous feedback).
+@inline
+priv fn cem3320_eval_residual(
+    p: Cem3320Params,
+    caps: FourCapState,
+    xv: retake.instruments.circuit.NodeVec,
+    v_in: f64,
+    ai: f64,
+    k_res: f64,
+    dt: f64,
+    is_dc: bool,
+) -> retake.instruments.circuit.ResidualEval {
+    let v0 = xv.v[0]; let v1 = xv.v[1]; let v2 = xv.v[2]; let v3 = xv.v[3]
+    if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() || !v3.is_finite() {
+        return retake.instruments.circuit.ResidualEval {
+            res: retake.instruments.circuit.NodeVec.zero(4),
+            jac: retake.instruments.circuit.Jacobian.zero(4),
+            ok: false,
+        }
+    }
+
+    let gl = 1.0 / p.r_leak
+    // Internal Pin 8 resonance OTA differential pair (i_res = I_tail_res * tanh((res_atten*v3 + res_v_off)/(2*V_T)))
+    let two_vt = 2.0 * p.v_t
+    let g_res_base = k_res / p.r_in
+    let i_tail_res = g_res_base * (two_vt / p.res_atten)
+    let dp_res = retake.instruments.circuit.diff_pair_iv(
+        p.res_atten * v3 + p.res_v_off, i_tail_res, 1.0, p.v_t,
+    )
+    let i_res = dp_res.i_diff
+    let di_res_dv3 = dp_res.g_diff * p.res_atten
+
+    // Stage 0 (input + resonance feedback sum at virtual ground)
+    let i_sum0 = (v_in / p.r_in) - ((v0 - p.v_off0) / p.r_f0) - i_res - p.i_bias
+    let (i0, g0) = cem3320_cell_current(p, i_sum0, ai)
+
+    // Stages 1..3
+    let i_sum1 = ((v0 - v1 + p.v_off1) / p.r_f1) - p.i_bias
+    let (i1, g1) = cem3320_cell_current(p, i_sum1, ai)
+
+    let i_sum2 = ((v1 - v2 + p.v_off2) / p.r_f2) - p.i_bias
+    let (i2, g2) = cem3320_cell_current(p, i_sum2, ai)
+
+    let i_sum3 = ((v2 - v3 + p.v_off3) / p.r_f3) - p.i_bias
+    let (i3, g3) = cem3320_cell_current(p, i_sum3, ai)
+
+    let cv0 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c0.eval(v0, dt) }
+    let cv1 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c1.eval(v1, dt) }
+    let cv2 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c2.eval(v2, dt) }
+    let cv3 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c3.eval(v3, dt) }
+
+    let res = retake.instruments.circuit.NodeVec.from_4(
+        cv0.i + gl * v0 - i0,
+        cv1.i + gl * v1 - i1,
+        cv2.i + gl * v2 - i2,
+        cv3.i + gl * v3 - i3,
+    )
+
+    let jm = retake.instruments.circuit.Jacobian.zero(4)
+    // Row 0: stage 0 self + instantaneous resonance feedback from node 3
+    jm.set(0, 0, cv0.g + gl + g0 / p.r_f0)
+    jm.set(0, 3, g0 * di_res_dv3)
+    // Row 1
+    let gm1 = g1 / p.r_f1
+    jm.set(1, 0, -gm1)
+    jm.set(1, 1, cv1.g + gl + gm1)
+    // Row 2
+    let gm2 = g2 / p.r_f2
+    jm.set(2, 1, -gm2)
+    jm.set(2, 2, cv2.g + gl + gm2)
+    // Row 3
+    let gm3 = g3 / p.r_f3
+    jm.set(3, 2, -gm3)
+    jm.set(3, 3, cv3.g + gl + gm3)
+
+    retake.instruments.circuit.ResidualEval { res, jac: jm, ok: true }
+}
+
+/// Full 4-pole coupled CEM3320 filter (Prophet-5 Rev 3) with instantaneous resonance feedback.
+@derive(Copy)
+pub struct Cem3320Filter {
+    pub params: Cem3320Params,
+    pub caps: FourCapState,
+    pub v_dc: retake.instruments.circuit.NodeVec,
+    pub v_prev_in: f64 = 0.0,
+    pub thermal_noise_v: f64 = 2.0e-5,
+    pub noise_enabled: bool = true,
+    pub rng: retake.engine.Rng,
+    pub rates: retake.instruments.circuit.RateConverter,
+    pub guard: retake.instruments.circuit.SafeOutputGuard,
+    pub stats: retake.instruments.circuit.SolverStats,
+}
+
+pub fn Cem3320Filter.new(
+    params: Cem3320Params,
+    noise_seed: u64,
+    os_factor: u64,
+    init_cutoff_hz: f64,
+    init_res01: f64,
+    noise_enabled: bool = true,
+) -> Cem3320Filter {
+    let caps0 = FourCapState.new(params.c_p0, params.c_p1, params.c_p2, params.c_p3, 0.0, 0.0, 0.0, 0.0)
+    let flt = Cem3320Filter {
+        params,
+        caps: caps0,
+        v_dc: retake.instruments.circuit.NodeVec.zero(4),
+        noise_enabled,
+        rng: retake.engine.Rng.new(noise_seed),
+        rates: retake.instruments.circuit.RateConverter.new(os_factor),
+        guard: retake.instruments.circuit.SafeOutputGuard.new(retake.instruments.circuit.NodeVec.zero(4)),
+        stats: retake.instruments.circuit.SolverStats {},
+    }
+    flt.solve_dc(0.0, init_cutoff_hz, init_res01)
+    flt
+}
+
+/// Solves exact 4-node DC operating point (`G_C = 0, i_C = 0`) and initializes all 4 capacitors.
+pub fn Cem3320Filter.solve_dc(mut f: Cem3320Filter, v_in_dc: f64, cutoff_hz: f64, res01: f64) -> retake.instruments.circuit.NodeVec {
+    let p = f.params
+    let ai = p.control_gain(cutoff_hz)
+    let r = std.f64.clamp(res01, 0.0, 1.0)
+    let k_res = p.k_res_max * std.f64.pow(r, 0.92)
+    let dummy_caps = f.caps
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        v_scale: 1.0, i_scale: 1.0e-6, tol: 1.0e-10, step_tol: 1.0e-10, max_step_v: 2.0,
+    }
+    let dc = retake.instruments.circuit.solve_dc_op(
+        retake.instruments.circuit.NodeVec.from_4(v_in_dc, v_in_dc, v_in_dc, v_in_dc),
+        cfg,
+        { xv => cem3320_eval_residual(p, dummy_caps, xv, v_in_dc, ai, k_res, 1.0, true) },
+    )
+    f.v_dc = dc.x
+    f.caps = FourCapState.new(
+        p.c_p0, p.c_p1, p.c_p2, p.c_p3,
+        dc.x.v[0], dc.x.v[1], dc.x.v[2], dc.x.v[3],
+    )
+    f.guard = retake.instruments.circuit.SafeOutputGuard.new(dc.x)
+    f.v_prev_in = v_in_dc
+    dc.x
+}
+
+/// Steps the coupled 4-pole CEM3320 directly by `dt` seconds (Volts in -> AC-referenced Volts out).
+/// Uses shared `solve_transient_step` (8 Newton iters, damping, 2 half-step retries, safe restore+fade).
+pub fn Cem3320Filter.step_dt(mut f: Cem3320Filter, v_in: f64, cutoff_hz: f64, res01: f64, dt: f64) -> f64 {
+    let p = f.params
+    let ai = p.control_gain(cutoff_hz)
+    let r = std.f64.clamp(res01, 0.0, 1.0)
+    let k_res = p.k_res_max * std.f64.pow(r, 0.92)
+    let v0_in = f.v_prev_in
+    let gc_nom = f.caps.c0.conductance(dt)
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        max_iters: 8,
+        v_scale: 1.0,
+        i_scale: std.f64.max(1.0e-6, gc_nom),
+        tol: 1.0e-8,
+        step_tol: 1.0e-7,
+        max_step_v: 4.0,
+    }
+    let x_pred = retake.instruments.circuit.NodeVec.from_4(
+        f.caps.c0.v_prev, f.caps.c1.v_prev, f.caps.c2.v_prev, f.caps.c3.v_prev,
+    )
+    let step = retake.instruments.circuit.solve_transient_step(
+        f.caps,
+        x_pred,
+        dt,
+        v_in,
+        cfg,
+        mut f.stats,
+        mut f.guard,
+        { cap_s, xv, h_dt, frac =>
+            let vin_f = v0_in + (v_in - v0_in) * frac
+            cem3320_eval_residual(p, cap_s, xv, vin_f, ai, k_res, h_dt, false)
+        },
+        { cap_s, xv, h_dt =>
+            let ns = cap_s
+            ns.c0.commit(xv.v[0], h_dt)
+            ns.c1.commit(xv.v[1], h_dt)
+            ns.c2.commit(xv.v[2], h_dt)
+            ns.c3.commit(xv.v[3], h_dt)
+            ns
+        },
+        { cap_s => cap_s },
+    )
+    f.caps = step.state
+    f.v_prev_in = v_in
+    buffer_compliance(step.x.v[3] - f.v_dc.v[3], p.v_buf_limit) * step.fade_gain
+}
+
+/// Processes one host sample (48 kHz) in Retake audio units using shared `RateConverter`.
+pub fn Cem3320Filter.tick(mut f: Cem3320Filter, x_in: f64, cutoff_hz: f64, res01: f64) -> f64 {
+    let v_in = x_in * NOMINAL_AUDIO_VOLTS
+    let fac = f.rates.factor
+    let dt = f.rates.step_dt(retake.instruments.RATE)
+    let up = f.rates.upsample_into(v_in)
+    let out_buf: [f64; 8] = [0.0; 8]
+    for s in 0..fac {
+        let th = if f.noise_enabled { f.rng.noise() * f.thermal_noise_v } else { 0.0 }
+        out_buf[s] = f.step_dt(up[s] + th, cutoff_hz, res01, dt)
+    }
+    f.rates.decimate_from(out_buf) / NOMINAL_AUDIO_VOLTS
+}
+
+// ============================================================================
+// REV 2: SSM2040 (Rossum Differential-Pair OTA 4-Pole Filter)
+// ============================================================================
+
+/// Circuit parameters for the Prophet-5 Rev 2 SSM2040 4-pole filter (all SI units).
+@derive(Copy)
+pub struct Ssm2040Params {
+    pub v_rail: f64 = 15.0,
+    /// Polystyrene pole capacitors (1.0 nF nominal per SSM2040 datasheet).
+    pub c_p0: f64 = 1.0e-9,
+    pub c_p1: f64 = 1.0e-9,
+    pub c_p2: f64 = 1.0e-9,
+    pub c_p3: f64 = 1.0e-9,
+    /// Internal Darlington emitter-follower pole buffer input resistance (Ohms).
+    pub r_buf: f64 = 200.0e6,
+    /// Stage differential input voltage divider ratio (2*n*V_T / gamma ~= 1.08 V soft-sat scale).
+    pub gamma_in: f64 = 0.048,
+    /// Thermal voltage V_T = kT/q (Volts).
+    pub v_t: f64 = retake.instruments.circuit.VT_NOMINAL,
+    /// BJT ideality factor n.
+    pub n_ideality: f64 = 1.0,
+    /// Per-stage BJT differential pair offset voltages (Volts; ~2 mV physical spread).
+    pub v_os0: f64 = 0.0022,
+    pub v_os1: f64 = -0.0018,
+    pub v_os2: f64 = 0.0024,
+    pub v_os3: f64 = -0.0020,
+    /// Class-A emitter-follower sink current compliance asymmetry (produces Rev 2 even harmonics).
+    pub buf_asym: f64 = 0.055,
+    /// External CA3080/SSM2020 resonance VCA differential headroom (Volts).
+    pub v_fb_lin: f64 = 2.8,
+    /// Maximum external resonance loop gain at res01 = 1.0.
+    pub k_res_max: f64 = 4.55,
+    /// Internal buffer output headroom (Volts).
+    pub v_buf_limit: f64 = 9.5,
+}
+
+pub fn Ssm2040Params.nominal() -> Ssm2040Params {
+    Ssm2040Params {}
+}
+
+/// Derives per-voice SSM2040 parameters deterministically from `ModelProfile` and `voice_idx`.
+pub fn Ssm2040Params.for_voice(
+    profile: retake.instruments.circuit.ModelProfile,
+    voice_idx: u64,
+    vintage_scale: f64,
+) -> Ssm2040Params {
+    let sc = std.f64.clamp(profile.tolerance_scale * vintage_scale, 0.0, 2.0)
+    let us = profile.unit_seed
+    let base = Ssm2040Params {
+        v_t: retake.instruments.circuit.thermal_voltage(profile.temp_kelvin),
+        ..Ssm2040Params {}
+    }
+    if sc <= 0.0 { return base }
+    Ssm2040Params {
+        // Rev 2 SSM2040 boards show slightly wider capacitor/offset spread than Rev 3 CEM3320
+        c_p0: base.c_p0 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 0, 0.030, sc),
+        c_p1: base.c_p1 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 1, 0.030, sc),
+        c_p2: base.c_p2 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 2, 0.030, sc),
+        c_p3: base.c_p3 * retake.instruments.circuit.component_spread(us, voice_idx, COMP_VCF_CAP_BASE + 3, 0.030, sc),
+        v_os0: base.v_os0 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 0, 0.0012, sc),
+        v_os1: base.v_os1 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 1, 0.0012, sc),
+        v_os2: base.v_os2 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 2, 0.0012, sc),
+        v_os3: base.v_os3 + retake.instruments.circuit.component_offset(us, voice_idx, COMP_VCF_OFFSET_BASE + 3, 0.0012, sc),
+        ..base
+    }
+}
+
+/// Computes SSM2040 nominal small-signal transconductance `g_m` (S) and tail current `I_tail` (A).
+/// Relation: `g_m = 2*pi*f_c*C_p_nom = I_tail * gamma_in / (2 * n * V_T)`.
+@inline
+pub fn Ssm2040Params.gm_and_tail(p: Ssm2040Params, cutoff_hz: f64) -> (f64, f64) {
+    let fc = std.f64.clamp(cutoff_hz, 12.0, 26000.0)
+    let gm = retake.instruments.TAU * fc * 1.0e-9
+    let i_tail = gm * (2.0 * p.n_ideality * p.v_t) / p.gamma_in
+    (gm, i_tail)
+}
+
+/// Evaluates one SSM2040 differential-pair OTA stage using shared `diff_pair_iv` plus class-A asymmetry.
+/// Returns `(i_ota, d(i_ota) / d(v_diff))`.
+@inline
+priv fn ssm2040_ota_current(p: Ssm2040Params, v_diff: f64, v_os: f64, gm: f64, i_tail: f64) -> (f64, f64) {
+    let v_bjt = p.gamma_in * v_diff + v_os
+    let dp = retake.instruments.circuit.diff_pair_iv(v_bjt, i_tail, p.n_ideality, p.v_t)
+    let inv_tail = 1.0 / std.f64.max(i_tail, 1.0e-15)
+    let t = dp.i_diff * inv_tail
+    let d = std.f64.max(1.0e-12, dp.g_diff * (2.0 * p.n_ideality * p.v_t) * inv_tail)
+    let asym = p.buf_asym * t * t
+    let dasym = 2.0 * p.buf_asym * t * d
+    (i_tail * (t + asym), gm * (d + dasym))
+}
+
+/// Single loaded SSM2040 pole bench helper (DC solve, step, sweep, overdrive, step-size convergence).
+@derive(Copy)
+pub struct Ssm2040SinglePole {
+    pub params: Ssm2040Params,
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub v_dc: f64 = 0.0,
+    pub v_prev_in: f64 = 0.0,
+    pub guard: retake.instruments.circuit.SafeOutputGuard,
+    pub stats: retake.instruments.circuit.SolverStats,
+}
+
+pub fn Ssm2040SinglePole.new(params: Ssm2040Params, init_cutoff_hz: f64) -> Ssm2040SinglePole {
+    let pole = Ssm2040SinglePole {
+        params,
+        cap: retake.instruments.circuit.CapCompanion.new(params.c_p0, 0.0),
+        guard: retake.instruments.circuit.SafeOutputGuard.new(retake.instruments.circuit.NodeVec.from_1(0.0)),
+        stats: retake.instruments.circuit.SolverStats {},
+    }
+    pole.solve_dc(0.0, init_cutoff_hz)
+    pole
+}
+
+pub fn Ssm2040SinglePole.solve_dc(mut s: Ssm2040SinglePole, v_in_dc: f64, cutoff_hz: f64) -> f64 {
+    let p = s.params
+    let (gm, i_tail) = p.gm_and_tail(cutoff_hz)
+    let g_buf = 1.0 / p.r_buf
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        v_scale: 1.0, i_scale: 1.0e-6, tol: 1.0e-10, step_tol: 1.0e-10, max_step_v: 2.0,
+    }
+    let dc = retake.instruments.circuit.solve_dc_op(
+        retake.instruments.circuit.NodeVec.from_1(v_in_dc),
+        cfg,
+        { xv =>
+            let v = xv.v[0]
+            let bv = retake.instruments.circuit.conductance_iv(v, 0.0, g_buf)
+            let (i_ota, gm_eff) = ssm2040_ota_current(p, v_in_dc - v, p.v_os0, gm, i_tail)
+            let jm = retake.instruments.circuit.Jacobian.zero(1)
+            jm.set(0, 0, bv.g + gm_eff)
+            retake.instruments.circuit.ResidualEval {
+                res: retake.instruments.circuit.NodeVec.from_1(bv.i - i_ota),
+                jac: jm,
+                ok: v.is_finite(),
+            }
+        },
+    )
+    let v_q = dc.x.v[0]
+    s.v_dc = v_q
+    s.cap = retake.instruments.circuit.CapCompanion.new(p.c_p0, v_q)
+    s.guard = retake.instruments.circuit.SafeOutputGuard.new(retake.instruments.circuit.NodeVec.from_1(v_q))
+    s.v_prev_in = v_in_dc
+    v_q
+}
+
+pub fn Ssm2040SinglePole.step_dt(mut s: Ssm2040SinglePole, v_in: f64, cutoff_hz: f64, dt: f64) -> f64 {
+    let p = s.params
+    let (gm, i_tail) = p.gm_and_tail(cutoff_hz)
+    let g_buf = 1.0 / p.r_buf
+    let v0_in = s.v_prev_in
+    let gc_nom = s.cap.conductance(dt)
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        max_iters: 8,
+        v_scale: 1.0,
+        i_scale: std.f64.max(1.0e-6, gc_nom),
+        tol: 1.0e-8,
+        step_tol: 1.0e-8,
+        max_step_v: 4.0,
+    }
+    let step = retake.instruments.circuit.solve_transient_step(
+        s.cap,
+        retake.instruments.circuit.NodeVec.from_1(s.cap.v_prev),
+        dt,
+        v_in,
+        cfg,
+        mut s.stats,
+        mut s.guard,
+        { cap_s, xv, h_dt, frac =>
+            let v = xv.v[0]
+            let vin_f = v0_in + (v_in - v0_in) * frac
+            let cv = cap_s.eval(v, h_dt)
+            let bv = retake.instruments.circuit.conductance_iv(v, 0.0, g_buf)
+            let (i_ota, gm_eff) = ssm2040_ota_current(p, vin_f - v, p.v_os0, gm, i_tail)
+            let jm = retake.instruments.circuit.Jacobian.zero(1)
+            jm.set(0, 0, cv.g + bv.g + gm_eff)
+            retake.instruments.circuit.ResidualEval {
+                res: retake.instruments.circuit.NodeVec.from_1(cv.i + bv.i - i_ota),
+                jac: jm,
+                ok: v.is_finite(),
+            }
+        },
+        { cap_s, xv, h_dt =>
+            let next_c = cap_s
+            next_c.commit(xv.v[0], h_dt)
+            next_c
+        },
+        { cap_s => cap_s },
+    )
+    s.cap = step.state
+    s.v_prev_in = v_in
+    (step.x.v[0] - s.v_dc) * step.fade_gain
+}
+
+@inline
+priv fn ssm2040_eval_residual(
+    p: Ssm2040Params,
+    caps: FourCapState,
+    xv: retake.instruments.circuit.NodeVec,
+    v_in: f64,
+    gm: f64,
+    i_tail: f64,
+    k_res: f64,
+    dt: f64,
+    is_dc: bool,
+) -> retake.instruments.circuit.ResidualEval {
+    let v0 = xv.v[0]; let v1 = xv.v[1]; let v2 = xv.v[2]; let v3 = xv.v[3]
+    if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() || !v3.is_finite() {
+        return retake.instruments.circuit.ResidualEval {
+            res: retake.instruments.circuit.NodeVec.zero(4),
+            jac: retake.instruments.circuit.Jacobian.zero(4),
+            ok: false,
+        }
+    }
+
+    let gb = 1.0 / p.r_buf
+    // External CA3080/SSM2020 resonance VCA saturates smoothly on v3
+    let (tfb, s2fb) = retake.instruments.circuit.tanh_sech2(v3 / p.v_fb_lin)
+    let dfb = std.f64.max(1.0e-12, s2fb)
+    let v_fb = k_res * p.v_fb_lin * tfb
+    let dv_fb_dv3 = k_res * dfb
+
+    let (i0, gm0) = ssm2040_ota_current(p, (v_in - v_fb) - v0, p.v_os0, gm, i_tail)
+    let (i1, gm1) = ssm2040_ota_current(p, v0 - v1, p.v_os1, gm, i_tail)
+    let (i2, gm2) = ssm2040_ota_current(p, v1 - v2, p.v_os2, gm, i_tail)
+    let (i3, gm3) = ssm2040_ota_current(p, v2 - v3, p.v_os3, gm, i_tail)
+
+    let cv0 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c0.eval(v0, dt) }
+    let cv1 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c1.eval(v1, dt) }
+    let cv2 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c2.eval(v2, dt) }
+    let cv3 = if is_dc { retake.instruments.circuit.IV {} } else { caps.c3.eval(v3, dt) }
+
+    let res = retake.instruments.circuit.NodeVec.from_4(
+        cv0.i + gb * v0 - i0,
+        cv1.i + gb * v1 - i1,
+        cv2.i + gb * v2 - i2,
+        cv3.i + gb * v3 - i3,
+    )
+
+    let jm = retake.instruments.circuit.Jacobian.zero(4)
+    // Row 0: stage 0 self + instantaneous external resonance feedback from node 3
+    jm.set(0, 0, cv0.g + gb + gm0)
+    jm.set(0, 3, gm0 * dv_fb_dv3)
+    // Row 1..3
+    jm.set(1, 0, -gm1)
+    jm.set(1, 1, cv1.g + gb + gm1)
+    jm.set(2, 1, -gm2)
+    jm.set(2, 2, cv2.g + gb + gm2)
+    jm.set(3, 2, -gm3)
+    jm.set(3, 3, cv3.g + gb + gm3)
+
+    retake.instruments.circuit.ResidualEval { res, jac: jm, ok: true }
+}
+
+/// Full 4-pole coupled SSM2040 filter (Prophet-5 Rev 2) with instantaneous external resonance VCA loop.
+@derive(Copy)
+pub struct Ssm2040Filter {
+    pub params: Ssm2040Params,
+    pub caps: FourCapState,
+    pub v_dc: retake.instruments.circuit.NodeVec,
+    pub v_prev_in: f64 = 0.0,
+    pub thermal_noise_v: f64 = 3.0e-5,
+    pub noise_enabled: bool = true,
+    pub rng: retake.engine.Rng,
+    pub rates: retake.instruments.circuit.RateConverter,
+    pub guard: retake.instruments.circuit.SafeOutputGuard,
+    pub stats: retake.instruments.circuit.SolverStats,
+}
+
+pub fn Ssm2040Filter.new(
+    params: Ssm2040Params,
+    noise_seed: u64,
+    os_factor: u64,
+    init_cutoff_hz: f64,
+    init_res01: f64,
+    noise_enabled: bool = true,
+) -> Ssm2040Filter {
+    let caps0 = FourCapState.new(params.c_p0, params.c_p1, params.c_p2, params.c_p3, 0.0, 0.0, 0.0, 0.0)
+    let flt = Ssm2040Filter {
+        params,
+        caps: caps0,
+        v_dc: retake.instruments.circuit.NodeVec.zero(4),
+        noise_enabled,
+        rng: retake.engine.Rng.new(noise_seed),
+        rates: retake.instruments.circuit.RateConverter.new(os_factor),
+        guard: retake.instruments.circuit.SafeOutputGuard.new(retake.instruments.circuit.NodeVec.zero(4)),
+        stats: retake.instruments.circuit.SolverStats {},
+    }
+    flt.solve_dc(0.0, init_cutoff_hz, init_res01)
+    flt
+}
+
+/// Solves exact 4-node DC operating point (`G_C = 0, i_C = 0`) and initializes all 4 capacitors.
+pub fn Ssm2040Filter.solve_dc(mut f: Ssm2040Filter, v_in_dc: f64, cutoff_hz: f64, res01: f64) -> retake.instruments.circuit.NodeVec {
+    let p = f.params
+    let (gm, i_tail) = p.gm_and_tail(cutoff_hz)
+    let r = std.f64.clamp(res01, 0.0, 1.0)
+    let k_res = p.k_res_max * std.f64.pow(r, 0.90)
+    let dummy_caps = f.caps
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        v_scale: 1.0, i_scale: 1.0e-6, tol: 1.0e-10, step_tol: 1.0e-10, max_step_v: 2.0,
+    }
+    let dc = retake.instruments.circuit.solve_dc_op(
+        retake.instruments.circuit.NodeVec.from_4(v_in_dc, v_in_dc, v_in_dc, v_in_dc),
+        cfg,
+        { xv => ssm2040_eval_residual(p, dummy_caps, xv, v_in_dc, gm, i_tail, k_res, 1.0, true) },
+    )
+    f.v_dc = dc.x
+    f.caps = FourCapState.new(
+        p.c_p0, p.c_p1, p.c_p2, p.c_p3,
+        dc.x.v[0], dc.x.v[1], dc.x.v[2], dc.x.v[3],
+    )
+    f.guard = retake.instruments.circuit.SafeOutputGuard.new(dc.x)
+    f.v_prev_in = v_in_dc
+    dc.x
+}
+
+/// Steps the coupled 4-pole SSM2040 directly by `dt` seconds (Volts in -> AC-referenced Volts out).
+pub fn Ssm2040Filter.step_dt(mut f: Ssm2040Filter, v_in: f64, cutoff_hz: f64, res01: f64, dt: f64) -> f64 {
+    let p = f.params
+    let (gm, i_tail) = p.gm_and_tail(cutoff_hz)
+    let r = std.f64.clamp(res01, 0.0, 1.0)
+    let k_res = p.k_res_max * std.f64.pow(r, 0.90)
+    let v0_in = f.v_prev_in
+    let gc_nom = f.caps.c0.conductance(dt)
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        max_iters: 8,
+        v_scale: 1.0,
+        i_scale: std.f64.max(1.0e-6, gc_nom),
+        tol: 1.0e-8,
+        step_tol: 1.0e-7,
+        max_step_v: 4.0,
+    }
+    let x_pred = retake.instruments.circuit.NodeVec.from_4(
+        f.caps.c0.v_prev, f.caps.c1.v_prev, f.caps.c2.v_prev, f.caps.c3.v_prev,
+    )
+    let step = retake.instruments.circuit.solve_transient_step(
+        f.caps,
+        x_pred,
+        dt,
+        v_in,
+        cfg,
+        mut f.stats,
+        mut f.guard,
+        { cap_s, xv, h_dt, frac =>
+            let vin_f = v0_in + (v_in - v0_in) * frac
+            ssm2040_eval_residual(p, cap_s, xv, vin_f, gm, i_tail, k_res, h_dt, false)
+        },
+        { cap_s, xv, h_dt =>
+            let ns = cap_s
+            ns.c0.commit(xv.v[0], h_dt)
+            ns.c1.commit(xv.v[1], h_dt)
+            ns.c2.commit(xv.v[2], h_dt)
+            ns.c3.commit(xv.v[3], h_dt)
+            ns
+        },
+        { cap_s => cap_s },
+    )
+    f.caps = step.state
+    f.v_prev_in = v_in
+    buffer_compliance(step.x.v[3] - f.v_dc.v[3], p.v_buf_limit) * step.fade_gain
+}
+
+/// Processes one host sample (48 kHz) in Retake audio units using shared `RateConverter`.
+pub fn Ssm2040Filter.tick(mut f: Ssm2040Filter, x_in: f64, cutoff_hz: f64, res01: f64) -> f64 {
+    let v_in = x_in * NOMINAL_AUDIO_VOLTS
+    let fac = f.rates.factor
+    let dt = f.rates.step_dt(retake.instruments.RATE)
+    let up = f.rates.upsample_into(v_in)
+    let out_buf: [f64; 8] = [0.0; 8]
+    for s in 0..fac {
+        let th = if f.noise_enabled { f.rng.noise() * f.thermal_noise_v } else { 0.0 }
+        out_buf[s] = f.step_dt(up[s] + th, cutoff_hz, res01, dt)
+    }
+    f.rates.decimate_from(out_buf) / NOMINAL_AUDIO_VOLTS
+}

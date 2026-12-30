@@ -1,0 +1,10 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+xtal_9m4265,DGND,Hz,+2.5 V CMOS,N/A,clock buffer,9.4265 MHz square,DM Board X1 master crystal,none,N/A,Digital reconstruction
+ops_clk_4m713,DGND,Hz,+2.5 V CMOS,N/A,divider,4.71325 MHz (96 cyc/sample),YM21280 OPS clock input,none,N/A,Digital reconstruction
+ops_phase_12,DGND,uint12,digital,N/A,EGS bus,0 to 4095 (12-bit mod wrap),YM21290 -> YM21280 phase bus,pitch (Hz),digital phase,Digital reconstruction
+ops_atten_12,DGND,uint12,digital,N/A,EGS bus,0 to 4095 (Q4.8 log atten),YM21290 -> YM21280 EG bus,level & fm_index,digital log atten,Digital reconstruction
+ops_op_out_14,DGND,int14,digital,N/A,OPS ALU,-8188 to +8188 (14-bit signed),YM21280 internal operator output,none (digital vector),1.0 full-scale = 8192,Digital reconstruction
+ops_carrier_sum,DGND,int16,digital,N/A,OPS accum,-16384 to +16383 (clamped),YM21280 voice carrier accumulator,none (digital vector),1.0 full-scale = 16384,Digital reconstruction
+dac_word_12_sf2,DGND,int12 + uint2,digital,CMOS,OPS out latch,-2048..+2047 word & sf=0..3,YM21280 -> BA9221 data + SF pins,none (DAC vector),reconstructed = word << sf,Digital reconstruction
+ba9221_sh_out,AGND,V,0.0 V nominal,~10 kOhm,~1 kOhm,-5.0 to +5.0 Vpk (scaled),BA9221 DAC + S&H + analog ref mux,none,0.2 unit/V,Circuit-derived
+analog_lpf_out,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk (mono line),DX7 Mk1 mono 1/4-in line output before host panning/limiter,raw Sound (mono->stereo),1.0 Retake sample = 2.0 Vpk,Approximation

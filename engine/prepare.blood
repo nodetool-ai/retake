@@ -49,10 +49,9 @@ priv fn ordered_keys(center: u64, low: u64, high: u64) -> Vec<u64> {
     out
 }
 
-/// Keep a 61-key bank, starting the double bass near its open strings.
-/// Shift its window down an octave to include E1 and extended low C.
+/// Shift the 61-key window down an octave for bass presets that need C1–B1.
 pub fn pitched_keys(sound: str) -> Vec<u64> {
-    if sound == "rt_double_bass" { ordered_keys(36, 24, 84) }
+    if sound == "rt_double_bass" || sound == "rt_brk_bass" { ordered_keys(36, 24, 84) }
     else { middle_out_keys(60) }
 }
 

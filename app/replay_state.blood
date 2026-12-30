@@ -118,7 +118,7 @@ fn route_replay(mut s: State, msg: Msg) -> bool {
         .ToggleLoop => replay_action(mut s,.Loop),
         .Close => if s.scope_menu.is_none() { s.replay = Replay {} } else { return false },
         .Timeline { p: .Down { .. } } | .TimelineKeys { p: .Down { .. }, .. } |
-        .Energy { .. } |
+        .Energy { .. } | .Roll { .. } |
         .OpenMark { .. } | .Drawer | .StepMark { .. } | .ShowTab { .. } |
         .Undo | .UndoMark { .. } | .UndoLast | .ChooseScope { .. } | .MarkDown | .MarkPress { .. } |
         .MarkSelection | .ToggleRecord | .TakeMenu | .Mixer | .Settings | .TrackMenu | .DeleteMenu |

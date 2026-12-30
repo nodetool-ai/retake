@@ -1,0 +1,871 @@
+namespace retake.instruments.moogx
+
+// Minimoog Model D Frontend (Board 4 Discrete Mixer + Overload Feedback,
+// Board 1 304B VCO Waveform Shaping, and Board 2 Dual Contour Generators).
+//
+// Target board set: Minimoog Model D Board 4A (serial range ~3000-10174, +-10 V rails),
+// 304B oscillator board, and Board 2 dual contour generator.
+//
+// Provenance (per references/component-modelling.md):
+// - Summing network, 25 kOhm pot tapers, coupling capacitors, Q1/Q2 discrete transistor
+//   mixer stage, DC operating point, and ladder input attenuator/load: Circuit-derived
+//   (explicitly NOT the modular CP3 mixer).
+// - External headphone/main-out -> Ext-In feedback path: Circuit-derived topology with
+//   Approximation for headphone output amp nonlinearity and overload lamp threshold.
+// - 304B oscillator reset & wavefolder/comparator shaping: Circuit-derived core ramp +
+//   Approximation for band-limited PolyBLEP/PolyBLAMP anti-aliasing.
+// - Board 2 dual contour generators: Circuit-derived RC capacitor charge/discharge trajectories.
+// - Hardware specimen validation: unverified (no physical recordings in repository).
+
+/// Regulated Model D supply rails (Volts).
+pub const VCC_RAIL: f64 = 10.0
+pub const VEE_RAIL: f64 = -10.0
+
+/// Nominal Board 4 small-signal NPN transistor parameters (2N3904 / 2N3392 class).
+pub const BJT_IS_NOM: f64 = 1.0e-14
+pub const BJT_BETA_F_NOM: f64 = 200.0
+pub const BJT_BETA_R_NOM: f64 = 4.0
+
+/// Nominal Board 4 mixer panel & summing network resistances (Ohms).
+pub const R_POT_NOM: f64 = 25000.0
+pub const R_SRC_OSC_NOM: f64 = 1000.0
+pub const R_SRC_NOISE_NOM: f64 = 2200.0
+pub const R_SRC_EXT_NOM: f64 = 1000.0
+pub const R_SUM_OSC_NOM: f64 = 33000.0
+pub const R_SUM_NOISE_NOM: f64 = 12000.0
+pub const R_SUM_EXT_NOM: f64 = 68000.0
+pub const R_SUM_BLEED: f64 = 1000000.0
+
+/// Nominal peak AC voltages at mixer channel inputs (Volts).
+pub const V_OSC_NOM_PEAK: f64 = 1.25
+pub const V_NOISE_NOM_PEAK: f64 = 0.45
+
+/// Nominal Board 4 discrete transistor mixer stage values (Ohms, Farads).
+pub const R_MIX_C_NOM: f64 = 4700.0
+pub const R_MIX_E_NOM: f64 = 470.0
+pub const R_MIX_F_NOM: f64 = 82000.0
+pub const R_MIX_B2_NOM: f64 = 33000.0
+pub const R_MIX_E2_NOM: f64 = 4700.0
+pub const C_MIX_IN_NOM: f64 = 4.7e-6
+pub const C_MIX_OUT_NOM: f64 = 4.7e-6
+
+/// Nominal Board 4 ladder input attenuator (mixer out -> ladder base Q_in).
+pub const R_LAD_ATT_NOM: f64 = 10000.0
+pub const R_LAD_SHUNT_NOM: f64 = 220.0
+
+/// Overload lamp trip threshold at External Input preamp output (~1.2 Vrms = 1.7 Vpk).
+pub const V_OVERLOAD_LAMP_PK: f64 = 1.7
+
+/// Exact Thevenin/Norton reduction of one Model D mixer channel:
+/// source (v_src, r_src) -> 25 kOhm pot (wiper alpha in [0, 1]) -> rocker switch -> r_sum.
+/// Returns (g_branch_siemens, i_norton_amps) seen at the summing node.
+@inline
+pub fn mixer_channel_norton(
+    on: bool,
+    v_src: f64,
+    r_src: f64,
+    r_pot: f64,
+    alpha: f64,
+    r_sum: f64,
+) -> (f64, f64) {
+    if !on { return (0.0, 0.0) }
+    let a = std.f64.clamp(alpha, 0.0, 1.0)
+    let r_b = a * r_pot
+    let r_a = r_src + (1.0 - a) * r_pot
+    let r_tot = r_a + r_b
+    let v_w = if r_tot > 1.0e-9 { v_src * (r_b / r_tot) } else { 0.0 }
+    let r_w = if r_tot > 1.0e-9 { (r_a * r_b) / r_tot } else { 0.0 }
+    let r_br = r_w + r_sum
+    let g_br = 1.0 / std.f64.max(r_br, 1.0)
+    (g_br, v_w * g_br)
+}
+
+/// Loaded pot taper transfer ratio v_wiper_loaded / v_src for a given summing-node impedance z_node.
+pub fn mixer_pot_loaded_gain(r_src: f64, r_pot: f64, alpha: f64, r_sum: f64, z_node: f64) -> f64 {
+    let a = std.f64.clamp(alpha, 0.0, 1.0)
+    let r_b = a * r_pot
+    let r_a = r_src + (1.0 - a) * r_pot
+    let r_load = r_sum + std.f64.max(z_node, 0.0)
+    let r_bot = if r_b > 1.0e-9 { (r_b * r_load) / (r_b + r_load) } else { 0.0 }
+    let denom = r_a + r_bot
+    if denom > 1.0e-9 { r_bot / denom } else { 0.0 }
+}
+
+/// Input impedance (Ohms) seen by a source driving a Model D mixer channel pot top terminal.
+pub fn mixer_channel_input_impedance(
+    on: bool,
+    r_pot: f64,
+    alpha: f64,
+    r_sum: f64,
+    z_node: f64,
+) -> f64 {
+    let a = std.f64.clamp(alpha, 0.0, 1.0)
+    if !on { return r_pot }
+    let r_top = (1.0 - a) * r_pot
+    let r_bot = a * r_pot
+    let r_load = r_sum + std.f64.max(z_node, 0.0)
+    let r_par = if r_bot > 1.0e-9 { (r_bot * r_load) / (r_bot + r_load) } else { 0.0 }
+    r_top + r_par
+}
+
+/// Inputs to the 5-channel Model D summing network (all voltages in Volts).
+@derive(Copy)
+pub struct MixerInputs {
+    pub osc1_v: f64 = 0.0,
+    pub osc1_vol: f64 = 0.0,
+    pub osc1_on: bool = false,
+    pub osc2_v: f64 = 0.0,
+    pub osc2_vol: f64 = 0.0,
+    pub osc2_on: bool = false,
+    pub osc3_v: f64 = 0.0,
+    pub osc3_vol: f64 = 0.0,
+    pub osc3_on: bool = false,
+    pub noise_v: f64 = 0.0,
+    pub noise_vol: f64 = 0.0,
+    pub noise_on: bool = false,
+    pub ext_v: f64 = 0.0,
+    pub ext_vol: f64 = 0.0,
+    pub ext_on: bool = false,
+}
+
+/// DC operating point and small-signal diagnostics of the Model D mixer stage.
+@derive(Copy)
+pub struct MixerDcPoint {
+    pub vb: f64 = 0.0,
+    pub ve: f64 = 0.0,
+    pub vc: f64 = 0.0,
+    pub vout: f64 = 0.0,
+    pub ic1: f64 = 0.0,
+    pub ic2: f64 = 0.0,
+    pub headroom_pos_v: f64 = 0.0,
+    pub headroom_neg_v: f64 = 0.0,
+    pub z_sum_node_ohm: f64 = 0.0,
+    pub converged: bool = false,
+}
+
+/// Minimoog Model D Board 4 discrete transistor mixer stage (Q1 CE + Q2 EF + shunt feedback R_f)
+/// with 5-channel summing network, trapezoidal coupling capacitors, and ladder input load.
+@derive(Copy)
+pub struct ModelDMixer {
+    // Circuit parameters (SI units: Ohms, Farads, Volts, Amps)
+    pub v_cc: f64 = VCC_RAIL,
+    pub v_ee: f64 = VEE_RAIL,
+    pub vt: f64 = retake.instruments.circuit.VT_NOMINAL,
+    pub q1_params: retake.instruments.circuit.BjtParams = retake.instruments.circuit.BjtParams {
+        i_s: BJT_IS_NOM, beta_f: BJT_BETA_F_NOM, beta_r: BJT_BETA_R_NOM,
+    },
+    pub q2_params: retake.instruments.circuit.BjtParams = retake.instruments.circuit.BjtParams {
+        i_s: BJT_IS_NOM, beta_f: BJT_BETA_F_NOM, beta_r: BJT_BETA_R_NOM,
+    },
+
+    pub r_pot: f64 = R_POT_NOM,
+    pub r_src_osc: f64 = R_SRC_OSC_NOM,
+    pub r_src_noise: f64 = R_SRC_NOISE_NOM,
+    pub r_src_ext: f64 = R_SRC_EXT_NOM,
+    pub r_sum_osc: f64 = R_SUM_OSC_NOM,
+    pub r_sum_noise: f64 = R_SUM_NOISE_NOM,
+    pub r_sum_ext: f64 = R_SUM_EXT_NOM,
+
+    pub r_c: f64 = R_MIX_C_NOM,
+    pub r_e: f64 = R_MIX_E_NOM,
+    pub r_f: f64 = R_MIX_F_NOM,
+    pub r_b2: f64 = R_MIX_B2_NOM,
+    pub r_e2: f64 = R_MIX_E2_NOM,
+    pub r_att: f64 = R_LAD_ATT_NOM,
+    pub r_shunt: f64 = R_LAD_SHUNT_NOM,
+
+    // Trapezoidal coupling capacitor companions (committed only on convergence)
+    // c_in: v_cin = v_sum - v_b, current positive from v_sum into v_b
+    pub c_in: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion {
+        c: C_MIX_IN_NOM, v_prev: -1.13, i_prev: 0.0,
+    },
+    // c_out: v_cout = v_out - v_att, current positive from v_out into v_att
+    pub c_out: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion {
+        c: C_MIX_OUT_NOM, v_prev: 4.39, i_prev: 0.0,
+    },
+
+    // Solved DC operating point
+    pub dc: MixerDcPoint = MixerDcPoint {},
+
+    // Dynamic node voltages (Volts)
+    pub v_sum: f64 = 0.0,
+    pub v_b: f64 = 1.13,
+    pub v_e: f64 = 0.48,
+    pub v_c: f64 = 5.07,
+    pub v_out: f64 = 4.39,
+    pub v_att: f64 = 0.0,
+    pub v_lad_in: f64 = 0.0,
+
+    // Shared circuit solver telemetry
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+}
+
+/// Evaluates the 4-node KCL residual (Amps) and analytic Jacobian (Siemens) for (v_b, v_e, v_c, v_out).
+/// `g_in_eff`, `i_in_eff`: current leaving v_b through C_in + summing network is `g_in_eff * v_b - i_in_eff`.
+/// `g_out_eff`, `i_out_eff`: current leaving v_out through C_out + ladder load is `g_out_eff * v_out + i_out_eff`.
+priv fn mixer_eval_kcl(
+    m: ModelDMixer,
+    vb: f64, ve: f64, vc: f64, vo: f64,
+    g_in_eff: f64, i_in_eff: f64,
+    g_out_eff: f64, i_out_eff: f64,
+) -> (retake.instruments.circuit.NodeVec, retake.instruments.circuit.Jacobian, f64) {
+    let g_c = 1.0 / m.r_c
+    let g_e = 1.0 / m.r_e
+    let g_f = 1.0 / m.r_f
+    let g_b2 = 1.0 / m.r_b2
+    let g_e2 = 1.0 / m.r_e2
+
+    let q1 = retake.instruments.circuit.bjt_ebers_moll(vb - ve, vb - vc, m.q1_params)
+    let q2 = retake.instruments.circuit.bjt_ebers_moll(vc - vo, vc - m.v_cc, m.q2_params)
+
+    let f0 = vb * g_b2 + (vb - vc) * g_f + q1.i_b + (g_in_eff * vb - i_in_eff)
+    let f1 = ve * g_e - q1.i_e
+    let f2 = (vc - m.v_cc) * g_c + (vc - vb) * g_f + q1.i_c + q2.i_b
+    let f3 = (vo - m.v_ee) * g_e2 - q2.i_e + (g_out_eff * vo + i_out_eff)
+
+    let res = retake.instruments.circuit.NodeVec.from_4(f0, f1, f2, f3)
+    let norm = std.f64.max(
+        std.f64.max(f0.abs(), f1.abs()),
+        std.f64.max(f2.abs(), f3.abs())
+    )
+
+    let jac = retake.instruments.circuit.Jacobian.zero(4)
+    // Row 0: KCL at v_b
+    jac.set(0, 0, g_b2 + g_f + g_in_eff + q1.g_be + q1.g_bc)
+    jac.set(0, 1, -q1.g_be)
+    jac.set(0, 2, -g_f - q1.g_bc)
+    jac.set(0, 3, 0.0)
+
+    // Row 1: KCL at v_e
+    jac.set(1, 0, -(q1.g_m + q1.g_be + q1.g_bc - q1.g_bc_c))
+    jac.set(1, 1, g_e + q1.g_m + q1.g_be)
+    jac.set(1, 2, q1.g_bc - q1.g_bc_c)
+    jac.set(1, 3, 0.0)
+
+    // Row 2: KCL at v_c
+    jac.set(2, 0, -g_f + q1.g_m - q1.g_bc_c)
+    jac.set(2, 1, -q1.g_m)
+    jac.set(2, 2, g_c + g_f + q1.g_bc_c + q2.g_be + q2.g_bc)
+    jac.set(2, 3, -q2.g_be)
+
+    // Row 3: KCL at v_out
+    jac.set(3, 0, 0.0)
+    jac.set(3, 1, 0.0)
+    jac.set(3, 2, -(q2.g_m + q2.g_be + q2.g_bc - q2.g_bc_c))
+    jac.set(3, 3, g_e2 + g_out_eff + q2.g_m + q2.g_be)
+
+    (res, jac, norm)
+}
+
+/// Damped Newton solver using shared `circuit.solve_linear` on the 4-node mixer KCL system.
+/// Uses separate voltage (v_tol) and current (i_tol) tolerances and backtracking line search.
+priv fn mixer_solve_nodes(
+    m: ModelDMixer,
+    vb0: f64, ve0: f64, vc0: f64, vo0: f64,
+    g_in_eff: f64, i_in_eff: f64,
+    g_out_eff: f64, i_out_eff: f64,
+    max_iters: u64,
+) -> (bool, u64, u64, f64, f64, f64, f64, f64) {
+    let vb = vb0
+    let ve = ve0
+    let vc = vc0
+    let vo = vo0
+    let damped_cnt: u64 = 0
+
+    let i_tol = 1.0e-10
+    let v_tol = 1.0e-8
+
+    for iter in 0..max_iters {
+        let (res, jac, res_norm) = mixer_eval_kcl(m, vb, ve, vc, vo, g_in_eff, i_in_eff, g_out_eff, i_out_eff)
+        if !res_norm.is_finite() {
+            return (false, iter + 1, damped_cnt, res_norm, vb, ve, vc, vo)
+        }
+        if res_norm < i_tol {
+            return (true, iter, damped_cnt, res_norm, vb, ve, vc, vo)
+        }
+
+        let rhs = retake.instruments.circuit.NodeVec.from_4(-res.v[0], -res.v[1], -res.v[2], -res.v[3])
+        let step_opt = retake.instruments.circuit.solve_linear(jac, rhs)
+        let .Some(dx) = step_opt else {
+            return (false, iter + 1, damped_cnt, res_norm, vb, ve, vc, vo)
+        }
+        let dvb = dx.v[0]; let dve = dx.v[1]; let dvc = dx.v[2]; let dvo = dx.v[3]
+
+        // Junction-aware SPICE step limiting: allow full linear collector/output swings,
+        // while capping positive forward-biased PN junction jumps to <= 2.5 * V_T per step.
+        let max_step = std.f64.max(
+            std.f64.max(dvb.abs(), dve.abs()),
+            std.f64.max(dvc.abs(), dvo.abs())
+        )
+        let alpha = if max_step > 4.0 { 4.0 / max_step } else { 1.0 }
+        let dv_jlim = 2.5 * m.vt
+        let dvbe1 = dvb - dve
+        if (vb - ve) + alpha * dvbe1 > 0.45 && alpha * dvbe1 > dv_jlim {
+            alpha = std.f64.min(alpha, dv_jlim / dvbe1)
+        }
+        let dvbc1 = dvb - dvc
+        if (vb - vc) + alpha * dvbc1 > 0.45 && alpha * dvbc1 > dv_jlim {
+            alpha = std.f64.min(alpha, dv_jlim / dvbc1)
+        }
+        let dvbe2 = dvc - dvo
+        if (vc - vo) + alpha * dvbe2 > 0.45 && alpha * dvbe2 > dv_jlim {
+            alpha = std.f64.min(alpha, dv_jlim / dvbe2)
+        }
+        if alpha < 1.0 { damped_cnt += 1 }
+
+        let accepted = false
+        for _ in 0..8u64 {
+            let nb = vb + alpha * dvb
+            let ne = ve + alpha * dve
+            let nc = vc + alpha * dvc
+            let no = vo + alpha * dvo
+            let (_, _, nres) = mixer_eval_kcl(m, nb, ne, nc, no, g_in_eff, i_in_eff, g_out_eff, i_out_eff)
+            if nres.is_finite() && (nres < res_norm || nres < i_tol) {
+                vb = nb; ve = ne; vc = nc; vo = no
+                accepted = true
+                break
+            }
+            alpha *= 0.5
+            damped_cnt += 1
+        }
+        if !accepted {
+            vb += alpha * dvb
+            ve += alpha * dve
+            vc += alpha * dvc
+            vo += alpha * dvo
+        }
+
+        if alpha * max_step < v_tol && res_norm < 1.0e-6 {
+            return (true, iter + 1, damped_cnt, res_norm, vb, ve, vc, vo)
+        }
+    }
+
+    let (_, _, final_res) = mixer_eval_kcl(m, vb, ve, vc, vo, g_in_eff, i_in_eff, g_out_eff, i_out_eff)
+    (final_res.is_finite() && final_res < 1.0e-6, max_iters, damped_cnt, final_res, vb, ve, vc, vo)
+}
+
+/// Solves the exact DC operating point of the Model D mixer (C_in and C_out open)
+/// and initializes coupling capacitor voltages from that solution.
+pub fn ModelDMixer.solve_dc(mut m: ModelDMixer) -> MixerDcPoint {
+    let (ok, _, _, _, vb, ve, vc, vo) = mixer_solve_nodes(
+        m, 1.13, 0.48, 5.10, 4.42, 0.0, 0.0, 0.0, 0.0, 32u64
+    )
+    let q1 = retake.instruments.circuit.bjt_ebers_moll(vb - ve, vb - vc, m.q1_params)
+    let q2 = retake.instruments.circuit.bjt_ebers_moll(vc - vo, vc - m.v_cc, m.q2_params)
+
+    // Small-signal summing-node AC impedance looking into Q1 base with shunt feedback R_f
+    let re_dyn = m.vt / std.f64.max(q1.i_e, 1.0e-6)
+    let av_ol = m.r_c / (m.r_e + re_dyn)
+    let r_in_q1 = (m.q1_params.beta_f + 1.0) * (m.r_e + re_dyn)
+    let r_miller = m.r_f / (1.0 + av_ol)
+    let g_node = (1.0 / m.r_b2) + (1.0 / r_in_q1) + (1.0 / r_miller)
+    let z_node = 1.0 / std.f64.max(g_node, 1.0e-9)
+
+    // Collector headroom in both polarities (cutoff toward V_CC, saturation toward V_e_sat + 0.15 V)
+    let ve_sat = (m.v_cc - 0.15) * (m.r_e / (m.r_c + m.r_e))
+    let dc = MixerDcPoint {
+        vb,
+        ve,
+        vc,
+        vout: vo,
+        ic1: q1.i_c,
+        ic2: q2.i_c,
+        headroom_pos_v: m.v_cc - vc,
+        headroom_neg_v: vc - (ve_sat + 0.15),
+        z_sum_node_ohm: z_node,
+        converged: ok,
+    }
+    m.dc = dc
+    m.v_sum = 0.0
+    m.v_b = vb
+    m.v_e = ve
+    m.v_c = vc
+    m.v_out = vo
+    m.v_att = 0.0
+    m.v_lad_in = 0.0
+    m.c_in = retake.instruments.circuit.CapCompanion.new(m.c_in.c, 0.0 - vb)
+    m.c_out = retake.instruments.circuit.CapCompanion.new(m.c_out.c, vo - 0.0)
+    dc
+}
+
+/// Constructs a Minimoog Model D Board 4 mixer from a shared `ModelProfile` and physical voice index.
+/// Unit-seed tolerances are derived via `circuit.component_spread` (exact nominal when `tolerance_scale == 0`).
+pub fn ModelDMixer.from_profile(profile: retake.instruments.circuit.ModelProfile, voice_idx: u64) -> ModelDMixer {
+    let vt = retake.instruments.circuit.thermal_voltage(profile.temp_kelvin)
+    let s = profile.tolerance_scale
+    let u = profile.unit_seed
+    let bf1 = BJT_BETA_F_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 101, 0.05, s)
+    let bf2 = BJT_BETA_F_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 102, 0.05, s)
+    let m = ModelDMixer {
+        vt,
+        q1_params: retake.instruments.circuit.BjtParams { i_s: BJT_IS_NOM, beta_f: bf1, beta_r: BJT_BETA_R_NOM, v_t: vt },
+        q2_params: retake.instruments.circuit.BjtParams { i_s: BJT_IS_NOM, beta_f: bf2, beta_r: BJT_BETA_R_NOM, v_t: vt },
+        r_c: R_MIX_C_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 103, 0.01, s),
+        r_e: R_MIX_E_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 104, 0.01, s),
+        r_f: R_MIX_F_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 105, 0.01, s),
+        r_b2: R_MIX_B2_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 106, 0.01, s),
+        r_e2: R_MIX_E2_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 107, 0.01, s),
+        c_in: retake.instruments.circuit.CapCompanion.new(
+            C_MIX_IN_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 108, 0.05, s), -1.13
+        ),
+        c_out: retake.instruments.circuit.CapCompanion.new(
+            C_MIX_OUT_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 109, 0.05, s), 4.39
+        ),
+    }
+    m.solve_dc()
+    m
+}
+
+/// Convenience constructor for bench testing (unit_seed, spread_scale).
+pub fn ModelDMixer.new(unit_seed: u64, spread_scale: f64) -> ModelDMixer {
+    let p = retake.instruments.circuit.ModelProfile {
+        rev: .MinimoogModelD,
+        unit_seed,
+        tolerance_scale: std.f64.clamp(spread_scale, 0.0, 1.0),
+        ..retake.instruments.circuit.ModelProfile.nominal(.MinimoogModelD)
+    }
+    ModelDMixer.from_profile(p, 0)
+}
+
+/// Computes the ladder input base resistance r_pi_lad || R_shunt and total load seen after C_out.
+/// Returns (r_lad_node_ohm, r_load_total_ohm).
+@inline
+pub fn ModelDMixer.ladder_load_ohms(m: ModelDMixer, ladder_i_bias: f64) -> (f64, f64) {
+    let ib = std.f64.max(ladder_i_bias, 1.0e-8)
+    let r_pi_lad = m.q1_params.beta_f * (2.0 * m.vt / ib)
+    let r_lad_node = (m.r_shunt * r_pi_lad) / (m.r_shunt + r_pi_lad)
+    (r_lad_node, m.r_att + r_lad_node)
+}
+
+/// Executes one transient sub-step of length `h` (seconds) for the Model D mixer.
+/// Commits `CapCompanion` histories ONLY on convergence.
+priv fn ModelDMixer.step_single(
+    mut m: ModelDMixer,
+    g_s: f64,
+    i_s: f64,
+    r_lad_node: f64,
+    r_load: f64,
+    h: f64,
+) -> (bool, u64, u64, f64) {
+    let g_c_in = m.c_in.conductance(h)
+    let i_eq_in = m.c_in.history_current(h)
+    let denom_in = g_s + g_c_in
+    let g_in_eff = (g_s * g_c_in) / denom_in
+    let i_in_eff = (g_c_in * i_s + g_s * i_eq_in) / denom_in
+
+    let g_load = 1.0 / r_load
+    let g_c_out = m.c_out.conductance(h)
+    let i_eq_out = m.c_out.history_current(h)
+    let denom_out = g_load + g_c_out
+    let g_out_eff = (g_load * g_c_out) / denom_out
+    let i_out_eff = (g_load * i_eq_out) / denom_out
+
+    let (ok, iters, damped, res, vb, ve, vc, vo) = mixer_solve_nodes(
+        m, m.v_b, m.v_e, m.v_c, m.v_out,
+        g_in_eff, i_in_eff, g_out_eff, i_out_eff, 8u64
+    )
+    if !ok { return (false, iters, damped, res) }
+
+    // Recover exact auxiliary node voltages and commit trapezoidal CapCompanion histories
+    let v_sum = (i_s + g_c_in * vb - i_eq_in) / denom_in
+    let v_cin = v_sum - vb
+    let i_cout = g_out_eff * vo + i_out_eff
+    let v_att = i_cout / g_load
+    let v_cout = vo - v_att
+    let v_lad_in = v_att * (r_lad_node / r_load)
+
+    if !v_sum.is_finite() || !v_att.is_finite() || !v_lad_in.is_finite() {
+        return (false, iters, damped, res)
+    }
+
+    m.v_sum = retake.instruments.flush_denormal(v_sum)
+    m.v_b = vb
+    m.v_e = ve
+    m.v_c = vc
+    m.v_out = vo
+    m.v_att = retake.instruments.flush_denormal(v_att)
+    m.v_lad_in = retake.instruments.flush_denormal(v_lad_in)
+    m.c_in.commit(v_cin, h)
+    m.c_out.commit(v_cout, h)
+    (true, iters, damped, res)
+}
+
+/// Advances the Model D mixer by one time step `dt` (seconds) given 5-channel inputs
+/// and current ladder bias current `ladder_i_bias` (Amps).
+/// Returns the voltage delivered to the ladder input differential pair base (Volts).
+pub fn ModelDMixer.tick(
+    mut m: ModelDMixer,
+    inp: MixerInputs,
+    dt: f64,
+    ladder_i_bias: f64,
+) -> f64 {
+    let (g1, i1) = mixer_channel_norton(inp.osc1_on, inp.osc1_v, m.r_src_osc, m.r_pot, inp.osc1_vol, m.r_sum_osc)
+    let (g2, i2) = mixer_channel_norton(inp.osc2_on, inp.osc2_v, m.r_src_osc, m.r_pot, inp.osc2_vol, m.r_sum_osc)
+    let (g3, i3) = mixer_channel_norton(inp.osc3_on, inp.osc3_v, m.r_src_osc, m.r_pot, inp.osc3_vol, m.r_sum_osc)
+    let (gn, in_) = mixer_channel_norton(inp.noise_on, inp.noise_v, m.r_src_noise, m.r_pot, inp.noise_vol, m.r_sum_noise)
+    let (ge, ie) = mixer_channel_norton(inp.ext_on, inp.ext_v, m.r_src_ext, m.r_pot, inp.ext_vol, m.r_sum_ext)
+
+    let g_s = (1.0 / R_SUM_BLEED) + g1 + g2 + g3 + gn + ge
+    let i_s = i1 + i2 + i3 + in_ + ie
+    let (r_lad_node, r_load) = m.ladder_load_ohms(ladder_i_bias)
+
+    let saved = m
+    m.stats.solves += 1
+    let (ok, iters, damped, res) = m.step_single(g_s, i_s, r_lad_node, r_load, dt)
+    m.stats.total_iters += iters
+    m.stats.damped_steps += damped
+    if iters > m.stats.max_iters_used { m.stats.max_iters_used = iters }
+    if res.is_finite() {
+        m.stats.last_residual = res
+        if res > m.stats.max_residual { m.stats.max_residual = res }
+    } else {
+        m.stats.non_finite_rejects += 1
+    }
+
+    if !ok {
+        // Retry with two half-steps from saved converged state (no silent state resets)
+        let cur_stats = m.stats
+        m = saved
+        m.stats = cur_stats
+        m.stats.half_step_retries += 1
+        let (ok1, it1, d1, r1) = m.step_single(g_s, i_s, r_lad_node, r_load, 0.5 * dt)
+        m.stats.total_iters += it1
+        m.stats.damped_steps += d1
+        if it1 > m.stats.max_iters_used { m.stats.max_iters_used = it1 }
+        if ok1 {
+            let (ok2, it2, d2, r2) = m.step_single(g_s, i_s, r_lad_node, r_load, 0.5 * dt)
+            m.stats.total_iters += it2
+            m.stats.damped_steps += d2
+            if it2 > m.stats.max_iters_used { m.stats.max_iters_used = it2 }
+            if ok2 {
+                if r2.is_finite() {
+                    m.stats.last_residual = r2
+                    if r2 > m.stats.max_residual { m.stats.max_residual = r2 }
+                }
+            } else {
+                let fail_stats = m.stats
+                m = saved
+                m.stats = fail_stats
+                m.stats.failures += 1
+                m.v_lad_in *= 0.995
+            }
+        } else {
+            if !r1.is_finite() { m.stats.non_finite_rejects += 1 }
+            let fail_stats = m.stats
+            m = saved
+            m.stats = fail_stats
+            m.stats.failures += 1
+            m.v_lad_in *= 0.995
+        }
+    }
+    m.v_lad_in
+}
+
+// --- External Headphone / Main-Out -> Ext-In Feedback Path ---
+
+/// Explicit separation between an unpatched Minimoog and external feedback cabling.
+@derive(Copy, std.Eq)
+pub enum ExtFeedbackMode {
+    /// No cable connected to External Input jack (loop strictly open).
+    Unpatched,
+    /// Classic Headphone Output -> External Input jack cable patch.
+    PatchedHeadphone,
+    /// Rear Main Output -> External Input jack cable patch (lower loop gain).
+    PatchedMainOut,
+}
+
+/// Board 4 differential transconductance VCA stage.
+@derive(Copy)
+pub struct ModelDVca {
+    pub v_clip: f64 = 2.2,
+    pub last_out_v: f64 = 0.0,
+}
+
+@inline
+pub fn ModelDVca.tick(mut vca: ModelDVca, v_flt_out: f64, loudness_env: f64) -> f64 {
+    let e = std.f64.clamp(loudness_env, 0.0, 1.0)
+    let x = v_flt_out / vca.v_clip
+    let (th, _) = retake.instruments.circuit.tanh_sech2(x)
+    let out = vca.v_clip * th * e
+    vca.last_out_v = retake.instruments.flush_denormal(out)
+    vca.last_out_v
+}
+
+/// External Output -> External Input Preamp return path with AC coupling capacitors
+/// (C_hp = 47 uF -> R_ext_in = 47 kOhm, C_ext = 1 uF -> R_pre = 15 kOhm),
+/// Miller bandwidth pole (~14 kHz), preamp soft saturation, and Overload lamp detector.
+@derive(Copy)
+pub struct ExtFeedbackPath {
+    pub mode: ExtFeedbackMode = .Unpatched,
+    pub c_hp_state: f64 = 0.0,
+    pub c_ext_state: f64 = 0.0,
+    pub miller_lp_state: f64 = 0.0,
+    pub preamp_out_v: f64 = 0.0,
+    pub preamp_peak_v: f64 = 0.0,
+    pub overload_lamp: bool = false,
+}
+
+pub fn ExtFeedbackPath.new(mode: ExtFeedbackMode) -> ExtFeedbackPath {
+    ExtFeedbackPath { mode }
+}
+
+/// Processes one sample at step `dt` (seconds) from the VCA output through the selected
+/// output jack and Board 4 External Input preamplifier.
+/// Returns voltage (Volts) entering the mixer's External Input volume pot.
+@inline
+pub fn ExtFeedbackPath.tick(mut fb: ExtFeedbackPath, v_vca_out: f64, dt: f64) -> f64 {
+    let jack_gain: f64 = match fb.mode {
+        .Unpatched => 0.0,
+        .PatchedHeadphone => 1.05,
+        .PatchedMainOut => 0.78,
+    }
+    if jack_gain == 0.0 {
+        let decay = (-dt / 0.015).exp()
+        fb.c_hp_state = retake.instruments.flush_denormal(fb.c_hp_state * decay)
+        fb.c_ext_state = retake.instruments.flush_denormal(fb.c_ext_state * decay)
+        fb.miller_lp_state = retake.instruments.flush_denormal(fb.miller_lp_state * decay)
+        fb.preamp_out_v = 0.0
+        fb.overload_lamp = false
+        return 0.0
+    }
+
+    // 1. Headphone/Main jack output + C_hp = 47 uF into R_ext_in = 47 kOhm (tau = 2.209 s)
+    let v_jack = v_vca_out * jack_gain
+    let a_hp = (-dt / (47.0e-6 * 47000.0)).exp()
+    fb.c_hp_state = retake.instruments.flush_denormal(a_hp * fb.c_hp_state + (1.0 - a_hp) * v_jack)
+    let v_ac1 = v_jack - fb.c_hp_state
+
+    // 2. Preamp input coupling C_ext = 1.0 uF into R_pre = 15 kOhm (tau = 15 ms, f_hp ~ 10.6 Hz)
+    let a_ext = (-dt / (1.0e-6 * 15000.0)).exp()
+    fb.c_ext_state = retake.instruments.flush_denormal(a_ext * fb.c_ext_state + (1.0 - a_ext) * v_ac1)
+    let v_ac2 = v_ac1 - fb.c_ext_state
+
+    // 3. Preamp Miller bandwidth pole (~14 kHz)
+    let a_lp = 1.0 - (-retake.instruments.TAU * 14000.0 * dt).exp()
+    fb.miller_lp_state = retake.instruments.flush_denormal(
+        fb.miller_lp_state + a_lp * (v_ac2 - fb.miller_lp_state)
+    )
+
+    // 4. Discrete Board 4 Ext-In preamp stage (inverting polarity pairing with inverting Q1 mixer
+    //    for positive passband feedback; preamp gain ~2.40 lights the 1.7 Vpk Overload lamp at
+    //    ~0.7 Vpk VCA output while R_sum_ext = 68 kOhm keeps round-trip small-signal loop gain
+    //    strictly < 0.96 at Ext-In = 1.0 so silence with no input stays silent).
+    let v_lin = -2.40 * fb.miller_lp_state
+    let v_rail = 4.5
+    let v_pre: f64 = if v_lin >= 0.0 {
+        let (th, _) = retake.instruments.circuit.tanh_sech2(v_lin / v_rail)
+        v_rail * th
+    } else {
+        let vr_neg = v_rail * 0.92
+        let (th, _) = retake.instruments.circuit.tanh_sech2(v_lin / vr_neg)
+        vr_neg * th
+    }
+
+    fb.preamp_out_v = retake.instruments.flush_denormal(v_pre)
+    let pk = v_pre.abs()
+    if pk > fb.preamp_peak_v { fb.preamp_peak_v = pk }
+    fb.overload_lamp = pk >= V_OVERLOAD_LAMP_PK
+    fb.preamp_out_v
+}
+
+// --- Model D 304B Oscillator Core & Waveform Shaping ---
+
+/// Physical Model D 304B sawtooth-core oscillator with finite reset flyback time,
+/// diode-folded triangle, sharktooth (Osc 1/2) / reverse saw (Osc 3), comparator pulses,
+/// AC output coupling, and Osc 3 LO (LFO) range mode.
+@derive(Copy)
+pub struct ModelDVco {
+    pub phase: f64 = 0.0,
+    pub is_osc3: bool = false,
+    pub output_scale_v: f64 = V_OSC_NOM_PEAK,
+    pub reset_sec: f64 = 3.0e-6,
+    pub ac_lp_state: f64 = 0.0,
+}
+
+pub fn ModelDVco.new(is_osc3: bool, init_phase: f64, trim_scale: f64) -> ModelDVco {
+    ModelDVco {
+        phase: retake.instruments.wrap_phase(init_phase),
+        is_osc3,
+        output_scale_v: V_OSC_NOM_PEAK * trim_scale,
+    }
+}
+
+/// Converts Model D Range switch (0=LO, 1=32', 2=16', 3=8', 4=4', 5=2') to frequency ratio.
+/// In LO mode, Osc 3 switches a 64x larger timing capacitor into the sawtooth core.
+@inline
+pub fn model_d_range_mult(r: i64) -> f64 {
+    if r == 0 { 0.015625 }
+    else if r == 1 { 0.25 }
+    else if r == 2 { 0.5 }
+    else if r == 3 { 1.0 }
+    else if r == 4 { 2.0 }
+    else { 4.0 }
+}
+
+@inline
+priv fn model_d_pulse_shaper(t: f64, dt: f64, pw: f64) -> f64 {
+    let raw = if t < pw { 1.0 } else { -1.0 }
+    let p = raw
+        + retake.instruments.poly_blep(t, dt)
+        - retake.instruments.poly_blep(retake.instruments.wrap_phase(t - pw), dt)
+    (p - (2.0 * pw - 1.0)) * 0.94
+}
+
+/// Ticks the 304B VCO at sample step `dt_sec` (seconds).
+/// Returns output voltage in Volts (nominal +-1.25 V).
+/// `wave`: 0=Tri, 1=Shark(Osc1/2)/RevSaw(Osc3), 2=Saw, 3=Square, 4=WidePulse, 5=NarrowPulse.
+@inline
+pub fn ModelDVco.tick(mut o: ModelDVco, freq_hz: f64, wave: i64, dt_sec: f64) -> f64 {
+    let f = std.f64.clamp(freq_hz, 0.02, 22000.0)
+    let dt = std.f64.clamp(f * dt_sec, 1.0e-8, 0.47)
+    let t = o.phase
+
+    let core_saw = 2.0 * t - 1.0 - retake.instruments.poly_blep(t, dt)
+    let reset_frac = std.f64.min(f * o.reset_sec, 0.04)
+    let shaped_saw = core_saw * (1.0 - 0.5 * reset_frac) - 0.035 * (core_saw * core_saw - 0.3333333333)
+
+    let raw_tri = if t < 0.5 { 4.0 * t - 1.0 } else { 3.0 - 4.0 * t }
+    let b_tri = raw_tri
+        + 4.0 * dt * retake.instruments.poly_blamp(t, dt)
+        - 4.0 * dt * retake.instruments.poly_blamp(retake.instruments.wrap_phase(t - 0.5), dt)
+    let shaped_tri = b_tri - 0.028 * b_tri * b_tri * b_tri
+
+    let norm_out: f64 = if wave == 0 {
+        shaped_tri
+    } else if wave == 1 {
+        if o.is_osc3 {
+            let rev = 1.0 - 2.0 * t + retake.instruments.poly_blep(t, dt)
+            rev * (1.0 - 0.5 * reset_frac) + 0.035 * (rev * rev - 0.3333333333)
+        } else {
+            0.58 * shaped_saw + 0.56 * shaped_tri
+        }
+    } else if wave == 2 {
+        shaped_saw
+    } else if wave == 3 {
+        model_d_pulse_shaper(t, dt, 0.50)
+    } else if wave == 4 {
+        model_d_pulse_shaper(t, dt, 0.30)
+    } else {
+        model_d_pulse_shaper(t, dt, 0.15)
+    }
+
+    o.phase += dt
+    if o.phase >= 1.0 { o.phase -= 1.0 }
+
+    let lp_a = 1.0 - (-retake.instruments.TAU * 21000.0 * dt_sec).exp()
+    o.ac_lp_state = retake.instruments.flush_denormal(
+        o.ac_lp_state + lp_a * (norm_out - o.ac_lp_state)
+    )
+    o.ac_lp_state * o.output_scale_v
+}
+
+// --- Model D Board 2 Dual Contour Generator ---
+
+/// Physical Model D Board 2 Contour Generator:
+/// Timing capacitor C_env = 1.0 uF charging from +10.0 V supply rail through R_att until
+/// comparator latch trips at V_peak = +7.5 V, discharging through R_dec toward sustain clamp
+/// V_sus = sustain * V_peak while gate is held, and discharging to 0 V through R_dec
+/// (decay_switch = true) or fast discharge R_fast (decay_switch = false) on gate release.
+/// Retriggering while partially charged resumes smoothly from existing v_cap with no reset click.
+@derive(Copy)
+pub struct ModelDContour {
+    pub c_env: f64 = 1.0e-6,
+    pub v_rail: f64 = 10.0,
+    pub v_peak: f64 = 7.5,
+    pub r_att: f64 = 10000.0,
+    pub r_dec: f64 = 100000.0,
+    pub r_fast: f64 = 1200.0,
+    pub sustain: f64 = 0.8,
+    pub decay_switch: bool = true,
+
+    /// Physical capacitor voltage in Volts, [0.0, v_peak].
+    pub v_cap: f64 = 0.0,
+    /// Attack comparator latch: true while charging toward v_peak.
+    pub attack_latch: bool = false,
+    /// Previous gate state for rising-edge retrigger detection.
+    pub prev_gate: bool = false,
+}
+
+pub fn ModelDContour.new(
+    attack_sec: f64,
+    decay_sec: f64,
+    sustain: f64,
+    decay_switch: bool,
+) -> ModelDContour {
+    let c_env = 1.0e-6
+    let v_rail = 10.0
+    let v_peak = 7.5
+    let ln_att = (v_rail / (v_rail - v_peak)).ln()
+    let a_sec = std.f64.max(0.001, attack_sec)
+    let d_sec = std.f64.max(0.004, decay_sec)
+    let r_att = a_sec / (c_env * ln_att)
+    let r_dec = d_sec / (c_env * 4.605170185988092)
+    ModelDContour {
+        c_env,
+        v_rail,
+        v_peak,
+        r_att,
+        r_dec,
+        r_fast: 1200.0,
+        sustain: std.f64.clamp(sustain, 0.0, 1.0),
+        decay_switch,
+        v_cap: 0.0,
+        attack_latch: false,
+        prev_gate: false,
+    }
+}
+
+/// Explicitly retriggers the contour generator from its current partial capacitor charge.
+pub fn ModelDContour.retrigger(mut c: ModelDContour) {
+    c.attack_latch = true
+    c.prev_gate = true
+}
+
+/// Normalized contour CV output in [0, 1] (`v_cap / v_peak`).
+@inline
+pub fn ModelDContour.output(c: ModelDContour) -> f64 {
+    std.f64.clamp(c.v_cap / c.v_peak, 0.0, 1.0)
+}
+
+/// Advances the RC timing capacitor by `dt` seconds.
+/// Returns normalized contour output in [0, 1].
+@inline
+pub fn ModelDContour.tick(mut c: ModelDContour, gate_open: bool, dt: f64) -> f64 {
+    if gate_open && !c.prev_gate {
+        c.attack_latch = true
+    }
+    if !gate_open {
+        c.attack_latch = false
+    }
+    c.prev_gate = gate_open
+
+    if gate_open {
+        if c.attack_latch {
+            let tau = c.r_att * c.c_env
+            let a = (-dt / tau).exp()
+            c.v_cap = c.v_rail + (c.v_cap - c.v_rail) * a
+            if c.v_cap >= c.v_peak {
+                c.v_cap = c.v_peak
+                c.attack_latch = false
+            }
+        } else {
+            let v_sus = c.sustain * c.v_peak
+            if c.v_cap > v_sus {
+                let tau = c.r_dec * c.c_env
+                let a = (-dt / tau).exp()
+                c.v_cap = v_sus + (c.v_cap - v_sus) * a
+                if c.v_cap < v_sus { c.v_cap = v_sus }
+            } else {
+                c.v_cap = v_sus
+            }
+        }
+    } else {
+        let r_rel = if c.decay_switch { c.r_dec } else { c.r_fast }
+        let tau = r_rel * c.c_env
+        let a = (-dt / tau).exp()
+        c.v_cap = retake.instruments.flush_denormal(c.v_cap * a)
+        if c.v_cap < 1.0e-7 { c.v_cap = 0.0 }
+    }
+
+    std.f64.clamp(c.v_cap / c.v_peak, 0.0, 1.0)
+}

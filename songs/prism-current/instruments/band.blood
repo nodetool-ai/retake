@@ -1,0 +1,216 @@
+namespace song.track_prism_current
+
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        let out: Vec<retake.engine.SoundInfo> = []
+        out.push(retake.engine.SoundInfo { sound: "fb_kick", file: "instruments/band.blood", symbol: "kick_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "fb_snare", file: "instruments/band.blood", symbol: "snare_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "fb_hat", file: "instruments/band.blood", symbol: "hat_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "fb_hat_open", file: "instruments/band.blood", symbol: "hat_open_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "veil_core", file: "instruments/band.blood", symbol: "supersaw_core", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "veil_wide", file: "instruments/band.blood", symbol: "supersaw_wide", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "veil_top", file: "instruments/band.blood", symbol: "supersaw_top", mono: false })
+        for id in ["veil", "glint", "body", "drift", "deep_hit", "snap"] {
+            out.push(retake.engine.SoundInfo { sound: id.clone(), file: "instruments/band.blood", symbol: "voice", mono: false })
+        }
+        out
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "fb_kick" || t.sound == "deep_hit" { return kick_voice(t) }
+        if t.sound == "fb_snare" || t.sound == "snap" { return snare_voice(t) }
+        if t.sound == "fb_hat" { return hat_voice(t) }
+        if t.sound == "fb_hat_open" { return hat_open_voice(t) }
+        if t.sound == "veil_core" { return supersaw_core(t) }
+        if t.sound == "veil_wide" { return supersaw_wide(t) }
+        if t.sound == "veil_top" { return supersaw_top(t) }
+        voice(t)
+    }
+}
+
+/// Punchy Future Bass kick peaking around 65-85 Hz with tight chest knock.
+priv fn kick_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.modern.kick(t, retake.instruments.modern.Kick {
+        hz: 64.0, tail: 0.105, sweep: 96.0, bite: 0.55, drive: 1.48,
+    })
+}
+
+/// Stacked Future Bass backbeat snare with strong 200-400 Hz body and lush air tail.
+priv fn snare_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.modern.backbeat(t, retake.instruments.modern.Backbeat {
+        hz: 215.0, tail: 0.088, wire: 0.82, width: 0.28, tone: 2800.0, flam: true,
+    })
+}
+
+/// Airy Future Bass closed hat / shaker with balanced 3-14 kHz shimmer and light stereo width.
+priv fn hat_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let out = retake.engine.Sound.new_capped(0.16, t.max_frames)
+    let rng = retake.engine.Rng.new(t.seed)
+    let hpl = retake.instruments.Biquad {}
+    let hpr = retake.instruments.Biquad {}
+    let air = retake.instruments.Biquad {}
+    hpl.set_highpass(3800.0, 0.70)
+    hpr.set_highpass(3800.0, 0.70)
+    air.set_bandpass(9600.0, 0.75)
+    let env: f64 = 1.0
+    let fall = (-retake.instruments.INV_RATE / 0.042).exp()
+    let vel = std.f64.clamp(t.gain, 0.0, 1.2)
+    for i in 0..out.frames() {
+        let atk = std.f64.min(1.0, i.to_f64() / 24.0)
+        let nl = rng.noise()
+        let nr = rng.noise()
+        let a = air.process(0.5 * (nl + nr))
+        let fl = hpl.process(nl) * 0.65 + a * 0.48
+        let fr = hpr.process(nr) * 0.65 + a * 0.48
+        let mid = 0.5 * (fl + fr)
+        let side = 0.5 * (fl - fr)
+        let l = (mid + 0.30 * side) * env * atk * 0.25
+        let r = (mid - 0.30 * side) * env * atk * 0.25
+        out.set(
+            i,
+            retake.instruments.soft_knee_limit(l * t.gain, 0.45, 0.58),
+            retake.instruments.soft_knee_limit(r * t.gain, 0.45, 0.58),
+        )
+        out.trace("level", "", i, env * vel)
+        env *= fall
+    }
+    out
+}
+
+/// Wide Future Bass open hi-hat / cymbal wash with gate-aware release.
+priv fn hat_open_voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let dur = std.f64.max(0.32, t.gate + 0.16)
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let rng = retake.engine.Rng.new(t.seed)
+    let hpl = retake.instruments.Biquad {}
+    let hpr = retake.instruments.Biquad {}
+    let shiml = retake.instruments.Biquad {}
+    let shimr = retake.instruments.Biquad {}
+    hpl.set_highpass(4600.0, 0.72)
+    hpr.set_highpass(4600.0, 0.72)
+    shiml.set_bandpass(8200.0, 0.80)
+    shimr.set_bandpass(8900.0, 0.80)
+    let env: f64 = 1.0
+    let fall = (-retake.instruments.INV_RATE / 0.19).exp()
+    let choke = (-retake.instruments.INV_RATE / 0.035).exp()
+    let vel = std.f64.clamp(t.gain, 0.0, 1.2)
+    for i in 0..out.frames() {
+        let sec = i.to_f64() * retake.instruments.INV_RATE
+        let atk = std.f64.min(1.0, i.to_f64() / 36.0)
+        let nl = rng.noise()
+        let nr = rng.noise()
+        let sl = hpl.process(nl) * 0.65 + shiml.process(nl) * 0.50
+        let sr = hpr.process(nr) * 0.65 + shimr.process(nr) * 0.50
+        let mid = 0.5 * (sl + sr)
+        let side = 0.5 * (sl - sr)
+        let l = (mid + 0.55 * side) * env * atk * 0.24
+        let r = (mid - 0.55 * side) * env * atk * 0.24
+        out.set(
+            i,
+            retake.instruments.soft_knee_limit(l * t.gain, 0.45, 0.58),
+            retake.instruments.soft_knee_limit(r * t.gain, 0.45, 0.58),
+        )
+        out.trace("level", "", i, env * vel)
+        env *= if sec < t.gate { fall } else { choke }
+    }
+    out
+}
+
+/// Stable center supersaw anchor (hook0): tighter spread and strong 300-2000 Hz chord core.
+priv fn supersaw_core(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.fablesynth.drop_chord()
+    p.osc_a.unison = 5
+    p.osc_a.detune = 0.15
+    p.osc_a.spread = 0.34
+    p.osc_a.level = 0.80
+    p.osc_b.spread = 0.30
+    p.osc_b.level = 0.36
+    p.filter1.cutoff = 7200.0
+    p.filter1.env = 0.22
+    p.env1.a = 0.010
+    p.env1.d = 0.55
+    p.env1.s = 0.86
+    p.env1.r = 0.24
+    p.fx_chorus_on = false
+    p.output_gain = 0.74
+    retake.instruments.fablesynth.play(t, p)
+}
+
+/// Wide Future Bass supersaw wall (hook1/hook2): 7-voice unison, LFO motion, and 5-12 kHz sheen.
+priv fn supersaw_wide(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.fablesynth.drop_chord()
+    p.osc_a.unison = 7
+    p.osc_a.detune = 0.28
+    p.osc_a.spread = 0.82
+    p.osc_a.level = 0.76
+    p.osc_b.oct = 1
+    p.osc_b.spread = 0.74
+    p.osc_b.level = 0.42
+    p.filter1.cutoff = 11200.0
+    p.filter1.env = 0.32
+    p.env1.a = 0.016
+    p.env1.d = 0.48
+    p.env1.s = 0.80
+    p.env1.r = 0.28
+    p.fx_chorus_on = true
+    p.fx_chorus_mix = 0.22
+    p.output_gain = 0.72
+    retake.instruments.fablesynth.play(t, p)
+}
+
+/// Crystalline top supersaw voice (hook3): airy upper partials with crisp attack.
+priv fn supersaw_top(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.fablesynth.drop_chord()
+    p.osc_a.unison = 5
+    p.osc_a.detune = 0.20
+    p.osc_a.spread = 0.68
+    p.osc_a.level = 0.70
+    p.osc_b.oct = 1
+    p.osc_b.fine = -6.0
+    p.osc_b.level = 0.50
+    p.filter1.cutoff = 14000.0
+    p.filter1.env = 0.28
+    p.env1.a = 0.008
+    p.env1.d = 0.40
+    p.env1.s = 0.74
+    p.env1.r = 0.26
+    p.fx_chorus_on = true
+    p.fx_chorus_mix = 0.16
+    p.output_gain = 0.68
+    retake.instruments.fablesynth.play(t, p)
+}
+
+/// Supporting Future Bass voices: warm harmonic sub (body), lush pad (drift), bright plucks (glint).
+priv fn voice(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.fablesynth.init()
+    let soft = t.sound == "drift"
+    let bright = t.sound == "glint"
+    let low = t.sound == "body"
+    p.osc_a.pos = if soft { 0.28 } else if bright { 0.58 } else if low { 0.34 } else { 0.66 }
+    p.osc_a.level = if low { 0.90 } else { 0.82 }
+    p.osc_a.unison = if low { 1 } else if bright { 4 } else { 5 }
+    p.osc_a.detune = if bright { 0.12 } else { 0.22 }
+    p.osc_a.spread = if low { 0.0 } else if soft { 0.66 } else { 0.76 }
+    p.osc_b.on = !low
+    p.osc_b.table = 0
+    p.osc_b.pos = if bright { 0.42 } else { 0.25 }
+    p.osc_b.oct = 1
+    p.osc_b.fine = 4.0
+    p.osc_b.level = if bright { 0.50 } else { 0.28 }
+    p.sub_on = low || soft
+    p.sub_shape = 0
+    p.sub_oct = if low { 0 } else { -1 }
+    p.sub_level = if low { 0.45 } else if soft { 0.28 } else { 0.0 }
+    p.filter1.cutoff = if low { 420.0 } else if soft { 3000.0 } else if bright { 9600.0 } else { 9000.0 }
+    p.filter1.res = 0.08
+    p.env1.a = if low { 0.005 } else if bright { 0.004 } else { 0.022 }
+    p.env1.d = if bright { 0.36 } else { 0.72 }
+    p.env1.s = if low { 0.92 } else if bright { 0.36 } else { 0.82 }
+    p.env1.r = if low { 0.055 } else if soft { 0.58 } else { 0.25 }
+    p.fx_chorus_on = !low
+    p.fx_chorus_mix = if bright { 0.16 } else { 0.20 }
+    p.output_gain = if low { 0.82 } else { 0.74 }
+    retake.instruments.fablesynth.play(t, p)
+}

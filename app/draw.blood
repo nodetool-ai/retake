@@ -8,7 +8,7 @@ pub fn first_mark_slot(s: State) -> u64 { 1 + lane_count(s) }
 
 // ---- ids for keyboard focus ----
 
-priv fn upper_id() -> ui.Id { ui.key("root").child("body").child("row").child("main").child("upper") }
+fn upper_id() -> ui.Id { ui.key("root").child("body").child("row").child("main").child("upper") }
 fn pin_id(id: u64) -> ui.Id { upper_id().child("cols").child("time").child("content").child("rail").index(id).child("hit") }
 priv fn lower_id() -> ui.Id { ui.key("root").child("body").child("row").child("main").child("lower") }
 
@@ -288,7 +288,17 @@ priv fn mixer_row(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, lane: 
             }
         }
         v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-        if s.cur is .Some(view) && audio_lane(view, lane) {
+        if s.cur is .Some(view) && bus_lane(view, lane) {
+            let badge = v.style(ui.Style {
+                font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD),
+                color: .Some(p.bg),
+                bg: .Some(lane_hue(ink, lane)),
+                radius: 4.0,
+                text_align: .Some(ui.TextAlign.Center),
+                pad: ui.Insets { left: 3.0, top: 2.0, right: 3.0, bottom: 2.0 },
+            })
+            v.text_box("bus", "BUS", .Fixed { pt: 24.0 }, .Hug, badge)
+        } else if s.cur is .Some(view) && audio_lane(view, lane) {
             if std.os.target() is .MacOs {
                 letter(mut v, "clip", "+", false, p, Msg.AudioClip { lane: .Some(lane), note: .None })
             }
@@ -665,6 +675,7 @@ pub fn upper(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
             if mark_button_at(s, lay, sel) is .Some((x, y)) {
                 mark_button(mut v, p, x, y)
                 love_button(mut v, s, p, lay, x, y)
+                notes_button(mut v, s, p, lay, x, y)
                 if picked_locked(s) { unlock_button(mut v, p, if x - UNLOCK_W - 4.0 >= lay.time_x { x - UNLOCK_W - 4.0 } else { x + MARK_BTN_W + 4.0 }, y) }
             }
         }

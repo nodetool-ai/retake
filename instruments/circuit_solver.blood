@@ -1,0 +1,538 @@
+namespace retake.instruments.circuit
+
+// Fixed-size, zero-allocation linear and damped Newton-Raphson circuit solver:
+// - Up to MAX_NODES = 8 coupled node equations
+// - Separate voltage and current residual scaling
+// - Default 8 Newton iterations with backtracking damping when residual increases
+// - Two half-step retries from the saved converged state on full-step failure
+// - Convergence, damping, retry, and failure counters
+// - Safe restore + fade on persistent failure with zero silent state resets
+
+pub const MAX_NODES: u64 = 8
+
+/// Fixed-capacity node vector (uses indices `0..n`, `1 <= n <= MAX_NODES`).
+@derive(Copy)
+pub struct NodeVec {
+    pub n: u64 = 0,
+    pub v: [f64; 8] = [0.0; 8],
+}
+
+pub fn NodeVec.zero(n: u64) -> NodeVec {
+    NodeVec { n: std.num.min(n, MAX_NODES), v: [0.0; 8] }
+}
+
+pub fn NodeVec.from_1(v0: f64) -> NodeVec {
+    NodeVec { n: 1, v: [v0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+pub fn NodeVec.from_2(v0: f64, v1: f64) -> NodeVec {
+    NodeVec { n: 2, v: [v0, v1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+pub fn NodeVec.from_4(v0: f64, v1: f64, v2: f64, v3: f64) -> NodeVec {
+    NodeVec { n: 4, v: [v0, v1, v2, v3, 0.0, 0.0, 0.0, 0.0] }
+}
+
+pub fn NodeVec.is_finite(x: NodeVec) -> bool {
+    let n = std.num.min(x.n, MAX_NODES)
+    for i in 0..n {
+        if !x.v[i].is_finite() { return false }
+    }
+    true
+}
+
+/// Fixed-capacity dense Jacobian matrix (row-major `a[r * 8 + c]`, leading `n x n` block).
+@derive(Copy)
+pub struct Jacobian {
+    pub n: u64 = 0,
+    pub a: [f64; 64] = [0.0; 64],
+}
+
+pub fn Jacobian.zero(n: u64) -> Jacobian {
+    Jacobian { n: std.num.min(n, MAX_NODES), a: [0.0; 64] }
+}
+
+@inline
+pub fn Jacobian.get(j: Jacobian, r: u64, c: u64) -> f64 {
+    j.a[r * MAX_NODES + c]
+}
+
+@inline
+pub fn Jacobian.set(mut j: Jacobian, r: u64, c: u64, val: f64) {
+    j.a[r * MAX_NODES + c] = val
+}
+
+@inline
+pub fn Jacobian.add(mut j: Jacobian, r: u64, c: u64, val: f64) {
+    let idx = r * MAX_NODES + c
+    j.a[idx] = j.a[idx] + val
+}
+
+/// Stamps a floating conductance `g` between nodes `a` and `b` into the KCL Jacobian.
+@inline
+pub fn Jacobian.stamp_conductance(mut j: Jacobian, a: u64, b: u64, g: f64) {
+    j.add(a, a, g)
+    j.add(b, b, g)
+    j.add(a, b, -g)
+    j.add(b, a, -g)
+}
+
+/// Stamps a conductance `g` from node `a` to reference ground into the KCL Jacobian.
+@inline
+pub fn Jacobian.stamp_to_ground(mut j: Jacobian, a: u64, g: f64) {
+    j.add(a, a, g)
+}
+
+/// Stamps a voltage-controlled current source (`i = gm * (v[in_p] - v[in_n])` leaving `out_p` into `out_n`).
+@inline
+pub fn Jacobian.stamp_vccs(mut j: Jacobian, out_p: u64, out_n: u64, in_p: u64, in_n: u64, gm: f64) {
+    j.add(out_p, in_p, gm)
+    j.add(out_p, in_n, -gm)
+    j.add(out_n, in_p, -gm)
+    j.add(out_n, in_n, gm)
+}
+
+/// Solves `jac * x = rhs` via Gaussian elimination with partial pivoting (zero heap allocation).
+/// Returns `.None` if `n == 0`, singular (`|pivot| < 1e-18`), or non-finite values occur.
+pub fn solve_linear(jac: Jacobian, rhs: NodeVec) -> Option<NodeVec> {
+    let n = std.num.min(jac.n, std.num.min(rhs.n, MAX_NODES))
+    if n == 0 { return .None }
+    let m = jac.a
+    let b = rhs.v
+
+    for k in 0..n {
+        let piv_row = k
+        let piv_abs = m[k * MAX_NODES + k].abs()
+        for r in (k + 1)..n {
+            let v = m[r * MAX_NODES + k].abs()
+            if v > piv_abs {
+                piv_abs = v
+                piv_row = r
+            }
+        }
+        if !piv_abs.is_finite() || piv_abs < 1.0e-18 { return .None }
+
+        if piv_row != k {
+            for c in k..n {
+                let i1 = k * MAX_NODES + c
+                let i2 = piv_row * MAX_NODES + c
+                let tmp = m[i1]
+                m[i1] = m[i2]
+                m[i2] = tmp
+            }
+            let tb = b[k]
+            b[k] = b[piv_row]
+            b[piv_row] = tb
+        }
+
+        let inv_piv = 1.0 / m[k * MAX_NODES + k]
+        for r in (k + 1)..n {
+            let factor = m[r * MAX_NODES + k] * inv_piv
+            if factor == 0.0 { continue }
+            m[r * MAX_NODES + k] = 0.0
+            for c in (k + 1)..n {
+                m[r * MAX_NODES + c] = m[r * MAX_NODES + c] - factor * m[k * MAX_NODES + c]
+            }
+            b[r] = b[r] - factor * b[k]
+        }
+    }
+
+    let x = NodeVec.zero(n)
+    let k_rev: u64 = n
+    while k_rev > 0 {
+        let r = k_rev - 1
+        let sum = b[r]
+        for c in (r + 1)..n {
+            sum = sum - m[r * MAX_NODES + c] * x.v[c]
+        }
+        let diag = m[r * MAX_NODES + r]
+        if !diag.is_finite() || diag.abs() < 1.0e-18 { return .None }
+        let val = sum / diag
+        if !val.is_finite() { return .None }
+        x.v[r] = val
+        k_rev -= 1
+    }
+    .Some(x)
+}
+
+/// Residual vector `F(x)` and Jacobian `J(x) = dF/dx` evaluated at candidate `x`.
+@derive(Copy)
+pub struct ResidualEval {
+    pub res: NodeVec,
+    pub jac: Jacobian,
+    pub ok: bool = true,
+}
+
+/// Configuration for the damped Newton-Raphson solver with separate V/I residual scaling.
+@derive(Copy)
+pub struct NewtonConfig {
+    /// Maximum Newton iterations per step attempt (default: 8).
+    pub max_iters: u64 = 8,
+    /// Reference voltage scale (Volts) for voltage equations and step convergence.
+    pub v_scale: f64 = 1.0,
+    /// Reference current scale (Amps) for KCL current equations.
+    pub i_scale: f64 = 1.0e-3,
+    /// Dimensionless scaled residual infinity-norm tolerance.
+    pub tol: f64 = 1.0e-9,
+    /// Dimensionless scaled Newton update tolerance.
+    pub step_tol: f64 = 1.0e-9,
+    /// Maximum backtracking damping halvings (`alpha = 0.5^k`) when residual increases.
+    pub max_damping_halvings: u64 = 6,
+    /// Per-equation scaling kind: `false` = current equation (`i_scale`), `true` = voltage equation (`v_scale`).
+    pub eq_is_voltage: [bool; 8] = [false; 8],
+    /// Maximum infinity-norm voltage step per Newton iteration (Volts) to guard exponential junctions.
+    pub max_step_v: f64 = 5.0,
+    /// Safe output fade multiplier per persistently failed sample (never silently resets state to zero).
+    pub fail_fade_coeff: f64 = 0.995,
+}
+
+/// Computes the scaled infinity norm `max_k |res_k| / scale_k` with separate V and I scaling.
+pub fn scaled_residual_norm(res: NodeVec, cfg: NewtonConfig) -> f64 {
+    let n = std.num.min(res.n, MAX_NODES)
+    let v_sc = std.f64.max(cfg.v_scale, 1.0e-15)
+    let i_sc = std.f64.max(cfg.i_scale, 1.0e-15)
+    let worst: f64 = 0.0
+    for k in 0..n {
+        let rk = res.v[k]
+        if !rk.is_finite() { return std.f64.NAN }
+        let sc = if cfg.eq_is_voltage[k] { v_sc } else { i_sc }
+        let mag = rk.abs() / sc
+        if mag > worst { worst = mag }
+    }
+    worst
+}
+
+/// Cumulative solver diagnostics across a render or benchmark.
+@derive(Copy)
+pub struct SolverStats {
+    pub solves: u64 = 0,
+    pub total_iters: u64 = 0,
+    pub max_iters_used: u64 = 0,
+    pub damped_steps: u64 = 0,
+    pub half_step_retries: u64 = 0,
+    pub failures: u64 = 0,
+    pub non_finite_rejects: u64 = 0,
+    pub last_residual: f64 = 0.0,
+    pub max_residual: f64 = 0.0,
+}
+
+pub fn SolverStats.merge(mut a: SolverStats, b: SolverStats) {
+    a.solves += b.solves
+    a.total_iters += b.total_iters
+    if b.max_iters_used > a.max_iters_used { a.max_iters_used = b.max_iters_used }
+    a.damped_steps += b.damped_steps
+    a.half_step_retries += b.half_step_retries
+    a.failures += b.failures
+    a.non_finite_rejects += b.non_finite_rejects
+    a.last_residual = b.last_residual
+    if b.max_residual > a.max_residual { a.max_residual = b.max_residual }
+}
+
+/// Result of a single damped Newton solve.
+@derive(Copy)
+pub struct StepResult {
+    pub x: NodeVec,
+    pub converged: bool = false,
+    pub iters: u64 = 0,
+    pub residual: f64 = 0.0,
+    pub damped: u64 = 0,
+    pub non_finite: bool = false,
+}
+
+/// Internal damped Newton core taking a borrowed context `(state, dt, frac)` directly
+/// so generic state `S` is never moved into a closure.
+priv fn solve_newton_with_state<S>(
+    state: S,
+    dt: f64,
+    frac: f64,
+    x0: NodeVec,
+    cfg: NewtonConfig,
+    eval_at: (S, NodeVec, f64, f64) -> ResidualEval,
+) -> StepResult {
+    let n = std.num.min(x0.n, MAX_NODES)
+    if n == 0 || !x0.is_finite() {
+        return StepResult { x: x0, converged: false, non_finite: true }
+    }
+    let x = x0
+    let ev = eval_at(state, x, dt, frac)
+    if !ev.ok {
+        return StepResult { x, converged: false, non_finite: true }
+    }
+    let norm = scaled_residual_norm(ev.res, cfg)
+    if !norm.is_finite() {
+        return StepResult { x, converged: false, non_finite: true }
+    }
+    if norm <= cfg.tol {
+        return StepResult { x, converged: true, iters: 0, residual: norm }
+    }
+
+    let iters: u64 = 0
+    let damped: u64 = 0
+    let v_sc = std.f64.max(cfg.v_scale, 1.0e-15)
+
+    for _ in 0..cfg.max_iters {
+        iters += 1
+        let neg_res = NodeVec.zero(n)
+        for k in 0..n { neg_res.v[k] = -ev.res.v[k] }
+        let dx_opt = solve_linear(ev.jac, neg_res)
+        let dx = if dx_opt is .Some(d) { d } else {
+            return StepResult { x, converged: false, iters, residual: norm, damped }
+        }
+
+        let max_dx: f64 = 0.0
+        for k in 0..n {
+            let ad = dx.v[k].abs()
+            if ad > max_dx { max_dx = ad }
+        }
+        let dir_scale: f64 = if cfg.max_step_v > 0.0 && max_dx > cfg.max_step_v {
+            cfg.max_step_v / max_dx
+        } else {
+            1.0
+        }
+
+        let alpha = dir_scale
+        let accepted = false
+        let x_next = x
+        let ev_next = ev
+        let norm_next = norm
+
+        for damp_i in 0..(cfg.max_damping_halvings + 1) {
+            let cand = NodeVec.zero(n)
+            for k in 0..n { cand.v[k] = x.v[k] + alpha * dx.v[k] }
+            let cand_ev = eval_at(state, cand, dt, frac)
+            if cand_ev.ok {
+                let cand_norm = scaled_residual_norm(cand_ev.res, cfg)
+                if cand_norm.is_finite() && (cand_norm < norm || cand_norm <= cfg.tol) {
+                    x_next = cand
+                    ev_next = cand_ev
+                    norm_next = cand_norm
+                    accepted = true
+                    if damp_i > 0 { damped += 1 }
+                    break
+                }
+            }
+            alpha *= 0.5
+        }
+
+        if !accepted {
+            return StepResult { x, converged: false, iters, residual: norm, damped }
+        }
+
+        let step_scaled = (alpha * max_dx) / v_sc
+        x = x_next
+        ev = ev_next
+        norm = norm_next
+
+        if norm <= cfg.tol {
+            return StepResult { x, converged: true, iters, residual: norm, damped }
+        }
+        if step_scaled <= cfg.step_tol && norm <= cfg.tol * 100.0 {
+            return StepResult { x, converged: true, iters, residual: norm, damped }
+        }
+    }
+
+    StepResult { x, converged: norm <= cfg.tol, iters, residual: norm, damped }
+}
+
+/// Runs up to `cfg.max_iters` damped Newton iterations starting from `x0`.
+/// Applies backtracking damping whenever the scaled residual norm increases.
+pub fn solve_newton_step(x0: NodeVec, cfg: NewtonConfig, eval: (NodeVec) -> ResidualEval) -> StepResult {
+    solve_newton_with_state(0u64, 0.0, 1.0, x0, cfg, { _, x, _, _ => eval(x) })
+}
+
+/// Solves a DC operating point before sample 0 (uses an expanded iteration budget of at least 32).
+pub fn solve_dc_op(x0: NodeVec, cfg: NewtonConfig, eval: (NodeVec) -> ResidualEval) -> StepResult {
+    let dc_cfg = NewtonConfig {
+        max_iters: std.num.max(cfg.max_iters, 32),
+        max_damping_halvings: std.num.max(cfg.max_damping_halvings, 10),
+        ..cfg
+    }
+    solve_newton_step(x0, dc_cfg, eval)
+}
+
+/// Tracks last finite node solution, safe output fade on persistent failure, and first offending input.
+/// Guarantees zero silent state resets: failures stay visible in `SolverStats` and `SafeOutputGuard`.
+@derive(Copy)
+pub struct SafeOutputGuard {
+    pub last_finite_x: NodeVec,
+    pub fade_gain: f64 = 1.0,
+    pub step_index: u64 = 0,
+    pub has_offending: bool = false,
+    pub offending_step: u64 = 0,
+    pub offending_input: f64 = 0.0,
+}
+
+pub fn SafeOutputGuard.new(dc_x: NodeVec) -> SafeOutputGuard {
+    SafeOutputGuard { last_finite_x: dc_x, fade_gain: 1.0 }
+}
+
+/// Outcome of one transient solver step with full-step + two-half-step retry policy.
+@derive(Copy)
+pub struct TransientStep<S> {
+    pub state: S,
+    pub x: NodeVec,
+    pub converged: bool = false,
+    pub used_half_step: bool = false,
+    pub residual: f64 = 0.0,
+    pub fade_gain: f64 = 1.0,
+}
+
+/// Advances a nonlinear circuit by step `h` seconds from `state_saved` and predicted voltage `x_pred`:
+/// 1. Attempts a full step (`dt = h, frac = 1.0`) with damped Newton (`cfg.max_iters` = 8 default).
+/// 2. On failure, retries with two half-steps (`dt = h/2, frac = 0.5` then `frac = 1.0`) from `state_saved`.
+/// 3. Commits reactive history ONLY on convergence.
+/// 4. On persistent failure, restores `state_saved` and `guard.last_finite_x`, applies safe fade,
+///    increments `stats.failures`, and records the offending input (zero silent resets).
+pub fn solve_transient_step<S>(
+    state_saved: S,
+    x_pred: NodeVec,
+    h: f64,
+    input_probe: f64,
+    cfg: NewtonConfig,
+    mut stats: SolverStats,
+    mut guard: SafeOutputGuard,
+    eval_at: (S, NodeVec, f64, f64) -> ResidualEval,
+    commit_state: (S, NodeVec, f64) -> S,
+    clone_state: (S) -> S,
+) -> TransientStep<S> {
+    stats.solves += 1
+    let cur_step = guard.step_index
+    guard.step_index += 1
+
+    // 1. Full step attempt from saved state (borrowed, never moved)
+    let r_full = solve_newton_with_state(state_saved, h, 1.0, x_pred, cfg, eval_at)
+    stats.total_iters += r_full.iters
+    if r_full.iters > stats.max_iters_used { stats.max_iters_used = r_full.iters }
+    stats.damped_steps += r_full.damped
+    if r_full.non_finite { stats.non_finite_rejects += 1 }
+
+    if r_full.converged && r_full.x.is_finite() {
+        let next_s = commit_state(state_saved, r_full.x, h)
+        stats.last_residual = r_full.residual
+        if r_full.residual > stats.max_residual { stats.max_residual = r_full.residual }
+        guard.last_finite_x = r_full.x
+        guard.fade_gain = 1.0
+        return TransientStep {
+            state: next_s,
+            x: r_full.x,
+            converged: true,
+            used_half_step: false,
+            residual: r_full.residual,
+            fade_gain: 1.0,
+        }
+    }
+
+    // 2. Retry with two half-steps from the saved state
+    stats.half_step_retries += 1
+    let half_h = 0.5 * h
+    let r1 = solve_newton_with_state(state_saved, half_h, 0.5, x_pred, cfg, eval_at)
+    stats.total_iters += r1.iters
+    if r1.iters > stats.max_iters_used { stats.max_iters_used = r1.iters }
+    stats.damped_steps += r1.damped
+    if r1.non_finite { stats.non_finite_rejects += 1 }
+
+    if r1.converged && r1.x.is_finite() {
+        let mid_s = commit_state(state_saved, r1.x, half_h)
+        let r2 = solve_newton_with_state(mid_s, half_h, 1.0, r1.x, cfg, eval_at)
+        stats.total_iters += r2.iters
+        if r2.iters > stats.max_iters_used { stats.max_iters_used = r2.iters }
+        stats.damped_steps += r2.damped
+        if r2.non_finite { stats.non_finite_rejects += 1 }
+
+        if r2.converged && r2.x.is_finite() {
+            let final_s = commit_state(mid_s, r2.x, half_h)
+            let worst_res = std.f64.max(r1.residual, r2.residual)
+            stats.last_residual = r2.residual
+            if worst_res > stats.max_residual { stats.max_residual = worst_res }
+            guard.last_finite_x = r2.x
+            guard.fade_gain = 1.0
+            return TransientStep {
+                state: final_s,
+                x: r2.x,
+                converged: true,
+                used_half_step: true,
+                residual: r2.residual,
+                fade_gain: 1.0,
+            }
+        }
+    }
+
+    // 3. Persistent failure: restore last finite state & fade safely (zero silent state resets)
+    stats.failures += 1
+    guard.fade_gain = guard.fade_gain * std.f64.clamp(cfg.fail_fade_coeff, 0.0, 0.9999)
+    if !guard.has_offending {
+        guard.has_offending = true
+        guard.offending_step = cur_step
+        guard.offending_input = input_probe
+    }
+    TransientStep {
+        state: clone_state(state_saved),
+        x: guard.last_finite_x,
+        converged: false,
+        used_half_step: true,
+        residual: r_full.residual,
+        fade_gain: guard.fade_gain,
+    }
+}
+
+// --- Core solver unit tests ---
+
+test "circuit solver rc step and nonlinear diode stage" {
+    // 1. Exact linear RC step response (R = 10 kOhm, C = 10 nF, tau = 100 us)
+    // At t = 0+ right after switching Vs from 0 V to 1 V, v_C(0+) = 0 V and i_C(0+) = 1 V / R.
+    let r_ohm = 10000.0
+    let c_val = 10.0e-9
+    let tau = r_ohm * c_val
+    let h = 1.0 / 192000.0
+    let cap = CapCompanion { c: c_val, v_prev: 0.0, i_prev: 1.0 / r_ohm }
+    let cfg = NewtonConfig {}
+    let stats = SolverStats {}
+    let guard = SafeOutputGuard.new(NodeVec.from_1(0.0))
+    let x = NodeVec.from_1(0.0)
+
+    let steps: u64 = 192 // 1.0 ms = 10 * tau
+    for step_i in 0..steps {
+        let res = solve_transient_step(
+            cap, x, h, 1.0, cfg, mut stats, mut guard,
+            { c_s, xv, dt, _frac =>
+                let vr = resistor_iv(xv.v[0], 1.0, r_ohm)
+                let vc = c_s.eval(xv.v[0], dt)
+                let rv = NodeVec.from_1(vr.i + vc.i)
+                let jm = Jacobian.zero(1)
+                jm.set(0, 0, vr.g + vc.g)
+                ResidualEval { res: rv, jac: jm, ok: true }
+            },
+            { c_s, xv, dt =>
+                let next_c = c_s
+                next_c.commit(xv.v[0], dt)
+                next_c
+            },
+            { c_s => c_s },
+        )
+        assert res.converged
+        cap = res.state
+        x = res.x
+        if step_i == 19 { // t = 20 * h ~= 104.17 us ~= tau
+            let t_now = 20.0 * h
+            let exact = 1.0 - (-t_now / tau).exp()
+            assert (x.v[0] - exact).abs() < 1.0e-4
+        }
+    }
+    assert stats.failures == 0
+    assert stats.half_step_retries == 0
+    assert (x.v[0] - (1.0 - (-1.0e-3 / tau).exp())).abs() < 1.0e-4
+
+    // 2. Biased nonlinear diode clipper DC operating point (Vs = 5V, R = 1 kOhm, 1N4148 to ground)
+    let dp = DiodeParams {}
+    let dc = solve_dc_op(NodeVec.from_1(0.5), cfg, { xv =>
+        let r_iv = resistor_iv(xv.v[0], 5.0, 1000.0)
+        let d_iv = diode_iv(xv.v[0], dp)
+        let jm = Jacobian.zero(1)
+        jm.set(0, 0, r_iv.g + d_iv.g)
+        ResidualEval { res: NodeVec.from_1(r_iv.i + d_iv.i), jac: jm, ok: true }
+    })
+    assert dc.converged
+    assert dc.x.v[0] > 0.55 && dc.x.v[0] < 0.85
+    let kcl_check = resistor_iv(dc.x.v[0], 5.0, 1000.0).i + diode_iv(dc.x.v[0], dp).i
+    assert kcl_check.abs() < 1.0e-11
+}

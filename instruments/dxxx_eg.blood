@@ -1,0 +1,661 @@
+namespace retake.instruments.dxxx
+
+// Chip-clocked Yamaha DX7 Mk1 (YM21290 EGS + control processor) envelope generator,
+// pitch envelope, frequency/detune calculation, key scaling, velocity sensitivity, and LFO.
+//
+// Provenance summary (per references/component-modelling.md Section 5):
+// - Master crystal 9,426,500 Hz / 192 = 49,096.354166... Hz chip sample rate: [Digital reconstruction / documented]
+// - 96-slot TDM frame (16 voices x 6 operators): [Digital reconstruction / documented]
+// - 12-bit log-domain EGS level space (0..4095, 256 units/octave, 0.0235 dB/LSB): [Digital reconstruction / documented]
+// - 0..99 output level ROM table, 33-entry KLS exp table, 64-entry velocity table: [Digital reconstruction / documented]
+// - 6-bit rate counter (qrate = (rate*41)>>6 + krs_boost) and attack jump-start at 1716: [Digital reconstruction / documented]
+// - Pitch EG 4-stage piecewise curve and 6-waveform LFO with delay ramp: [Digital reconstruction / inferred timing details]
+//
+// All inner-loop EG, Pitch EG, and LFO states advance strictly on the DX7 native chip clock
+// (DX7_CHIP_RATE_HZ), completely decoupled from Retake's 48,000 Hz host sample rate.
+
+/// DX7 Mk1 master crystal frequency (Hz).
+pub const DX7_MASTER_CLOCK_HZ: f64 = 9426500.0
+/// Total TDM operator slots per chip audio frame (16 voices x 6 operators).
+pub const DX7_SLOTS_PER_FRAME: u64 = 96
+/// Native YM21280 OPS / YM21290 EGS audio frame rate (9,426,500 / 192 = 49,096.354166666664 Hz).
+pub const DX7_CHIP_RATE_HZ: f64 = 9426500.0 / 192.0
+/// Native chip sample period (seconds).
+pub const DX7_INV_CHIP_RATE: f64 = 192.0 / 9426500.0
+
+/// 12-bit internal EGS level ceiling (0 = silent / max attenuation, 4095 = 0 dB full scale).
+pub const DX7_EG_MAX_LEVEL: i64 = 4095
+/// Maximum level produced by panel setting L = 99 (127 << 5 = 4064).
+pub const DX7_EG_L99_LEVEL: i64 = 4064
+/// Documented DX7 hardware attack jump-start threshold (~-56 dB, 1716 in 12-bit level space).
+pub const DX7_EG_JUMP_LEVEL: i64 = 1716
+
+/// 24-bit unsigned phase accumulator width for chip-clocked operator oscillators.
+pub const DX7_PHASE_BITS: u64 = 24
+pub const DX7_PHASE_MOD: u64 = 16777216
+pub const DX7_PHASE_MASK: u64 = 16777215
+
+/// LFO waveform codes (DX7 Mk1 panel specification).
+pub const LFO_WAVE_TRI: i64 = 0
+pub const LFO_WAVE_SAW_DOWN: i64 = 1
+pub const LFO_WAVE_SAW_UP: i64 = 2
+pub const LFO_WAVE_SQUARE: i64 = 3
+pub const LFO_WAVE_SINE: i64 = 4
+pub const LFO_WAVE_SH: i64 = 5
+
+/// Exact Yamaha DX7 ROM output/EG level mapping: panel 0..99 -> internal 12-bit level 0..4064.
+/// 256 internal units = 1 octave (6.0206 dB).
+pub fn eg_level_to_internal(lvl: i64) -> i64 {
+    let l = std.num.clamp(lvl, 0, 99)
+    let low: [i64; 20] = [
+        0, 5, 9, 13, 17, 20, 23, 25, 27, 29,
+        31, 33, 35, 37, 39, 41, 42, 43, 45, 46,
+    ]
+    let sc = if l < 20 { low[l.to_u64()] } else { 28 + l }
+    sc << 5
+}
+
+/// Exact DX7 keyboard level scaling curve (0=-LIN, 1=-EXP, 2=+EXP, 3=+LIN) in integer units.
+pub fn eg_scale_curve_int(group: i64, depth: i64, curve: i64) -> i64 {
+    let g_clamped = std.num.clamp(group, 0, 32)
+    let d_clamped = std.num.clamp(depth, 0, 99)
+    let exp_tbl: [i64; 33] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 14, 16, 19, 23, 27,
+        33, 39, 47, 56, 66, 80, 94, 110, 126, 142, 158, 174, 190, 206, 222, 238, 250,
+    ]
+    let sc = if curve == 0 || curve == 3 {
+        (g_clamped * d_clamped * 329) >> 12
+    } else {
+        (exp_tbl[g_clamped.to_u64()] * d_clamped * 329) >> 15
+    }
+    if curve < 2 { -sc } else { sc }
+}
+
+/// Keyboard Level Scaling (KLS) offset in 12-bit internal EGS level units.
+/// Breakpoint `kls_bp` = 0..99 maps to MIDI note `kls_bp + 21` (A-1..C8; 39 = C3 = MIDI 60).
+pub fn eg_kls_offset_int(midi_note: i64, op: Op) -> i64 {
+    let off = midi_note - (std.num.clamp(op.kls_bp, 0, 99) + 21)
+    let units = if off < 0 {
+        eg_scale_curve_int((-off) / 3, op.kls_ld, op.kls_lc)
+    } else if off > 0 {
+        eg_scale_curve_int(off / 3, op.kls_rd, op.kls_rc)
+    } else {
+        0
+    }
+    units * 16
+}
+
+/// Keyboard Rate Scaling (KRS) boost added to 6-bit effective rate `qrate` (0..27).
+pub fn eg_krs_boost(midi_note: i64, krs: i64) -> i64 {
+    let key_idx = std.num.clamp((midi_note - 21) / 3, 0, 31)
+    let k = std.num.clamp(krs, 0, 7)
+    (key_idx * k) >> 3
+}
+
+/// Velocity sensitivity level offset in 12-bit internal EGS units using the 64-entry DX7 ROM table.
+/// Maps Retake trigger gain (nominal 1.0 -> MIDI velocity 100) to MIDI velocity 1..127.
+pub fn eg_velocity_offset_int(vel_gain: f64, vel_sens: i64) -> i64 {
+    let sens = std.num.clamp(vel_sens, 0, 7)
+    if sens <= 0 { return 0 }
+    let vel = std.num.clamp((vel_gain * 100.0).round().to_i64(), 1, 127)
+    let vel_tbl: [i64; 64] = [
+        0, 70, 86, 97, 106, 114, 121, 126, 132, 138, 142, 148, 152, 156, 160, 163,
+        166, 170, 173, 174, 178, 181, 184, 186, 189, 190, 194, 196, 198, 200, 202, 205,
+        206, 209, 211, 214, 216, 218, 220, 222, 224, 225, 227, 229, 230, 232, 233, 235,
+        237, 238, 240, 241, 242, 243, 244, 246, 246, 248, 249, 250, 251, 252, 253, 254,
+    ]
+    let idx = std.num.clamp(vel >> 1, 0, 63).to_u64()
+    let diff = vel_tbl[idx] - 239
+    // Matches DX7 ~0.0235 dB/unit scaling: diff * (sens/7) * 7.4 ≈ (diff * sens * 68) >> 6
+    (diff * sens * 68) >> 6
+}
+
+/// Computes the 6-bit effective EGS rate `qrate` (0..63) from panel rate (0..99), MIDI note, and KRS (0..7).
+pub fn eg_effective_qrate(rate: i64, midi_note: i64, krs: i64) -> i64 {
+    let r = std.num.clamp(rate, 0, 99)
+    let base_q = (r * 41) >> 6
+    std.num.clamp(base_q + eg_krs_boost(midi_note, krs), 0, 63)
+}
+
+/// Pure integer 16.16 fixed-point rate-counter increment per chip clock tick (49,096.354 Hz).
+/// Every +4 in `qrate` (~6.25 panel rate units) exactly doubles the envelope speed.
+/// Decay at qrate=63 traverses full 4096-step (96 dB) range in ~11.9 ms (585 chip ticks).
+/// Attack runs 4x faster at base rate plus convex curve + jump-start at 1716 (~1.1 ms at R=99).
+pub fn eg_rate_counter_inc(qrate: i64, rising: bool) -> u64 {
+    let qr = std.num.clamp(qrate, 0, 63).to_u64()
+    let mant = 4u64 + (qr & 3u64)
+    let oct = qr >> 2
+    if rising {
+        mant << (oct + 3)
+    } else {
+        mant << (oct + 1)
+    }
+}
+
+/// Static operator level combining output level, KLS, and velocity sensitivity (clamped to 0..4095).
+pub fn op_static_level_int(op: Op, midi_note: i64, vel_gain: f64) -> i64 {
+    let base = eg_level_to_internal(op.level)
+    let kls = eg_kls_offset_int(midi_note, op)
+    let vel = eg_velocity_offset_int(vel_gain, op.vel_sens)
+    std.num.clamp(base + kls + vel, 0, DX7_EG_MAX_LEVEL)
+}
+
+/// Chip-clocked 4-stage DX7 Mk1 operator envelope generator (YM21290 EGS model).
+@derive(Copy)
+pub struct Dx7Mk1Eg {
+    pub rates: [i64; 4] = [99, 99, 99, 70],
+    pub targets: [i64; 4] = [4064, 4064, 4064, 0],
+    pub midi_note: i64 = 60,
+    pub krs: i64 = 0,
+    /// 0 = Attack (L1), 1 = Decay 1 (L2), 2 = Decay 2 / Sustain (L3), 3 = Release (L4), 4 = Done.
+    pub stage: u64 = 0,
+    pub held: bool = true,
+    pub rising: bool = true,
+    /// Current 12-bit integer EGS level (0..4095).
+    pub level: i64 = 0,
+    pub target: i64 = 4064,
+    pub qrate: i64 = 63,
+    /// 16-bit fractional phase of the hardware rate counter (0..65535).
+    pub rate_counter: u64 = 0,
+    pub rate_inc: u64 = 458752,
+}
+
+pub fn Dx7Mk1Eg.configure_stage(mut e: Dx7Mk1Eg) {
+    if e.stage >= 4 {
+        e.rate_inc = 0
+        return
+    }
+    e.target = e.targets[e.stage]
+    e.rising = e.target > e.level
+    e.qrate = eg_effective_qrate(e.rates[e.stage], e.midi_note, e.krs)
+    e.rate_inc = eg_rate_counter_inc(e.qrate, e.rising)
+    e.rate_counter = 0
+    // If already at target on transient stages 0 or 1, advance cleanly (stage 2 holds while gate open).
+    if e.level == e.target && (e.stage == 0 || e.stage == 1) {
+        e.stage += 1
+        e.configure_stage()
+    } else if e.level == e.target && e.stage == 3 {
+        e.stage = 4
+        e.rate_inc = 0
+    }
+}
+
+pub fn Dx7Mk1Eg.new(op: Op, midi_note: i64) -> Dx7Mk1Eg {
+    let t0 = eg_level_to_internal(op.l1)
+    let t1 = eg_level_to_internal(op.l2)
+    let t2 = eg_level_to_internal(op.l3)
+    let t3 = eg_level_to_internal(op.l4)
+    let e = Dx7Mk1Eg {
+        rates: [
+            std.num.clamp(op.r1, 0, 99),
+            std.num.clamp(op.r2, 0, 99),
+            std.num.clamp(op.r3, 0, 99),
+            std.num.clamp(op.r4, 0, 99),
+        ],
+        targets: [t0, t1, t2, t3],
+        midi_note: std.num.clamp(midi_note, 0, 127),
+        krs: std.num.clamp(op.krs, 0, 7),
+        stage: 0,
+        held: true,
+        rising: true,
+        level: t3,
+        target: t0,
+        qrate: 63,
+        rate_counter: 0,
+        rate_inc: 0,
+    }
+    e.configure_stage()
+    e
+}
+
+/// Advances the operator envelope by exactly ONE DX7 chip frame (1 / 49,096.354 s).
+/// Supports timed gate drops during stages 0, 1, 2 and timed gate re-triggers during stages 3, 4.
+@inline
+pub fn Dx7Mk1Eg.tick_chip(mut e: Dx7Mk1Eg, gate_open: bool) -> i64 {
+    if !gate_open && e.held {
+        e.held = false
+        e.stage = 3
+        e.configure_stage()
+    } else if gate_open && !e.held {
+        // Key re-trigger during release or finished stage starts from current level cleanly.
+        e.held = true
+        e.stage = 0
+        e.configure_stage()
+    }
+
+    if e.stage >= 4 {
+        return e.level
+    }
+    if e.stage == 2 && e.held && e.level == e.target {
+        return e.level
+    }
+
+    if e.rising {
+        if e.level < DX7_EG_JUMP_LEVEL && e.target > DX7_EG_JUMP_LEVEL {
+            e.level = DX7_EG_JUMP_LEVEL
+        }
+        // Convex hardware attack shaping: faster at low level, slows near top.
+        let headroom = std.num.max(0i64, 4096 - e.level).to_u64()
+        let eff_inc = e.rate_inc + ((e.rate_inc * headroom) >> 11)
+        e.rate_counter += eff_inc
+        let delta = (e.rate_counter >> 16).to_i64()
+        e.rate_counter = e.rate_counter & 0xFFFFu64
+        if delta > 0 {
+            e.level += delta
+            if e.level >= e.target {
+                e.level = e.target
+                if e.stage < 2 {
+                    e.stage += 1
+                    e.configure_stage()
+                } else if e.stage == 2 && !e.held {
+                    e.stage = 3
+                    e.configure_stage()
+                } else if e.stage == 3 {
+                    e.stage = 4
+                    e.rate_inc = 0
+                }
+            }
+        }
+    } else {
+        e.rate_counter += e.rate_inc
+        let delta = (e.rate_counter >> 16).to_i64()
+        e.rate_counter = e.rate_counter & 0xFFFFu64
+        if delta > 0 {
+            e.level -= delta
+            if e.level <= e.target {
+                e.level = e.target
+                if e.stage < 2 {
+                    e.stage += 1
+                    e.configure_stage()
+                } else if e.stage == 2 && !e.held {
+                    e.stage = 3
+                    e.configure_stage()
+                } else if e.stage == 3 {
+                    e.stage = 4
+                    e.rate_inc = 0
+                }
+            }
+        }
+    }
+    e.level
+}
+
+/// Converts current EG level, static operator level, and LFO AM attenuation into
+/// 12-bit YM21280 attenuation (0 = 0 dB full output, 4095 = silent / -96 dB).
+@inline
+pub fn eg_to_attenuation_12(eg_level: i64, static_level: i64, am_atten_12: i64, enabled: bool, op_level: i64) -> i64 {
+    if !enabled || op_level <= 0 {
+        return DX7_EG_MAX_LEVEL
+    }
+    let combined = static_level - (DX7_EG_L99_LEVEL - eg_level) - am_atten_12
+    if combined <= 32 {
+        return DX7_EG_MAX_LEVEL
+    }
+    std.num.clamp(DX7_EG_L99_LEVEL - combined, 0, DX7_EG_MAX_LEVEL)
+}
+
+// ============================================================================
+// Pitch Envelope Generator (YM21290 / CPU control timing, 4 rates & 4 levels)
+// ============================================================================
+
+/// Maps DX7 Pitch EG panel level (0..99, 50 = 0 semitones) to fixed-point log2-octave offset
+/// in 1/1024-octave units (1024 = +1 octave, 4096 = +4 octaves, -4096 = -4 octaves).
+/// Follows the non-linear DX7 pitch EG curve: fine resolution near center (50), wider near 0/99.
+pub fn pitch_eg_level_to_log_oct(lvl: i64) -> i64 {
+    let l = std.num.clamp(lvl, 0, 99)
+    let d = l - 50
+    if d == 0 { return 0 }
+    let ad = d.abs()
+    // Piecewise DX7 curve:
+    // |d| in 0..16  -> ~0.55 semitones/step (~47 units/step -> ±0.73 oct at ±16)
+    // |d| in 17..35 -> ~0.95 semitones/step
+    // |d| in 36..50 -> steeper up to 4.0 octaves (4096 units) at |d| = 50
+    let mag = if ad <= 16 {
+        ad * 48
+    } else if ad <= 35 {
+        768 + (ad - 16) * 84
+    } else {
+        2364 + (ad - 35) * 116
+    }
+    let clamped = std.num.min(mag, 4096)
+    if d < 0 { -clamped } else { clamped }
+}
+
+/// Chip-clocked 4-stage DX7 Pitch Envelope Generator.
+/// Operates in 1/1024-octave fixed-point units (0 = neutral, ±4096 = ±4 octaves).
+@derive(Copy)
+pub struct Dx7PitchEg {
+    pub rates: [i64; 4] = [99, 99, 99, 99],
+    pub targets: [i64; 4] = [0, 0, 0, 0],
+    pub stage: u64 = 0,
+    pub held: bool = true,
+    pub rising: bool = false,
+    pub active: bool = false,
+    /// Current pitch offset in 1/1024-octave units (-4096..+4096).
+    pub value: i64 = 0,
+    pub target: i64 = 0,
+    pub rate_counter: u64 = 0,
+    pub rate_inc: u64 = 0,
+}
+
+pub fn Dx7PitchEg.configure_stage(mut p: Dx7PitchEg) {
+    if p.stage >= 4 {
+        p.rate_inc = 0
+        return
+    }
+    p.target = p.targets[p.stage]
+    p.rising = p.target > p.value
+    // Pitch EG uses symmetric linear rate in log-frequency space (~0.02s..16s for 1 octave)
+    let qr = std.num.clamp((p.rates[p.stage] * 41) >> 6, 0, 63)
+    p.rate_inc = eg_rate_counter_inc(qr, false)
+    p.rate_counter = 0
+    if p.value == p.target && (p.stage == 0 || p.stage == 1) {
+        p.stage += 1
+        p.configure_stage()
+    } else if p.value == p.target && p.stage == 3 {
+        p.stage = 4
+        p.rate_inc = 0
+    }
+}
+
+pub fn Dx7PitchEg.new(r1: i64, r2: i64, r3: i64, r4: i64, l1: i64, l2: i64, l3: i64, l4: i64) -> Dx7PitchEg {
+    let t0 = pitch_eg_level_to_log_oct(l1)
+    let t1 = pitch_eg_level_to_log_oct(l2)
+    let t2 = pitch_eg_level_to_log_oct(l3)
+    let t3 = pitch_eg_level_to_log_oct(l4)
+    let is_active = t0 != 0 || t1 != 0 || t2 != 0 || t3 != 0
+    let p = Dx7PitchEg {
+        rates: [
+            std.num.clamp(r1, 0, 99),
+            std.num.clamp(r2, 0, 99),
+            std.num.clamp(r3, 0, 99),
+            std.num.clamp(r4, 0, 99),
+        ],
+        targets: [t0, t1, t2, t3],
+        stage: 0,
+        held: true,
+        rising: false,
+        active: is_active,
+        value: t3,
+        target: t0,
+        rate_counter: 0,
+        rate_inc: 0,
+    }
+    if is_active {
+        p.configure_stage()
+    } else {
+        p.stage = 4
+    }
+    p
+}
+
+/// Advances the Pitch EG by ONE chip frame and returns current pitch offset in 1/1024-octave units.
+@inline
+pub fn Dx7PitchEg.tick_chip(mut p: Dx7PitchEg, gate_open: bool) -> i64 {
+    if !p.active { return 0 }
+    if !gate_open && p.held {
+        p.held = false
+        p.stage = 3
+        p.configure_stage()
+    } else if gate_open && !p.held {
+        p.held = true
+        p.stage = 0
+        p.configure_stage()
+    }
+    if p.stage >= 4 {
+        return p.value
+    }
+    if p.stage == 2 && p.held && p.value == p.target {
+        return p.value
+    }
+    p.rate_counter += p.rate_inc
+    let delta = (p.rate_counter >> 16).to_i64()
+    p.rate_counter = p.rate_counter & 0xFFFFu64
+    if delta > 0 {
+        if p.rising {
+            p.value += delta
+            if p.value >= p.target {
+                p.value = p.target
+                if p.stage < 2 {
+                    p.stage += 1
+                    p.configure_stage()
+                } else if p.stage == 2 && !p.held {
+                    p.stage = 3
+                    p.configure_stage()
+                } else if p.stage == 3 {
+                    p.stage = 4
+                    p.rate_inc = 0
+                }
+            }
+        } else {
+            p.value -= delta
+            if p.value <= p.target {
+                p.value = p.target
+                if p.stage < 2 {
+                    p.stage += 1
+                    p.configure_stage()
+                } else if p.stage == 2 && !p.held {
+                    p.stage = 3
+                    p.configure_stage()
+                } else if p.stage == 3 {
+                    p.stage = 4
+                    p.rate_inc = 0
+                }
+            }
+        }
+    }
+    p.value
+}
+
+// ============================================================================
+// Frequency Calculation (Ratio vs Fixed mode, Detune, Pitch Modulation)
+// ============================================================================
+
+/// Computes operator frequency in Hz for ratio or fixed mode, including DX7 detune.
+/// For fixed-frequency operators (`op.fixed == true`), `base_hz` and `pitch_mod_log_oct` are ignored
+/// (matching DX7 hardware: fixed oscillators do not track keyboard, pitch EG, or LFO PMD).
+pub fn op_frequency_mk1(base_hz: f64, op: Op, midi_note: i64, pitch_mod_log_oct: i64) -> f64 {
+    let coarse = std.num.clamp(op.coarse, 0, 31)
+    let fine = std.num.clamp(op.fine, 0, 99)
+    let det = std.num.clamp(op.detune, -7, 7)
+    if op.fixed {
+        let dec = coarse & 3
+        let base = std.f64.pow(10.0, dec.to_f64())
+        let fmul = std.f64.pow(10.0, fine.to_f64() / 100.0)
+        // Small register-independent detune in fixed mode (~0.05 Hz * (decade+1) per step)
+        std.f64.max(0.5, base * fmul + det.to_f64() * 0.05 * (dec + 1).to_f64())
+    } else {
+        let ratio = (if coarse == 0 { 0.5 } else { coarse.to_f64() }) * (1.0 + fine.to_f64() * 0.01)
+        let mod_mul = if pitch_mod_log_oct == 0 {
+            1.0
+        } else {
+            std.f64.exp2(pitch_mod_log_oct.to_f64() / 1024.0)
+        }
+        // Register-dependent hardware detune: slightly wider in upper registers (YM21290 detune table)
+        let oct_idx = std.num.clamp((midi_note - 12) / 12, 0, 8).to_f64()
+        let det_hz = det.to_f64() * (0.042 + 0.012 * oct_idx)
+        let det_ratio = std.f64.exp2(det.to_f64() * 1.45 / 1200.0)
+        std.f64.max(0.5, base_hz * mod_mul * ratio * det_ratio + det_hz)
+    }
+}
+
+/// Converts frequency in Hz to 24-bit unsigned phase increment per DX7 chip clock tick.
+@inline
+pub fn hz_to_phase_inc_24(hz: f64) -> u64 {
+    let clamped_hz = std.f64.clamp(hz, 0.0, DX7_CHIP_RATE_HZ * 0.495)
+    let raw = (clamped_hz * (DX7_PHASE_MOD.to_f64() / DX7_CHIP_RATE_HZ) + 0.5).floor()
+    if raw <= 0.0 { 0u64 } else { raw.to_u64() & DX7_PHASE_MASK }
+}
+
+// ============================================================================
+// Chip-Clocked LFO (6 waveforms, Delay ramp, AMD, PMD, PMS, AMS, Key Sync)
+// ============================================================================
+
+/// DX7 LFO frequency in Hz for speed parameter 0..99 (~0.062 Hz to ~49 Hz).
+pub fn lfo_speed_to_hz(speed: i64) -> f64 {
+    let s = std.num.clamp(speed, 0, 99)
+    if s <= 0 {
+        0.062
+    } else {
+        0.062 * std.f64.pow(790.0, s.to_f64() / 99.0)
+    }
+}
+
+/// Chip-clocked DX7 Mk1 LFO.
+@derive(Copy)
+pub struct Dx7Lfo {
+    pub wave: i64 = LFO_WAVE_SINE,
+    pub phase: u64 = 0,          // 32-bit unsigned phase [0, 2^32)
+    pub phase_inc: u64 = 0,      // 32-bit increment per chip tick
+    pub delay_ticks: u64 = 0,    // total ramp ticks at chip rate (0 = immediate)
+    pub delay_pos: u64 = 0,      // elapsed chip ticks since key-on
+    pub pmd: i64 = 0,            // 0..99
+    pub amd: i64 = 0,            // 0..99
+    pub pms: i64 = 0,            // 0..7
+    pub sh_rng: u64 = 0x9E3779B97F4A7C15,
+    pub sh_val: i64 = 0,         // -1024..+1024
+    /// Last bipolar waveform sample in [-1024, +1024] (before delay ramp).
+    pub raw_bipolar: i64 = 0,
+    /// Last delay-ramped bipolar LFO output in [-1024, +1024].
+    pub bipolar: i64 = 0,
+    /// Last delay-ramped unipolar AM output in [0, 1024] (0 = no attenuation, 1024 = max dip).
+    pub unipolar_am: i64 = 0,
+}
+
+@overflow(wrap)
+priv fn lfo_next_sh(mut l: Dx7Lfo) -> i64 {
+    // Deterministic xorshift64* for Sample & Hold waveform
+    let x = l.sh_rng
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    l.sh_rng = x
+    let r = (x * 0x2545F4914F6CDD1Du64) >> 53 // 11-bit [0..2047]
+    r.to_i64() - 1024
+}
+
+pub fn Dx7Lfo.new(
+    wave: i64,
+    speed: i64,
+    delay: i64,
+    pmd: i64,
+    amd: i64,
+    pms: i64,
+    key_sync: bool,
+    seed: u64,
+) -> Dx7Lfo {
+    let hz = lfo_speed_to_hz(speed)
+    let inc = (hz * (4294967296.0 / DX7_CHIP_RATE_HZ) + 0.5).floor().to_u64()
+    let d_clamped = std.num.clamp(delay, 0, 99).to_u64()
+    let d_ticks = if d_clamped == 0 {
+        0u64
+    } else {
+        // ~30 ms per delay unit at chip rate (0..99 -> 0..~2.97 s)
+        (d_clamped.to_f64() * 0.03 * DX7_CHIP_RATE_HZ).round().to_u64()
+    }
+    let init_rng = if seed == 0 { 0x9E3779B97F4A7C15u64 } else { seed ^ 0xA5A5A5A55A5A5A5Au64 }
+    let init_phase = if key_sync {
+        0u64
+    } else {
+        (retake.instruments.mix_seed(seed, 0x4C464Fu64)) & 0xFFFFFFFFu64
+    }
+    let l = Dx7Lfo {
+        wave: std.num.clamp(wave, 0, 5),
+        phase: init_phase,
+        phase_inc: inc,
+        delay_ticks: d_ticks,
+        delay_pos: 0,
+        pmd: std.num.clamp(pmd, 0, 99),
+        amd: std.num.clamp(amd, 0, 99),
+        pms: std.num.clamp(pms, 0, 7),
+        sh_rng: init_rng,
+        sh_val: 0,
+        raw_bipolar: 0,
+        bipolar: 0,
+        unipolar_am: 0,
+    }
+    l.sh_val = lfo_next_sh(mut l)
+    l
+}
+
+/// Evaluates the LFO waveform at current 32-bit phase -> bipolar integer in [-1024, +1024].
+priv fn lfo_eval_wave(wave: i64, phase: u64, sh_val: i64) -> i64 {
+    let p12 = (phase >> 20).to_i64() // 0..4095
+    if wave == LFO_WAVE_TRI {
+        // 0..1023: 0 -> +1024; 1024..3071: +1024 -> -1024; 3072..4095: -1024 -> 0
+        if p12 < 1024 {
+            p12
+        } else if p12 < 3072 {
+            2048 - p12
+        } else {
+            p12 - 4096
+        }
+    } else if wave == LFO_WAVE_SAW_DOWN {
+        1024 - (p12 >> 1)
+    } else if wave == LFO_WAVE_SAW_UP {
+        (p12 >> 1) - 1024
+    } else if wave == LFO_WAVE_SQUARE {
+        if p12 < 2048 { 1024 } else { -1024 }
+    } else if wave == LFO_WAVE_SH {
+        sh_val
+    } else {
+        // LFO_WAVE_SINE
+        let ang = retake.instruments.TAU * (p12.to_f64() / 4096.0)
+        (ang.sin() * 1024.0).round().to_i64()
+    }
+}
+
+/// Advances LFO by ONE DX7 chip frame (1 / 49,096.354 s).
+@inline
+pub fn Dx7Lfo.tick_chip(mut l: Dx7Lfo) {
+    let next_p = l.phase + l.phase_inc
+    if next_p >= 4294967296u64 {
+        l.phase = next_p & 0xFFFFFFFFu64
+        l.sh_val = lfo_next_sh(mut l)
+    } else {
+        l.phase = next_p
+    }
+
+    let raw = lfo_eval_wave(l.wave, l.phase, l.sh_val)
+    l.raw_bipolar = raw
+
+    // Delay ramp: 0..1024 integer gain factor
+    let ramp: i64 = if l.delay_ticks == 0 || l.delay_pos >= l.delay_ticks {
+        1024
+    } else {
+        let g = ((l.delay_pos * 1024u64) / l.delay_ticks).to_i64()
+        l.delay_pos += 1
+        g
+    }
+
+    l.bipolar = (raw * ramp) >> 10
+    // Unipolar AM dip: 0 at peak (+1024), 1024 at trough (-1024), ramped by delay
+    let raw_uni = (1024 - raw) >> 1 // 0..1024
+    l.unipolar_am = (raw_uni * ramp) >> 10
+}
+
+/// Returns LFO pitch modulation offset in 1/1024-octave fixed-point units.
+/// Uses the documented DX7 PMS sensitivity table (0..7 -> 0..~360 cents at PMD=99).
+@inline
+pub fn Dx7Lfo.pm_log_oct(l: Dx7Lfo) -> i64 {
+    if l.pmd <= 0 || l.pms <= 0 { return 0 }
+    // PMS max depth in 1/1024-octave units at PMD=99 (1024 = 1200 cents):
+    // 0: 0c, 1: 10c, 2: 22c, 3: 38c, 4: 62c, 5: 105c, 6: 185c, 7: 360c
+    let pms_tbl: [i64; 8] = [0, 9, 19, 32, 53, 90, 158, 307]
+    let max_depth = pms_tbl[std.num.clamp(l.pms, 0, 7).to_u64()]
+    // bipolar is [-1024..1024], pmd is [0..99]
+    (l.bipolar * max_depth * l.pmd) / (1024 * 99)
+}
+
+/// Returns LFO amplitude modulation attenuation in 12-bit EGS units (0 = no dip, positive = attenuation).
+/// Uses DX7 AMS sensitivity table (0..3 -> 0, ~1.4 dB, ~5.9 dB, ~11.8 dB; scaled to strong musical depth).
+@inline
+pub fn Dx7Lfo.am_atten_12(l: Dx7Lfo, ams: i64) -> i64 {
+    let a = std.num.clamp(ams, 0, 3)
+    if a <= 0 || l.amd <= 0 { return 0 }
+    // Max attenuation in 12-bit EGS units (256 = 6.02 dB):
+    // AMS 1 ≈ 1.4 dB (60), AMS 2 ≈ 5.9 dB (252), AMS 3 ≈ 11.8 dB (504)
+    let ams_tbl: [i64; 4] = [0, 60, 252, 504]
+    let max_att = ams_tbl[a.to_u64()]
+    (l.unipolar_am * max_att * l.amd) / (1024 * 99)
+}

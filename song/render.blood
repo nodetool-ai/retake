@@ -3,7 +3,15 @@ namespace retake.song
 // The derived files of one take: <dir>/cache/NNN/{render.json, events.json, <lane>.f32}.
 
 @derive(std.Json)
-pub struct RenderLane { pub id: str, pub name: str, pub file: str }
+pub struct RenderLane {
+    pub id: str,
+    pub name: str,
+    pub file: str,
+    @std.Json(omit_empty)
+    pub bus: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub group: Option<str> = .None,
+}
 
 /// render.json. It is written last: if it exists, the render is complete.
 @derive(std.Json)

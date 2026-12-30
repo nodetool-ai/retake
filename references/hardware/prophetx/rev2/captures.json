@@ -1,0 +1,70 @@
+{
+  "engine": "prophetx",
+  "revision": "rev2",
+  "hardware_target": "Sequential Circuits Prophet-5 Rev 2 (SSM2040, TM1000C PCB 4)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Prophet-5 Rev 2 recordings exist in this repository. Rev 2 board subrevision BOM verification and physical bench captures are required before releasing Rev 2 as hardware-validated.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "vcf_in_div (pre-divider) / voice_out_raw",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_prophetx_rev2_bench",
+      "script": "references/hardware/offline/prophetx_filters_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "single_pole_dc_step_ac",
+        "four_pole_step_size_convergence_2x_4x_8x",
+        "four_pole_sweep_5_cutoffs_x_5_resonances",
+        "four_pole_overdrive_250hz_3_input_levels",
+        "four_pole_self_osc_onset"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "p5r2_cal_sweep_matrix",
+      "checksum": null,
+      "unit_id": "TBD_PROPHET5_REV2_UNIT",
+      "revision": "Rev 2 TM1000C PCB 4",
+      "tuning": "A4=440Hz, auto-tuned after 45 min warm-up",
+      "patch_settings": "Osc A saw only, 5 cutoffs x 5 resonances x 3 drive levels matching Rev 3 test matrix",
+      "stimulus": "Direct VCF input sine sweep + steady 250 Hz sine at -30/-12/-2 dBu",
+      "controller_timing": "Static CV holds, 3 s per step",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm balanced line input",
+      "warm_up": "45 min minimum (SSM thermal stabilization)",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "p5r2_val_heldout_strings_and_bell",
+      "checksum": null,
+      "unit_id": "TBD_PROPHET5_REV2_UNIT",
+      "revision": "Rev 2 TM1000C PCB 4",
+      "tuning": "A4=440Hz",
+      "patch_settings": "Held-out drive level, held-out Poly-Mod depth, warm_rev2_strings and poly_mod_bell",
+      "stimulus": "Played diagnostic MIDI sequences + pulse-width sweep to expose Rev 2 asymmetry",
+      "controller_timing": "Gate 0.5 s / 1.5 s, repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm balanced line input",
+      "warm_up": "45 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

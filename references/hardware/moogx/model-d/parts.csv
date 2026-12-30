@@ -1,0 +1,16 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+POT_MIX1..5,Linear potentiometer (x5),25 kOhm,unverified,+-10%,26.85,Circuit-derived (S1),fixed,Osc 1/2/3 + Noise + External Input mixer level pots
+R_SUM_OSC,Carbon/metal film resistor,33 kOhm (47k/160k mod noted),unverified,+-5%,26.85,Circuit-derived (S1),fixed,Oscillator & external input summing resistors into mixer node (12 kOhm for noise)
+C_IN_MIX,Electrolytic coupling cap,4.7 uF,unverified,+-20%,26.85,Circuit-derived,fixed,AC coupling into Q1 common-emitter mixer base
+Q1_MIX,2N3904 / 2N3392 NPN BJT,I_s=1e-14 A beta_F=200 beta_R=4,unverified,BJT spread,26.85,Circuit-derived (S1),fixed,Discrete common-emitter mixer stage on +10 V rail (V_T = 25.852 mV)
+R_C1_MIX,Resistor,4.7 kOhm,unverified,+-5%,26.85,Circuit-derived,fixed,Q1 collector load resistor to +10 V rail
+R_E1_MIX,Resistor,470 Ohm,unverified,+-5%,26.85,Circuit-derived,fixed,Q1 emitter degeneration resistor to GND
+R_F_MIX,Resistor,82 kOhm,unverified,+-5%,26.85,Circuit-derived,fixed,Q1 collector-to-base shunt DC/AC feedback resistor
+R_B2_MIX,Resistor,33 kOhm,unverified,+-5%,26.85,Circuit-derived,fixed,Q1 base-to-ground bias divider resistor
+Q2_MIX,2N3904 / 2N3392 NPN BJT,I_s=1e-14 A beta_F=200 beta_R=4,unverified,BJT spread,26.85,Circuit-derived,fixed,Emitter-follower mixer output buffer (R_e2 = 4.7 kOhm)
+C_OUT_MIX,Electrolytic coupling cap,4.7 uF,unverified,+-20%,26.85,Circuit-derived,fixed,AC coupling from Q2 emitter to ladder input attenuator
+R_ATT_LAD,Resistor divider,10 kOhm / 220 Ohm,unverified,+-5%,26.85,Circuit-derived (S1/S2),fixed,Attenuates mixer swing (~46:1) into ladder differential pair linear/soft-clip range
+Q2_Q3..Q23_Q24,TIS97 / 2N3904 matched NPN pairs,4 stacked diff pairs (alpha_F=200/201),unverified,Vbe matched +-2 mV,26.85,Circuit-derived (S1/S2),fixed,Core 24 dB/oct Moog transistor ladder rungs on Board 4
+C3_C7_C11_C16,Polyester film capacitor (x4),0.068 uF (68 nF),unverified,+-5%,26.85,Circuit-derived (S1),fixed,Four ladder integrating capacitors; I_bias = 44.182 uA at fc = 1000 Hz
+A_DIFF_OUT,Matched diff buffer (Q26/Q28),A_diff = 22 V/V R_out = 1 MOhm,unverified,+-3 mV match,26.85,Circuit-derived (S1/S2),fixed,Reads differential voltage across C16 and drives emphasis return & VCA
+EXT_FB_NET,External feedback patch path,V_clip=2.2V C_hp=47uF R_ext=47k C_ext=1uF,unverified,optional patch,26.85,Circuit-derived / Approximation,fixed,Explicitly disconnected in unpatched mode; overload lamp triggers > 1.7 Vpk

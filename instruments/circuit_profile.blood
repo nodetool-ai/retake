@@ -1,0 +1,369 @@
+namespace retake.instruments.circuit
+
+// Shared component-modelling identity, deterministic seed derivation,
+// truthful per-block provenance labels, and raw-vs-hosted output separation.
+
+/// Per-block truthfulness label (see `references/component-modelling.md`).
+/// A single instrument may carry different labels on different blocks.
+@derive(Copy, std.Eq)
+pub enum Provenance {
+    /// Identified board revision, annotated nodes, part values, device equations,
+    /// bias conditions, and a reproducible circuit comparison.
+    CircuitDerived,
+    /// Measured input/output behaviour across operating points, fitted model,
+    /// and independent validation (opaque IC internals and acoustics).
+    MeasuredEquivalent,
+    /// Documented clock, word widths, state transitions, and rounding with
+    /// explicit vector coverage.
+    DigitalReconstruction,
+    /// Explicit assumption or perceptual substitute with a known disproving test.
+    Approximation,
+    /// Additional qualification for a named physical specimen, operating range,
+    /// and held-out hardware measurements.
+    HardwareValidated,
+}
+
+pub fn Provenance.label(p: Provenance) -> str {
+    match p {
+        .CircuitDerived => "Circuit-derived",
+        .MeasuredEquivalent => "Measured equivalent",
+        .DigitalReconstruction => "Digital reconstruction",
+        .Approximation => "Approximation",
+        .HardwareValidated => "Hardware-validated",
+    }
+}
+
+/// Identified hardware board / revision profile across Retake's five modelled instruments.
+@derive(Copy, std.Eq)
+pub enum HardwareRev {
+    /// Legacy DSP engine (frozen baseline behaviour).
+    Legacy,
+    /// Sequential Circuits Prophet-5 Rev 2 (SSM2040 discrete-OTA filter card).
+    ProphetRev2,
+    /// Sequential Circuits Prophet-5 Rev 3 (CEM3320 filter card).
+    ProphetRev3,
+    /// Roland Juno-60 (IR3109 quad-OTA VCF, IR3R01 EG, MN3009 clocked BBD chorus).
+    Juno60,
+    /// Moog Minimoog Model D (discrete transistor mixer + 4-stage ladder).
+    MinimoogModelD,
+    /// Hammond B-3 (AO-28 preamp) + Leslie 122 cabinet.
+    HammondB3Leslie122,
+    /// Hammond B-3 (AO-28 preamp) + Leslie 147 cabinet.
+    HammondB3Leslie147,
+    /// Original Yamaha DX7 MkI (12-bit BA9221 DAC with external scaling).
+    Dx7Mk1,
+    /// Yamaha DX7 II (16-bit DAC architecture).
+    Dx7Mk2,
+}
+
+pub fn HardwareRev.name(r: HardwareRev) -> str {
+    match r {
+        .Legacy => "legacy",
+        .ProphetRev2 => "prophet5-rev2-ssm2040",
+        .ProphetRev3 => "prophet5-rev3-cem3320",
+        .Juno60 => "juno60-ir3109-mn3009",
+        .MinimoogModelD => "minimoog-model-d",
+        .HammondB3Leslie122 => "hammond-b3-leslie122",
+        .HammondB3Leslie147 => "hammond-b3-leslie147",
+        .Dx7Mk1 => "dx7-mk1-ba9221",
+        .Dx7Mk2 => "dx7-mk2",
+    }
+}
+
+pub fn HardwareRev.id(r: HardwareRev) -> u64 {
+    match r {
+        .Legacy => 0,
+        .ProphetRev2 => 102,
+        .ProphetRev3 => 103,
+        .Juno60 => 260,
+        .MinimoogModelD => 301,
+        .HammondB3Leslie122 => 422,
+        .HammondB3Leslie147 => 447,
+        .Dx7Mk1 => 501,
+        .Dx7Mk2 => 502,
+    }
+}
+
+/// Truthful provenance record for one named signal-path block.
+pub struct BlockTag {
+    pub block: str,
+    pub provenance: Provenance,
+    pub note: str = "",
+}
+
+pub fn BlockTag.new(block: str, provenance: Provenance, note: str = "") -> BlockTag {
+    BlockTag { block: block.clone(), provenance, note: note.clone() }
+}
+
+/// Opt-in model configuration passed to `play_model(t, patch, profile)`.
+/// Identifies board revision, unit seed, trim set, oversampling factor,
+/// ambient temperature, tolerance scaling, and clean-test toggles.
+@derive(Copy)
+pub struct ModelProfile {
+    pub rev: HardwareRev = .Legacy,
+    /// Stable specimen / unit identity seed (never taken from per-note event order).
+    pub unit_seed: u64 = 0x524554414B453031u64,
+    /// Model implementation version for prepared-key and render cache invalidation.
+    pub model_version: u32 = 1,
+    /// Calibration / trim set identifier.
+    pub trim_id: u32 = 0,
+    /// Requested internal oversampling rate factor (1, 2, 4, or 8).
+    pub oversample: u64 = 4,
+    /// Operating temperature in Kelvin (300.15 K = 27 C, V_T ~= 25.865 mV).
+    pub temp_kelvin: f64 = 300.15,
+    /// Component tolerance spread multiplier (0.0 = exact nominal parts, 1.0 = vintage spread).
+    pub tolerance_scale: f64 = 1.0,
+    /// Enables thermal/clock/contact noise when true; false gives a clean deterministic bench mode.
+    pub noise_enabled: bool = true,
+    /// Enables safety limiting on the hosted output (raw output is always unlimited).
+    pub host_limit: bool = true,
+    /// Default top-level provenance label (individual blocks report finer tags in `CircuitOutput.blocks`).
+    pub provenance: Provenance = .CircuitDerived,
+}
+
+pub fn ModelProfile.for_rev(rev: HardwareRev) -> ModelProfile {
+    let prov = match rev {
+        .Legacy => Provenance.Approximation,
+        .Dx7Mk1 => Provenance.DigitalReconstruction,
+        .Dx7Mk2 => Provenance.DigitalReconstruction,
+        _ => Provenance.CircuitDerived,
+    }
+    let os: u64 = match rev {
+        .Legacy => 1,
+        .Juno60 => 2,
+        .Dx7Mk1 => 1,
+        .Dx7Mk2 => 1,
+        _ => 4,
+    }
+    ModelProfile { rev, oversample: os, provenance: prov }
+}
+
+/// Clean nominal bench profile: zero component spread, noise disabled, exact nominal values.
+pub fn ModelProfile.nominal(rev: HardwareRev) -> ModelProfile {
+    let p = ModelProfile.for_rev(rev)
+    ModelProfile { tolerance_scale: 0.0, noise_enabled: false, ..p }
+}
+
+/// Deterministic 64-bit cache key capturing model identity, revision, trim, and calibration.
+/// Changes to any profile parameter invalidate prepared and rendered caches.
+@overflow(wrap)
+pub fn ModelProfile.cache_key(p: ModelProfile) -> u64 {
+    let h = retake.instruments.mix_seed(p.unit_seed, p.rev.id())
+    h = retake.instruments.mix_seed(h, p.model_version.to_u64() ^ (p.trim_id.to_u64() << 32))
+    h = retake.instruments.mix_seed(h, p.oversample)
+    let tk_q = (p.temp_kelvin * 1000.0).round().to_i64().to_u64()
+    let tol_q = (p.tolerance_scale * 10000.0).round().to_i64().to_u64()
+    h = retake.instruments.mix_seed(h, tk_q)
+    h = retake.instruments.mix_seed(h, tol_q)
+    let flags: u64 = (if p.noise_enabled { 1u64 } else { 0u64 }) | (if p.host_limit { 2u64 } else { 0u64 })
+    retake.instruments.mix_seed(h, flags)
+}
+
+/// Activity report for the Retake host safety limiter.
+/// A limiter must never conceal solver divergence: `non_finite_count` is always checked on raw audio.
+@derive(Copy)
+pub struct LimiterStats {
+    pub active_samples: u64 = 0,
+    pub total_samples: u64 = 0,
+    pub max_raw_peak: f64 = 0.0,
+    pub max_hosted_peak: f64 = 0.0,
+    pub max_gain_reduction_db: f64 = 0.0,
+    pub non_finite_count: u64 = 0,
+}
+
+pub fn LimiterStats.engaged(s: LimiterStats) -> bool {
+    s.active_samples > 0
+}
+
+/// Complete output of a component-modelled render, keeping the unprocessed hardware signal
+/// strictly separate from Retake host gain, panning, limiting, and fades.
+pub struct CircuitOutput {
+    /// Unprocessed hardware signal converted at the single documented volt-to-sample boundary.
+    pub raw: retake.engine.Sound,
+    /// Retake-hosted signal (host gain, panning, safety limiting, traces) ready for `Kit.play`.
+    pub hosted: retake.engine.Sound,
+    /// Limiter activity and raw-vs-hosted peak diagnostics.
+    pub limiter: LimiterStats,
+    /// Aggregate solver iteration, damping, half-step retry, and failure counters.
+    pub solver: SolverStats,
+    /// Profile used to produce this render.
+    pub profile: ModelProfile,
+    /// Per-block truthfulness tags for every modelled stage in the signal chain.
+    pub blocks: Vec<BlockTag> = [],
+    /// Documented conversion scale: physical volts corresponding to 1.0 raw sample unit.
+    pub volts_per_unit: f64 = 1.0,
+}
+
+/// Returns true iff no non-finite raw samples occurred and no persistent solver failures happened.
+pub fn CircuitOutput.is_clean(o: CircuitOutput) -> bool {
+    o.limiter.non_finite_count == 0 && o.solver.failures == 0
+}
+
+/// Applies Retake host gain, constant-power stereo panning (`pan` in `[-1, +1]`, `0` = center unity),
+/// and optional soft-knee safety limiting to a raw stereo `Sound`, leaving `raw` untouched.
+/// Records exact raw peaks, hosted peaks, limiter engagement count, max gain reduction (dB),
+/// and any non-finite raw samples (never silently masked by the limiter).
+pub fn host_stage(
+    raw: retake.engine.Sound,
+    gain: f64,
+    pan: f64 = 0.0,
+    threshold: f64 = 0.56,
+    ceiling: f64 = 0.68,
+    apply_limit: bool = true,
+) -> (retake.engine.Sound, LimiterStats) {
+    let n = raw.frames()
+    let out = retake.engine.Sound {
+        soft_strike: raw.soft_strike,
+        decays: raw.decays,
+        samples: Vec.filled<f32>(n * 2, 0.0),
+        traces: [],
+    }
+    let p_clamped = std.f64.clamp(pan, -1.0, 1.0)
+    let ang = (p_clamped * 0.5 + 0.5) * (std.f64.PI * 0.5)
+    let pan_l = ang.cos() * 1.4142135623730951
+    let pan_r = ang.sin() * 1.4142135623730951
+
+    let stats = LimiterStats { total_samples: n * 2 }
+    for i in 0..n {
+        let rl = raw.samples[i * 2].to_f64()
+        let rr = raw.samples[i * 2 + 1].to_f64()
+        let hl: f64 = 0.0
+        let hr: f64 = 0.0
+
+        if !rl.is_finite() {
+            stats.non_finite_count += 1
+        } else {
+            let arl = rl.abs()
+            if arl > stats.max_raw_peak { stats.max_raw_peak = arl }
+            let pre_l = rl * gain * pan_l
+            hl = if apply_limit { retake.instruments.soft_knee_limit(pre_l, threshold, ceiling) } else { pre_l }
+            let ap = pre_l.abs()
+            let ah = hl.abs()
+            if apply_limit && ap > threshold {
+                stats.active_samples += 1
+                if ah > 1.0e-12 {
+                    let gr_db = 20.0 * std.f64.log10(ap / ah)
+                    if gr_db > stats.max_gain_reduction_db { stats.max_gain_reduction_db = gr_db }
+                }
+            }
+            if ah > stats.max_hosted_peak { stats.max_hosted_peak = ah }
+        }
+
+        if !rr.is_finite() {
+            stats.non_finite_count += 1
+        } else {
+            let arr = rr.abs()
+            if arr > stats.max_raw_peak { stats.max_raw_peak = arr }
+            let pre_r = rr * gain * pan_r
+            hr = if apply_limit { retake.instruments.soft_knee_limit(pre_r, threshold, ceiling) } else { pre_r }
+            let ap = pre_r.abs()
+            let ah = hr.abs()
+            if apply_limit && ap > threshold {
+                stats.active_samples += 1
+                if ah > 1.0e-12 {
+                    let gr_db = 20.0 * std.f64.log10(ap / ah)
+                    if gr_db > stats.max_gain_reduction_db { stats.max_gain_reduction_db = gr_db }
+                }
+            }
+            if ah > stats.max_hosted_peak { stats.max_hosted_peak = ah }
+        }
+
+        out.samples[i * 2] = hl.to_f32()
+        out.samples[i * 2 + 1] = hr.to_f32()
+    }
+    (out, stats)
+}
+
+// ============================================================================
+// Deterministic Unit / Voice / Component & Independent Noise Seed Derivation
+// ============================================================================
+
+/// Domain separation tags so unit, event, and noise seeds can never collide.
+pub const DOMAIN_UNIT_COMPONENT: u64 = 0x554E4954434F4D50u64
+pub const DOMAIN_EVENT_COMPONENT: u64 = 0x45564E54434F4D50u64
+pub const DOMAIN_NOISE_STREAM: u64 = 0x4E4F495345535452u64
+
+/// Derives a fixed component seed from unit identity, physical voice index, and component ID.
+/// Does NOT depend on event/note seed, so voice trims and component values remain stable across notes.
+@overflow(wrap)
+pub fn unit_component_seed(unit_seed: u64, voice_idx: u64, component_id: u64) -> u64 {
+    let h = retake.instruments.mix_seed(unit_seed ^ DOMAIN_UNIT_COMPONENT, voice_idx + 1)
+    retake.instruments.mix_seed(h, component_id + 1)
+}
+
+/// Derives an event-specific seed (e.g. key contact bounce timing or free-running initial phase)
+/// from the note trigger seed, voice index, and component ID.
+@overflow(wrap)
+pub fn event_component_seed(event_seed: u64, voice_idx: u64, component_id: u64) -> u64 {
+    let h = retake.instruments.mix_seed(event_seed ^ DOMAIN_EVENT_COMPONENT, voice_idx + 1)
+    retake.instruments.mix_seed(h, component_id + 1)
+}
+
+/// Derives an independent RNG stream for one noise block.
+/// Enabling or disabling another block never advances or detunes this stream.
+@overflow(wrap)
+pub fn noise_stream_seed(unit_seed: u64, event_seed: u64, stream_id: u64) -> u64 {
+    let h = retake.instruments.mix_seed(unit_seed ^ DOMAIN_NOISE_STREAM, event_seed)
+    retake.instruments.mix_seed(h, stream_id + 1)
+}
+
+/// Deterministic unit-specific multiplicative component factor in
+/// `[1 - tolerance * scale, 1 + tolerance * scale]`.
+/// Returns exact `1.0` when `scale <= 0.0` or `tolerance <= 0.0`.
+pub fn component_spread(unit_seed: u64, voice_idx: u64, component_id: u64, tolerance: f64, scale: f64) -> f64 {
+    if scale <= 0.0 || tolerance <= 0.0 { return 1.0 }
+    let r = retake.engine.Rng.new(unit_component_seed(unit_seed, voice_idx, component_id))
+    let u = r.noise() // [-1, 1)
+    1.0 + u * tolerance * scale
+}
+
+/// Deterministic unit-specific additive component offset in `[-max_abs * scale, +max_abs * scale]`.
+/// Returns exact `0.0` when `scale <= 0.0` or `max_abs <= 0.0`.
+pub fn component_offset(unit_seed: u64, voice_idx: u64, component_id: u64, max_abs: f64, scale: f64) -> f64 {
+    if scale <= 0.0 || max_abs <= 0.0 { return 0.0 }
+    let r = retake.engine.Rng.new(unit_component_seed(unit_seed, voice_idx, component_id))
+    r.noise() * max_abs * scale
+}
+
+// --- Core unit tests for circuit_profile ---
+
+test "circuit profile seeds cache key and host stage" {
+    let p_nom = ModelProfile.nominal(.ProphetRev3)
+    assert p_nom.rev == .ProphetRev3
+    assert p_nom.tolerance_scale == 0.0
+    assert !p_nom.noise_enabled
+    assert component_spread(p_nom.unit_seed, 0, 1, 0.05, p_nom.tolerance_scale) == 1.0
+    assert component_offset(p_nom.unit_seed, 0, 1, 0.01, p_nom.tolerance_scale) == 0.0
+
+    let p_vint = ModelProfile.for_rev(.ProphetRev3)
+    assert p_nom.cache_key() != p_vint.cache_key()
+    let p_trim = ModelProfile { trim_id: 2, ..p_vint }
+    assert p_trim.cache_key() != p_vint.cache_key()
+
+    // Unit component seeds are deterministic and distinct across voices/components
+    let s0 = unit_component_seed(p_vint.unit_seed, 0, 10)
+    let s1 = unit_component_seed(p_vint.unit_seed, 1, 10)
+    let s2 = unit_component_seed(p_vint.unit_seed, 0, 11)
+    assert s0 == unit_component_seed(p_vint.unit_seed, 0, 10)
+    assert s0 != s1 && s0 != s2 && s1 != s2
+
+    // Noise streams are independent per stream_id
+    let n0 = noise_stream_seed(p_vint.unit_seed, 99, 1)
+    let n1 = noise_stream_seed(p_vint.unit_seed, 99, 2)
+    assert n0 != n1
+
+    // Host stage preserves raw untouched and accurately reports limiter engagement
+    let raw = retake.engine.Sound.new(0.01)
+    for i in 0..raw.frames() {
+        let v = if i % 2 == 0 { 1.2 } else { -1.2 }
+        raw.set(i, v, v * 0.2)
+    }
+    let (hosted, stats) = host_stage(raw, 1.0, 0.0, 0.56, 0.68, true)
+    assert stats.engaged()
+    assert stats.non_finite_count == 0
+    assert (stats.max_raw_peak - 1.2).abs() < 1.0e-5
+    assert stats.max_hosted_peak <= 0.68 + 1.0e-5
+    assert stats.max_gain_reduction_db > 4.0
+    assert (raw.samples[0].to_f64() - 1.2).abs() < 1.0e-5
+    assert hosted.samples[0].to_f64().abs() <= 0.68 + 1.0e-5
+}

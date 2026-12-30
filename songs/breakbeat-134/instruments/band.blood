@@ -1,0 +1,131 @@
+namespace song.track_breakbeat_134
+
+pub struct Band {
+    drums: retake.instruments.sampler.Bank,
+    bass: retake.instruments.sampler.Bank,
+    keys: retake.instruments.sampler.Bank,
+}
+
+/// Paired stereo hits cut from the supplied 48 kHz drum stem.
+pub fn load_band(song_dir: str) -> Band needs { std.sys.Fs } fails { retake.song.SongError } {
+    let dir = std.path.join(song_dir, "instruments/breaks")
+    let bank = retake.instruments.sampler.Bank.new()
+    for name in ["kick", "clap", "snare", "hat", "hat_open"] {
+        for suffix in ["_0", "_1"] {
+            let id = "${name}${suffix}"
+            let hit = retake.instruments.sampler.load(std.path.join(dir, "${id}.wav"))?
+            bank.insert(id, move hit)
+        }
+    }
+    let bass = retake.instruments.sampler.Bank.load_dir(std.path.join(song_dir, "instruments/low_end"))?
+    let keys = retake.instruments.breakbeat.load(["rt_brk_clav", "rt_brk_ep"])
+    Band { drums: move bank, bass: move bass, keys: move keys }
+}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        let out: Vec<retake.engine.SoundInfo> = []
+        out.push(retake.engine.SoundInfo { sound: "brk_kick", file: "instruments/band.blood", symbol: "strike", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "brk_clap", file: "instruments/band.blood", symbol: "strike", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "brk_ghost", file: "instruments/band.blood", symbol: "strike", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "brk_hat", file: "instruments/band.blood", symbol: "strike", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "brk_hat_open", file: "instruments/band.blood", symbol: "strike", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "funk_bass", file: "instruments/band.blood", symbol: "bass_voice", mono: true })
+        out.push(retake.engine.SoundInfo { sound: "clav_pluck", file: "instruments/breakbeat.blood", symbol: "pluck_voice", mono: false })
+        out.push(retake.engine.SoundInfo { sound: "ep_chords", file: "instruments/breakbeat.blood", symbol: "chords_voice", mono: false })
+        out
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "brk_kick" { return strike(t, kit.drums, "kick", 0.98) }
+        if t.sound == "brk_clap" { return strike(t, kit.drums, "clap", 1.08) }
+        if t.sound == "brk_ghost" { return strike(t, kit.drums, "snare", 1.15) }
+        if t.sound == "brk_hat" { return strike(t, kit.drums, "hat", 1.16) }
+        if t.sound == "brk_hat_open" { return strike(t, kit.drums, "hat_open", 1.2) }
+        if t.sound == "funk_bass" { return bass_voice(t, kit.bass) }
+        if t.sound == "clav_pluck" { return retake.instruments.breakbeat.pluck_voice(t, kit.keys) }
+        if t.sound == "ep_chords" { return retake.instruments.breakbeat.chords_voice(t, kit.keys) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+/// Keep the same performance on every render. Play at native rate so the
+/// kick sweep and stereo transients survive even on unpitched triggers.
+priv fn strike(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, name: str, trim: f64) -> retake.engine.Sound {
+    let variant = t.seed % 2
+    let .Some(idx) = bank.find("${name}_${variant}") else { return retake.engine.Sound.new(0.0) }
+    let hit = bank.samples[idx]
+    let out = retake.engine.Sound.new_capped(hit.seconds(), t.max_frames)
+    let gain = trim * t.gain
+    let peak: f64 = 0.0
+    for i in 0..out.frames() {
+        let left = hit.pcm[2 * i].to_f64() * gain
+        let right = hit.pcm[2 * i + 1].to_f64() * gain
+        out.set(i, left, right)
+        peak = std.f64.max(peak * 0.998, std.f64.max(left.abs(), right.abs()))
+        out.trace("level", "", i, peak)
+    }
+    out
+}
+
+/// Choose the nearest recorded key. Downbeats swell into the kick, while
+/// offbeat notes start at full sustain. The upper register has its own plucks.
+priv fn bass_voice(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> retake.engine.Sound {
+    let key = retake.instruments.hz_to_midi(t.frequency(58.27)).round()
+    let beats = t.gate / std.f64.max(0.001, t.beat)
+    let push = t.gain > 0.65
+    let root: f64 = 29.0
+    let name = "f_hold"
+    if key <= 29.0 {
+        if push { name = "f_push" }
+        else if beats > 0.6 && t.gain < 0.58 { name = "f_touch" }
+    } else if key <= 31.0 {
+        root = 30.0
+        name = "fs_hold"
+        if push { name = "fs_push" }
+        else if beats > 0.6 {
+            name = if t.gain < 0.58 { "fs_soft" } else { "fs_turn" }
+        }
+    } else if key <= 33.0 {
+        root = 32.0
+        name = "gs"
+    } else if key == 34.0 {
+        root = 34.0
+        name = "as_hold"
+        if beats < 0.35 { name = "as_skip" }
+        else if push { name = if beats > 0.6 { "as_mute" } else { "as_push" } }
+        else if beats > 0.88 { name = "as_intro" }
+        else if beats > 0.6 { name = "as_soft" }
+    } else if key <= 38.0 {
+        root = 35.0
+        name = "b"
+    } else if key <= 44.0 {
+        root = 42.0
+        name = if t.gain > 0.73 { "fs_pop" } else { "fs_light" }
+    } else if key <= 46.0 {
+        root = 46.0
+        name = if t.gain > 0.73 { "as_pop" } else { "as_light" }
+    } else {
+        root = 47.0
+        name = "b_pop"
+    }
+    // Cuts end in phase with their midpoint after a 12 ms overlap.
+    let out = retake.instruments.sampler.play_bank(t, bank, name, retake.instruments.sampler.Patch {
+        root_hz: retake.instruments.midi_to_hz(root),
+        loop_mode: .Forward, loop_start: 0.5, loop_xfade_ms: 12.0,
+        attack: 0.0025, release: 0.025, output_gain: 0.986,
+    })
+    // The chosen cuts have less string attack than the full stem. Lift the
+    // residual above a 1.8 kHz low-pass, keeping the fundamental intact.
+    let alpha = 1.0 - (-std.f64.TAU * 1800.0 * retake.instruments.INV_RATE).exp()
+    let low_l: f64 = 0.0
+    let low_r: f64 = 0.0
+    for i in 0..out.frames() {
+        let l = out.samples[2 * i].to_f64()
+        let r = out.samples[2 * i + 1].to_f64()
+        low_l += alpha * (l - low_l)
+        low_r += alpha * (r - low_r)
+        out.set(i, l + 0.8 * (l - low_l), r + 0.8 * (r - low_r))
+    }
+    out
+}

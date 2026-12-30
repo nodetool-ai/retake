@@ -1,0 +1,417 @@
+namespace retake.instruments.hammondx
+
+// HammondX B-3 Vibrato/Chorus Scanner & Loaded LC Delay Line
+//
+// Truthfulness / Provenance Labels (per references/component-modelling.md):
+// - Loaded 9-section LC delay line (18 matched Pi sub-sections + Rs/Rterm termination):
+//     Circuit-derived (trapezoidal companion KCL/KVL nodal network with pre-factored
+//     tridiagonal solve at 2x oversampling, Z0 = 14 kOhm, fc ~= 4.39 kHz, ~145 us/tap).
+// - 16-plate capacitive rotary scanner & V1/V2/V3/C1/C2/C3 tap-selection matrix:
+//     Circuit-derived (16 stator plates mapped back-and-forth across 9 taps, continuous
+//     capacitive pickup kernel, dry+wet chorus summing, synchronous 412.5 RPM = 6.875 Hz
+//     at 60 Hz mains).
+// - Hardware comparison against a specific physical B-3 line box specimen:
+//     Unverified (no raw hardware capture in repository).
+
+/// Number of primary LC tap sections on the Hammond B-3 line box.
+pub const SCANNER_SECTIONS: u64 = 9
+/// Number of tap terminals (tap 0 = input node, taps 1..9 = outputs of LC sections 1..9).
+pub const SCANNER_TAPS: u64 = 10
+/// Internal Pi sub-sections (2 sub-sections per tapped section for ~4.4 kHz cutoff & ~1.3 ms total delay).
+pub const SCANNER_SUB_SECTIONS: u64 = 18
+/// Total circuit nodes in the LC ladder (0..18). Tap `t` is node `2 * t`.
+pub const SCANNER_NODES: u64 = 19
+
+/// Nominal Hammond B-3 line-box component values (SI units).
+@derive(Copy)
+pub struct ScannerLineSpec {
+    /// Characteristic impedance Z0 = sqrt(L/C) in Ohms (classic B-3 line box ~14 kOhm).
+    pub z0_ohm: f64 = 14000.0,
+    /// Per-sub-section nominal delay sqrt(L*C) in seconds (2 sub-sections = 145 us per tap).
+    pub sub_delay_s: f64 = 72.5e-6,
+    /// Series inductor winding resistance per sub-section in Ohms (coil loss / passband damping).
+    pub coil_r_ohm: f64 = 110.0,
+    /// Input source impedance driving node 0 in Ohms (matched to Z0).
+    pub source_r_ohm: f64 = 14000.0,
+    /// Load termination resistance at node 18 in Ohms (matched to Z0).
+    pub term_r_ohm: f64 = 14000.0,
+    /// Recovery amplifier gain restoring 2x voltage-divider loss of matched Rs/Rterm line.
+    pub recovery_gain: f64 = 2.0,
+}
+
+pub fn ScannerLineSpec.default_b3() -> ScannerLineSpec {
+    ScannerLineSpec {}
+}
+
+/// Inductance L (Henrys) of one Pi sub-section.
+pub fn ScannerLineSpec.sub_l_henry(s: ScannerLineSpec) -> f64 {
+    s.z0_ohm * s.sub_delay_s
+}
+
+/// Shunt capacitance C (Farads) of one interior node (end nodes use C/2).
+pub fn ScannerLineSpec.sub_c_farad(s: ScannerLineSpec) -> f64 {
+    s.sub_delay_s / s.z0_ohm
+}
+
+/// Theoretical constant-k cutoff frequency fc = 1 / (pi * sqrt(L*C)) in Hz.
+pub fn ScannerLineSpec.cutoff_hz(s: ScannerLineSpec) -> f64 {
+    1.0 / (retake.instruments.PI * s.sub_delay_s)
+}
+
+/// Loaded 9-section (18-sub-section Pi) LC delay line solved via exact trapezoidal
+/// companion KCL/KVL nodal equations with pre-factored tridiagonal LU decomposition.
+@derive(Copy)
+pub struct ScannerLine {
+    pub spec: ScannerLineSpec,
+    pub sample_rate: f64,
+    // Trapezoidal conductances & inductor history factor
+    g_source: f64,
+    g_term: f64,
+    g_l: f64,
+    alpha_l: f64,
+    g_c: [f64; 19],
+    // Pre-factored Thomas tridiagonal decomposition of constant SPD conductance matrix A:
+    //   diag[k] * v[k] + off * v[k-1] + off * v[k+1] = rhs[k], with off = -g_l
+    inv_pivot: [f64; 19],
+    upper_mult: [f64; 18],
+    lower_mult: [f64; 18],
+    // Circuit state: node voltages v[0..18], capacitor currents i_c[0..18], inductor currents i_l[0..17]
+    pub node_v: [f64; 19],
+    pub cap_i: [f64; 19],
+    pub ind_i: [f64; 18],
+}
+
+pub fn ScannerLine.new(spec: ScannerLineSpec, sample_rate: f64) -> ScannerLine {
+    let fs = std.f64.max(sample_rate, 8000.0)
+    let h = 1.0 / fs
+    let l_sub = spec.sub_l_henry()
+    let c_sub = spec.sub_c_farad()
+    let r_l = spec.coil_r_ohm
+
+    let g_source = 1.0 / std.f64.max(spec.source_r_ohm, 1.0)
+    let g_term = 1.0 / std.f64.max(spec.term_r_ohm, 1.0)
+
+    // Series (L, R_L) trapezoidal companion:
+    //   i_L[n] = g_l * (v_m[n] - v_{m+1}[n]) + g_l * (v_m[n-1] - v_{m+1}[n-1]) + alpha_l * i_L[n-1]
+    let two_l_over_h = 2.0 * l_sub / h
+    let denom_l = r_l + two_l_over_h
+    let g_l = 1.0 / denom_l
+    let alpha_l = (two_l_over_h - r_l) / denom_l
+
+    // Shunt capacitors (Pi-section half-C at terminals 0 and 18)
+    let g_c: [f64; 19] = [0.0; 19]
+    for k in 0..19u64 {
+        let ck = if k == 0 || k == 18 { 0.5 * c_sub } else { c_sub }
+        g_c[k] = 2.0 * ck / h
+    }
+
+    // Build tridiagonal main diagonal and pre-factor with Thomas algorithm
+    let diag: [f64; 19] = [0.0; 19]
+    diag[0] = g_source + g_c[0] + g_l
+    for k in 1..18u64 {
+        diag[k] = g_c[k] + 2.0 * g_l
+    }
+    diag[18] = g_term + g_c[18] + g_l
+
+    let off = -g_l
+    let inv_pivot: [f64; 19] = [0.0; 19]
+    let upper_mult: [f64; 18] = [0.0; 18]
+    let lower_mult: [f64; 18] = [0.0; 18]
+
+    let piv = diag[0]
+    inv_pivot[0] = 1.0 / piv
+    upper_mult[0] = off * inv_pivot[0]
+    for k in 1..19u64 {
+        let m = off * inv_pivot[k - 1]
+        lower_mult[k - 1] = m
+        piv = diag[k] - m * off
+        inv_pivot[k] = 1.0 / piv
+        if k < 18 {
+            upper_mult[k] = off * inv_pivot[k]
+        }
+    }
+
+    ScannerLine {
+        spec,
+        sample_rate: fs,
+        g_source,
+        g_term,
+        g_l,
+        alpha_l,
+        g_c,
+        inv_pivot,
+        upper_mult,
+        lower_mult,
+        node_v: [0.0; 19],
+        cap_i: [0.0; 19],
+        ind_i: [0.0; 18],
+    }
+}
+
+pub fn ScannerLine.reset(mut line: ScannerLine) {
+    for k in 0..19u64 {
+        line.node_v[k] = 0.0
+        line.cap_i[k] = 0.0
+    }
+    for m in 0..18u64 {
+        line.ind_i[m] = 0.0
+    }
+}
+
+/// Advances the LC delay line by one step at `line.sample_rate` with input voltage `v_in`.
+/// Updates all 19 node voltages and returns the 10 tap voltages (scaled by `recovery_gain`):
+/// tap 0 = node 0 (input after source R), taps 1..9 = nodes 2, 4, ..., 18.
+@inline
+pub fn ScannerLine.tick_all_taps(mut line: ScannerLine, v_in: f64) -> [f64; 10] {
+    // 1. Compute history currents from state at [n-1]
+    let i_c_hist: [f64; 19] = [0.0; 19]
+    for k in 0..19u64 {
+        i_c_hist[k] = line.g_c[k] * line.node_v[k] + line.cap_i[k]
+    }
+    let i_l_hist: [f64; 18] = [0.0; 18]
+    for m in 0..18u64 {
+        let u_prev = line.node_v[m] - line.node_v[m + 1]
+        i_l_hist[m] = line.g_l * u_prev + line.alpha_l * line.ind_i[m]
+    }
+
+    // 2. Assemble RHS b[0..18] from KCL at each node
+    let rhs: [f64; 19] = [0.0; 19]
+    rhs[0] = line.g_source * v_in + i_c_hist[0] - i_l_hist[0]
+    for k in 1..18u64 {
+        rhs[k] = i_c_hist[k] + i_l_hist[k - 1] - i_l_hist[k]
+    }
+    rhs[18] = i_c_hist[18] + i_l_hist[17]
+
+    // 3. Forward substitution (using pre-factored Thomas multipliers)
+    let z: [f64; 19] = [0.0; 19]
+    z[0] = rhs[0]
+    for k in 1..19u64 {
+        z[k] = rhs[k] - line.lower_mult[k - 1] * z[k - 1]
+    }
+
+    // 4. Back substitution
+    let v_new: [f64; 19] = [0.0; 19]
+    v_new[18] = retake.instruments.flush_denormal(z[18] * line.inv_pivot[18])
+    let idx: u64 = 18
+    while idx > 0 {
+        idx -= 1
+        v_new[idx] = retake.instruments.flush_denormal(z[idx] * line.inv_pivot[idx] - line.upper_mult[idx] * v_new[idx + 1])
+    }
+
+    // 5. Commit new voltages and companion currents
+    for k in 0..19u64 {
+        line.cap_i[k] = retake.instruments.flush_denormal(line.g_c[k] * v_new[k] - i_c_hist[k])
+        line.node_v[k] = v_new[k]
+    }
+    for m in 0..18u64 {
+        line.ind_i[m] = retake.instruments.flush_denormal(line.g_l * (v_new[m] - v_new[m + 1]) + i_l_hist[m])
+    }
+
+    // 6. Extract 10 tap voltages (tap 0 = node 0, taps 1..9 = nodes 2..18)
+    let g = line.spec.recovery_gain
+    let taps: [f64; 10] = [0.0; 10]
+    for t in 0..10u64 {
+        taps[t] = v_new[t * 2] * g
+    }
+    taps
+}
+
+/// Bench measurement result for a static LC tap before rotary scanning.
+@derive(Copy)
+pub struct TapBenchResult {
+    pub tap: u64,
+    pub freq_hz: f64,
+    pub amplitude: f64,
+    pub phase_rad: f64,
+    pub group_delay_s: f64,
+}
+
+/// Measures steady-state complex response `(amplitude, unwrapped_phase_rad)` at a fixed
+/// LC tap (0..9) for a pure sine wave at `freq_hz` (at 2x oversampled rate = 96 kHz).
+pub fn measure_scanner_tap_complex(spec: ScannerLineSpec, tap: u64, freq_hz: f64) -> (f64, f64) {
+    let t_idx = std.num.min(tap, 9u64)
+    let fs = 2.0 * retake.instruments.RATE
+    let line = ScannerLine.new(spec, fs)
+    let w = retake.instruments.TAU * freq_hz / fs
+
+    // Settle for 12 ms so LC transient completely dies out
+    let settle_n = (0.012 * fs).round().to_u64()
+    // Measure over an exact integer number of cycles (at least 20 ms)
+    let n_cycles = std.f64.max(4.0, (0.020 * freq_hz).ceil())
+    let meas_n = (n_cycles * fs / freq_hz).round().to_u64()
+
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    for i in 0..(settle_n + meas_n) {
+        let ph = w * i.to_f64()
+        let x = ph.cos()
+        let taps = line.tick_all_taps(x)
+        if i >= settle_n {
+            let y = taps[t_idx]
+            re += y * ph.cos()
+            im -= y * ph.sin()
+        }
+    }
+    let scale = 2.0 / meas_n.to_f64()
+    let c_re = re * scale
+    let c_im = im * scale
+    let amp = (c_re * c_re + c_im * c_im).sqrt()
+    let phase = std.f64.atan2(c_im, c_re)
+    (amp, phase)
+}
+
+/// Measures amplitude, phase, and group delay (`-d(phase)/d(omega)`) at a static LC tap
+/// before rotary scanning, using central frequency difference `freq_hz +- df`.
+pub fn bench_scanner_tap(spec: ScannerLineSpec, tap: u64, freq_hz: f64) -> TapBenchResult {
+    let df = std.f64.max(5.0, freq_hz * 0.02)
+    let f_lo = std.f64.max(20.0, freq_hz - df)
+    let f_hi = freq_hz + df
+    let mid = measure_scanner_tap_complex(spec, tap, freq_hz)
+    let lo = measure_scanner_tap_complex(spec, tap, f_lo)
+    let hi = measure_scanner_tap_complex(spec, tap, f_hi)
+
+    // Unwrap phase difference across the small frequency step
+    let dphi = hi.1 - lo.1
+    while dphi > retake.instruments.PI { dphi -= retake.instruments.TAU }
+    while dphi < -retake.instruments.PI { dphi += retake.instruments.TAU }
+    let domega = retake.instruments.TAU * (f_hi - f_lo)
+    let gd = -dphi / domega
+
+    TapBenchResult {
+        tap: std.num.min(tap, 9u64),
+        freq_hz,
+        amplitude: mid.0,
+        phase_rad: mid.1,
+        group_delay_s: gd,
+    }
+}
+
+/// Maps vibrato/chorus mode (1..6) and logical scanner terminal (0..8) to physical LC tap (0..9).
+/// Matches the Hammond B-3 vibrato switch depth wiring:
+/// - V1/C1: shallow span (taps 1..4, ~0.435 ms excursion)
+/// - V2/C2: medium span  (taps 1..6, ~0.725 ms excursion)
+/// - V3/C3: full span    (taps 1..9, ~1.160 ms excursion)
+pub fn scanner_terminal_to_tap(mode: i64, terminal: u64) -> u64 {
+    let term = std.num.min(terminal, 8u64)
+    if mode == 1 || mode == 2 {
+        // V1 / C1
+        let map1: [u64; 9] = [1, 1, 1, 2, 2, 2, 3, 3, 4]
+        map1[term]
+    } else if mode == 3 || mode == 4 {
+        // V2 / C2
+        let map2: [u64; 9] = [1, 1, 2, 3, 3, 4, 5, 5, 6]
+        map2[term]
+    } else {
+        // V3 / C3
+        let map3: [u64; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        map3[term]
+    }
+}
+
+/// Computes continuous normalized capacitive pickup weights across LC taps `0..9`
+/// for the 16-plate rotary scanner at `rotor_phase` in `[0, 1)`.
+/// The 16 stator plates wire symmetrically back-and-forth across the 9 logical terminals:
+/// `[0, 1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 2, 1]`.
+pub fn scanner_tap_weights(mode: i64, rotor_phase: f64) -> [f64; 10] {
+    let weights: [f64; 10] = [0.0; 10]
+    if mode <= 0 {
+        weights[0] = 1.0
+        return weights
+    }
+    let plate_to_term: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 2, 1]
+    let pos = retake.instruments.wrap_phase(rotor_phase) * 16.0
+    // Smooth capacitive overlap kernel spanning adjacent stator plates (width ~1.8 plates)
+    let inv_two_sig2 = 1.0 / (2.0 * 0.82 * 0.82)
+    let sum_w: f64 = 0.0
+    for p in 0..16u64 {
+        let d = pos - p.to_f64()
+        if d > 8.0 { d -= 16.0 }
+        if d < -8.0 { d += 16.0 }
+        let w = (-d * d * inv_two_sig2).exp()
+        let tap = scanner_terminal_to_tap(mode, plate_to_term[p])
+        weights[tap] += w
+        sum_w += w
+    }
+    if sum_w > 1.0e-12 {
+        let inv_s = 1.0 / sum_w
+        for t in 0..10u64 {
+            weights[t] *= inv_s
+        }
+    }
+    weights
+}
+
+/// Returns `(dry_mix, wet_mix)` for scanner mode `0..6`:
+/// 0=Off, 1=V1, 2=C1, 3=V2, 4=C2, 5=V3, 6=C3.
+pub fn scanner_mode_mix(mode: i64) -> (f64, f64) {
+    let m = std.num.clamp(mode, 0, 6)
+    if m == 0 {
+        (1.0, 0.0)
+    } else if m == 2 || m == 4 || m == 6 {
+        // Chorus modes C1/C2/C3 blend AO-28 dry bus with rotary scanner wet bus
+        (0.52, 0.52)
+    } else {
+        // Vibrato modes V1/V2/V3 route 100% through the rotary scanner
+        (0.0, 1.0)
+    }
+}
+
+/// Complete Hammond B-3 LC Scanner Vibrato / Chorus processor running the 9-section
+/// loaded LC delay line at 2x oversampling (96 kHz) with continuous rotary capacitive scanning.
+@derive(Copy)
+pub struct ScannerVibratoModel {
+    pub mode: i64,
+    pub scanner_hz: f64,
+    pub rotor_phase: f64,
+    pub dry_mix: f64,
+    pub wet_mix: f64,
+    pub line: ScannerLine,
+    os2: retake.instruments.circuit.Oversampler2x,
+}
+
+/// Analytic roundtrip host-sample latency of the 2x oversampled scanner rate converter.
+pub fn scanner_oversample_latency_samples() -> f64 {
+    retake.instruments.circuit.oversample_latency_samples(2)
+}
+
+/// Constructs a Hammond B-3 scanner vibrato/chorus unit.
+/// `scanner_hz`: physical scanner rotation speed (`6.875 Hz` = 412.5 RPM for 60 Hz mains).
+pub fn ScannerVibratoModel.new(mode: i64, init_phase: f64, scanner_hz: f64, spec: ScannerLineSpec) -> ScannerVibratoModel {
+    let m = std.num.clamp(mode, 0, 6)
+    let mix = scanner_mode_mix(m)
+    ScannerVibratoModel {
+        mode: m,
+        scanner_hz: std.f64.max(0.0, scanner_hz),
+        rotor_phase: retake.instruments.wrap_phase(init_phase),
+        dry_mix: mix.0,
+        wet_mix: mix.1,
+        line: ScannerLine.new(spec, 2.0 * retake.instruments.RATE),
+        os2: retake.instruments.circuit.Oversampler2x {},
+    }
+}
+
+@inline
+fn ScannerVibratoModel.tick_sub(mut s: ScannerVibratoModel, x_sub: f64) -> f64 {
+    let taps = s.line.tick_all_taps(x_sub)
+    let inv_os = 0.5 * retake.instruments.INV_RATE
+    s.rotor_phase = retake.instruments.wrap_phase(s.rotor_phase + s.scanner_hz * inv_os)
+    let w = scanner_tap_weights(s.mode, s.rotor_phase)
+    let wet: f64 = 0.0
+    for t in 0..10u64 {
+        wet += w[t] * taps[t]
+    }
+    // Use direct input for dry mix: physical AO-28 dry path bypasses the LC line
+    x_sub * s.dry_mix + wet * s.wet_mix
+}
+
+/// Processes one 48 kHz mono sample through the loaded LC scanner vibrato/chorus.
+@inline
+pub fn ScannerVibratoModel.tick(mut s: ScannerVibratoModel, x: f64) -> f64 {
+    if s.mode == 0 {
+        return x
+    }
+    let subs = s.os2.upsample(x)
+    let y0 = s.tick_sub(subs[0])
+    let y1 = s.tick_sub(subs[1])
+    s.os2.decimate([y0, y1])
+}

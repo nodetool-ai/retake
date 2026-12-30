@@ -321,6 +321,37 @@ priv fn memory_shots(mut s: State, mut sh: ui.Window, mut w: ui.Scene<Msg>, cont
     s.select = select
 }
 
+/// The piano roll of the first clip of each lane, one note under the pointer.
+priv fn roll_shots(mut s: State, mut sh: ui.Window, mut w: ui.Scene<Msg>, controls: retake.mixer.Controls, dir: str)
+    needs { ui.WindowHost, std.sys.Stdio }
+{
+    let .Some(t) = s.cur else { return }
+    let select = s.select
+    let pos = s.pos
+    let dark = s.dark
+    for lane in 0..t.clips.len() {
+        if t.clips[lane].is_empty() { continue }
+        let c = t.clips[lane][0]
+        s.select = .Some(Select { start: c.start, end: c.end, lane: .Some(lane) })
+        if lane == 0 { snap(mut s, mut sh, mut w, controls, "${dir}/roll-button.png") }
+        update(mut s, Msg.Roll { action: .Toggle })
+        s.pos = c.start + (c.end - c.start) * 0.3
+        if roll_view(s) is .Some(view) && s.roll is .Some(r) && !view.notes.is_empty() {
+            let n = view.notes[view.notes.len() / 2]
+            let (row_h, first, _) = roll_rows(view.rows.len(), r.top, roll_h(s))
+            if n.row >= first { update(mut s, Msg.Roll { action: .Point { x: r.span.x(n.start, roll_w(s)) + 1.0, y: ((n.row - first).to_f32() + 0.5) * row_h } }) }
+        }
+        for theme in ["dark", "light"] {
+            s.dark = theme == "dark"
+            snap(mut s, mut sh, mut w, controls, "${dir}/roll-${lane_id(s, lane)}-${theme}.png")
+        }
+        s.dark = dark
+        update(mut s, Msg.Close)
+    }
+    s.select = select
+    s.pos = pos
+}
+
 /// Shows the state the song folder is in, and variations of it.
 pub fn shots(o: Options, dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let sh = ui.Window.open(o.width, o.height, "Retake", .Dark, ui.SurfaceMode.Headless {})
@@ -395,6 +426,7 @@ pub fn shots(o: Options, dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.
                 update(mut s, Msg.Close)
             }
         }
+        roll_shots(mut s, mut sh, mut w, controls, dir)
         if s.cur is .Some(view) && lane_count(s) > 2 {
             while sets.try_recv() is .Ok(msg) {
                 let SetMsg { slot,gen: _,set } = move msg

@@ -211,6 +211,12 @@ Select a passage and click **Love**. In **Rules → More like this**, drag that 
 
 Use **Remember** on a kept mark to save a named before-and-after example. Subsequent marks send those preferences to your coding agent. Undoing the change pauses the example. **Rules → Musical memory → Forget** removes it. References and examples stay in the song’s `.retake/memory.json`.
 
+### Read the notes of a clip
+
+Double-click a clip to open its piano roll. You can also select a clip and press **P** or click **Notes** beside Mark. Pitched notes stand on a keyboard. Drums stand on one row per sound. Softer notes are paler, and a vertical line shows where the pattern repeats. Point at a note to read its pitch, position, length and level.
+
+The piano roll is read-only. Click the ruler to move the playhead. Scroll to move through the rows, pinch or press **G** and **H** to zoom, and press **Z** to fit the clip. **Space** plays the song and **L** loops the clip. **Esc** or **P** returns to the timeline, where you can edit notes.
+
 ### Draw pattern automation
 
 Select a clip by its name. Press **A** or click **Automation** beside Bars. Choose Volume, Expression, Pan, Cutoff or Resonance. Drag across the graph, or select a point with Left and Right and adjust it with Up and Down. Pan is centered at 50%. **Space** plays the saved take. Use **Reset** to clear a curve and **Cmd+Z** or **Ctrl+Z** to undo a stroke.

@@ -1,0 +1,13 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vpos_10v,AGND,V,+10.0 V,N/A,<0.5 Ohm,+9.9 to +10.1 V,Board 4 +10V regulated rail,none,N/A,Circuit-derived
+vneg_10v,AGND,V,-10.0 V,N/A,<0.5 Ohm,-10.1 to -9.9 V,Board 4 -10V regulated rail,none,N/A,Circuit-derived
+osc_mix_in,AGND,V,0.0 V (AC-coupled),25 kOhm pot + 33 kOhm sum,1.0 kOhm (osc) / 2.2 kOhm (noise),-1.25 to +1.25 Vpk per VCO (0.45 Vpk noise),Mixer pot wipers feeding Board 4 sum node,pitch (f1 Hz),1.0 unit/V (raw VCA ref),Circuit-derived
+mixer_q1_base,AGND,V,+1.1815 V (Ebers-Moll DC),33 kOhm sum || feedback,~1 kOhm,+0.5 to +1.8 V,Board 4 Q1 CE mixer base after C_in (4.7 uF),none (internal bench),N/A,Circuit-derived
+mixer_q1_emitter,AGND,V,+0.5240 V (I_C1 = 1.109 mA),N/A,470 Ohm,0.0 to +1.2 V,Board 4 Q1 emitter (R_e = 470 Ohm),none (internal bench),N/A,Circuit-derived
+mixer_q1_collector,AGND,V,+4.5721 V,N/A,4.7 kOhm,+0.7 to +9.5 V (asym clip),Board 4 Q1 collector (R_c = 4.7 kOhm),none (internal bench),N/A,Circuit-derived
+mixer_q2_out,AGND,V,+3.9221 V (AC-coupled via 4.7 uF),high-Z EF,<200 Ohm,-3.51 to +4.11 Vpk AC (at +-3V in),Board 4 Q2 emitter follower output,none (internal bench),N/A,Circuit-derived
+ladder_in_diff,AGND,V,0.0 V differential,10 kOhm / 220 Ohm || r_pi,~215 Ohm,-100 to +100 mVpk differential,Ladder bottom diff pair Q2/Q3 base input,none (internal bench),N/A,Circuit-derived
+ladder_cap_1..4,AGND,V,0.0 V differential across C3/C7/C11/C16,diff pair r_e,diff pair r_e,-80 to +80 mVpk differential,Across 0.068 uF ladder capacitors C3/C7/C11/C16,cutoff (Hz),N/A,Circuit-derived
+vcf_diff_out,AGND,V,0.0 V (AC-coupled),1.0 MOhm buffer,~1 kOhm,-2.2 to +2.2 Vpk (A_diff = 22 V/V),Differential output amplifier after Q26/Q28,none (pre-VCA),1.0 unit/V,Circuit-derived
+vca_out_raw,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.2 to +2.2 Vpk (soft clip),Board 2 VCA output before host limiter,level (ae * gain) / raw Sound,1.0 Retake sample = 1.0 V at VCA out,Circuit-derived
+ext_fb_return,AGND,V,0.0 V (AC-coupled via C_hp/C_ext),47 kOhm (R_ext_in),~1 kOhm,overload lamp > 1.7 Vpk (~1.2 Vrms),External Input jack (optional patched cable),none,1.0 unit/V,Circuit-derived

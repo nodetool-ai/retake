@@ -1,0 +1,13 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,Voice/Chorus +15V rail,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,Voice/Chorus -15V rail,none,N/A,Circuit-derived
+dco_mix_out,AGND,V,0.0 V (AC-coupled),~47 kOhm,~1 kOhm,-5.0 to +5.0 Vpk,DCO saw/pulse/sub/noise summing bus,pitch (Hz) & pwm,0.2 unit/V,Circuit-derived
+hpf_out,AGND,V,0.0 V (AC-coupled),~47 kOhm,~1 kOhm,-5.0 to +5.0 Vpk,4-position HPF switch output into VCF,none,0.2 unit/V,Circuit-derived
+vcf_out,AGND,V,0.0 V nominal,~47 kOhm,~1 kOhm,-4.0 to +4.0 Vpk,IR3109 4-pole LP output into BA662A VCA,cutoff (Hz),0.25 unit/V,Approximation
+vca_bus_mono,AGND,V,0.0 V (AC-coupled),~10 kOhm,~1 kOhm,-2.0 to +2.0 Vpk,6-voice mono sum before OPH189 chorus input,level (voice 0),0.5 unit/V (1.0 unit = 2.0 Vpk at chorus in),Circuit-derived
+bbd_pre_lpf_out,AGND,V,+7.0 V (BBD mid-rail bias),~47 kOhm,~1 kOhm,1.4 Vrms nominal AC on bias,MN3009 Pin 3 input after anti-aliasing LPF,none,0.5 unit/V,Circuit-derived
+bbd_clk_l_phi12,AGND,Hz,0 to -15 V CMOS clock,CMOS gate,MN3101 driver,23.9 to 83.1 kHz (modes I/II),MN3101_L Pin 2/4 -> MN3009_L Pin 2/6,none,N/A (clock Hz),Circuit-derived
+bbd_clk_r_phi12,AGND,Hz,0 to -15 V CMOS clock,CMOS gate,MN3101 driver,23.9 to 83.1 kHz (anti-phase),MN3101_R Pin 2/4 -> MN3009_R Pin 2/6,none,N/A (clock Hz),Circuit-derived
+bbd_wet_l_post,AGND,V,0.0 V (AC-coupled),~47 kOhm,~1 kOhm,-1.5 to +1.5 Vpk,OPH189 Left reconstruction LPF output,none (raw wet L),0.5 unit/V,Measured equivalent
+bbd_wet_r_post,AGND,V,0.0 V (AC-coupled),~47 kOhm,~1 kOhm,-1.5 to +1.5 Vpk,OPH189 Right reconstruction LPF output,none (raw wet R),0.5 unit/V,Measured equivalent
+stereo_out_lr,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,Rear panel L (Mono) & R jacks before host limiter,raw Sound L/R,1.0 Retake sample = 2.0 Vpk,Measured equivalent

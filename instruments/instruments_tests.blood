@@ -1141,8 +1141,10 @@ test "stretch preserves pitch across tempo changes and duration across pitch cha
 
 test "modern drum bank is unpitched, repeatable and has a prompt attack" {
     for name in ["rt_kick_knock", "rt_kick_club", "rt_kick_felt", "rt_kick_crush",
-        "rt_snare_break", "rt_snare_stack", "rt_snare_dust", "rt_rim", "rt_clap_pop",
-        "rt_hat_tick", "rt_hat_silk"] {
+        "rt_kick_trap", "rt_kick_future",
+        "rt_snare_break", "rt_snare_stack", "rt_snare_dust", "rt_snare_future",
+        "rt_rim", "rt_clap_pop", "rt_clap_trap",
+        "rt_hat_tick", "rt_hat_silk", "rt_hat_trap", "rt_hat_trap_open", "rt_hat_shaker"] {
         let t = trig(name, [], 0.1, 601)
         let .Some(s) = play_builtin(t) else { assert false; continue }
         assert_healthy(s, 0.001)
@@ -1204,4 +1206,94 @@ test "genre WT presets agree with the shared bank on bass notes and chords" {
         assert_healthy(s, 0.001)
         assert_bit_identical(s, shared)
     }
+}
+
+test "trap and future bass WT presets agree with the shared bank" {
+    let bank: Option<fablesynth.Bank> = .Some(fablesynth.Bank.new())
+    for name in ["rt_wt_supersaw_core", "rt_wt_supersaw_wide", "rt_wt_ice_pluck", "rt_wt_haze_pad", "rt_wt_sub_reese"] {
+        let hz: Vec<f64> = if name == "rt_wt_sub_reese" { [55.0] } else { [261.63, 329.63, 392.0] }
+        let t = trig(name, hz, 0.25, 601)
+        let .Some(s) = play_builtin(t) else { assert false; continue }
+        let .Some(shared) = play_builtin_with_banks(t, .None, bank) else { assert false; continue }
+        assert_healthy(s, 0.001)
+        assert_bit_identical(s, shared)
+    }
+}
+
+test "bl1 factory bank renders identically through both builtin paths" {
+    let names: Vec<str> = ["rt_bl1_acid_line"]
+    let kit = WithBuiltins.for_sounds(EmptyKit {}, names.view_of())
+    assert kit.wt_bank is .Some(_)
+    let count: u64 = 0
+    for info in builtin_sounds() {
+        if info.sound.starts_with("rt_bl1_") {
+            assert info.mono
+            let t = trig(info.sound, [65.40639], 0.095, 27)
+            let a = play_builtin(t) ?? retake.engine.Sound.new(0.0)
+            assert_healthy(a, 0.001)
+            assert has_trace(a, "cutoff")
+            assert has_trace(a, "pitch")
+            assert_bit_identical(a, retake.engine.Kit.play(kit, t))
+            count += 1
+        }
+    }
+    assert count == 22
+}
+
+test "bl1 slide and accent preserve capped prefixes" {
+    let t = trig("rt_bl1_neon_squelch", [110.0], 0.15, 123)
+    t.from_hz = 55.0
+    t.velocities = [101]
+    let plain = play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    t.velocities = [102]
+    let full = play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    assert full.traces[1].values[25] > plain.traces[1].values[25]
+    assert full.traces[2].values[0] < 56.0
+    assert full.traces[2].values[145] > 90.0
+    t.max_frames = 3217
+    let short = play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    assert short.frames() == 3217
+    for i in 0..short.samples.len() { assert short.samples[i] == full.samples[i] }
+}
+
+test "bl1 all filter and lfo modes at high resonance" {
+    let t = trig("", [82.407], 0.22, 111)
+    for mode in 0i64..5i64 {
+        let p = retake.instruments.bl1.Patch { flt_type: mode, flt_res: 1.0,
+            lfo_shape: mode, lfo_depth: 1.0, lfo_rate: 10, osc_unison: 7, osc_spread: 1.0 }
+        assert_healthy(retake.instruments.bl1.play(t, p), 0.0001)
+    }
+}
+
+test "Breakbeat 134 builtins work without a song bank" {
+    let ids: Vec<str> = ["rt_brk_kick", "rt_brk_clap", "rt_brk_ghost", "rt_brk_hat",
+        "rt_brk_hat_open", "rt_brk_bass", "rt_brk_clav", "rt_brk_ep"]
+    let kit = WithBuiltins.for_sounds(EmptyKit {}, ids.view_of())
+    let .Some(bank) = kit.breakbeat_bank else { assert false; return }
+    assert retake.engine.pitched_keys("rt_brk_bass").contains(29)
+    assert bank.samples.len() == 48
+    for hit in bank.samples { assert hit.rate == 48000 && hit.frames() > 3500 }
+    for id in ids {
+        let t = trig(id, if id == "rt_brk_bass" { [58.27] } else { [261.63] }, 0.21, 17)
+        t.gain = 0.55
+        let .Some(direct) = play_builtin(t) else { assert false; continue }
+        assert_healthy(direct, 0.0001)
+        assert_bit_identical(direct, retake.engine.Kit.play(kit, t))
+    }
+    let kick = WithBuiltins.for_sounds(EmptyKit {}, ["rt_brk_kick"])
+    let .Some(pair) = kick.breakbeat_bank else { assert false; return }
+    assert pair.samples.len() == 2
+    for id in ["rt_brk_clap", "rt_brk_ghost", "rt_brk_hat", "rt_brk_hat_open"] {
+        let t = trig(id, [], 0.1, 42)
+        assert_bit_identical(retake.engine.Kit.play(kick, t), retake.engine.Kit.play(kit, t))
+    }
+    let ep = WithBuiltins.for_sounds(EmptyKit {}, ["rt_brk_ep"])
+    let .Some(keys) = ep.breakbeat_bank else { assert false; return }
+    assert keys.samples.len() == 10
+    let chord = trig("rt_brk_ep", [207.65, 261.63, 311.13], 1.2, 12)
+    chord.gain = 0.7
+    let sustained = retake.engine.Kit.play(ep, chord)
+    assert_healthy(sustained, 0.001)
+    assert sustained.frames() > 57600
+    assert_bit_identical(sustained, retake.engine.Kit.play(kit, chord))
 }

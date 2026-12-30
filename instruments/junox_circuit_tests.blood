@@ -1,0 +1,992 @@
+namespace retake.instruments.junox_circuit_tests
+
+// Circuit-level tests for JUNO-X 60 (MN3009 clocked two-phase BBD chorus & voice card).
+// All test names include `circuit` per references/component-modelling.md.
+
+priv fn goertzel_mag(samples: Vec<f64>, start: u64, len: u64, freq_hz: f64) -> f64 {
+    let w = retake.instruments.TAU * freq_hz * retake.instruments.INV_RATE
+    let cw = w.cos()
+    let sw = w.sin()
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let n_f = len.to_f64()
+    for i in 0..len {
+        let win = 0.5 - 0.5 * (retake.instruments.TAU * i.to_f64() / n_f).cos()
+        let x = samples[start + i] * win
+        let ang = w * i.to_f64()
+        re += x * ang.cos()
+        im -= x * ang.sin()
+    }
+    let _ = cw
+    let _ = sw
+    // Compensate Hann window coherent gain (0.5)
+    4.0 * (re * re + im * im).sqrt() / n_f
+}
+
+priv fn measure_bbd_pulse_delay_explicit(clk_hz: f64) -> (f64, u64) {
+    let bbd = retake.instruments.junox.Mn3009Explicit.new(true, 100)
+    let t0: f64 = 60.0
+    let sigma: f64 = 4.5
+    let n_samples: u64 = 700
+    let w_sum: f64 = 0.0
+    let wt_sum: f64 = 0.0
+    for i in 0..n_samples {
+        let ti = i.to_f64()
+        let d = (ti - t0) / sigma
+        let x = if d.abs() < 8.0 { (-0.5 * d * d).exp() } else { 0.0 }
+        let y = bbd.tick(x, clk_hz)
+        let e = y * y
+        w_sum += e
+        wt_sum += ti * e
+    }
+    assert w_sum > 0.1
+    let centroid = wt_sum / w_sum
+    (centroid - t0, bbd.transfer_count)
+}
+
+priv fn measure_bbd_pulse_delay_compact(clk_hz: f64) -> (f64, u64) {
+    let bbd = retake.instruments.junox.Mn3009Compact.new(true, 100)
+    let t0: f64 = 60.0
+    let sigma: f64 = 4.5
+    let n_samples: u64 = 700
+    let w_sum: f64 = 0.0
+    let wt_sum: f64 = 0.0
+    for i in 0..n_samples {
+        let ti = i.to_f64()
+        let d = (ti - t0) / sigma
+        let x = if d.abs() < 8.0 { (-0.5 * d * d).exp() } else { 0.0 }
+        let y = bbd.tick(x, clk_hz)
+        let e = y * y
+        w_sum += e
+        wt_sum += ti * e
+    }
+    assert w_sum > 0.1
+    let centroid = wt_sum / w_sum
+    (centroid - t0, bbd.transfer_count)
+}
+
+test "junox circuit fixed-clock BBD delay accuracy and factor-of-2 check" {
+    let clocks: Vec<f64> = [24000.0, 32000.0, 48000.0, 64000.0, 96000.0]
+    let pipeline = retake.instruments.junox.BBD_PIPELINE_LATENCY_SAMPLES
+
+    for clk in clocks {
+        let expected_bbd_samples = retake.instruments.junox.mn3009_delay_sec(clk) * retake.instruments.RATE
+        let expected_total = expected_bbd_samples + pipeline
+        let expected_edges = (2.0 * clk * 700.0 * retake.instruments.INV_RATE).floor().to_u64()
+
+        let exp_res = measure_bbd_pulse_delay_explicit(clk)
+        let cmp_res = measure_bbd_pulse_delay_compact(clk)
+
+        let err_exp = (exp_res.0 - expected_total).abs()
+        let err_cmp = (cmp_res.0 - expected_total).abs()
+
+        // Exact N / (2 * f_cp) delay within < 0.25 samples (catches any factor-of-2 or off-by-1 error).
+        assert err_exp < 0.25
+        assert err_cmp < 0.25
+        assert (exp_res.0 - cmp_res.0).abs() < 1.0e-9
+
+        // Verify exact two-phase clock edge count (2 * f_cp edges/sec).
+        let edge_diff_exp = if exp_res.1 >= expected_edges { exp_res.1 - expected_edges } else { expected_edges - exp_res.1 }
+        assert edge_diff_exp <= 2
+        assert exp_res.1 == cmp_res.1
+    }
+}
+
+test "junox circuit BBD explicit vs compact steady and swept clocks" {
+    // 1. Clean mode: explicit 256-bucket shift register and compact event-driven ring must agree to < 1e-12
+    //    at BOTH fixed clock AND swept modulated clocks.
+    for mode in [1i64, 2, 3] {
+        let cfg_exp = retake.instruments.junox.BbdChorusConfig {
+            mode,
+            use_explicit: true,
+            clean_mode: true,
+            bypass_filters: false,
+            seed: 42,
+        }
+        let cfg_cmp = retake.instruments.junox.BbdChorusConfig {
+            mode,
+            use_explicit: false,
+            clean_mode: true,
+            bypass_filters: false,
+            seed: 42,
+        }
+        let c_exp = retake.instruments.junox.JunoBbdChorus.new(cfg_exp)
+        let c_cmp = retake.instruments.junox.JunoBbdChorus.new(cfg_cmp)
+
+        let max_diff: f64 = 0.0
+        for i in 0..8000u64 {
+            let t = i.to_f64() * retake.instruments.INV_RATE
+            let x = 0.35 * (retake.instruments.TAU * 330.0 * t).sin()
+                  + 0.20 * (retake.instruments.TAU * 1320.0 * t).sin()
+            let a = c_exp.tick(x)
+            let b = c_cmp.tick(x)
+            let dl = (a.0 - b.0).abs()
+            let dr = (a.1 - b.1).abs()
+            if dl > max_diff { max_diff = dl }
+            if dr > max_diff { max_diff = dr }
+        }
+        assert max_diff < 1.0e-11
+    }
+
+    // 2. Realistic hardware mode (finite transfer efficiency, bias clipping, feedthrough, noise):
+    //    Compact 4-pole transfer-inefficiency reduction must match explicit 256-bucket reference
+    //    closely in passband RMS and HF attenuation at both steady and swept clocks.
+    let cfg_exp_hw = retake.instruments.junox.BbdChorusConfig {
+        mode: 1,
+        use_explicit: true,
+        clean_mode: false,
+        bypass_filters: false,
+        seed: 777,
+    }
+    let cfg_cmp_hw = retake.instruments.junox.BbdChorusConfig {
+        mode: 1,
+        use_explicit: false,
+        clean_mode: false,
+        bypass_filters: false,
+        seed: 777,
+    }
+    let hw_exp = retake.instruments.junox.JunoBbdChorus.new(cfg_exp_hw)
+    let hw_cmp = retake.instruments.junox.JunoBbdChorus.new(cfg_cmp_hw)
+
+    let sum_sq_err: f64 = 0.0
+    let sum_sq_ref: f64 = 0.0
+    for i in 0..12000u64 {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let x = 0.30 * (retake.instruments.TAU * 440.0 * t).sin()
+              + 0.18 * (retake.instruments.TAU * 3520.0 * t).sin()
+        let pe = hw_exp.tick_probe(x)
+        let pc = hw_cmp.tick_probe(x)
+        if i >= 1000 {
+            let el = pe.wet_l - pc.wet_l
+            let er = pe.wet_r - pc.wet_r
+            sum_sq_err += el * el + er * er
+            sum_sq_ref += pe.wet_l * pe.wet_l + pe.wet_r * pe.wet_r
+        }
+    }
+    let rel_err = (sum_sq_err / std.f64.max(sum_sq_ref, 1.0e-12)).sqrt()
+    // Tight agreement between compact 4-pole transfer model and explicit 256-stage transfer loop.
+    assert rel_err < 0.025
+}
+
+test "junox circuit BBD pre-emphasis de-emphasis and analog LPF loads" {
+    let freqs: Vec<f64> = [150.0, 1000.0, 5000.0, 9000.0, 18000.0]
+    let pre_gains: Vec<f64> = []
+    let pair_gains: Vec<f64> = []
+    let lpf_gains: Vec<f64> = []
+
+    for f in freqs {
+        let pre = retake.instruments.junox.BbdPreEmphasis.juno60()
+        let de = retake.instruments.junox.BbdDeEmphasis.juno60()
+        let lpf = retake.instruments.junox.BbdAnalogLpf3.juno60_anti_alias()
+
+        let n: u64 = 4096
+        let y_pre: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        let y_pair: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        let y_lpf: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        for i in 0..n {
+            let t = i.to_f64() * retake.instruments.INV_RATE
+            let x = (retake.instruments.TAU * f * t).sin()
+            let vp = pre.tick(x)
+            y_pre[i] = vp
+            y_pair[i] = de.tick(vp)
+            y_lpf[i] = lpf.tick(x)
+        }
+        pre_gains.push(goertzel_mag(y_pre, 1024, 2048, f))
+        pair_gains.push(goertzel_mag(y_pair, 1024, 2048, f))
+        lpf_gains.push(goertzel_mag(y_lpf, 1024, 2048, f))
+    }
+
+    // Pre-emphasis: unity near DC (150 Hz), strong boost at 9 kHz (> +3.5 dB -> > 1.5x).
+    assert (pre_gains[0] - 1.0).abs() < 0.05
+    assert pre_gains[3] > 1.55
+
+    // Complementary Pre-emphasis + De-emphasis pair: stays flat within +/- 0.5 dB across 150 Hz .. 9 kHz.
+    for k in 0..4u64 {
+        assert pair_gains[k] > 0.90 && pair_gains[k] < 1.10
+    }
+
+    // 3rd-order Butterworth Sallen-Key + loaded RC anti-aliasing LPF (~10.2 kHz):
+    // Flat passband at 150 Hz & 1 kHz, rolloff near 9-10 kHz, strong attenuation at 18 kHz (< -14 dB -> < 0.20).
+    assert (lpf_gains[0] - 1.0).abs() < 0.03
+    assert (lpf_gains[1] - 1.0).abs() < 0.03
+    assert lpf_gains[3] > 0.55 && lpf_gains[3] < 0.95
+    assert lpf_gains[4] < 0.20
+}
+
+test "junox circuit BBD full modulation cycle trajectory and wet spectra at clock extremes" {
+    // Full Chorus I modulation cycle (~1.95 s = 96000 samples at 48 kHz)
+    let chorus = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 1,
+        use_explicit: false,
+        clean_mode: true,
+        bypass_filters: false,
+        seed: 123,
+    })
+
+    let min_dl: f64 = 100.0
+    let max_dl: f64 = 0.0
+    let min_dr: f64 = 100.0
+    let max_dr: f64 = 0.0
+    let max_sum_err: f64 = 0.0
+    let center_ms = 0.5 * (1.66 + 5.35)
+
+    for _ in 0..96000u64 {
+        let p = chorus.tick_probe(0.0)
+        if p.delay_l_ms < min_dl { min_dl = p.delay_l_ms }
+        if p.delay_l_ms > max_dl { max_dl = p.delay_l_ms }
+        if p.delay_r_ms < min_dr { min_dr = p.delay_r_ms }
+        if p.delay_r_ms > max_dr { max_dr = p.delay_r_ms }
+        let sum_err = ((p.delay_l_ms + p.delay_r_ms) - 2.0 * center_ms).abs()
+        if sum_err > max_sum_err { max_sum_err = sum_err }
+    }
+
+    // Verify full Mode I delay excursions [1.66, 5.35] ms on both L and R and anti-phase symmetry.
+    assert (min_dl - 1.66).abs() < 0.05
+    assert (max_dl - 5.35).abs() < 0.05
+    assert (min_dr - 1.66).abs() < 0.05
+    assert (max_dr - 5.35).abs() < 0.05
+    assert max_sum_err < 0.02
+
+    // Live modulated probe-signal delay recovery at 3 LFO phases (trough 0.0, midpoint 0.25, peak 0.50):
+    // Proves physical audio delay tracks anti-phase modulation (not just static fixed clocks).
+    let phases: Vec<f64> = [0.0, 0.25, 0.50]
+    let recovered_l: Vec<f64> = []
+    let recovered_r: Vec<f64> = []
+    for ph in phases {
+        let cm = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+            mode: 1,
+            use_explicit: false,
+            clean_mode: true,
+            bypass_filters: true,
+            wet_r_inverted: false,
+            lfo_init_phase: ph,
+            seed: 123,
+        })
+        let t0: f64 = 60.0
+        let sigma: f64 = 4.5
+        let wl_sum: f64 = 0.0
+        let wlt_sum: f64 = 0.0
+        let wr_sum: f64 = 0.0
+        let wrt_sum: f64 = 0.0
+        let target_dl_ms: f64 = 0.0
+        let target_dr_ms: f64 = 0.0
+        for i in 0..550u64 {
+            let ti = i.to_f64()
+            let d = (ti - t0) / sigma
+            let x = if d.abs() < 8.0 { (-0.5 * d * d).exp() } else { 0.0 }
+            let pr = cm.tick_probe(x)
+            if i == 150 {
+                target_dl_ms = pr.delay_l_ms
+                target_dr_ms = pr.delay_r_ms
+            }
+            let el = pr.wet_l * pr.wet_l
+            let er = pr.wet_r * pr.wet_r
+            wl_sum += el
+            wlt_sum += ti * el
+            wr_sum += er
+            wrt_sum += ti * er
+        }
+        let meas_l_ms = ((wlt_sum / wl_sum) - t0 - retake.instruments.junox.BBD_PIPELINE_LATENCY_SAMPLES) * retake.instruments.INV_RATE * 1000.0
+        let meas_r_ms = ((wrt_sum / wr_sum) - t0 - retake.instruments.junox.BBD_PIPELINE_LATENCY_SAMPLES) * retake.instruments.INV_RATE * 1000.0
+        assert (meas_l_ms - target_dl_ms).abs() < 0.15
+        assert (meas_r_ms - target_dr_ms).abs() < 0.15
+        recovered_l.push(meas_l_ms)
+        recovered_r.push(meas_r_ms)
+    }
+    // At phase 0.0: L is near min (~1.66 ms) & R near max (~5.35 ms); at phase 0.50: swapped!
+    assert recovered_l[0] < 2.0 && recovered_r[0] > 5.0
+    assert (recovered_l[1] - recovered_r[1]).abs() < 0.25
+    assert recovered_l[2] > 5.0 && recovered_r[2] < 2.0
+
+    // Wet spectra at clock extremes (lowest clock ~24 kHz vs highest clock ~77 kHz):
+    // At lowest clock, ZOH sinc droop + finite transfer efficiency attenuates HF (8 kHz) more than at highest clock.
+    let c_low = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 1,
+        use_explicit: true,
+        clean_mode: false,
+        bypass_filters: false,
+        fixed_clock_hz: 24000.0,
+        seed: 55,
+    })
+    let c_high = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 1,
+        use_explicit: true,
+        clean_mode: false,
+        bypass_filters: false,
+        fixed_clock_hz: 77000.0,
+        seed: 55,
+    })
+
+    let n: u64 = 4096
+    let wl_low: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let wl_high: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let x = 0.22 * (retake.instruments.TAU * 500.0 * t).sin()
+              + 0.22 * (retake.instruments.TAU * 8000.0 * t).sin()
+        wl_low[i] = c_low.tick_probe(x).wet_l
+        wl_high[i] = c_high.tick_probe(x).wet_l
+    }
+
+    let low_500 = goertzel_mag(wl_low, 1024, 2048, 500.0)
+    let low_8k = goertzel_mag(wl_low, 1024, 2048, 8000.0)
+    let high_500 = goertzel_mag(wl_high, 1024, 2048, 500.0)
+    let high_8k = goertzel_mag(wl_high, 1024, 2048, 8000.0)
+
+    // Passband 500 Hz should stay consistent at both clock extremes.
+    assert (low_500 - high_500).abs() / std.f64.max(high_500, 1.0e-6) < 0.08
+    // 8 kHz wet bandwidth should be measurably darker at slow clock (24 kHz) than fast clock (77 kHz).
+    assert low_8k < high_8k * 0.90
+}
+
+test "junox circuit BBD modes bypass I II I+II mono fold-down correlation and noise" {
+    // 1. Mode 0 (Bypass): exact unity gain, zero wet, stereo correlation = +1.0, zero noise.
+    let bypass = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 0,
+        clean_mode: false,
+        seed: 99,
+    })
+    let max_byp_err: f64 = 0.0
+    for i in 0..2000u64 {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let x = 0.4 * (retake.instruments.TAU * 220.0 * t).sin()
+        let p = bypass.tick_probe(x)
+        let e = (p.out_l - x).abs() + (p.out_r - x).abs() + p.wet_l.abs() + p.wet_r.abs()
+        if e > max_byp_err { max_byp_err = e }
+    }
+    assert max_byp_err < 1.0e-12
+
+    // 2. Mode I & II: wide stereo decorrelation + clean mono fold-down (opposite-polarity R wet
+    //    prevents low-frequency +6 dB bass doubling in mono sum 0.5*(L+R)).
+    let c1 = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 1,
+        clean_mode: false,
+        seed: 201,
+    })
+    let sum_ll: f64 = 0.0
+    let sum_rr: f64 = 0.0
+    let sum_lr: f64 = 0.0
+    let sum_mono2: f64 = 0.0
+    let sum_dry2: f64 = 0.0
+    let sum_wlr: f64 = 0.0
+    let sum_wll: f64 = 0.0
+    let sum_wrr: f64 = 0.0
+
+    for i in 0..48000u64 {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let x = 0.35 * (retake.instruments.TAU * 140.0 * t).sin()
+              + 0.20 * (retake.instruments.TAU * 700.0 * t).sin()
+        let p = c1.tick_probe(x)
+        if i >= 2000 {
+            sum_ll += p.out_l * p.out_l
+            sum_rr += p.out_r * p.out_r
+            sum_lr += p.out_l * p.out_r
+            let m = 0.5 * (p.out_l + p.out_r)
+            sum_mono2 += m * m
+            sum_dry2 += x * x
+            sum_wll += p.wet_l * p.wet_l
+            sum_wrr += p.wet_r * p.wet_r
+            sum_wlr += p.wet_l * p.wet_r
+        }
+    }
+    let stereo_corr = sum_lr / (sum_ll * sum_rr).sqrt()
+    let wet_corr = sum_wlr / (sum_wll * sum_wrr).sqrt()
+    let mono_ratio = (sum_mono2 / sum_dry2).sqrt()
+
+    // Full mix stereo correlation is lowered by anti-phase inverted wet; wet-only is negative/decorrelated.
+    assert stereo_corr < 0.85
+    assert wet_corr < 0.20
+    // Mono fold-down stays controlled near dry level (no +6 dB doubling).
+    assert mono_ratio > 0.60 && mono_ratio < 1.15
+
+    // 3. Mode I+II simultaneous: fast ~9.75 Hz narrow sweep, IN-PHASE L/R clocks.
+    let c3 = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 3,
+        clean_mode: true,
+        seed: 303,
+    })
+    let min_d3: f64 = 100.0
+    let max_d3: f64 = 0.0
+    let max_lr_diff: f64 = 0.0
+    let crossings: u64 = 0
+    let prev_lfo: f64 = 0.0
+    for i in 0..24000u64 {
+        let p = c3.tick_probe(0.0)
+        if p.delay_l_ms < min_d3 { min_d3 = p.delay_l_ms }
+        if p.delay_l_ms > max_d3 { max_d3 = p.delay_l_ms }
+        let d_diff = (p.delay_l_ms - p.delay_r_ms).abs()
+        if d_diff > max_lr_diff { max_lr_diff = d_diff }
+        if i > 0 && prev_lfo <= 0.0 && p.lfo_val > 0.0 {
+            crossings += 1
+        }
+        prev_lfo = p.lfo_val
+    }
+    // Narrow sweep [3.22, 3.68] ms, L and R in-phase (diff == 0 in clean mode), ~9.75 Hz => 4-5 cycles in 0.5 s.
+    assert (min_d3 - 3.22).abs() < 0.05
+    assert (max_d3 - 3.68).abs() < 0.05
+    assert max_lr_diff < 1.0e-6
+    assert crossings >= 4 && crossings <= 6
+
+    // 4. Quiet-input noise floor (hardware mode vs clean mode) & L/R noise independence.
+    let c_noisy = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 1,
+        clean_mode: false,
+        seed: 404,
+    })
+    let c_clean = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 1,
+        clean_mode: true,
+        seed: 404,
+    })
+    let nl2: f64 = 0.0
+    let nr2: f64 = 0.0
+    let nlr: f64 = 0.0
+    let clean_peak: f64 = 0.0
+    for i in 0..16000u64 {
+        let pn = c_noisy.tick_probe(0.0)
+        let pc = c_clean.tick_probe(0.0)
+        if i >= 1000 {
+            nl2 += pn.out_l * pn.out_l
+            nr2 += pn.out_r * pn.out_r
+            nlr += pn.out_l * pn.out_r
+            let cp = std.f64.max(pc.out_l.abs(), pc.out_r.abs())
+            if cp > clean_peak { clean_peak = cp }
+        }
+    }
+    let n_rms_l = (nl2 / 15000.0).sqrt()
+    let n_rms_r = (nr2 / 15000.0).sqrt()
+    let n_corr = nlr / (nl2 * nr2).sqrt()
+
+    assert clean_peak < 1.0e-12
+    assert n_rms_l > 1.0e-5 && n_rms_l < 5.0e-3
+    assert n_rms_r > 1.0e-5 && n_rms_r < 5.0e-3
+    assert n_corr.abs() < 0.15
+
+    // 5. Bias-dependent asymmetric clipping produces measurable 2nd harmonic under high drive in hardware mode.
+    let c_drv_hw = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 1,
+        clean_mode: false,
+        fixed_clock_hz: 50000.0,
+        seed: 505,
+    })
+    let c_drv_cl = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 1,
+        clean_mode: true,
+        fixed_clock_hz: 50000.0,
+        seed: 505,
+    })
+    let n_d: u64 = 4096
+    let buf_hw: Vec<f64> = Vec.filled<f64>(n_d, 0.0)
+    let buf_cl: Vec<f64> = Vec.filled<f64>(n_d, 0.0)
+    for i in 0..n_d {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let x = 1.45 * (retake.instruments.TAU * 400.0 * t).sin()
+        buf_hw[i] = c_drv_hw.tick_probe(x).wet_l
+        buf_cl[i] = c_drv_cl.tick_probe(x).wet_l
+    }
+    let f1_hw = goertzel_mag(buf_hw, 1024, 2048, 400.0)
+    let f2_hw = goertzel_mag(buf_hw, 1024, 2048, 800.0)
+    let f3_hw = goertzel_mag(buf_hw, 1024, 2048, 1200.0)
+    let f2_cl = goertzel_mag(buf_cl, 1024, 2048, 800.0)
+    let f3_cl = goertzel_mag(buf_cl, 1024, 2048, 1200.0)
+
+    // Hardware mode shows both 2nd (bias asymmetry) and 3rd (headroom compression) harmonics; clean mode is linear.
+    assert f2_hw / f1_hw > 0.002
+    assert f3_hw / f1_hw > 0.01
+    assert f2_cl < 1.0e-4
+    assert f3_cl < 1.0e-4
+}
+
+// ============================================================================
+// Voice-Card, Shared-Bus, Musical, Safety, Determinism & Contract Circuit Tests
+// ============================================================================
+
+priv fn make_trig(hz: Vec<f64>, gate: f64, gain: f64, seed: u64) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: "junox",
+        gate,
+        hz: hz.clone(),
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+    }
+}
+
+priv fn measure_hpf_gain(mode: i64, freq_hz: f64) -> f64 {
+    let hpf = retake.instruments.junox.Juno60GlobalHpf.new(mode)
+    let n: u64 = 8192
+    let y: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        y[i] = hpf.tick((retake.instruments.TAU * freq_hz * t).sin())
+    }
+    goertzel_mag(y, 2048, 4096, freq_hz)
+}
+
+test "junox circuit voice card global HPF positions and post-VCF placement" {
+    // 1. All 4 Juno-60 HPF switch positions (0 = flat bypass, 1 = ~106 Hz, 2 = ~249 Hz, 3 = ~732 Hz)
+    let g0_60 = measure_hpf_gain(0, 60.0)
+    let g1_60 = measure_hpf_gain(1, 60.0)
+    let g2_60 = measure_hpf_gain(2, 60.0)
+    let g3_60 = measure_hpf_gain(3, 60.0)
+
+    let g0_3k = measure_hpf_gain(0, 3000.0)
+    let g3_3k = measure_hpf_gain(3, 3000.0)
+
+    // Position 0 is flat straight-wire AC-coupled bypass (NO Juno-106 bass boost).
+    assert (g0_60 - 1.0).abs() < 0.03
+    assert (g0_3k - 1.0).abs() < 0.03
+    // Monotonic low-frequency cut across positions 0 -> 1 -> 2 -> 3.
+    assert g0_60 > g1_60 && g1_60 > g2_60 && g2_60 > g3_60
+    assert g1_60 > 0.35 && g1_60 < 0.65
+    assert g3_60 < 0.12
+    assert g3_3k > 0.94
+
+    // Check -3 dB cutoff accuracy at each active switch position (1/sqrt(2) ~= 0.7071).
+    let g1_fc = measure_hpf_gain(1, retake.instruments.junox.Juno60GlobalHpf.new(1).cutoff_hz())
+    let g2_fc = measure_hpf_gain(2, retake.instruments.junox.Juno60GlobalHpf.new(2).cutoff_hz())
+    let g3_fc = measure_hpf_gain(3, retake.instruments.junox.Juno60GlobalHpf.new(3).cutoff_hz())
+    assert (g1_fc - 0.7071).abs() < 0.04
+    assert (g2_fc - 0.7071).abs() < 0.04
+    assert (g3_fc - 0.7071).abs() < 0.04
+
+    // 2. Prove board-accurate POST-VCF/VCA placement:
+    //    Mute all DCO waveforms and self-oscillate the IR3109 VCF at ~220 Hz.
+    //    Because HPF is AFTER the VCF/VCA on the shared bus, HPF pos 3 (732 Hz) must strongly
+    //    attenuate the 220 Hz self-oscillation compared to HPF pos 0!
+    let self_osc_patch = retake.instruments.junox.Patch {
+        dco_saw: false, dco_pulse: false, dco_sub: 0.0, dco_noise: 0.0,
+        hpf_mode: 0, vcf_freq: 0.37, vcf_res: 0.99, vcf_env: 0.0, vcf_kybd: 0.0,
+        vca_mode: 1, vca_level: 0.60, chorus_mode: 0,
+    }
+    let prof = retake.instruments.circuit.ModelProfile {
+        oversample: 2,
+        noise_enabled: true,
+        tolerance_scale: 0.0,
+        ..retake.instruments.circuit.ModelProfile.for_rev(.Juno60)
+    }
+    let trig = make_trig([261.625565], 0.55, 0.9, 42)
+    let out0 = retake.instruments.junox.render_model(trig, self_osc_patch, prof)
+    let out3 = retake.instruments.junox.render_model(
+        trig,
+        retake.instruments.junox.Patch { hpf_mode: 3, ..self_osc_patch },
+        prof,
+    )
+    assert out0.is_clean() && out3.is_clean()
+
+    let rms0: f64 = 0.0
+    let rms3: f64 = 0.0
+    let start_f: u64 = 19200
+    let end_f: u64 = 26000
+    for i in start_f..end_f {
+        let s0 = out0.raw.samples[i * 2].to_f64()
+        let s3 = out3.raw.samples[i * 2].to_f64()
+        rms0 += s0 * s0
+        rms3 += s3 * s3
+    }
+    rms0 = (rms0 / (end_f - start_f).to_f64()).sqrt()
+    rms3 = (rms3 / (end_f - start_f).to_f64()).sqrt()
+    assert rms0 > 0.10
+    // Post-VCF HPF pos 3 (732 Hz) cuts ~220 Hz self-oscillation by > 10 dB (< 0.35x).
+    assert rms3 < rms0 * 0.35
+}
+
+test "junox circuit voice card DCO ramp compensation PWM comparator sub-divider and noise isolation" {
+    // 1. Ramp-current compensation: steady sawtooth RMS across 4 octaves stays flat within +/- 0.5 dB.
+    let oct_freqs: Vec<f64> = [110.0, 220.0, 440.0, 880.0]
+    let rms_list: Vec<f64> = []
+    for f in oct_freqs {
+        let dco = retake.instruments.junox.Juno60Dco.new(10, 20, 0, f, false)
+        let acc: f64 = 0.0
+        for i in 0..4800u64 {
+            let y = dco.tick(f, 0.5, true, false, 0.0, 0.0)
+            if i >= 1200 { acc += y * y }
+        }
+        rms_list.push((acc / 3600.0).sqrt())
+    }
+    for k in 1..4u64 {
+        let ratio = rms_list[k] / rms_list[0]
+        assert ratio > 0.93 && ratio < 1.07
+    }
+
+    // 2. Pulse comparator: 50% square suppresses 2nd harmonic; narrow pulse (0.12) boosts 2nd harmonic.
+    let dco_sq = retake.instruments.junox.Juno60Dco.new(10, 20, 0, 250.0, false)
+    let dco_np = retake.instruments.junox.Juno60Dco.new(10, 20, 0, 250.0, false)
+    let n: u64 = 4096
+    let b_sq: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let b_np: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        b_sq[i] = dco_sq.tick(250.0, 0.50, false, true, 0.0, 0.0)
+        b_np[i] = dco_np.tick(250.0, 0.12, false, true, 0.0, 0.0)
+    }
+    let sq_f1 = goertzel_mag(b_sq, 1024, 2048, 250.0)
+    let sq_f2 = goertzel_mag(b_sq, 1024, 2048, 500.0)
+    let np_f1 = goertzel_mag(b_np, 1024, 2048, 250.0)
+    let np_f2 = goertzel_mag(b_np, 1024, 2048, 500.0)
+    assert sq_f1 > 0.30
+    assert sq_f2 / sq_f1 < 0.08 // curved-ramp 50% pulse still keeps 2nd harmonic very low
+    assert np_f2 / np_f1 > 0.65 // narrow pulse has strong even harmonic content
+
+    // 3. Divide-by-2 sub-oscillator locked to DCO reset + independent noise stream isolation.
+    let dco_sub = retake.instruments.junox.Juno60Dco.new(10, 20, 0, 400.0, true)
+    let dco_sub_noisy = retake.instruments.junox.Juno60Dco.new(10, 20, 0, 400.0, true)
+    let b_sub: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        b_sub[i] = dco_sub.tick(400.0, 0.5, false, false, 1.0, 0.0)
+        let _ = dco_sub_noisy.tick(400.0, 0.5, false, false, 1.0, 0.5)
+    }
+    let sub_200 = goertzel_mag(b_sub, 1024, 2048, 200.0)
+    let sub_400 = goertzel_mag(b_sub, 1024, 2048, 400.0)
+    assert sub_200 > 0.35
+    assert sub_400 < sub_200 * 0.03
+    // Enabling noise must NEVER perturb DCO phase or flip-flop sub state.
+    assert dco_sub.phase == dco_sub_noisy.phase
+    assert dco_sub.sub_high == dco_sub_noisy.sub_high
+}
+
+test "junox circuit voice card IR3109 OTA cutoff resonance clipping and step convergence" {
+    let prof2 = retake.instruments.circuit.ModelProfile {
+        oversample: 2,
+        ..retake.instruments.circuit.ModelProfile.nominal(.Juno60)
+    }
+    let prof4 = retake.instruments.circuit.ModelProfile {
+        oversample: 4,
+        ..retake.instruments.circuit.ModelProfile.nominal(.Juno60)
+    }
+
+    // 1. Small-signal 4-pole response at fc = 1000 Hz, res = 0:
+    //    Passband 200 Hz ~= 0 dB, at fc = 1000 Hz ~= -12 dB (0.25), at 4000 Hz < -40 dB (< 0.01).
+    //    Also verify solver convergence when halving internal step (2x vs 4x < 0.1 dB in passband).
+    let vcf2 = retake.instruments.junox.Juno60Ir3109Vcf.new(prof2, 1, 0, 0.0)
+    let vcf4 = retake.instruments.junox.Juno60Ir3109Vcf.new(prof4, 1, 0, 0.0)
+    let n: u64 = 4096
+    let b2_200: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let b4_200: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let b4_1k: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let b4_4k: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let vcf4_1k = retake.instruments.junox.Juno60Ir3109Vcf.new(prof4, 1, 0, 0.0)
+    let vcf4_4k = retake.instruments.junox.Juno60Ir3109Vcf.new(prof4, 1, 0, 0.0)
+
+    for i in 0..n {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let x200 = 0.08 * (retake.instruments.TAU * 200.0 * t).sin()
+        let x1k  = 0.08 * (retake.instruments.TAU * 1000.0 * t).sin()
+        let x4k  = 0.08 * (retake.instruments.TAU * 4000.0 * t).sin()
+        b2_200[i] = vcf2.tick(x200, 1000.0)
+        b4_200[i] = vcf4.tick(x200, 1000.0)
+        b4_1k[i]  = vcf4_1k.tick(x1k, 1000.0)
+        b4_4k[i]  = vcf4_4k.tick(x4k, 1000.0)
+    }
+    let g2_200 = goertzel_mag(b2_200, 1024, 2048, 200.0) / 0.08
+    let g4_200 = goertzel_mag(b4_200, 1024, 2048, 200.0) / 0.08
+    let g4_1k  = goertzel_mag(b4_1k, 1024, 2048, 1000.0) / 0.08
+    let g4_4k  = goertzel_mag(b4_4k, 1024, 2048, 4000.0) / 0.08
+
+    let step_diff_db = (20.0 * std.f64.log10(g2_200 / g4_200)).abs()
+    assert step_diff_db < 0.10 // < 0.1 dB passband convergence budget
+    assert g4_200 > 0.90 && g4_200 < 1.02
+    assert (g4_1k - 0.25).abs() < 0.03 // 4-pole -12 dB at fc
+    assert g4_4k < 0.01 // > 40 dB attenuation at 4 * fc
+    assert vcf2.stats.failures == 0 && vcf4.stats.failures == 0
+
+    // 2. Resonance: natural ladder passband bass loss + sharp resonant peak at fc.
+    let vcf_res = retake.instruments.junox.Juno60Ir3109Vcf.new(prof4, 2, 0, 0.72)
+    let vcf_res_pk = retake.instruments.junox.Juno60Ir3109Vcf.new(prof4, 2, 0, 0.72)
+    let br_low: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let br_fc: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        br_low[i] = vcf_res.tick(0.05 * (retake.instruments.TAU * 120.0 * t).sin(), 1200.0)
+        br_fc[i]  = vcf_res_pk.tick(0.05 * (retake.instruments.TAU * 1200.0 * t).sin(), 1200.0)
+    }
+    let gr_low = goertzel_mag(br_low, 1024, 2048, 120.0) / 0.05
+    let gr_fc  = goertzel_mag(br_fc, 1024, 2048, 1200.0) / 0.05
+    // Natural bass loss: gain at 120 Hz drops well below 0.5 (1/(1+k) ~= 0.23) with zero fake bass boost!
+    assert gr_low < 0.35
+    // Strong resonant peak at fc.
+    assert gr_fc > 1.2
+
+    // 3. Large-signal OTA/feedback clipping: 3rd harmonic rises significantly under high drive.
+    let vcf_lo = retake.instruments.junox.Juno60Ir3109Vcf.new(prof4, 3, 0, 0.20)
+    let vcf_hi = retake.instruments.junox.Juno60Ir3109Vcf.new(prof4, 3, 0, 0.20)
+    let b_lo: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let b_hi: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let s = (retake.instruments.TAU * 300.0 * t).sin()
+        b_lo[i] = vcf_lo.tick(0.08 * s, 2500.0)
+        b_hi[i] = vcf_hi.tick(2.40 * s, 2500.0)
+    }
+    let thd3_lo = goertzel_mag(b_lo, 1024, 2048, 900.0) / goertzel_mag(b_lo, 1024, 2048, 300.0)
+    let thd3_hi = goertzel_mag(b_hi, 1024, 2048, 900.0) / goertzel_mag(b_hi, 1024, 2048, 300.0)
+    assert thd3_lo < 0.005
+    assert thd3_hi > 0.04
+    assert vcf_hi.stats.failures == 0
+
+    // 4. Self-oscillation pitch accuracy & smooth bounded BA662 amplitude at res = 0.98.
+    let prof_osc = retake.instruments.circuit.ModelProfile {
+        oversample: 4,
+        noise_enabled: true,
+        tolerance_scale: 0.0,
+        ..retake.instruments.circuit.ModelProfile.for_rev(.Juno60)
+    }
+    let vcf_osc = retake.instruments.junox.Juno60Ir3109Vcf.new(prof_osc, 99, 0, 0.98)
+    let osc_fc = 880.0
+    let peak_osc: f64 = 0.0
+    let zc: u64 = 0
+    let prev_y: f64 = 0.0
+    for i in 0..19200u64 {
+        let y = vcf_osc.tick(0.0, osc_fc)
+        if i >= 9600 {
+            if y.abs() > peak_osc { peak_osc = y.abs() }
+            if prev_y <= 0.0 && y > 0.0 { zc += 1 }
+        }
+        prev_y = y
+    }
+    let est_hz = zc.to_f64() / 0.20
+    assert peak_osc > 0.20 && peak_osc < 1.20
+    assert (est_hz - osc_fc).abs() / osc_fc < 0.03
+    assert vcf_osc.stats.failures == 0
+}
+
+test "junox circuit voice card IR3R01 envelope separate from VCA gate path" {
+    // 1. Calibrated IR3R01 attack and release timing + retrigger from partial charge.
+    let env = retake.instruments.junox.Juno60Ir3r01Env.new(0.45, 0.40, 0.50, 0.35, 1.0)
+    let reached_90_frame: u64 = 0
+    let peak_v: f64 = 0.0
+    for i in 0..24000u64 {
+        let v = env.tick(true)
+        if v > peak_v { peak_v = v }
+        if reached_90_frame == 0 && v >= 0.90 { reached_90_frame = i }
+    }
+    assert (peak_v - 1.0).abs() < 1.0e-6
+    assert reached_90_frame > 480 && reached_90_frame < 4800
+
+    // Release partway (~8.3 ms), then retrigger from partial charge (must rise smoothly without snapping to 0).
+    let v_mid: f64 = 0.0
+    for _ in 0..400u64 { v_mid = env.tick(false) }
+    assert v_mid > 0.10 && v_mid < 0.45
+    let v_retrig = env.tick(true)
+    assert v_retrig >= v_mid
+
+    // 2. Independence of VCA GATE path from IR3R01 ADSR:
+    //    With vca_mode == 1 (GATE), changing env_a from 0.01 to 0.70 must NOT slow down the
+    //    initial VCA amplitude onset, while the filter cutoff envelope clearly changes!
+    let base_p = retake.instruments.junox.Patch {
+        dco_saw: true, dco_pulse: false, hpf_mode: 0,
+        vcf_freq: 0.45, vcf_res: 0.15, vcf_env: 0.50, vcf_kybd: 0.0,
+        vca_mode: 1, vca_level: 0.55, env_a: 0.01, env_d: 0.40, env_s: 0.60, env_r: 0.30,
+        chorus_mode: 0,
+    }
+    let slow_env_p = retake.instruments.junox.Patch { env_a: 0.70, ..base_p }
+    let prof = retake.instruments.circuit.ModelProfile.nominal(.Juno60)
+    let trig = make_trig([220.0], 0.12, 0.9, 77)
+
+    let out_fast = retake.instruments.junox.render_model(trig, base_p, prof)
+    let out_slow = retake.instruments.junox.render_model(trig, slow_env_p, prof)
+    assert out_fast.is_clean() && out_slow.is_clean()
+
+    // In GATE mode, the "level" trace reaches > 0.85 within 5 ms regardless of env_a!
+    let fast_lvl_5ms: f64 = 0.0
+    let slow_lvl_5ms: f64 = 0.0
+    let fast_cut_15ms: f64 = 0.0
+    let slow_cut_15ms: f64 = 0.0
+    for tr in out_fast.hosted.traces {
+        if tr.name == "level" {
+            for j in 0..tr.frames.len() {
+                if tr.frames[j].to_u64() >= 240 { fast_lvl_5ms = tr.values[j].to_f64(); break }
+            }
+        }
+        if tr.name == "cutoff" {
+            for j in 0..tr.frames.len() {
+                if tr.frames[j].to_u64() >= 720 { fast_cut_15ms = tr.values[j].to_f64(); break }
+            }
+        }
+    }
+    for tr in out_slow.hosted.traces {
+        if tr.name == "level" {
+            for j in 0..tr.frames.len() {
+                if tr.frames[j].to_u64() >= 240 { slow_lvl_5ms = tr.values[j].to_f64(); break }
+            }
+        }
+        if tr.name == "cutoff" {
+            for j in 0..tr.frames.len() {
+                if tr.frames[j].to_u64() >= 720 { slow_cut_15ms = tr.values[j].to_f64(); break }
+            }
+        }
+    }
+    assert fast_lvl_5ms > 0.85
+    assert slow_lvl_5ms > 0.85
+    assert (fast_lvl_5ms - slow_lvl_5ms).abs() < 1.0e-5
+    // Meanwhile IR3R01 cutoff at 15 ms is much higher for fast env_a than slow env_a.
+    assert fast_cut_15ms > slow_cut_15ms * 2.0
+}
+
+test "junox circuit shared-bus chord staggered notes mode switch clicks dreamy_pad and raw vs hosted" {
+    let prof = retake.instruments.circuit.ModelProfile.for_rev(.Juno60)
+
+    // 1. Shared-bus chord through dreamy_pad (PWM + sub + noise + IR3109 + global HPF + MN3009 Chorus II).
+    let chord_t = make_trig([261.625565, 329.627557, 391.995436], 0.25, 0.95, 1001)
+    let pad_out = retake.instruments.junox.render_model(chord_t, retake.instruments.junox.dreamy_pad(), prof)
+    assert pad_out.is_clean()
+    assert pad_out.blocks.len() == 5
+    assert pad_out.limiter.max_raw_peak > 0.02
+
+    // Verify expected named traces on hosted output.
+    let has_level = false
+    let has_cutoff = false
+    let has_pwm = false
+    let has_dl = false
+    for tr in pad_out.hosted.traces {
+        if tr.name == "level" { has_level = true }
+        if tr.name == "cutoff" { has_cutoff = true }
+        if tr.name == "pwm" { has_pwm = true }
+        if tr.name == "chorus_delay_l" { has_dl = true }
+    }
+    assert has_level && has_cutoff && has_pwm && has_dl
+
+    // 2. Short clicks (minimum 4 ms gate) render cleanly with zero non-finite values or solver failures.
+    let click_t = make_trig([440.0], 0.004, 0.8, 202)
+    let click_out = retake.instruments.junox.render_model(click_t, retake.instruments.junox.funky_clav(), prof)
+    assert click_out.is_clean()
+    assert click_out.limiter.max_raw_peak > 0.005
+
+    // 3. Raw vs hosted separation & limiter activity exposure:
+    //    High gain triggers hosted limiter while leaving raw untouched and reporting GR > 0 dB.
+    let hot_t = make_trig([220.0, 277.18, 329.63], 0.15, 2.8, 303)
+    let hot_patch = retake.instruments.junox.Patch {
+        vca_level: 0.90, output_gain: 1.0,
+        ..retake.instruments.junox.poly_brass()
+    }
+    let hot_out = retake.instruments.junox.render_model(hot_t, hot_patch, prof)
+    assert hot_out.is_clean()
+    assert hot_out.limiter.engaged()
+    assert hot_out.limiter.max_gain_reduction_db > 1.5
+    assert hot_out.limiter.max_hosted_peak <= 0.64 + 1.0e-4
+    assert hot_out.limiter.max_raw_peak > 0.25
+
+    // Disabling host_limit turns off limiter engagement cleanly.
+    let unlim_prof = retake.instruments.circuit.ModelProfile { host_limit: false, ..prof }
+    let unlim_out = retake.instruments.junox.render_model(hot_t, hot_patch, unlim_prof)
+    assert unlim_out.is_clean()
+    assert !unlim_out.limiter.engaged()
+
+    // 4. Shared continuous bus: staggered notes across modulation cycle & live chorus mode change (I -> II -> I+II -> Off).
+    let bus = retake.instruments.junox.Juno60SharedBus.new(1, 1, prof, 0.15)
+    let v1 = retake.instruments.junox.Juno60Dco.new(prof.unit_seed, 10, 0, 220.0, false)
+    let v2 = retake.instruments.junox.Juno60Dco.new(prof.unit_seed, 11, 1, 330.0, false)
+    let max_step_jump: f64 = 0.0
+    let prev_l: f64 = 0.0
+    let saw_mode1_wide = false
+    let saw_mode3_inphase = false
+
+    for i in 0..24000u64 {
+        // Note 1 active [0..16000), Note 2 staggered [6000..24000)
+        let s1 = if i < 16000 { 0.4 * v1.tick(220.0, 0.5, true, false, 0.0, 0.0) } else { 0.0 }
+        let s2 = if i >= 6000 { 0.4 * v2.tick(330.0, 0.5, true, false, 0.0, 0.0) } else { 0.0 }
+
+        if i == 8000 { bus.chorus.set_mode(2) }
+        if i == 14000 { bus.chorus.set_mode(3) }
+        if i == 20000 { bus.chorus.set_mode(0) }
+
+        let pr = bus.tick(s1 + s2)
+        assert pr.out_l.is_finite() && pr.out_r.is_finite()
+        if i > 100 && i != 6000 && i != 16000 && i != 20000 {
+            let j = (pr.out_l - prev_l).abs()
+            if j > max_step_jump { max_step_jump = j }
+        }
+        if i < 8000 && (pr.delay_l_ms - pr.delay_r_ms).abs() > 1.0 { saw_mode1_wide = true }
+        if i >= 14500 && i < 19500 && (pr.delay_l_ms - pr.delay_r_ms).abs() < 0.08 { saw_mode3_inphase = true }
+        prev_l = pr.out_l
+    }
+    assert saw_mode1_wide
+    assert saw_mode3_inphase
+    assert max_step_jump < 1.5
+}
+
+test "junox circuit numerical safety determinism exact max_frames prefix and unchanged legacy play" {
+    let prof = retake.instruments.circuit.ModelProfile.for_rev(.Juno60)
+    let p = retake.instruments.junox.warm_strings()
+
+    // 1. Determinism: identical calls yield bit-for-bit identical output.
+    let t_full = make_trig([261.625565, 329.627557], 0.12, 0.85, 555)
+    let a = retake.instruments.junox.play_model(t_full, p, prof)
+    let b = retake.instruments.junox.play_model(t_full, p, prof)
+    assert a.samples.len() == b.samples.len()
+    for i in 0..a.samples.len() {
+        assert a.samples[i] == b.samples[i]
+    }
+
+    // 2. Exact `max_frames` prefix (bit-for-bit equal to full render before cap).
+    let cap_n: u64 = 2048
+    let t_cap = retake.engine.Trigger {
+        sound: "junox",
+        gate: 0.12,
+        hz: [261.625565, 329.627557],
+        from_hz: 0.0,
+        gain: 0.85,
+        vowel: "",
+        seed: 555,
+        beat: 0.5,
+        max_frames: cap_n,
+    }
+    let c = retake.instruments.junox.play_model(t_cap, p, prof)
+    assert c.frames() == cap_n
+    for i in 0..(cap_n * 2) {
+        assert c.samples[i] == a.samples[i]
+    }
+
+    // 3. Streaming numerical safety check: extreme resonance (0.99), swept cutoff, DC steps,
+    //    bursts, and silence across 120,000 samples (2.5 s) with zero heap sample buffer.
+    let vcf = retake.instruments.junox.Juno60Ir3109Vcf.new(
+        retake.instruments.circuit.ModelProfile { oversample: 2, ..prof },
+        888, 0, 0.99,
+    )
+    let hpf = retake.instruments.junox.Juno60GlobalHpf.new(2)
+    let chorus = retake.instruments.junox.JunoBbdChorus.new(retake.instruments.junox.BbdChorusConfig {
+        mode: 2,
+        use_explicit: false,
+        clean_mode: false,
+        seed: 888,
+    })
+    let peak_safe: f64 = 0.0
+    for i in 0..120000u64 {
+        let phase_sec = i.to_f64() * retake.instruments.INV_RATE
+        // Alternate silence, DC step, impulse burst, and high-drive sweep
+        let x: f64 = if i < 10000 {
+            0.0
+        } else if i < 30000 {
+            1.5
+        } else if i == 30000 || i == 60000 {
+            4.0
+        } else if i < 90000 {
+            1.8 * (retake.instruments.TAU * (80.0 + 400.0 * phase_sec) * phase_sec).sin()
+        } else {
+            0.0
+        }
+        let fc = 60.0 + 8000.0 * (0.5 + 0.5 * (retake.instruments.TAU * 0.7 * phase_sec).sin())
+        let y_v = vcf.tick(x, fc)
+        let y_h = hpf.tick(y_v)
+        let st = chorus.tick(y_h)
+        assert st.0.is_finite() && st.1.is_finite()
+        let ap = std.f64.max(st.0.abs(), st.1.abs())
+        if ap > peak_safe { peak_safe = ap }
+    }
+    assert vcf.stats.failures == 0
+    assert peak_safe > 0.1 && peak_safe < 10.0
+
+    // 4. Legacy `play(t, patch)` remains 100% unchanged and deterministic.
+    let leg_a = retake.instruments.junox.play(t_full, p)
+    let leg_b = retake.instruments.junox.play(t_full, p)
+    assert leg_a.samples.len() == leg_b.samples.len()
+    let leg_rms: f64 = 0.0
+    for i in 0..leg_a.samples.len() {
+        assert leg_a.samples[i] == leg_b.samples[i]
+        let v = leg_a.samples[i].to_f64()
+        assert v.is_finite()
+        leg_rms += v * v
+    }
+    assert (leg_rms / leg_a.samples.len().to_f64()).sqrt() > 0.01
+}

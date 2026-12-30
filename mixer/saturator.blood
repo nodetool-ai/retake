@@ -77,7 +77,7 @@ fn clip_hard_f1(a: f64) -> f64 {
 @inline
 fn sat_shape64(x: f64, drive_g: f64, w_tape: f64, w_tube: f64, w_clip: f64) -> f64 {
     let u = x * drive_g
-    // Keeps a -6 dBFS signal within ~1.6 dB of unity across 0..24 dB drive without pumping.
+    // Keeps a -6 dBFS signal within ~1.6 dB of unity across 0..36 dB drive without pumping.
     let comp = 0.50 + 0.50 / drive_g
     let out = 0.0f64
     if w_tape > 0.0 {

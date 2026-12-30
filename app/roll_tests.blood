@@ -1,0 +1,157 @@
+namespace retake.app
+
+priv fn written(at: str, len: f64, pitch: Option<str>, velocities: Vec<u64> = []) -> retake.song.Note {
+    retake.song.Note { at: at.clone(), len, sound: .None, pitch: pitch.clone(), velocities: velocities.clone(), level: .None, from: .None, vowel: .None, shift: .None }
+}
+
+priv fn heard_at(start: f32, at: str, note: u64) -> Block {
+    Block { start, len: 0.5, sound: "", source: "", at: at.clone(), note }
+}
+
+priv fn place(pattern: str, bar: u64, bars: u64) -> ClipView {
+    let start = (bar - 1).to_f32() * 2.0
+    ClipView { start, end: start + bars.to_f32() * 2.0, pattern: pattern.clone(), bar, bars, skip: 0, loop_bars: 1 }
+}
+
+/// 120 BPM, bars of 2 s. Keys: "p" (1 bar) in one clip of 2 bars, then in another at bar 3.
+/// The chord is early at bar 3, so it starts before its clip. Drums: a kick and a hat.
+priv fn with_roll() -> State {
+    let s = new_state("/tmp/none")
+    let blocks: Vec<Vec<Block>> = [
+        [heard_at(0.0, "1.1.1", 0), heard_at(1.0, "1.3.1", 1), heard_at(2.0, "2.1.1", 0), heard_at(3.0, "2.3.1", 1), heard_at(3.95, "3.1.1", 0), heard_at(5.0, "3.3.1", 1)],
+        [heard_at(0.0, "1.1.1", 2), heard_at(0.5, "1.2.1", 3)],
+    ]
+    let units: Map<str, str> = Map.new()
+    let info: Vec<LaneInfo> = [lane_info(blocks[0], units), lane_info(blocks[1], units)]
+    let view = TakeView {
+        take: 1, gen: 1, slot: 0, song_name: "Tiny", lane_ids: ["keys", "drums"], lane_names: ["Keys", "Drums"],
+        blocks, peaks: [0.5, 0.5], frames: 384000, tempo: 120.0, beats_per_bar: 4,
+        sections: [SectionView { name: "a", start: 0.0, end: 8.0 }], lufs: -12.0, info,
+        clips: [[place("p", 1, 2), place("p", 3, 1)], [place("d", 1, 1)]],
+        lane_sounds: [["piano"], ["hat", "kick"]],
+        notes: [
+            NoteInfo { pattern: "p", lane: "keys", sound: "piano", value: written("1.1.1", 4.0, .Some("C4 G4"), [50, 100]), swing: 0.0, total: 16.0 },
+            NoteInfo { pattern: "p", lane: "keys", sound: "piano", value: written("1.3.1", 4.0, .Some("E4")), swing: 0.0, total: 16.0 },
+            NoteInfo { pattern: "d", lane: "drums", sound: "kick", value: written("1.1.1", 4.0, .None), swing: 0.0, total: 16.0 },
+            NoteInfo { pattern: "d", lane: "drums", sound: "hat", value: written("1.2.1", 4.0, .None), swing: 0.0, total: 16.0 },
+        ],
+    }
+    apply_event(mut s, .Takes { cur: .Some(view), offer: .None, viewing: 0 })
+    s.out = []
+    s
+}
+
+priv fn open_clip(mut s: State, lane: u64, start: f32, end: f32) {
+    s.select = .Some(Select { start, end, lane: .Some(lane) })
+    update(mut s, Msg.Roll { action: .Toggle })
+}
+
+priv fn roll_lines(s: State) -> str {
+    let .Some(v) = roll_view(s) else { return "closed" }
+    std.text.join(["${v.rows[n.row].name}@${n.at}" for n in v.notes], " ")
+}
+
+test "the piano roll shows each key of the clip, its repeats, and early notes in their own clip" {
+    let s = with_roll()
+    open_clip(mut s, 0, 0.0, 4.0)
+    assert roll_lines(s) == "C4@1.1.1 G4@1.1.1 E4@1.3.1 C4@2.1.1 G4@2.1.1 E4@2.3.1"
+    let .Some(v) = roll_view(s) else { assert false; return }
+    // The softer key of the chord is 6 dB under the loudest one.
+    assert v.notes[0].velocity == .Some(50) && (v.notes[0].db + 6.02).abs() < 0.01 && v.notes[1].db == 0.0
+    assert v.rows.len() == 24 && v.notes[1].row < v.notes[0].row
+    update(mut s, Msg.Close)
+    assert s.roll.is_none() && s.select.is_some()
+    open_clip(mut s, 0, 4.0, 6.0)
+    assert roll_lines(s) == "C4@3.1.1 G4@3.1.1 E4@3.3.1"
+}
+
+test "a drum clip has one row per sound, in the order of the lane" {
+    let s = with_roll()
+    open_clip(mut s, 1, 0.0, 2.0)
+    let .Some(v) = roll_view(s) else { assert false; return }
+    assert v.rows.len() == 2 && v.rows[0].name == "hat" && v.rows[1].name == "kick"
+    assert roll_lines(s) == "kick@1.1.1 hat@1.2.1"
+}
+
+test "the open roll refuses edits, and zoom and pan stay inside the clip" {
+    let s = with_roll()
+    open_clip(mut s, 0, 0.0, 4.0)
+    let song = s.span
+    update(mut s, Msg.DeleteNote)
+    update(mut s, Msg.CutClips)
+    update(mut s, Msg.PasteClips)
+    update(mut s, Msg.DuplicateClips)
+    update(mut s, Msg.SplitClips)
+    update(mut s, Msg.DeleteActiveTrack)
+    assert s.out.is_empty() && s.undo.is_empty() && s.roll.is_some() && s.notice.contains("read-only")
+    update(mut s, Msg.Zoom { factor: 0.5, frac: 1.0 })
+    update(mut s, Msg.Pan { frac: 9.0 })
+    let .Some(r) = s.roll else { assert false; return }
+    assert (r.span.t0 - 2.0).abs() < 0.001 && (r.span.dur - 2.0).abs() < 0.001
+    assert s.span.t0 == song.t0 && s.span.dur == song.dur
+    update(mut s, Msg.ZoomFit)
+    let .Some(fit) = s.roll else { assert false; return }
+    assert fit.span.t0 == 0.0 && fit.span.dur == 4.0
+    // Playback stays available. A mark needs the timeline.
+    update(mut s, Msg.TogglePlay)
+    assert s.playing && s.roll.is_some()
+    update(mut s, Msg.MarkDown)
+    assert s.roll.is_none()
+}
+
+test "a new take keeps the roll on its clip, and closes it when the clip is gone" {
+    let s = with_roll()
+    open_clip(mut s, 0, 4.0, 6.0)
+    let .Some(same) = s.cur.clone() else { assert false; return }
+    let gone = same.clone()
+    same.take = 2
+    apply_event(mut s, .Takes { cur: .Some(same), offer: .None, viewing: 0 })
+    assert roll_lines(s) == "C4@3.1.1 G4@3.1.1 E4@3.3.1"
+    gone.take = 3
+    let first = gone.clips[0][0].clone()
+    gone.clips[0] = [first]
+    apply_event(mut s, .Takes { cur: .Some(gone), offer: .None, viewing: 0 })
+    assert s.roll.is_none() && !s.notice.is_empty()
+}
+
+test "a double click opens the roll, a note reads its values, the ruler seeks, at both window sizes" {
+    for (width, height) in [(1440.0f32, 900.0f32), (860.0f32, 600.0f32)] {
+        let w = ui.Scene.open<Msg>(64, width, height)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.FakeShell {}
+        let s = with_roll()
+        s.win_w = width
+        s.win_h = height
+        step(mut w, mut sh, s)
+        let lay = layout_of(s)
+        let x = lay.time_x + shown_span(s).x(1.75, lay.time_w)
+        let y = TOP_H + lane_top(lay, strip_heights(s), 0) + 6.0
+        for _ in 0..2u64 {
+            w.input_with(mut s, ui.Input.Down { x, y }, draw, on)
+            w.input_with(mut s, ui.Input.Up { x, y }, draw, on)
+        }
+        assert s.roll.is_some()
+        step(mut w, mut sh, s)
+        let .Some(box) = w.rect_of(roll_id().child("editor").child("chart")) else { assert false; return }
+        assert (box.w - roll_w(s)).abs() < 1.0 && box.y + box.h <= height - TRANSPORT_H + 1.0
+        let .Some(v) = roll_view(s) else { assert false; return }
+        let (row_h, first, _) = roll_rows(v.rows.len(), 0, roll_h(s))
+        // The E4 of the first bar starts at a quarter of the clip.
+        w.input_with(mut s, ui.Input.Move { x: box.x + box.w * 0.25 + 4.0, y: box.y + ROLL_BARS + ((v.notes[2].row - first).to_f32() + 0.5) * row_h }, draw, on)
+        assert roll_words(s, v).starts_with("E4   at 1.3.1   4 sixteenths")
+        w.input_with(mut s, ui.Input.Down { x: box.x + box.w * 0.5, y: box.y + 8.0 }, draw, on)
+        w.input_with(mut s, ui.Input.Up { x: box.x + box.w * 0.5, y: box.y + 8.0 }, draw, on)
+        assert (s.pos - 2.0).abs() < 0.02
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape }, draw, on)
+        assert s.roll.is_none()
+        step(mut w, mut sh, s)
+        assert w.rect_of(notes_button_id()).is_some()
+    }
+}
+
+test "many rows scroll and never pass the last row" {
+    let (row, first, after) = roll_rows(60, 500, 300.0)
+    assert row == 9.0 && after == 60 && first == 27
+    let (tall, top, end) = roll_rows(2, 0, 700.0)
+    assert tall == 22.0 && top == 0 && end == 2
+}

@@ -17,7 +17,7 @@ pub struct TrackEdit {
 }
 
 pub fn lane_copy(l: Lane) -> Lane {
-    Lane { id: l.id.clone(), name: l.name.clone(), sounds: [s.clone() for s in l.sounds] }
+    Lane { id: l.id.clone(), name: l.name.clone(), sounds: [s.clone() for s in l.sounds], bus: l.bus, group: l.group.clone() }
 }
 
 pub fn track_edit_copy(e: TrackEdit) -> TrackEdit {
@@ -33,7 +33,10 @@ pub fn track_edit_copy(e: TrackEdit) -> TrackEdit {
 
 priv fn lane_text(l: Lane) -> str {
     let snds = [std.json.encode(s) for s in l.sounds]
-    "{\"id\": ${std.json.encode(l.id)}, \"name\": ${std.json.encode(l.name)}, \"sounds\": [${std.text.join(snds, ", ")}]}"
+    let extra = ""
+    if l.is_bus() { extra = "${extra}, \"bus\": true" }
+    if l.group is .Some(g) { extra = "${extra}, \"group\": ${std.json.encode(g)}" }
+    "{\"id\": ${std.json.encode(l.id)}, \"name\": ${std.json.encode(l.name)}, \"sounds\": [${std.text.join(snds, ", ")}]${extra}}"
 }
 
 priv fn insert_lane_text(text: str, l: Lane, index: u64) -> str fails { SongError } {
@@ -197,6 +200,11 @@ fn apply_track_with(text: str, e: TrackEdit, allow_restore: bool, fallback: Opti
     }
     if song.lanes.len() <= 1 {
         fail problem("song.json", "lanes", "a song needs at least one track")
+    }
+    for other in song.lanes {
+        if other.group is .Some(g) && g == e.lane.id {
+            fail problem("song.json", "lanes", "ungroup \"${other.id}\" before deleting bus \"${e.lane.id}\"")
+        }
     }
     // Remove all placements and patterns belonging to this lane, then remove the lane itself.
     let pat_names: Vec<str> = [p.name.clone() for p in song.patterns if p.lane == e.lane.id]

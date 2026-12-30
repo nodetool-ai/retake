@@ -648,3 +648,548 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
     }
     out
 }
+
+// ============================================================================
+// Opt-in Component-Modelled Prophet-5 Voice Card (`play_model` / `play_model_output`)
+// Legacy `play(t, patch)` above is frozen and 100% unchanged.
+// ============================================================================
+
+/// Read-only bench wrapper around legacy `ProphetFilter` for baseline comparison sweeps.
+@derive(Copy)
+pub struct LegacyFilterBench {
+    inner: ProphetFilter,
+}
+
+pub fn LegacyFilterBench.new(seed: u64, res01: f64, rev: i64) -> LegacyFilterBench {
+    LegacyFilterBench { inner: ProphetFilter.new(seed, res01, rev) }
+}
+
+pub fn LegacyFilterBench.tick(mut b: LegacyFilterBench, x_in: f64, cutoff_hz: f64) -> f64 {
+    b.inner.tick(x_in, cutoff_hz)
+}
+
+/// Component IDs for deterministic unit/voice trims (independent of note event seed).
+pub const COMP_VCO_A_TUNE: u64 = 200
+pub const COMP_VCO_B_TUNE: u64 = 201
+pub const COMP_VCO_A_PW: u64 = 202
+pub const COMP_VCO_B_PW: u64 = 203
+pub const COMP_DRIFT_RATE: u64 = 204
+pub const COMP_DRIFT_PHASE: u64 = 205
+pub const COMP_EG_FILT_CAP: u64 = 210
+pub const COMP_EG_AMP_CAP: u64 = 211
+pub const COMP_VCA_GAIN: u64 = 220
+pub const COMP_VOICE_PAN: u64 = 221
+pub const COMP_NOISE_AUDIO_STREAM: u64 = 230
+pub const COMP_EVENT_OSC_PHASE: u64 = 240
+
+/// Default component-model profile matching `Patch.filter_rev` (0 -> Rev 2 SSM2040, 1 -> Rev 3 CEM3320).
+pub fn default_profile(p: Patch) -> retake.instruments.circuit.ModelProfile {
+    let rev = if p.filter_rev == 0 {
+        retake.instruments.circuit.HardwareRev.ProphetRev2
+    } else {
+        retake.instruments.circuit.HardwareRev.ProphetRev3
+    }
+    retake.instruments.circuit.ModelProfile.for_rev(rev)
+}
+
+/// Revision-specific RC timing-capacitor envelope generator:
+/// - Rev 2 (SSM2050): 5 V peak, 5.90 V attack charge rail (1.18x curved knee), snappy decay
+/// - Rev 3 (CEM3310): 5 V peak, 6.65 V attack charge rail (1.33x crisp linear-exp attack)
+/// Supports authentic retrigger from partial capacitor charge without snapping to zero.
+@derive(Copy)
+pub struct ProphetModelEnv {
+    pub is_rev2: bool = false,
+    /// 0 = Attack, 1 = Decay, 2 = Sustain, 3 = Release, 4 = Idle
+    pub stage: i64 = 0,
+    /// Timing capacitor voltage in Volts (`0.0 .. v_peak`).
+    pub v_cap: f64 = 0.0,
+    pub v_peak: f64 = 5.0,
+    pub v_charge: f64 = 6.65,
+    pub v_sustain: f64 = 4.0,
+    pub att_alpha: f64 = 0.1,
+    pub dec_alpha: f64 = 0.01,
+    pub rel_alpha: f64 = 0.01,
+}
+
+pub fn ProphetModelEnv.new(
+    is_rev2: bool,
+    att: f64,
+    dec: f64,
+    sus: f64,
+    rel: f64,
+    cap_trim: f64,
+) -> ProphetModelEnv {
+    let sc = std.f64.clamp(cap_trim, 0.5, 1.8)
+    let v_peak = 5.0
+    // Charge target ratio sets RC attack curvature while preserving exact calibrated attack time:
+    //   v(t) = r * v_peak * (1 - exp(-t / tau)) = v_peak  =>  tau = t_att / (-ln(1 - 1/r))
+    let r_chg = if is_rev2 { 1.18 } else { 1.33 }
+    let k_att = -(1.0 - 1.0 / r_chg).ln()
+    let a_min = if is_rev2 { 0.0008 } else { 0.0006 }
+    let d_min = if is_rev2 { 0.0030 } else { 0.0025 }
+    let a_sec = norm_to_time(att, a_min, 8.0) * sc
+    let d_sec = norm_to_time(dec, d_min, 12.0) * sc * (if is_rev2 { 0.94 } else { 1.0 })
+    let r_sec = norm_to_time(rel, d_min, 14.0) * sc
+    let tau_a = std.f64.max(1.0e-5, a_sec / k_att)
+    // Calibrate decay/release so 10-90% transition matches nominal interval (90% = 2.3026 * tau; 99% = 4.605 * tau)
+    let tau_d = std.f64.max(1.0e-5, d_sec / 4.60517)
+    let tau_r = std.f64.max(1.0e-5, r_sec / 4.60517)
+    let dt = retake.instruments.INV_RATE
+    ProphetModelEnv {
+        is_rev2,
+        stage: 0,
+        v_cap: 0.0,
+        v_peak,
+        v_charge: v_peak * r_chg,
+        v_sustain: v_peak * std.f64.clamp(sus, 0.0, 1.0),
+        att_alpha: 1.0 - (-dt / tau_a).exp(),
+        dec_alpha: 1.0 - (-dt / tau_d).exp(),
+        rel_alpha: 1.0 - (-dt / tau_r).exp(),
+    }
+}
+
+/// Retriggers the envelope from its existing capacitor voltage (analog partial-charge retrigger).
+pub fn ProphetModelEnv.retrigger(mut e: ProphetModelEnv) {
+    e.stage = 0
+}
+
+/// Advances one sample and returns `(normalized_0_to_1, capacitor_volts)`.
+@inline
+pub fn ProphetModelEnv.tick(mut e: ProphetModelEnv, gate_open: bool) -> (f64, f64) {
+    if !gate_open && e.stage < 3 { e.stage = 3 }
+    if e.stage == 0 {
+        e.v_cap += e.att_alpha * (e.v_charge - e.v_cap)
+        if e.v_cap >= e.v_peak {
+            e.v_cap = e.v_peak
+            e.stage = 1
+        }
+    } else if e.stage == 1 {
+        e.v_cap += e.dec_alpha * (e.v_sustain - e.v_cap)
+        if (e.v_cap - e.v_sustain).abs() < 5.0e-4 {
+            e.v_cap = e.v_sustain
+            e.stage = 2
+        }
+    } else if e.stage == 2 {
+        e.v_cap = e.v_sustain
+    } else if e.stage == 3 {
+        e.v_cap += e.rel_alpha * (0.0 - e.v_cap)
+        if e.v_cap < 5.0e-4 {
+            e.v_cap = 0.0
+            e.stage = 4
+        }
+    } else {
+        e.v_cap = 0.0
+    }
+    (e.v_cap / e.v_peak, e.v_cap)
+}
+
+/// Revision-specific Prophet-5 Dual VCO (Rev 2 SSM2030 vs Rev 3 CEM3340):
+/// Models core integrator reset pulse width, hard-sync recovery transient, sawtooth flyback
+/// bandwidth, triangle diode-shaper rounding, and comparator PWM.
+@derive(Copy)
+pub struct ProphetModelVco {
+    pub is_rev2: bool = false,
+    pub t_reset_s: f64 = 1.5e-6,
+    pub tri_round: f64 = 0.012,
+    pub sync_recover: f64 = 0.0,
+    pub sync_decay: f64 = 0.5,
+    pub core: ProphetVcoPair,
+    pub flyback_a: retake.instruments.OnePole,
+    pub flyback_b: retake.instruments.OnePole,
+}
+
+pub fn ProphetModelVco.new(is_rev2: bool, pa: f64, pb: f64) -> ProphetModelVco {
+    let t_reset_s = if is_rev2 { 4.0e-6 } else { 1.5e-6 }
+    // Sawtooth flyback reset bandwidth: Rev 2 SSM2030 is slightly warmer than Rev 3 CEM3340
+    let fb_hz = if is_rev2 { 16500.0 } else { 22000.0 }
+    let tau_rec = if is_rev2 { 4.5e-5 } else { 1.5e-5 }
+    ProphetModelVco {
+        is_rev2,
+        t_reset_s,
+        tri_round: if is_rev2 { 0.045 } else { 0.012 },
+        sync_recover: 0.0,
+        sync_decay: (-retake.instruments.INV_RATE / tau_rec).exp(),
+        core: ProphetVcoPair.new(pa, pb),
+        flyback_a: retake.instruments.OnePole.new(fb_hz),
+        flyback_b: retake.instruments.OnePole.new(fb_hz),
+    }
+}
+
+/// Returns `(osc_a_audio, osc_b_audio, osc_b_polymod)`.
+@inline
+pub fn ProphetModelVco.tick(
+    mut v: ProphetModelVco,
+    freq_a: f64, freq_b: f64,
+    a_saw: bool, a_pulse: bool, pw_a_in: f64, sync_a: bool,
+    b_saw: bool, b_tri: bool, b_pulse: bool, pw_b_in: f64,
+) -> (f64, f64, f64) {
+    let prev_b = v.core.phase_b
+    let (raw_a, raw_b, raw_mod_b) = v.core.tick(
+        freq_a, freq_b,
+        a_saw, a_pulse, pw_a_in, sync_a,
+        b_saw, b_tri, b_pulse, pw_b_in,
+    )
+    // Detect hard sync trigger (Osc B phase wrapped while sync enabled)
+    let b_wrapped = v.core.phase_b < prev_b
+    if sync_a && b_wrapped {
+        // Finite reset pulse recovery amplitude (larger organic thump on Rev 2 SSM2030)
+        v.sync_recover = if v.is_rev2 { 0.085 } else { 0.030 }
+    } else {
+        v.sync_recover = retake.instruments.flush_denormal(v.sync_recover * v.sync_decay)
+    }
+
+    // Finite reset-pulse HF ramp droop: core capacitor spends t_reset_s discharging per cycle
+    let droop_a = 1.0 - std.f64.min(0.18, std.f64.max(0.0, freq_a) * v.t_reset_s)
+    let droop_b = 1.0 - std.f64.min(0.18, std.f64.max(0.0, freq_b) * v.t_reset_s)
+
+    // Revision-specific waveshaping & flyback bandwidth
+    let out_a = v.flyback_a.lp(raw_a * droop_a - v.sync_recover)
+    let shaped_b = if b_tri && !b_saw && !b_pulse {
+        raw_b - v.tri_round * raw_b * raw_b * raw_b
+    } else {
+        raw_b
+    }
+    let out_b = v.flyback_b.lp(shaped_b * droop_b)
+    let mod_b = if !b_saw && !b_pulse {
+        raw_mod_b - v.tri_round * raw_mod_b * raw_mod_b * raw_mod_b
+    } else {
+        out_b
+    }
+    (out_a, out_b, mod_b)
+}
+
+/// Poly-Mod CV summing node (models Filter EG [0..5V] + Osc B [-5..+5V] through precision resistors).
+@derive(Copy)
+priv struct PolyModBus {
+    slew: retake.instruments.OnePole,
+}
+
+priv fn PolyModBus.new() -> PolyModBus {
+    PolyModBus { slew: retake.instruments.OnePole.new(23000.0) }
+}
+
+/// Returns `(poly_cv_volts, poly_norm_display)` from Filter EG volts and Osc B audio (-1..1).
+@inline
+priv fn PolyModBus.sum(mut b: PolyModBus, filt_env_v: f64, osc_b_mod: f64, amt_fe: f64, amt_ob: f64) -> (f64, f64) {
+    let v_ob = osc_b_mod * 5.0
+    let v_raw = std.f64.clamp(amt_fe * filt_env_v + amt_ob * v_ob, -10.0, 10.0)
+    let v_cv = b.slew.lp(v_raw)
+    (v_cv, v_cv / 5.0)
+}
+
+/// Renders one note (or chord) through the opt-in component-modelled Prophet-5 voice card,
+/// exposing both unprocessed hardware `raw` audio and Retake `hosted` audio plus exact
+/// `LimiterStats`, `SolverStats`, and truthful per-block provenance `BlockTag`s.
+pub fn play_model_output(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    if profile.rev == .Legacy {
+        let leg = play(t, p)
+        return retake.instruments.circuit.CircuitOutput {
+            raw: leg.clone(),
+            hosted: leg,
+            limiter: retake.instruments.circuit.LimiterStats {},
+            solver: retake.instruments.circuit.SolverStats {},
+            profile,
+            blocks: [
+                retake.instruments.circuit.BlockTag.new(
+                    "legacy_engine",
+                    .Approximation,
+                    "Frozen legacy Prophet-X 5 ZDF engine",
+                ),
+            ],
+            volts_per_unit: NOMINAL_AUDIO_VOLTS,
+        }
+    }
+
+    let is_rev2 = if profile.rev == .ProphetRev2 {
+        true
+    } else if profile.rev == .ProphetRev3 {
+        false
+    } else {
+        p.filter_rev == 0
+    }
+
+    let rel_sec = std.f64.min(norm_to_time(p.amp_release, 0.0025, 14.0), 3.0)
+    let raw = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
+    let n_frames = raw.frames()
+    let pre_host = retake.engine.Sound {
+        soft_strike: raw.soft_strike,
+        decays: raw.decays,
+        samples: Vec.filled<f32>(n_frames * 2, 0.0),
+        traces: [],
+    }
+
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_voices = pitches.len()
+    let norm = 1.0 / (n_voices.to_f64()).sqrt()
+    // Card summing bus impedance loading across simultaneous voices
+    let bus_load = 1.0 / (1.0 + 0.02 * n_voices.to_f64())
+
+    let vint = std.f64.clamp(p.vintage, 0.0, 1.0)
+    let trim_scale = std.f64.clamp(profile.tolerance_scale * vint, 0.0, 2.0)
+    let lfo_hz = 0.10 * std.f64.pow(200.0, std.f64.clamp(p.lfo_freq, 0.0, 1.0))
+    let base_cut_hz = 20.0 * std.f64.pow(1000.0, std.f64.clamp(p.filter_cutoff, 0.0, 1.0))
+    let kbd_fac = if p.filter_kbd == 2 { 1.0 } else if p.filter_kbd == 1 { 0.5 } else { 0.0 }
+    let glide_sec = if p.glide > 0.001 { 0.004 * std.f64.pow(450.0, p.glide) } else if t.from_hz > 0.0 { 0.08 } else { 0.0 }
+    let glide_coeff = if glide_sec > 0.0 { 1.0 - (-1.0 / (glide_sec * retake.instruments.RATE)).exp() } else { 1.0 }
+    let from_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { 0.0 }
+    let nb_lo = std.f64.clamp((p.osc_b_freq + 24.0) / 48.0 + p.osc_b_fine * 0.04, 0.0, 1.0)
+    let blo_base = 0.08 * std.f64.pow(35.0 / 0.08, nb_lo)
+
+    let agg_solver = retake.instruments.circuit.SolverStats {}
+    let us = profile.unit_seed
+    let os_fac = if profile.oversample == 0 { 4u64 } else { profile.oversample }
+
+    for k in 0..n_voices {
+        // Fixed per-voice component trims derived strictly from (unit_seed, voice_idx, comp_id)
+        let spread_vco = if is_rev2 { 0.15 } else { 0.09 }
+        let cal_a = retake.instruments.circuit.component_offset(us, k, COMP_VCO_A_TUNE, spread_vco, trim_scale)
+        let cal_b = retake.instruments.circuit.component_offset(us, k, COMP_VCO_B_TUNE, spread_vco * 1.15, trim_scale)
+        let cal_pw_a = retake.instruments.circuit.component_offset(us, k, COMP_VCO_A_PW, 0.018, trim_scale)
+        let cal_pw_b = retake.instruments.circuit.component_offset(us, k, COMP_VCO_B_PW, 0.018, trim_scale)
+        let cal_cut = retake.instruments.circuit.component_offset(us, k, COMP_VCF_CUTOFF_TRIM, if is_rev2 { 1.5 } else { 1.0 }, trim_scale)
+        let cal_res = retake.instruments.circuit.component_offset(us, k, COMP_VCF_RES_TRIM, 0.035, trim_scale)
+        let cal_fe = retake.instruments.circuit.component_spread(us, k, COMP_EG_FILT_CAP, if is_rev2 { 0.12 } else { 0.08 }, trim_scale)
+        let cal_ae = retake.instruments.circuit.component_spread(us, k, COMP_EG_AMP_CAP, if is_rev2 { 0.10 } else { 0.07 }, trim_scale)
+        let vca_trim = retake.instruments.circuit.component_spread(us, k, COMP_VCA_GAIN, 0.04, trim_scale)
+
+        // Thermal drift parameters (fixed per voice; Rev 2 SSM2030 drifts slightly more than Rev 3 CEM3340)
+        let drift_rng = retake.engine.Rng.new(retake.instruments.circuit.unit_component_seed(us, k, COMP_DRIFT_RATE))
+        let drift_rate = 0.07 + drift_rng.unit() * 0.12
+        let drift_phase = drift_rng.unit()
+        let drift_depth = if is_rev2 { 0.045 } else { 0.018 }
+
+        // Per-voice subtle hosted stereo pan (only on hosted bus; raw hardware card bus stays mono)
+        let pan = std.f64.clamp(
+            retake.instruments.circuit.component_offset(us, k, COMP_VOICE_PAN, 0.35, trim_scale),
+            -0.75, 0.75,
+        )
+        let angle = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
+        let pan_l = angle.cos() * 1.4142135623730951
+        let pan_r = angle.sin() * 1.4142135623730951
+
+        // Independent RNG stream for voice noise generator (never coupled to trims or thermal filter noise)
+        let audio_noise_rng = retake.engine.Rng.new(
+            retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_NOISE_AUDIO_STREAM + k),
+        )
+        let noise_lp = retake.instruments.OnePole.new(10500.0)
+
+        // Event-specific initial free-running oscillator phase (uses event_component_seed, never shifts unit trims)
+        let ev_rng = retake.engine.Rng.new(
+            retake.instruments.circuit.event_component_seed(t.seed, k, COMP_EVENT_OSC_PHASE),
+        )
+        let init_pa = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { k.to_f64() * 0.137 }
+        let init_pb = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { k.to_f64() * 0.100 }
+
+        let target_m = retake.instruments.hz_to_midi(pitches[k])
+        let cur_m = if k == 0 && t.from_hz > 0.0 { from_midi } else { target_m }
+        let vco = ProphetModelVco.new(is_rev2, init_pa, init_pb)
+        let poly_bus = PolyModBus.new()
+        let filt_env = ProphetModelEnv.new(is_rev2, p.filter_attack, p.filter_decay, p.filter_sustain, p.filter_release, cal_fe)
+        let amp_env = ProphetModelEnv.new(is_rev2, p.amp_attack, p.amp_decay, p.amp_sustain, p.amp_release, cal_ae)
+        let res_eff = std.f64.clamp(p.filter_res + cal_res, 0.0, 1.0)
+
+        let thermal_seed = retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_VCF_THERMAL_STREAM + k)
+        let init_cut = std.f64.clamp(base_cut_hz * std.f64.exp2(cal_cut / 12.0), 18.0, 20000.0)
+        let cem_flt = Cem3320Filter.new(
+            Cem3320Params.for_voice(profile, k, vint),
+            thermal_seed, os_fac, init_cut, res_eff, profile.noise_enabled,
+        )
+        let ssm_flt = Ssm2040Filter.new(
+            Ssm2040Params.for_voice(profile, k, vint),
+            thermal_seed, os_fac, init_cut, res_eff, profile.noise_enabled,
+        )
+
+        let dc_ac = retake.instruments.DcBlocker.new(10.0)
+        let v_vca_lin = if is_rev2 { 4.5 } else { 8.5 }
+        let prev_b_mod: f64 = 0.0
+        let lfo_phase: f64 = 0.0
+
+        for i in 0..n_frames {
+            let s = i.to_f64() * retake.instruments.INV_RATE
+            let gate_open = s < t.gate
+            cur_m += glide_coeff * (target_m - cur_m)
+
+            drift_phase = retake.instruments.wrap_phase(drift_phase + drift_rate * retake.instruments.INV_RATE)
+            let thermal_semi = if trim_scale > 1.0e-4 {
+                (retake.instruments.TAU * drift_phase).sin() * drift_depth * trim_scale
+            } else {
+                0.0
+            }
+
+            lfo_phase = retake.instruments.wrap_phase(lfo_phase + lfo_hz * retake.instruments.INV_RATE)
+            let lfo_tri = if lfo_phase < 0.5 { 4.0 * lfo_phase - 1.0 } else { 3.0 - 4.0 * lfo_phase }
+            let wheel_sig = lfo_tri * p.wheel_amount
+
+            let (fe_norm, fe_volts) = filt_env.tick(gate_open)
+            let (ae_norm, _) = amp_env.tick(gate_open)
+
+            let (poly_cv, poly_disp) = poly_bus.sum(fe_volts, prev_b_mod, p.poly_filt_env, p.poly_osc_b)
+
+            let wf_b = if p.wheel_dest_freq_b { wheel_sig * 7.0 } else { 0.0 }
+            let freq_b = if p.osc_b_lo_freq {
+                let blo_k = if p.osc_b_kbd { blo_base * std.f64.exp2((cur_m - 60.0) * 0.5 / 12.0) } else { blo_base }
+                blo_k * std.f64.exp2(wf_b / 12.0)
+            } else {
+                let base_b = if p.osc_b_kbd { cur_m } else { 60.0 }
+                retake.instruments.midi_to_hz(base_b + p.osc_b_freq + p.osc_b_fine + cal_b + thermal_semi * 1.15 + wf_b)
+            }
+
+            // 1 V/oct Poly-Mod CV into Osc A frequency (7.2 semitones/V = 36 semi at 5 V)
+            let pf_a = if p.poly_dest_freq_a { poly_cv * 7.2 } else { 0.0 }
+            let wf_a = if p.wheel_dest_freq_a { wheel_sig * 7.0 } else { 0.0 }
+            let note_a = std.f64.clamp(cur_m + p.osc_a_freq + cal_a + thermal_semi + wf_a + pf_a, -24.0, 148.0)
+            let freq_a = retake.instruments.midi_to_hz(note_a)
+
+            let pw_a = std.f64.clamp(
+                p.osc_a_pw + cal_pw_a
+                    + (if p.poly_dest_pw_a { poly_cv * 0.084 } else { 0.0 })
+                    + (if p.wheel_dest_pw_a { wheel_sig * 0.38 } else { 0.0 }),
+                0.04, 0.96,
+            )
+            let pw_b = std.f64.clamp(
+                p.osc_b_pw + cal_pw_b + (if p.wheel_dest_pw_b { wheel_sig * 0.38 } else { 0.0 }),
+                0.04, 0.96,
+            )
+
+            let (osc_a, osc_b, mod_b) = vco.tick(
+                freq_a, freq_b,
+                p.osc_a_saw, p.osc_a_pulse, pw_a, p.osc_a_sync,
+                p.osc_b_saw, p.osc_b_tri, p.osc_b_pulse, pw_b,
+            )
+            prev_b_mod = mod_b
+
+            // Independent voice noise stream (filtered at 10.5 kHz)
+            let n_raw = if profile.noise_enabled && p.mix_noise > 1.0e-5 {
+                noise_lp.lp(audio_noise_rng.noise())
+            } else {
+                0.0
+            }
+            // Precision resistive mixer summing node into filter input (scaled to Retake unit = NOMINAL_AUDIO_VOLTS)
+            let mix_sum = osc_a * p.mix_osc_a + osc_b * p.mix_osc_b + n_raw * p.mix_noise * 0.85
+            // Op-amp mixer rail headroom (+-11 V => +-5.5 Retake units)
+            let (t_mix, _) = retake.instruments.circuit.tanh_sech2((mix_sum * 0.72) / 5.5)
+            let mix_out = 5.5 * t_mix
+
+            // Filter Cutoff 1 V/oct CV summing node (Poly-Mod: 9.6 semi/V = 48 semi at 5 V)
+            let kbd_semi = (cur_m - 60.0) * kbd_fac
+            let env_semi = p.filter_env_amt * fe_norm * 84.0
+            let poly_f = if p.poly_dest_filter { poly_cv * 9.6 } else { 0.0 }
+            let wheel_f = if p.wheel_dest_filter { wheel_sig * 24.0 } else { 0.0 }
+            let cutoff_hz = std.f64.clamp(
+                base_cut_hz * std.f64.exp2((kbd_semi + env_semi + poly_f + wheel_f + cal_cut) / 12.0),
+                18.0, 20000.0,
+            )
+
+            // Revision-specific coupled 4-pole circuit filter (zero artificial bass compensation)
+            let flt_unit = if is_rev2 {
+                ssm_flt.tick(mix_out, cutoff_hz, res_eff)
+            } else {
+                cem_flt.tick(mix_out, cutoff_hz, res_eff)
+            }
+
+            // AC coupling cap + revision-specific OTA VCA (SSM2020 vs CEM3360)
+            let flt_ac_v = dc_ac.process(flt_unit) * NOMINAL_AUDIO_VOLTS
+            let (t_vca, _) = retake.instruments.circuit.tanh_sech2(flt_ac_v / v_vca_lin)
+            let vca_v = v_vca_lin * t_vca * ae_norm * vca_trim
+            let voice_bus = (vca_v / NOMINAL_AUDIO_VOLTS) * bus_load * norm
+
+            let idx = i * 2
+            // Raw hardware bus: mono card-summed signal, zero host gain/pan/limiter
+            raw.samples[idx] = raw.samples[idx] + voice_bus.to_f32()
+            raw.samples[idx + 1] = raw.samples[idx + 1] + voice_bus.to_f32()
+            // Pre-hosted bus with subtle vintage voice spread
+            pre_host.samples[idx] = pre_host.samples[idx] + (voice_bus * pan_l).to_f32()
+            pre_host.samples[idx + 1] = pre_host.samples[idx + 1] + (voice_bus * pan_r).to_f32()
+
+            if n_voices == 1 {
+                raw.trace("pitch", "Hz", i, freq_a)
+            } else {
+                raw.trace_note(k, "pitch", "Hz", i, freq_a)
+            }
+            if k == 0 {
+                raw.trace("level", "", i, ae_norm * t.gain)
+                raw.trace("cutoff", "Hz", i, cutoff_hz)
+                if p.poly_filt_env != 0.0 || p.poly_osc_b != 0.0 {
+                    raw.trace("poly_mod", "", i, poly_disp)
+                }
+            }
+        }
+
+        if is_rev2 {
+            agg_solver.merge(ssm_flt.stats)
+        } else {
+            agg_solver.merge(cem_flt.stats)
+        }
+    }
+
+    // Apply Retake host stage cleanly separated from hardware bus; expose exact LimiterStats
+    let host_gain = p.output_gain * t.gain
+    let (hosted, lim) = retake.instruments.circuit.host_stage(
+        pre_host, host_gain, 0.0, 0.45, 0.62, profile.host_limit,
+    )
+    // Verify raw bus directly for non-finite samples and peak (limiter must never mask raw issues)
+    let raw_peak: f64 = 0.0
+    let raw_bad: u64 = 0
+    for i in 0..raw.samples.len() {
+        let v = raw.samples[i].to_f64()
+        if !v.is_finite() {
+            raw_bad += 1
+        } else if v.abs() > raw_peak {
+            raw_peak = v.abs()
+        }
+    }
+    lim.max_raw_peak = raw_peak
+    lim.non_finite_count = std.num.max(lim.non_finite_count, raw_bad)
+    hosted.traces = raw.traces.clone()
+
+    let vcf_note = if is_rev2 {
+        "SSM2040 4x1nF diff-pair OTA + external res VCA (macromodel; hardware-validated: unverified)"
+    } else {
+        "CEM3320 4x300pF 100k current-mode integrator + Pin 8 res OTA (macromodel; hardware-validated: unverified)"
+    }
+    let vco_note = if is_rev2 {
+        "SSM2030 reset pulse width (4us), diode-rounded tri & hard-sync recovery"
+    } else {
+        "CEM3340 fast reset pulse (1.5us), clean PWM & crisp hard-sync recovery"
+    }
+    let eg_note = if is_rev2 {
+        "SSM2050 5V RC timing capacitor (1.18x charge knee) with partial-charge retrigger"
+    } else {
+        "CEM3310 5V RC timing capacitor (1.33x charge knee) with partial-charge retrigger"
+    }
+    let vca_note = if is_rev2 {
+        "SSM2020 OTA VCA (4.5V linear range) + voice card summing bus"
+    } else {
+        "CEM3360 linearized OTA VCA (8.5V linear range) + voice card summing bus"
+    }
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim,
+        solver: agg_solver,
+        profile,
+        blocks: [
+            retake.instruments.circuit.BlockTag.new("vco", .CircuitDerived, vco_note),
+            retake.instruments.circuit.BlockTag.new("poly_mod", .CircuitDerived, "1 V/oct Poly-Mod CV summing nodes (Osc B + Filter EG)"),
+            retake.instruments.circuit.BlockTag.new("vcf", .CircuitDerived, vcf_note),
+            retake.instruments.circuit.BlockTag.new("envelope", .CircuitDerived, eg_note),
+            retake.instruments.circuit.BlockTag.new("vca_bus", .CircuitDerived, vca_note),
+            retake.instruments.circuit.BlockTag.new("host_stage", .Approximation, "Retake host gain, stereo spread & soft-knee limiter"),
+        ],
+        volts_per_unit: NOMINAL_AUDIO_VOLTS,
+    }
+}
+
+/// Opt-in Retake-compatible entry point returning the hosted `Sound` with named traces.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.engine.Sound {
+    play_model_output(t, p, profile).hosted
+}

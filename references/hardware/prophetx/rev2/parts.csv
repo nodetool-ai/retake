@@ -1,0 +1,11 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+U478_etc,SSM2040,4-pole inverting OTA VCF IC,unverified,IC lot spread,26.85,Circuit-derived (S2 Fig. 9) / Approximation (internal spread),fixed,5x per PCB 4 voice board; unlinearized NPN diff pairs (2*V_T = 51.7 mV at 300 K)
+C_P1..C_P4,Polystyrene capacitor,1000 pF (1.0 nF),unverified,+-2.5%,26.85,Circuit-derived (S2 Fig. 9),fixed,Standard SSM2040 integrating capacitors on Rev 2 voice board
+GAMMA_IN,Input resistor divider,0.022 (approx 1:45),unverified,+-5%,26.85,Approximation (S3),fitted,Attenuates voice audio into SSM2040 unlinearized diff pair
+R_BUF,Emitter-follower input load,1.2 MOhm,unverified,est.,26.85,Approximation,fitted,Internal emitter-follower buffer load impedance per pole
+I_SINK_EF,Emitter-follower sink current,500 uA,unverified,datasheet nominal,26.85,Approximation,fixed,Internal buffer sink current contributing subtle asymmetric slew/clipping
+V_ASYM_STAGE,Alternating stage offset,11 mV,unverified,macro-model,26.85,Approximation,fitted,Captures alternating-polarity even-order distortion across 4 inverting stages
+U_RES_VCA,SSM2020 (half) / ext VCA,External resonance VCA,unverified,IC lot spread,26.85,Approximation,fixed,External resonance return with softer clipping knee (~1.4 V) than CEM3320
+U_VCO,SSM2030,VCO IC (2 per voice),unverified,IC lot spread,26.85,Approximation,fixed,Rev 2 oscillators; distinct from Rev 3 CEM3340
+U_EG,SSM2050,ADSR EG IC (2 per voice),unverified,IC lot spread,26.85,Approximation,fixed,Rev 2 envelope generators; distinct from Rev 3 CEM3310
+U_OPAMP,TL082 / TL072 / LF353,Dual JFET op-amp,unverified,standard,26.85,Circuit-derived (S1),fixed,Audio buffering; mixing; and CV summing on Rev 2 PCB 4

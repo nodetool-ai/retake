@@ -1,0 +1,427 @@
+namespace retake.instruments.circuit
+
+// Physical SI-unit circuit device primitives with exact analytic derivatives:
+// - Linear resistors & conductances
+// - Trapezoidal companion capacitor & inductor models
+// - Overflow-safe C1-smooth Shockley diode & antiparallel diode pair
+// - BJT forward-active & coupled Ebers-Moll junctions
+// - Differential transistor pair (ideal tanh and emitter-degenerated) & OTA
+
+/// Boltzmann constant (J / K, exact SI 2019).
+pub const K_BOLTZMANN: f64 = 1.380649e-23
+/// Elementary charge (C, exact SI 2019).
+pub const Q_ELECTRON: f64 = 1.602176634e-19
+/// Nominal operating temperature (K) = 27.0 C.
+pub const T_NOMINAL: f64 = 300.15
+/// Nominal thermal voltage V_T = kT / q (~25.8649 mV at 300.15 K).
+pub const VT_NOMINAL: f64 = K_BOLTZMANN * T_NOMINAL / Q_ELECTRON
+
+/// Exponential linearization knee for PN junctions (prevents overflow while staying C1 exact).
+const EXP_KNEE: f64 = 40.0
+const EXP_KNEE_VAL: f64 = 2.3538526683701998e17 // exp(40.0)
+
+/// Thermal voltage V_T = kT / q in Volts for temperature `temp_k` (clamped to [200 K, 450 K]).
+@inline
+pub fn thermal_voltage(temp_k: f64) -> f64 {
+    K_BOLTZMANN * std.f64.clamp(temp_k, 200.0, 450.0) / Q_ELECTRON
+}
+
+/// Two-terminal current `i` (Amps) and analytic conductance `g = di/dv` (Siemens).
+@derive(Copy)
+pub struct IV {
+    pub i: f64 = 0.0,
+    pub g: f64 = 0.0,
+}
+
+/// Differential-pair currents and analytic transconductance `g_diff = d(i_diff)/d(v_diff)`.
+/// Note: `d(i_c1)/d(v_diff) = +0.5 * g_diff` and `d(i_c2)/d(v_diff) = -0.5 * g_diff`.
+@derive(Copy)
+pub struct DiffPairIV {
+    pub i_c1: f64 = 0.0,
+    pub i_c2: f64 = 0.0,
+    pub i_diff: f64 = 0.0,
+    pub g_diff: f64 = 0.0,
+}
+
+/// Coupled Ebers-Moll BJT terminal currents (A) and analytic Jacobian partials (S).
+/// Sign convention (NPN): `i_c` enters collector, `i_b` enters base, `i_e = i_c + i_b` leaves emitter.
+/// Partial derivatives:
+/// - `d(i_c)/d(v_be) = g_m`, `d(i_c)/d(v_bc) = -g_bc_c`
+/// - `d(i_b)/d(v_be) = g_be`, `d(i_b)/d(v_bc) = g_bc`
+@derive(Copy)
+pub struct BjtEbersMollIV {
+    pub i_c: f64 = 0.0,
+    pub i_b: f64 = 0.0,
+    pub i_e: f64 = 0.0,
+    pub g_m: f64 = 0.0,
+    pub g_be: f64 = 0.0,
+    pub g_bc: f64 = 0.0,
+    pub g_bc_c: f64 = 0.0,
+}
+
+// ============================================================================
+// Linear Passive Primitives
+// ============================================================================
+
+/// Linear resistor current from `v_pos` to `v_neg` (Amps) and conductance `1 / R` (Siemens).
+@inline
+pub fn resistor_iv(v_pos: f64, v_neg: f64, r_ohm: f64) -> IV {
+    let g = 1.0 / std.f64.max(r_ohm, 1.0e-12)
+    IV { i: (v_pos - v_neg) * g, g }
+}
+
+/// Linear conductance current from `v_pos` to `v_neg` (Amps).
+@inline
+pub fn conductance_iv(v_pos: f64, v_neg: f64, g_siemens: f64) -> IV {
+    IV { i: (v_pos - v_neg) * g_siemens, g: g_siemens }
+}
+
+/// Trapezoidal companion model for a capacitor `C` (Farads).
+/// Current `i[n]` is positive into the positive terminal:
+///   `i[n] = (2C / h) * (v[n] - v[n-1]) - i[n-1]`
+/// Conductance `g_eq = 2C / h`, Norton history current `i_eq = -g_eq * v[n-1] - i[n-1]`.
+/// Call `commit` ONLY after the nonlinear solver converges.
+@derive(Copy)
+pub struct CapCompanion {
+    pub c: f64,
+    pub v_prev: f64 = 0.0,
+    pub i_prev: f64 = 0.0,
+}
+
+/// Initializes a capacitor at a DC operating point (`v_prev = v_dc`, `i_prev = 0`).
+pub fn CapCompanion.new(c_farad: f64, v_dc: f64 = 0.0) -> CapCompanion {
+    CapCompanion { c: std.f64.max(c_farad, 0.0), v_prev: v_dc, i_prev: 0.0 }
+}
+
+/// Companion conductance `2C / h` (Siemens) for step size `h` (seconds).
+@inline
+pub fn CapCompanion.conductance(cap: CapCompanion, h: f64) -> f64 {
+    (2.0 * cap.c) / std.f64.max(h, 1.0e-15)
+}
+
+/// Equivalent Norton history source `i_eq` (Amps) such that `i[n] = g_eq * v[n] + i_eq`.
+@inline
+pub fn CapCompanion.history_current(cap: CapCompanion, h: f64) -> f64 {
+    let g = cap.conductance(h)
+    -g * cap.v_prev - cap.i_prev
+}
+
+/// Evaluates capacitor current `i[n]` and conductance `g_eq = 2C / h` at candidate voltage `v_now`.
+@inline
+pub fn CapCompanion.eval(cap: CapCompanion, v_now: f64, h: f64) -> IV {
+    let g = cap.conductance(h)
+    let i = g * (v_now - cap.v_prev) - cap.i_prev
+    IV { i, g }
+}
+
+/// Commits converged voltage `v_now` and updates trapezoidal current history `i_prev`.
+@inline
+pub fn CapCompanion.commit(mut cap: CapCompanion, v_now: f64, h: f64) {
+    let g = cap.conductance(h)
+    cap.i_prev = retake.instruments.flush_denormal(g * (v_now - cap.v_prev) - cap.i_prev)
+    cap.v_prev = retake.instruments.flush_denormal(v_now)
+}
+
+/// Trapezoidal companion model for an inductor `L` (Henries):
+///   `v[n] = (2L / h) * (i[n] - i[n-1]) - v[n-1]`
+///   => `i[n] = (h / (2L)) * (v[n] + v[n-1]) + i[n-1]`
+/// Useful for LC scanner delay lines and transformer magnetizing inductances.
+@derive(Copy)
+pub struct IndCompanion {
+    pub l: f64,
+    pub v_prev: f64 = 0.0,
+    pub i_prev: f64 = 0.0,
+}
+
+/// Initializes an inductor at a DC operating point (`v_prev = 0`, `i_prev = i_dc`).
+pub fn IndCompanion.new(l_henry: f64, i_dc: f64 = 0.0) -> IndCompanion {
+    IndCompanion { l: std.f64.max(l_henry, 1.0e-15), v_prev: 0.0, i_prev: i_dc }
+}
+
+/// Companion conductance `h / (2L)` (Siemens).
+@inline
+pub fn IndCompanion.conductance(ind: IndCompanion, h: f64) -> f64 {
+    std.f64.max(h, 1.0e-15) / (2.0 * ind.l)
+}
+
+/// Evaluates inductor current `i[n]` and conductance `h / (2L)` at candidate voltage `v_now`.
+@inline
+pub fn IndCompanion.eval(ind: IndCompanion, v_now: f64, h: f64) -> IV {
+    let g = ind.conductance(h)
+    let i = g * (v_now + ind.v_prev) + ind.i_prev
+    IV { i, g }
+}
+
+/// Commits converged voltage `v_now` and updates trapezoidal current history.
+@inline
+pub fn IndCompanion.commit(mut ind: IndCompanion, v_now: f64, h: f64) {
+    let g = ind.conductance(h)
+    ind.i_prev = retake.instruments.flush_denormal(g * (v_now + ind.v_prev) + ind.i_prev)
+    ind.v_prev = retake.instruments.flush_denormal(v_now)
+}
+
+// ============================================================================
+// Overflow-Safe Exponential Helper & Semiconductor Junctions
+// ============================================================================
+
+/// Returns `(exp_safe(x), d/dx exp_safe(x))` matching `exp(x)` identically for `x <= EXP_KNEE`
+/// and extending C1-linearly above `EXP_KNEE` so Newton iterates never overflow to Inf/NaN.
+@inline
+priv fn exp_c1(x: f64) -> (f64, f64) {
+    if x <= EXP_KNEE {
+        let e = x.exp()
+        (e, e)
+    } else {
+        let e = EXP_KNEE_VAL * (1.0 + (x - EXP_KNEE))
+        (e, EXP_KNEE_VAL)
+    }
+}
+
+/// Exact overflow-safe `(tanh(x), sech^2(x))` using IEEE double precision.
+@inline
+pub fn tanh_sech2(x: f64) -> (f64, f64) {
+    let ax = x.abs()
+    if ax >= 18.0 {
+        let t: f64 = if x >= 0.0 { 1.0 } else { -1.0 }
+        let s2 = 4.0 * (-2.0 * ax).exp()
+        (t, s2)
+    } else {
+        let t = x.tanh()
+        let s2 = 1.0 - t * t
+        (t, s2)
+    }
+}
+
+/// Silicon signal diode parameters (defaults: 1N4148 nominal model).
+@derive(Copy)
+pub struct DiodeParams {
+    pub i_s: f64 = 2.52e-9,
+    pub n: f64 = 1.752,
+    pub v_t: f64 = VT_NOMINAL,
+    pub g_min: f64 = 1.0e-12,
+}
+
+/// Shockley diode current `i = I_s * (exp(v / (n * V_T)) - 1) + g_min * v` and analytic `di/dv`.
+@inline
+pub fn diode_iv(v: f64, p: DiodeParams) -> IV {
+    let inv_nvt = 1.0 / std.f64.max(p.n * p.v_t, 1.0e-9)
+    let (e, de) = exp_c1(v * inv_nvt)
+    IV {
+        i: p.i_s * (e - 1.0) + p.g_min * v,
+        g: p.i_s * inv_nvt * de + p.g_min,
+    }
+}
+
+/// Anti-parallel matched diode pair: `i = I_s * (exp(v/nVt) - exp(-v/nVt)) + g_min * v`.
+@inline
+pub fn antiparallel_diodes_iv(v: f64, p: DiodeParams) -> IV {
+    let inv_nvt = 1.0 / std.f64.max(p.n * p.v_t, 1.0e-9)
+    let (ep, dep) = exp_c1(v * inv_nvt)
+    let (em, dem) = exp_c1(-v * inv_nvt)
+    IV {
+        i: p.i_s * (ep - em) + p.g_min * v,
+        g: p.i_s * inv_nvt * (dep + dem) + p.g_min,
+    }
+}
+
+/// Small-signal BJT parameters (defaults: matched NPN such as CA3046 / 2N3904 class).
+@derive(Copy)
+pub struct BjtParams {
+    pub i_s: f64 = 1.0e-14,
+    pub beta_f: f64 = 200.0,
+    pub beta_r: f64 = 2.0,
+    pub n_f: f64 = 1.0,
+    pub n_r: f64 = 1.0,
+    pub v_t: f64 = VT_NOMINAL,
+    pub g_min: f64 = 1.0e-12,
+}
+
+/// Forward-active BJT collector current `i_c(v_be)` and transconductance `g_m = d(i_c)/d(v_be)`.
+@inline
+pub fn bjt_forward_iv(v_be: f64, p: BjtParams) -> IV {
+    let inv_nvt = 1.0 / std.f64.max(p.n_f * p.v_t, 1.0e-9)
+    let (e, de) = exp_c1(v_be * inv_nvt)
+    IV {
+        i: p.i_s * (e - 1.0) + p.g_min * v_be,
+        g: p.i_s * inv_nvt * de + p.g_min,
+    }
+}
+
+/// Coupled Ebers-Moll NPN BJT evaluation across forward-active, saturation, cutoff, and reverse modes.
+@inline
+pub fn bjt_ebers_moll(v_be: f64, v_bc: f64, p: BjtParams) -> BjtEbersMollIV {
+    let inv_f = 1.0 / std.f64.max(p.n_f * p.v_t, 1.0e-9)
+    let inv_r = 1.0 / std.f64.max(p.n_r * p.v_t, 1.0e-9)
+    let (ef, def) = exp_c1(v_be * inv_f)
+    let (er, der) = exp_c1(v_bc * inv_r)
+
+    let i_f = p.i_s * (ef - 1.0)
+    let i_r = p.i_s * (er - 1.0)
+    let g_f = p.i_s * inv_f * def
+    let g_r = p.i_s * inv_r * der
+
+    let inv_bf = 1.0 / std.f64.max(p.beta_f, 1.0e-6)
+    let inv_br = 1.0 / std.f64.max(p.beta_r, 1.0e-6)
+
+    let i_c = (i_f - i_r) - i_r * inv_br + p.g_min * (v_be - v_bc)
+    let i_b = i_f * inv_bf + i_r * inv_br + p.g_min * (v_be + v_bc)
+    let i_e = i_c + i_b
+
+    BjtEbersMollIV {
+        i_c,
+        i_b,
+        i_e,
+        g_m: g_f + p.g_min,
+        g_be: g_f * inv_bf + p.g_min,
+        g_bc: g_r * inv_br + p.g_min,
+        g_bc_c: g_r * (1.0 + inv_br) + p.g_min,
+    }
+}
+
+// ============================================================================
+// Differential Pair & OTA Primitives
+// ============================================================================
+
+/// Ideal matched BJT differential pair:
+///   `i_diff = i_tail * tanh(v_diff / (2 * n * v_t))`
+///   `i_c1 = 0.5 * (i_tail + i_diff)`, `i_c2 = 0.5 * (i_tail - i_diff)`
+///   `g_diff = d(i_diff)/d(v_diff) = (i_tail / (2 * n * v_t)) * sech^2(...)`
+@inline
+pub fn diff_pair_iv(v_diff: f64, i_tail: f64, n: f64 = 1.0, v_t: f64 = VT_NOMINAL) -> DiffPairIV {
+    let inv_2nvt = 1.0 / std.f64.max(2.0 * n * v_t, 1.0e-9)
+    let (t, s2) = tanh_sech2(v_diff * inv_2nvt)
+    let i_diff = i_tail * t
+    let g_diff = i_tail * inv_2nvt * s2
+    DiffPairIV {
+        i_c1: 0.5 * (i_tail + i_diff),
+        i_c2: 0.5 * (i_tail - i_diff),
+        i_diff,
+        g_diff,
+    }
+}
+
+/// Emitter-degenerated matched differential pair with resistance `r_e_each` on each emitter
+/// (equivalent to `2 * r_e_each` between emitters):
+///   `v_j + r_e_each * i_tail * tanh(v_j / (2 * n * v_t)) = v_diff`
+/// Solves the strictly monotonic scalar equation to machine precision and returns the exact
+/// implicit derivative `g_diff = g_j / (1 + r_e_each * g_j)`.
+pub fn diff_pair_degen_iv(
+    v_diff: f64,
+    i_tail: f64,
+    r_e_each: f64,
+    n: f64 = 1.0,
+    v_t: f64 = VT_NOMINAL,
+) -> DiffPairIV {
+    if r_e_each <= 0.0 || i_tail <= 0.0 {
+        return diff_pair_iv(v_diff, i_tail, n, v_t)
+    }
+    let scale = std.f64.max(2.0 * n * v_t, 1.0e-9)
+    let inv_scale = 1.0 / scale
+    // Initial guess from asymptotic/small-signal blend
+    let gm0 = i_tail * inv_scale
+    let v_j = v_diff / (1.0 + r_e_each * gm0)
+    // Bracketed Newton on strictly increasing f(v_j) = v_j + r_e_each * i_tail * tanh(v_j / scale) - v_diff
+    for _ in 0..10u64 {
+        let (t, s2) = tanh_sech2(v_j * inv_scale)
+        let f = v_j + r_e_each * i_tail * t - v_diff
+        if f.abs() <= 1.0e-14 * (1.0 + v_diff.abs()) { break }
+        let df = 1.0 + r_e_each * i_tail * inv_scale * s2
+        let dv = f / df
+        v_j = v_j - dv
+        if dv.abs() <= 1.0e-14 * (1.0 + v_j.abs()) { break }
+    }
+    let (t, s2) = tanh_sech2(v_j * inv_scale)
+    let i_diff = i_tail * t
+    let g_j = i_tail * inv_scale * s2
+    let g_diff = g_j / (1.0 + r_e_each * g_j)
+    DiffPairIV {
+        i_c1: 0.5 * (i_tail + i_diff),
+        i_c2: 0.5 * (i_tail - i_diff),
+        i_diff,
+        g_diff,
+    }
+}
+
+/// Operational Transconductance Amplifier (OTA) cell parameters (e.g. CA3080, LM13700, IR3109, SSM2040, CEM3320).
+@derive(Copy)
+pub struct OtaParams {
+    /// Control / tail current I_abc (Amps).
+    pub i_abc: f64 = 100.0e-6,
+    /// Effective ideality / input-linearization factor (1.0 = bare BJT diff pair, >1 for diode-linearized input).
+    pub n: f64 = 1.0,
+    /// Thermal voltage V_T (Volts).
+    pub v_t: f64 = VT_NOMINAL,
+    /// Input offset voltage (Volts) for component mismatch / asymmetry.
+    pub v_os: f64 = 0.0,
+    /// Per-emitter degeneration resistance (Ohms; 0 for bare diff pair).
+    pub r_e_each: f64 = 0.0,
+    /// Output gain multiplier (e.g. current-mirror gain; 1.0 nominal).
+    pub mirror_gain: f64 = 1.0,
+}
+
+/// Evaluates OTA output current `i_out(v_diff)` and analytic transconductance `d(i_out)/d(v_diff)`.
+@inline
+pub fn ota_iv(v_diff: f64, p: OtaParams) -> IV {
+    let dp = diff_pair_degen_iv(v_diff + p.v_os, p.i_abc, p.r_e_each, p.n, p.v_t)
+    IV { i: dp.i_diff * p.mirror_gain, g: dp.g_diff * p.mirror_gain }
+}
+
+// --- Core analytic-vs-finite-difference verification tests ---
+
+test "circuit devices analytic vs finite difference" {
+    let eps = 1.0e-7
+
+    // Resistor
+    let r_iv = resistor_iv(1.5, 0.25, 10000.0)
+    assert (r_iv.i - 1.25e-4).abs() < 1.0e-12
+    assert (r_iv.g - 1.0e-4).abs() < 1.0e-12
+
+    // Trapezoidal capacitor companion: i[n] = (2C/h)(v[n] - v[n-1]) - i[n-1]
+    let cap = CapCompanion.new(1.0e-9, 0.5)
+    let h = 1.0 / 192000.0
+    let c_ev = cap.eval(1.2, h)
+    let g_exp = 2.0 * 1.0e-9 / h
+    assert (c_ev.g - g_exp).abs() < 1.0e-12
+    assert (c_ev.i - g_exp * (1.2 - 0.5)).abs() < 1.0e-12
+    cap.commit(1.2, h)
+    let c_ev2 = cap.eval(1.2, h)
+    assert (c_ev2.i + c_ev.i).abs() < 1.0e-12
+
+    // Diode derivative vs central finite difference across bias points
+    let dp = DiodeParams {}
+    let vs: [f64; 4] = [-0.5, 0.0, 0.45, 0.65]
+    for k in 0..4u64 {
+        let v = vs[k]
+        let ev = diode_iv(v, dp)
+        let fd = (diode_iv(v + eps, dp).i - diode_iv(v - eps, dp).i) / (2.0 * eps)
+        let rel = (ev.g - fd).abs() / std.f64.max(ev.g.abs(), 1.0e-12)
+        assert rel < 1.0e-5
+    }
+
+    // Differential pair (bare and degenerated) vs central finite difference
+    let tail = 200.0e-6
+    let d_vs: [f64; 4] = [-0.08, -0.02, 0.0, 0.05]
+    for k in 0..4u64 {
+        let v = d_vs[k]
+        let bare = diff_pair_iv(v, tail)
+        let fd_b = (diff_pair_iv(v + eps, tail).i_diff - diff_pair_iv(v - eps, tail).i_diff) / (2.0 * eps)
+        assert (bare.g_diff - fd_b).abs() / std.f64.max(bare.g_diff.abs(), 1.0e-12) < 1.0e-6
+
+        let deg = diff_pair_degen_iv(v, tail, 150.0)
+        let fd_d = (diff_pair_degen_iv(v + eps, tail, 150.0).i_diff - diff_pair_degen_iv(v - eps, tail, 150.0).i_diff) / (2.0 * eps)
+        assert (deg.g_diff - fd_d).abs() / std.f64.max(deg.g_diff.abs(), 1.0e-12) < 1.0e-6
+        if v == 0.0 {
+            assert deg.g_diff < bare.g_diff
+        }
+    }
+
+    // Ebers-Moll BJT partial derivatives vs finite difference
+    let bp = BjtParams {}
+    let vbe = 0.62
+    let vbc = -1.5
+    let em = bjt_ebers_moll(vbe, vbc, bp)
+    let fd_gm = (bjt_ebers_moll(vbe + eps, vbc, bp).i_c - bjt_ebers_moll(vbe - eps, vbc, bp).i_c) / (2.0 * eps)
+    let fd_gbe = (bjt_ebers_moll(vbe + eps, vbc, bp).i_b - bjt_ebers_moll(vbe - eps, vbc, bp).i_b) / (2.0 * eps)
+    assert (em.g_m - fd_gm).abs() / std.f64.max(em.g_m.abs(), 1.0e-12) < 1.0e-5
+    assert (em.g_be - fd_gbe).abs() / std.f64.max(em.g_be.abs(), 1.0e-12) < 1.0e-5
+}

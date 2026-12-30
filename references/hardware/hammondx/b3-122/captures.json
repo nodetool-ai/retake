@@ -1,0 +1,85 @@
+{
+  "engine": "hammondx",
+  "revision": "b3-122",
+  "hardware_target": "Hammond B-3 (AO-28 Preamp + 91-wheel Generator + LC Scanner) & Leslie 122 Rotary Cabinet",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Hammond B-3 dry organ captures, AO-28/Leslie 122 electrical probes, or Leslie 122 acoustic microphone captures exist in this repository. All hardware entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 1.0,
+    "probe_node": "ao28_line_out (electrical) / leslie122_mic_lr (acoustic)",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 16,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_hammondx_b3_122",
+      "script": "references/hardware/offline/hammondx_b3_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "fixtures": [
+        "lc_scanner_18section_tap_group_delay_and_mag",
+        "ao28_12ax7_12au7_koren_dc_operating_points",
+        "leslie_122_6550_operating_point",
+        "leslie_122_800hz_16ohm_crossover_response",
+        "tonewheel_60hz_gear_ratio_audit"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "b3_cal_dry_bus_drawbars_and_scanner",
+      "checksum": null,
+      "unit_id": "TBD_HAMMOND_B3_UNIT",
+      "revision": "B-3 AO-28 (60 Hz mains)",
+      "tuning": "60 Hz mains synchronous",
+      "patch_settings": "Isolated drawbars 1..9 at steps 1..8; shared-wheel 2-key tests; percussion 2nd/3rd fast/slow; scanner Off/V1-V3/C1-C3",
+      "stimulus": "Direct G-G balanced line tap (Leslie disconnected)",
+      "controller_timing": "10 key repeats per pitch for click statistics + 5 s scanner holds",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized balanced DI, loopback-calibrated",
+      "load": "600 Ohm balanced load",
+      "warm_up": "30 min tube & motor stabilization",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "leslie122_cal_electrical_and_stationary_mics",
+      "checksum": null,
+      "unit_id": "TBD_LESLIE_122_UNIT",
+      "revision": "Leslie 122 (6550 push-pull, 800 Hz crossover)",
+      "tuning": "N/A (cabinet test)",
+      "patch_settings": "Electrical amp-out & crossover-band taps into 16 Ohm dummy load; stationary horn/drum sweeps at 0/45/90/135/180 deg",
+      "stimulus": "Stepped sine + burst sag test + slow/fast rotor ramp-up/down",
+      "controller_timing": "Full 10 s speed transition captures",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized stereo matched mic pair + electrical tap",
+      "load": "16 Ohm speaker / dummy load",
+      "warm_up": "30 min",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "b3_122_val_heldout_mic_pos_and_speed_ramp",
+      "checksum": null,
+      "unit_id": "TBD_HAMMOND_B3_AND_LESLIE122",
+      "revision": "B-3 AO-28 + Leslie 122",
+      "tuning": "60 Hz mains synchronous",
+      "patch_settings": "Held-out microphone distance/angle, mid-chord slow->fast speed transition, jimmy_jazz and deep_purple_growl registrations",
+      "stimulus": "Played jazz/rock phrases + held chord during speed switch",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized",
+      "load": "Acoustic stereo capture",
+      "warm_up": "30 min",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

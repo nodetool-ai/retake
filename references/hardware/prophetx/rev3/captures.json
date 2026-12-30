@@ -1,0 +1,70 @@
+{
+  "engine": "prophetx",
+  "revision": "rev3",
+  "hardware_target": "Sequential Circuits Prophet-5 Rev 3 (CEM3320, PCB 4)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Prophet-5 Rev 3 recordings exist in this repository. All entries below are planned hardware capture protocols or deterministic offline reference simulation fixtures. Never treat missing captures as a hardware pass.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "vcf_in_sum / voice_out_raw",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_prophetx_rev3_bench",
+      "script": "references/hardware/offline/prophetx_filters_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "single_pole_dc_step_ac",
+        "four_pole_step_size_convergence_2x_4x_8x",
+        "four_pole_sweep_5_cutoffs_x_5_resonances",
+        "four_pole_overdrive_250hz_3_input_levels",
+        "four_pole_self_osc_onset"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "p5r3_cal_sweep_matrix",
+      "checksum": null,
+      "unit_id": "TBD_PROPHET5_REV3_UNIT",
+      "revision": "Rev 3.2/3.3 PCB 4",
+      "tuning": "A4=440Hz, auto-tuned after 30 min warm-up",
+      "patch_settings": "Osc A saw only, 5 cutoffs (250, 600, 1200, 2500, 5000 Hz) x 5 resonances (0, 25, 50, 75, 90%) x 3 drive levels (low/mid/high)",
+      "stimulus": "Direct VCF input sine sweep + steady 250 Hz sine at -30/-12/-2 dBu",
+      "controller_timing": "Static CV holds, 3 s per step",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm balanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "p5r3_val_heldout_polymod_and_drive",
+      "checksum": null,
+      "unit_id": "TBD_PROPHET5_REV3_UNIT",
+      "revision": "Rev 3.2/3.3 PCB 4",
+      "tuning": "A4=440Hz",
+      "patch_settings": "Held-out intermediate drive level (-6 dBu), held-out Poly-Mod depth (45%), sync_lead and cem3320_pluck",
+      "stimulus": "Played diagnostic MIDI sequences + single-voice saw/sync",
+      "controller_timing": "Gate 0.5 s / 1.5 s, repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm balanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

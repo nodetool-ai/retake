@@ -327,7 +327,13 @@ pub fn save_lanes(loaded: retake.song.Loaded, infos: Vec<SoundInfo>, move hits: 
         let file = "${song.lanes[i].id}.f32"
         if done[i].reused { reused += 1 }
         if !done[i].staged { retake.song.write_f32(std.path.join(out_dir, file), done[i].audio)? }
-        lanes.push(retake.song.RenderLane { id: song.lanes[i].id.clone(), name: song.lanes[i].name.clone(), file })
+        lanes.push(retake.song.RenderLane {
+            id: song.lanes[i].id.clone(),
+            name: song.lanes[i].name.clone(),
+            file,
+            bus: song.lanes[i].bus,
+            group: song.lanes[i].group.clone(),
+        })
     }
     for lane in done {
         for note in lane.notes {

@@ -129,3 +129,66 @@ pub fn bass808(t: retake.engine.Trigger) -> retake.engine.Sound {
     }
     out
 }
+
+pub struct Hat {
+    pub hp_hz: f64,
+    pub air_hz: f64,
+    pub decay: f64,
+    pub choke: f64,
+    pub width: f64,
+    pub metal: f64,
+    pub level: f64,
+}
+
+/// Modern electronic hi-hat and shaker: 24 dB/oct high-passed air, optional metallic
+/// upper partials, controlled stereo width, and gate-aware choke for open hats.
+pub fn hat(t: retake.engine.Trigger, p: Hat) -> retake.engine.Sound {
+    let is_open = p.choke < p.decay - 0.001
+    let dur = if is_open { std.f64.max(5.0 * p.decay, t.gate + 6.0 * p.choke) } else { 5.5 * p.decay + 0.02 }
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let rng = retake.engine.Rng.new(t.seed)
+    let hpl1 = retake.instruments.Biquad {}
+    let hpl2 = retake.instruments.Biquad {}
+    let hpr1 = retake.instruments.Biquad {}
+    let hpr2 = retake.instruments.Biquad {}
+    let airl = retake.instruments.Biquad {}
+    let airr = retake.instruments.Biquad {}
+    hpl1.set_highpass(p.hp_hz, 0.72)
+    hpl2.set_highpass(p.hp_hz, 0.72)
+    hpr1.set_highpass(p.hp_hz, 0.72)
+    hpr2.set_highpass(p.hp_hz, 0.72)
+    airl.set_bandpass(p.air_hz, 0.82)
+    airr.set_bandpass(p.air_hz * 1.04, 0.82)
+    let env: f64 = 1.0
+    let tick: f64 = 1.0
+    let fall = decay(p.decay)
+    let choke = decay(p.choke)
+    let click_fall = decay(0.0025)
+    let p1: f64 = 0.0
+    let p2: f64 = 0.0
+    let w1 = std.f64.TAU * 8560.0 * retake.instruments.INV_RATE
+    let w2 = std.f64.TAU * 12680.0 * retake.instruments.INV_RATE
+    let vel = std.f64.clamp(t.gain, 0.0, 1.0)
+    let atk_frames = if is_open { 32.0 } else { 16.0 }
+    for i in 0..out.frames() {
+        let sec = i.to_f64() * retake.instruments.INV_RATE
+        let atk = std.f64.min(1.0, i.to_f64() / atk_frames)
+        let nl = rng.noise()
+        let nr = if p.width > 0.0 { rng.noise() } else { nl }
+        let sl = hpl2.process(hpl1.process(nl)) * 0.72 + airl.process(nl) * 0.52
+        let sr = if p.width > 0.0 { hpr2.process(hpr1.process(nr)) * 0.72 + airr.process(nr) * 0.52 } else { sl }
+        let mid = 0.5 * (sl + sr)
+        let side = 0.5 * (sl - sr) * p.width
+        p1 += w1
+        p2 += w2
+        let ring = p.metal * (p1.sin() * 0.58 + p2.sin() * 0.42) * (0.35 + 0.65 * tick)
+        let gain_env = env * atk * p.level * (1.0 + 0.45 * tick * (if is_open { 0.0 } else { 1.0 }))
+        let l = (mid + side + ring) * gain_env
+        let r = (mid - side - ring * (if p.width > 0.0 { 0.35 } else { -1.0 })) * gain_env
+        out.set(i, output(l, t.gain), output(r, t.gain))
+        out.trace("level", "", i, env * vel)
+        env *= if is_open && sec >= t.gate { choke } else { fall }
+        tick *= click_fall
+    }
+    out
+}

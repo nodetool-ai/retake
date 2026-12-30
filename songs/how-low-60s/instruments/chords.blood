@@ -29,11 +29,15 @@ pub fn pad(t: retake.engine.Trigger) -> retake.engine.Sound {
     }
     bands(mut e, 0.45, true)
     let strings = retake.instruments.junox.play(t, retake.instruments.junox.warm_strings())
-    let glass = retake.instruments.grainy.play(t, retake.instruments.grainy.Patch {
-        env_attack: 0.21, env_release: 0.36, sub_level: 0.0, ..retake.instruments.grainy.glass_cathedral()
+    // Let the saws speak first, then scan Bloom and Chime over two beats.
+    let glass = retake.instruments.fablesynth.play(t, retake.instruments.fablesynth.Patch {
+        env1: retake.instruments.fablesynth.EnvPatch { a: 0.19, d: 0.65, s: 0.72, r: 0.19 },
+        env2: retake.instruments.fablesynth.EnvPatch { a: 2.0 * t.beat, d: 0.65, s: 0.38, r: 0.15 },
+        fx_chorus_on: false,
+        ..retake.instruments.fablesynth.glass_morph()
     })
     let bed = layer(finish(move e), strings, 0.55, 0.39)
-    layer(move bed, glass, 1.0, 0.45)
+    layer(move bed, glass, 1.0, 0.65)
 }
 
 /// Electric piano chord.
@@ -78,10 +82,40 @@ pub fn bell(t: retake.engine.Trigger) -> retake.engine.Sound {
         tone(mut e, Patch { wave: 0, a: 0.002, d: decay[k], s: 0.0, r: 0.085, g: gains[k], pan }, 0.0, pitch, dur, 1.0)
     }
     bands(mut e, 0.45, true)
-    let strike = retake.instruments.prophetx.play(t, retake.instruments.prophetx.Patch {
-        amp_release: 0.22, ..retake.instruments.prophetx.poly_mod_bell()
+    // A brief octave glint above the longer, beating bell modes.
+    let strike = retake.instruments.fablesynth.play(t, retake.instruments.fablesynth.Patch {
+        env1: retake.instruments.fablesynth.EnvPatch { a: 0.003, d: 0.29, s: 0.0, r: 0.12 },
+        env2: retake.instruments.fablesynth.EnvPatch { a: 0.002, d: 0.13, s: 0.0, r: 0.08 },
+        ..retake.instruments.fablesynth.crystal_pluck()
     })
     layer(finish(move e), strike, 0.84, 0.89)
+}
+
+/// Trap chords. A hard-sync sweep bites through the attack while the detuned saw holds pitch.
+pub fn pluck(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.fablesynth.play(t, retake.instruments.fablesynth.Patch {
+        osc_a: retake.instruments.fablesynth.OscPatch {
+            table: retake.instruments.fablesynth.TABLE_PRIME, pos: 0.66, unison: 5, detune: 0.26, spread: 0.85, level: 0.85
+        },
+        osc_b: retake.instruments.fablesynth.OscPatch {
+            table: retake.instruments.fablesynth.TABLE_PRIME, pos: 0.69, fine: -7.0, level: 0.61,
+            warp: retake.instruments.fablesynth.WARP_SYNC, warp_amt: 0.19
+        },
+        filter1: retake.instruments.fablesynth.FilterPatch { cutoff: 2650.0, res: 0.19, env: 0.38, key: 0.25, drive: 0.32 },
+        env1: retake.instruments.fablesynth.EnvPatch { a: 0.0015, d: 0.44, s: 0.42, r: 0.33 },
+        env2: retake.instruments.fablesynth.EnvPatch { a: 0.002, d: 0.185, s: 0.0, r: 0.06 },
+        mod1: retake.instruments.fablesynth.ModRoute {
+            src: retake.instruments.fablesynth.SRC_MOD_ENV, dst: retake.instruments.fablesynth.DST_B_WARP, amt: 0.52
+        },
+        mod2: retake.instruments.fablesynth.ModRoute {
+            src: retake.instruments.fablesynth.SRC_MOD_ENV, dst: retake.instruments.fablesynth.DST_B_LVL, amt: 0.32
+        },
+        mod3: retake.instruments.fablesynth.ModRoute {
+            src: retake.instruments.fablesynth.SRC_MOD_ENV, dst: retake.instruments.fablesynth.DST_PITCH, amt: 0.022
+        },
+        fx_drive_on: true, fx_drive_type: 2, fx_drive_amt: 0.64, fx_drive_mix: 0.43,
+        output_gain: 0.62,
+    })
 }
 
 /// Saw walls that breathe. `rate` is the swells per beat; the filter moves between two cutoffs.

@@ -588,3 +588,655 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
     }
     out
 }
+
+// ============================================================================
+// Component-Modelled Minimoog Model D Engine (Opt-In `play_model`)
+// ============================================================================
+// Audited 4-stage transistor ladder (Board 4, 4x C = 68 nF polyester film capacitors,
+// matched differential BJT pairs, finite beta stage loading, R_out = 1 MOhm buffer load,
+// inverting emphasis return with natural bass loss) driven by `ModelDMixer` and optional
+// `ExtFeedbackPath`. Legacy `play(t, patch)` above is 100% frozen and unchanged.
+
+/// Nominal Board 4 ladder stage capacitor (0.068 uF = 68 nF).
+pub const C_LADDER_NOM: f64 = 68.0e-9
+/// Nominal Board 4 differential output buffer input impedance loading C4 (1 MOhm).
+pub const R_LADDER_OUT_LOAD_NOM: f64 = 1.0e6
+/// Nominal Board 4 differential output amplifier gain (V/V, converts ~mV v_C4 to ~V VCA input).
+pub const A_LADDER_DIFF_NOM: f64 = 22.0
+
+/// Solver path selector for validating the fast reduced ladder solver against the
+/// coupled full 4x4 Jacobian reference solver.
+@derive(Copy, std.Eq)
+pub enum LadderSolverMode {
+    /// Exploits the exact arrow/bidiagonal-plus-corner sparsity of the 4-stage ladder Jacobian.
+    Reduced,
+    /// Explicitly stamps and solves the dense 4x4 `circuit.Jacobian` via `circuit.solve_linear`.
+    FullJacobian,
+}
+
+/// Audited 4-stage Minimoog Model D transistor ladder filter where each state (`v1..v4`)
+/// is a physical differential capacitor voltage in Volts across its 68 nF stage capacitor.
+@derive(Copy)
+pub struct ModelDLadder {
+    pub c1: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion { c: C_LADDER_NOM, v_prev: 0.0, i_prev: 0.0 },
+    pub c2: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion { c: C_LADDER_NOM, v_prev: 0.0, i_prev: 0.0 },
+    pub c3: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion { c: C_LADDER_NOM, v_prev: 0.0, i_prev: 0.0 },
+    pub c4: retake.instruments.circuit.CapCompanion = retake.instruments.circuit.CapCompanion { c: C_LADDER_NOM, v_prev: 0.0, i_prev: 0.0 },
+    /// Physical differential capacitor voltages (Volts).
+    pub v1: f64 = 0.0,
+    pub v2: f64 = 0.0,
+    pub v3: f64 = 0.0,
+    pub v4: f64 = 0.0,
+    /// Thermal voltage V_T = k_B * T / q (Volts).
+    pub vt: f64 = retake.instruments.circuit.VT_NOMINAL,
+    /// Common-base current transfer alpha_F = beta_F / (beta_F + 1) per stage.
+    pub alpha_f: f64 = 0.9950248756218906,
+    /// Differential output stage load conductance G_out = 1 / R_out_load (Siemens) on C4.
+    pub g_out_load: f64 = 1.0e-6,
+    /// Differential output amplifier voltage gain (V/V).
+    pub a_diff: f64 = A_LADDER_DIFF_NOM,
+    /// Last computed standing ladder bias current I_bias (Amps), exposed to mixer input load.
+    pub i_bias_last: f64 = 44.0e-6,
+    /// Solver mode (`Reduced` or `FullJacobian`).
+    pub mode: LadderSolverMode = .Reduced,
+    /// Cumulative solver convergence, damping, retry, and failure telemetry.
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+    /// Independent thermal noise RNG stream.
+    pub rng: retake.engine.Rng = retake.engine.Rng { state: 1 },
+}
+
+/// Constructs an audited Model D 4-stage ladder from a shared `ModelProfile`.
+pub fn ModelDLadder.from_profile(
+    profile: retake.instruments.circuit.ModelProfile,
+    voice_idx: u64,
+    event_seed: u64,
+    mode: LadderSolverMode = .Reduced,
+) -> ModelDLadder {
+    let vt = retake.instruments.circuit.thermal_voltage(profile.temp_kelvin)
+    let u = profile.unit_seed
+    let s = profile.tolerance_scale
+    let c1 = C_LADDER_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 201, 0.02, s)
+    let c2 = C_LADDER_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 202, 0.02, s)
+    let c3 = C_LADDER_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 203, 0.02, s)
+    let c4 = C_LADDER_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 204, 0.02, s)
+    let bf = BJT_BETA_F_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 205, 0.05, s)
+    let r_out = R_LADDER_OUT_LOAD_NOM * retake.instruments.circuit.component_spread(u, voice_idx, 206, 0.02, s)
+    let th_seed = retake.instruments.circuit.noise_stream_seed(u, event_seed, 300 + voice_idx)
+    ModelDLadder {
+        c1: retake.instruments.circuit.CapCompanion.new(c1, 0.0),
+        c2: retake.instruments.circuit.CapCompanion.new(c2, 0.0),
+        c3: retake.instruments.circuit.CapCompanion.new(c3, 0.0),
+        c4: retake.instruments.circuit.CapCompanion.new(c4, 0.0),
+        vt,
+        alpha_f: bf / (bf + 1.0),
+        g_out_load: 1.0 / r_out,
+        a_diff: A_LADDER_DIFF_NOM,
+        mode,
+        rng: retake.engine.Rng.new(th_seed),
+    }
+}
+
+/// Maps cutoff frequency `cutoff_hz` (Hz) at integration step `dt` (seconds) to the
+/// physical standing ladder bias current `I_bias` (Amps) using bilinear pre-warping:
+///   `omega_pre = (2 / dt) * tan(pi * f_c * dt)`, `I_bias = 4 * V_T * C_nom * omega_pre`.
+@inline
+pub fn ModelDLadder.cutoff_to_ibias(l: ModelDLadder, cutoff_hz: f64, dt: f64) -> f64 {
+    let f_max = 0.44 / dt
+    let fc = std.f64.clamp(cutoff_hz, 12.0, std.f64.min(22000.0, f_max))
+    let omega_pre = (2.0 / dt) * (retake.instruments.PI * fc * dt).tan()
+    let c_avg = 0.25 * (l.c1.c + l.c2.c + l.c3.c + l.c4.c)
+    std.f64.clamp(4.0 * l.vt * c_avg * omega_pre, 1.0e-7, 8.0e-3)
+}
+
+/// Maps front-panel Emphasis [0, 1] to inverting feedback loop gain `k_emp` in [0, 4.40].
+/// With nominal `alpha_f = 200/201`, self-oscillation onset occurs at `k_osc = 4 / alpha_f^4 ~= 4.081`
+/// (emphasis ~= 0.935), preserving authentic Moog bass loss `1 / (1 + k * alpha_f^4)` at DC.
+@inline
+pub fn model_d_emphasis_to_k(emphasis: f64) -> f64 {
+    let e = std.f64.clamp(emphasis, 0.0, 1.0)
+    e * (4.05 + 0.35 * e * e)
+}
+
+/// Evaluates the 4 physical capacitor KCL residuals (Amps) and stage conductances (Siemens).
+@inline
+priv fn ladder_eval_residuals(
+    l: ModelDLadder,
+    v1: f64, v2: f64, v3: f64, v4: f64,
+    v_in: f64, i_bias: f64, k_emp: f64,
+    gc1: f64, ieq1: f64,
+    gc2: f64, ieq2: f64,
+    gc3: f64, ieq3: f64,
+    gc4: f64, ieq4: f64,
+) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
+    let dp0 = retake.instruments.circuit.diff_pair_iv(v_in - k_emp * v4, i_bias, 1.0, l.vt)
+    let dp1 = retake.instruments.circuit.diff_pair_iv(v1, i_bias, 1.0, l.vt)
+    let dp2 = retake.instruments.circuit.diff_pair_iv(v2, i_bias, 1.0, l.vt)
+    let dp3 = retake.instruments.circuit.diff_pair_iv(v3, i_bias, 1.0, l.vt)
+    let dp4 = retake.instruments.circuit.diff_pair_iv(v4, i_bias, 1.0, l.vt)
+
+    let af = l.alpha_f
+    let f1 = gc1 * v1 + ieq1 - 0.5 * (af * dp0.i_diff - dp1.i_diff)
+    let f2 = gc2 * v2 + ieq2 - 0.5 * (af * dp1.i_diff - dp2.i_diff)
+    let f3 = gc3 * v3 + ieq3 - 0.5 * (af * dp2.i_diff - dp3.i_diff)
+    let f4 = (gc4 + l.g_out_load) * v4 + ieq4 - 0.5 * (af * dp3.i_diff - dp4.i_diff)
+
+    // Stage differential conductances g_m = 0.5 * d(i_diff)/dv
+    let g0 = 0.5 * dp0.g_diff
+    let g1 = 0.5 * dp1.g_diff
+    let g2 = 0.5 * dp2.g_diff
+    let g3 = 0.5 * dp3.g_diff
+    let g4 = 0.5 * dp4.g_diff
+    (f1, f2, f3, f4, g0, g1, g2, g3, g4)
+}
+
+/// Solves one trapezoidal step `h` of the 4-stage ladder using either the `Reduced`
+/// sparse solver or the `FullJacobian` dense 4x4 reference solver.
+/// Commits `c1..c4` companion histories ONLY upon convergence.
+priv fn ModelDLadder.step_single(
+    mut l: ModelDLadder,
+    v_in: f64,
+    i_bias: f64,
+    k_emp: f64,
+    h: f64,
+) -> (bool, u64, u64, f64) {
+    let gc1 = l.c1.conductance(h); let ieq1 = l.c1.history_current(h)
+    let gc2 = l.c2.conductance(h); let ieq2 = l.c2.history_current(h)
+    let gc3 = l.c3.conductance(h); let ieq3 = l.c3.history_current(h)
+    let gc4 = l.c4.conductance(h); let ieq4 = l.c4.history_current(h)
+
+    let v1 = l.v1; let v2 = l.v2; let v3 = l.v3; let v4 = l.v4
+    let i_scale = std.f64.max(i_bias, 1.0e-6)
+    let i_tol = 1.0e-10 * i_scale
+    let v_tol = 1.0e-9 * l.vt
+    let af = l.alpha_f
+    let damped_cnt: u64 = 0
+    let max_iters: u64 = 8
+
+    for iter in 0..max_iters {
+        let (f1, f2, f3, f4, g0, g1, g2, g3, g4) = ladder_eval_residuals(
+            l, v1, v2, v3, v4, v_in, i_bias, k_emp,
+            gc1, ieq1, gc2, ieq2, gc3, ieq3, gc4, ieq4
+        )
+        let res_norm = std.f64.max(
+            std.f64.max(f1.abs(), f2.abs()),
+            std.f64.max(f3.abs(), f4.abs())
+        )
+        if !res_norm.is_finite() {
+            return (false, iter + 1, damped_cnt, res_norm)
+        }
+        if res_norm <= i_tol {
+            l.v1 = retake.instruments.flush_denormal(v1)
+            l.v2 = retake.instruments.flush_denormal(v2)
+            l.v3 = retake.instruments.flush_denormal(v3)
+            l.v4 = retake.instruments.flush_denormal(v4)
+            l.c1.commit(l.v1, h)
+            l.c2.commit(l.v2, h)
+            l.c3.commit(l.v3, h)
+            l.c4.commit(l.v4, h)
+            return (true, iter, damped_cnt, res_norm / i_scale)
+        }
+
+        let d1 = gc1 + g1
+        let d2 = gc2 + g2
+        let d3 = gc3 + g3
+        let d4 = gc4 + l.g_out_load + g4
+        let b1 = af * g1
+        let b2 = af * g2
+        let b3 = af * g3
+        let c1_fb = af * k_emp * g0
+
+        let dv1: f64 = 0.0; let dv2: f64 = 0.0; let dv3: f64 = 0.0; let dv4: f64 = 0.0
+        if l.mode == .FullJacobian {
+            let jac = retake.instruments.circuit.Jacobian.zero(4)
+            jac.set(0, 0, d1);   jac.set(0, 3, c1_fb)
+            jac.set(1, 0, -b1);  jac.set(1, 1, d2)
+            jac.set(2, 1, -b2);  jac.set(2, 2, d3)
+            jac.set(3, 2, -b3);  jac.set(3, 3, d4)
+            let rhs = retake.instruments.circuit.NodeVec.from_4(-f1, -f2, -f3, -f4)
+            let sol = retake.instruments.circuit.solve_linear(jac, rhs)
+            let .Some(dx) = sol else {
+                return (false, iter + 1, damped_cnt, res_norm / i_scale)
+            }
+            dv1 = dx.v[0]; dv2 = dx.v[1]; dv3 = dx.v[2]; dv4 = dx.v[3]
+        } else {
+            // Exact sparse forward-elimination of the arrow/bidiagonal-plus-corner Jacobian
+            let inv_d1 = 1.0 / d1
+            let p1 = -f1 * inv_d1
+            let q1 = c1_fb * inv_d1
+
+            let inv_d2 = 1.0 / d2
+            let p2 = (-f2 + b1 * p1) * inv_d2
+            let q2 = (b1 * q1) * inv_d2
+
+            let inv_d3 = 1.0 / d3
+            let p3 = (-f3 + b2 * p2) * inv_d3
+            let q3 = (b2 * q2) * inv_d3
+
+            let denom4 = d4 + b3 * q3
+            if !denom4.is_finite() || denom4.abs() < 1.0e-18 {
+                return (false, iter + 1, damped_cnt, res_norm / i_scale)
+            }
+            dv4 = (-f4 + b3 * p3) / denom4
+            dv3 = p3 - q3 * dv4
+            dv2 = p2 - q2 * dv4
+            dv1 = p1 - q1 * dv4
+        }
+
+        let max_dv = std.f64.max(
+            std.f64.max(dv1.abs(), dv2.abs()),
+            std.f64.max(dv3.abs(), dv4.abs())
+        )
+        if !max_dv.is_finite() {
+            return (false, iter + 1, damped_cnt, res_norm / i_scale)
+        }
+        // Guard against overshooting tanh knees (> 10 * V_T per step) + backtracking damping
+        let alpha = if max_dv > 10.0 * l.vt { (10.0 * l.vt) / max_dv } else { 1.0 }
+        if alpha < 1.0 { damped_cnt += 1 }
+
+        let accepted = false
+        for _ in 0..5u64 {
+            let n1 = v1 + alpha * dv1
+            let n2 = v2 + alpha * dv2
+            let n3 = v3 + alpha * dv3
+            let n4 = v4 + alpha * dv4
+            let (nf1, nf2, nf3, nf4, _, _, _, _, _) = ladder_eval_residuals(
+                l, n1, n2, n3, n4, v_in, i_bias, k_emp,
+                gc1, ieq1, gc2, ieq2, gc3, ieq3, gc4, ieq4
+            )
+            let nres = std.f64.max(
+                std.f64.max(nf1.abs(), nf2.abs()),
+                std.f64.max(nf3.abs(), nf4.abs())
+            )
+            if nres.is_finite() && (nres < res_norm || nres <= i_tol) {
+                v1 = n1; v2 = n2; v3 = n3; v4 = n4
+                accepted = true
+                break
+            }
+            alpha *= 0.5
+            damped_cnt += 1
+        }
+        if !accepted {
+            v1 += alpha * dv1
+            v2 += alpha * dv2
+            v3 += alpha * dv3
+            v4 += alpha * dv4
+        }
+
+        if alpha * max_dv <= v_tol {
+            let (cf1, cf2, cf3, cf4, _, _, _, _, _) = ladder_eval_residuals(
+                l, v1, v2, v3, v4, v_in, i_bias, k_emp,
+                gc1, ieq1, gc2, ieq2, gc3, ieq3, gc4, ieq4
+            )
+            let cres = std.f64.max(
+                std.f64.max(cf1.abs(), cf2.abs()),
+                std.f64.max(cf3.abs(), cf4.abs())
+            )
+            if cres.is_finite() && cres <= 1.0e-6 * i_scale {
+                l.v1 = retake.instruments.flush_denormal(v1)
+                l.v2 = retake.instruments.flush_denormal(v2)
+                l.v3 = retake.instruments.flush_denormal(v3)
+                l.v4 = retake.instruments.flush_denormal(v4)
+                l.c1.commit(l.v1, h)
+                l.c2.commit(l.v2, h)
+                l.c3.commit(l.v3, h)
+                l.c4.commit(l.v4, h)
+                return (true, iter + 1, damped_cnt, cres / i_scale)
+            }
+        }
+    }
+
+    let (ff1, ff2, ff3, ff4, _, _, _, _, _) = ladder_eval_residuals(
+        l, v1, v2, v3, v4, v_in, i_bias, k_emp,
+        gc1, ieq1, gc2, ieq2, gc3, ieq3, gc4, ieq4
+    )
+    let fres = std.f64.max(
+        std.f64.max(ff1.abs(), ff2.abs()),
+        std.f64.max(ff3.abs(), ff4.abs())
+    )
+    if fres.is_finite() && fres <= 1.0e-5 * i_scale {
+        l.v1 = retake.instruments.flush_denormal(v1)
+        l.v2 = retake.instruments.flush_denormal(v2)
+        l.v3 = retake.instruments.flush_denormal(v3)
+        l.v4 = retake.instruments.flush_denormal(v4)
+        l.c1.commit(l.v1, h)
+        l.c2.commit(l.v2, h)
+        l.c3.commit(l.v3, h)
+        l.c4.commit(l.v4, h)
+        return (true, max_iters, damped_cnt, fres / i_scale)
+    }
+    (false, max_iters, damped_cnt, fres / i_scale)
+}
+
+/// Advances the audited 4-stage transistor ladder by one internal sub-step `dt` (seconds)
+/// given input base voltage `v_in` (Volts), cutoff `cutoff_hz` (Hz), emphasis [0, 1],
+/// and optional thermal noise flag. Returns buffered differential output voltage `v_flt` (Volts).
+pub fn ModelDLadder.tick_sub(
+    mut l: ModelDLadder,
+    v_in: f64,
+    cutoff_hz: f64,
+    emphasis: f64,
+    dt: f64,
+    noise_enabled: bool,
+) -> f64 {
+    let i_bias = l.cutoff_to_ibias(cutoff_hz, dt)
+    l.i_bias_last = i_bias
+    let k_emp = model_d_emphasis_to_k(emphasis)
+    let thermal = if noise_enabled { l.rng.noise() * 4.0e-7 } else { 0.0 }
+    let x = v_in + thermal
+
+    let saved = l
+    l.stats.solves += 1
+    let (ok, iters, damped, res) = l.step_single(x, i_bias, k_emp, dt)
+    l.stats.total_iters += iters
+    l.stats.damped_steps += damped
+    if iters > l.stats.max_iters_used { l.stats.max_iters_used = iters }
+    if res.is_finite() {
+        l.stats.last_residual = res
+        if res > l.stats.max_residual { l.stats.max_residual = res }
+    } else {
+        l.stats.non_finite_rejects += 1
+    }
+
+    if !ok {
+        // Retry with two half-steps from saved converged state (no silent state resets)
+        let cur_stats = l.stats
+        l = saved
+        l.stats = cur_stats
+        l.stats.half_step_retries += 1
+        let (ok1, it1, d1, r1) = l.step_single(x, i_bias, k_emp, 0.5 * dt)
+        l.stats.total_iters += it1
+        l.stats.damped_steps += d1
+        if it1 > l.stats.max_iters_used { l.stats.max_iters_used = it1 }
+        if ok1 {
+            let (ok2, it2, d2, r2) = l.step_single(x, i_bias, k_emp, 0.5 * dt)
+            l.stats.total_iters += it2
+            l.stats.damped_steps += d2
+            if it2 > l.stats.max_iters_used { l.stats.max_iters_used = it2 }
+            if ok2 {
+                if r2.is_finite() {
+                    l.stats.last_residual = r2
+                    if r2 > l.stats.max_residual { l.stats.max_residual = r2 }
+                }
+            } else {
+                let fail_stats = l.stats
+                l = saved
+                l.stats = fail_stats
+                l.stats.failures += 1
+                l.v4 *= 0.995
+            }
+        } else {
+            if !r1.is_finite() { l.stats.non_finite_rejects += 1 }
+            let fail_stats = l.stats
+            l = saved
+            l.stats = fail_stats
+            l.stats.failures += 1
+            l.v4 *= 0.995
+        }
+    }
+    l.a_diff * l.v4
+}
+
+/// Convenience host-rate ladder tick for isolated filter bench tests using `circuit.RateConverter`.
+pub fn ModelDLadder.tick_host(
+    mut l: ModelDLadder,
+    v_in: f64,
+    cutoff_hz: f64,
+    emphasis: f64,
+    mut rc: retake.instruments.circuit.RateConverter,
+    noise_enabled: bool,
+) -> f64 {
+    let dt = rc.step_dt(retake.instruments.RATE)
+    let up = rc.upsample_into(v_in)
+    let out_sub: [f64; 8] = [0.0; 8]
+    for s in 0..rc.factor {
+        out_sub[s] = l.tick_sub(up[s], cutoff_hz, emphasis, dt, noise_enabled)
+    }
+    rc.decimate_from(out_sub)
+}
+
+/// Truthful per-block provenance tags for the component-modelled Minimoog Model D engine.
+pub fn model_d_block_tags(ext_mode: ExtFeedbackMode, ladder_mode: LadderSolverMode) -> Vec<retake.instruments.circuit.BlockTag> {
+    let lad_note = if ladder_mode == .FullJacobian {
+        "4x 68nF physical cap states, coupled 4x4 full-Jacobian trapezoidal Newton, finite beta & 1MOhm output load"
+    } else {
+        "4x 68nF physical cap states, exact sparse-Jacobian trapezoidal Newton (validated vs 4x4 ref), finite beta & 1MOhm load"
+    }
+    let ext_note = match ext_mode {
+        .Unpatched => "External Input jack unpatched (loop strictly open); hardware specimen validation unverified",
+        .PatchedHeadphone => "Headphone-out -> Ext-In AC-coupled feedback path with VCA & overload lamp detector (unverified vs specimen)",
+        .PatchedMainOut => "Main-out -> Ext-In AC-coupled feedback path with VCA & overload lamp detector (unverified vs specimen)",
+    }
+    [
+        retake.instruments.circuit.BlockTag.new(
+            "mixer_board4",
+            .CircuitDerived,
+            "Board 4 5-ch 25kOhm loaded pots, Q1 CE + Q2 EF Ebers-Moll BJT stage (+-10V), C_in/C_out, 10k/220 ladder load (NOT CP3)"
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "ladder_vcf_board4",
+            .CircuitDerived,
+            lad_note
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "ext_feedback_and_vca",
+            .Approximation,
+            ext_note
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "vco_304b_and_contours_board2",
+            .Approximation,
+            "304B sawtooth-core reset/wavefolder/comparator shaping (PolyBLEP/BLAMP) + Board 2 RC contour capacitors"
+        ),
+    ]
+}
+
+/// Renders one note (or chord) through the component-modelled Minimoog Model D engine,
+/// exposing explicit external feedback mode, solver mode, raw vs hosted outputs,
+/// limiter activity, solver telemetry, and truthful provenance tags.
+/// Boundary scale: `1.0` raw sample unit = `1.0 V` at the Board 4 VCA output.
+pub fn play_model_with_ext(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+    ext_mode: ExtFeedbackMode,
+    ladder_mode: LadderSolverMode = .Reduced,
+) -> retake.instruments.circuit.CircuitOutput {
+    let rel_sec = if p.decay_switch { std.f64.min(std.f64.max(p.a_env_decay, 0.02), 2.5) } else { 0.02 }
+    let raw = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
+    let pitches = retake.instruments.trigger_pitches(t, 110.0)
+    let n_voices = pitches.len()
+    let norm = 1.0 / (n_voices.to_f64()).sqrt()
+
+    let base_log2_cut = std.f64.log2(std.f64.clamp(p.filter_cutoff, 20.0, 20000.0))
+    let kbd_track = (if p.filter_kbd1 { 1.0 / 3.0 } else { 0.0 }) + (if p.filter_kbd2 { 2.0 / 3.0 } else { 0.0 })
+    let glide_sec = if p.glide_on && p.glide_time > 0.001 {
+        0.004 * std.f64.pow(450.0, p.glide_time)
+    } else if t.from_hz > 0.0 {
+        0.08
+    } else {
+        0.0005
+    }
+    let glide_coeff = 1.0 - (-1.0 / (glide_sec * retake.instruments.RATE)).exp()
+    let lfo_freq = std.f64.clamp(p.lfo_rate, 0.1, 25.0)
+
+    let from_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { 0.0 }
+    let n_frames = raw.frames()
+    let os_factor = if profile.oversample <= 1 { 2u64 } else { profile.oversample }
+    let agg_stats = retake.instruments.circuit.SolverStats {}
+
+    for k in 0..n_voices {
+        let target_midi = retake.instruments.hz_to_midi(pitches[k])
+        let cur_midi = if k == 0 && t.from_hz > 0.0 { from_midi } else { target_midi }
+
+        let u = profile.unit_seed
+        let s = profile.tolerance_scale
+        let trim1 = retake.instruments.circuit.component_spread(u, k, 11, 0.015, s)
+        let trim2 = retake.instruments.circuit.component_spread(u, k, 12, 0.015, s)
+        let trim3 = retake.instruments.circuit.component_spread(u, k, 13, 0.015, s)
+
+        let osc1 = ModelDVco.new(false, 0.0, trim1)
+        let osc2 = ModelDVco.new(false, 0.17, trim2)
+        let osc3 = ModelDVco.new(true, 0.31, trim3)
+
+        // Independent noise stream (enabling/disabling noise never shifts ladder thermal stream)
+        let noise_seed = retake.instruments.circuit.noise_stream_seed(u, t.seed, 100 + k)
+        let noise = MoogNoise.new(noise_seed)
+
+        let mixer = ModelDMixer.from_profile(profile, k)
+        let ladder = ModelDLadder.from_profile(profile, k, t.seed, ladder_mode)
+        let vca = ModelDVca {}
+        let ext_fb = ExtFeedbackPath.new(ext_mode)
+        let f_env = ModelDContour.new(p.f_env_attack, p.f_env_decay, p.f_env_sustain, p.decay_switch)
+        let a_env = ModelDContour.new(p.a_env_attack, p.a_env_decay, p.a_env_sustain, p.decay_switch)
+        let rc = retake.instruments.circuit.RateConverter.new(os_factor)
+        let dt_sub = rc.step_dt(retake.instruments.RATE)
+        let lfo_phase: f64 = 0.0
+        let last_vca_v: f64 = 0.0
+
+        for i in 0..n_frames {
+            let sec = i.to_f64() * retake.instruments.INV_RATE
+            let gate_open = sec < t.gate
+            cur_midi += glide_coeff * (target_midi - cur_midi)
+            let base_hz = retake.instruments.midi_to_hz(cur_midi)
+
+            let fe = f_env.tick(gate_open, retake.instruments.INV_RATE)
+            let ae = a_env.tick(gate_open, retake.instruments.INV_RATE)
+            let kbd_oct = kbd_track * (cur_midi - 69.0) / 12.0
+            let env_oct = fe * p.filter_contour * 6.5
+
+            // Noise generator runs at host rate into oversampled mixer
+            let n_samp = if p.mix_noise_on || p.mod_alt_noise {
+                noise.tick(p.noise_pink)
+            } else {
+                0.0
+            }
+
+            let out_sub: [f64; 8] = [0.0; 8]
+            let trace_f1: f64 = base_hz
+            let trace_cut: f64 = p.filter_cutoff
+            let trace_v_lad: f64 = 0.0
+            let trace_ovl: f64 = 0.0
+
+            // All nonlinear audio & external feedback stay inside ONE oversampled rate domain
+            for sub in 0..rc.factor {
+                lfo_phase = retake.instruments.wrap_phase(lfo_phase + lfo_freq * dt_sub)
+                let lfo_tri = if lfo_phase < 0.5 { 4.0 * lfo_phase - 1.0 } else { 3.0 - 4.0 * lfo_phase }
+
+                let f3 = if !p.osc3_kbd_ctrl {
+                    if p.osc3_range == 0 {
+                        2.0 * std.f64.pow(11.0, p.osc3_freq / 7.0)
+                    } else {
+                        220.0 * model_d_range_mult(p.osc3_range) * std.f64.exp2(p.osc3_freq / 12.0)
+                    }
+                } else {
+                    base_hz * model_d_range_mult(p.osc3_range) * std.f64.exp2(p.osc3_freq / 12.0)
+                }
+                let s3_v = osc3.tick(std.f64.clamp(f3, 0.02, 22000.0), p.osc3_wave, dt_sub)
+                let s3_norm = s3_v / V_OSC_NOM_PEAK
+
+                let alt_mod = if p.mod_alt_noise { n_samp } else { lfo_tri }
+                let mod_src = s3_norm * (1.0 - p.mod_mix) + alt_mod * p.mod_mix
+                let mod_depth = std.f64.clamp(p.mod_wheel, 0.0, 1.0)
+                let osc_mod_semi = if p.osc_mod_on { mod_src * mod_depth * 3.5 } else { 0.0 }
+
+                let f1 = std.f64.clamp(base_hz * model_d_range_mult(p.osc1_range) * std.f64.exp2(osc_mod_semi / 12.0), 4.0, 22000.0)
+                let f2 = std.f64.clamp(base_hz * model_d_range_mult(p.osc2_range) * std.f64.exp2((p.osc2_freq + osc_mod_semi) / 12.0), 4.0, 22000.0)
+                let s1_v = osc1.tick(f1, p.osc1_wave, dt_sub)
+                let s2_v = osc2.tick(f2, p.osc2_wave, dt_sub)
+
+                let fm_oct = if p.filter_mod_on { mod_src * mod_depth * 3.8 } else { 0.0 }
+                let cutoff_hz = std.f64.clamp(std.f64.exp2(base_log2_cut + kbd_oct + env_oct + fm_oct), 16.0, 20500.0)
+                let i_bias_est = ladder.cutoff_to_ibias(cutoff_hz, dt_sub)
+
+                // External feedback path (strictly 0.0 when Unpatched)
+                let ext_v = ext_fb.tick(last_vca_v, dt_sub)
+                let ext_active = ext_mode != .Unpatched && p.mix_overload_vol > 0.001
+
+                let mix_in = MixerInputs {
+                    osc1_v: s1_v, osc1_vol: p.mix_osc1_vol, osc1_on: p.mix_osc1_on,
+                    osc2_v: s2_v, osc2_vol: p.mix_osc2_vol, osc2_on: p.mix_osc2_on,
+                    osc3_v: s3_v, osc3_vol: p.mix_osc3_vol, osc3_on: p.mix_osc3_on,
+                    noise_v: n_samp * V_NOISE_NOM_PEAK, noise_vol: p.mix_noise_vol, noise_on: p.mix_noise_on,
+                    ext_v, ext_vol: p.mix_overload_vol, ext_on: ext_active,
+                }
+                let v_lad_in = mixer.tick(mix_in, dt_sub, i_bias_est)
+                let v_flt = ladder.tick_sub(v_lad_in, cutoff_hz, p.filter_emphasis, dt_sub, profile.noise_enabled)
+                let v_vca = vca.tick(v_flt, ae)
+                last_vca_v = v_vca
+                out_sub[sub] = v_vca
+
+                trace_f1 = f1
+                trace_cut = cutoff_hz
+                trace_v_lad = v_lad_in
+                if ext_fb.overload_lamp { trace_ovl = 1.0 }
+            }
+
+            let y_raw = rc.decimate_from(out_sub) * norm
+            let idx = i * 2
+            raw.samples[idx] = raw.samples[idx] + y_raw.to_f32()
+            raw.samples[idx + 1] = raw.samples[idx + 1] + y_raw.to_f32()
+
+            if n_voices == 1 {
+                raw.trace("pitch", "Hz", i, trace_f1)
+            } else {
+                raw.trace_note(k, "pitch", "Hz", i, trace_f1)
+            }
+            if k == 0 {
+                raw.trace("level", "", i, ae * t.gain)
+                raw.trace("cutoff", "Hz", i, trace_cut)
+                raw.trace("v_lad_in", "V", i, trace_v_lad)
+                raw.trace("overload", "", i, trace_ovl)
+            }
+        }
+
+        agg_stats.merge(mixer.stats)
+        agg_stats.merge(ladder.stats)
+    }
+
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw,
+        p.output_gain * t.gain,
+        0.0,
+        0.56,
+        0.68,
+        profile.host_limit
+    )
+    // Preserve named traces on hosted output as well as raw
+    hosted.traces = raw.traces.clone()
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: agg_stats,
+        profile,
+        blocks: model_d_block_tags(ext_mode, ladder_mode),
+        volts_per_unit: 1.0,
+    }
+}
+
+/// Opt-in detailed component-modelled render returning raw + hosted outputs and limiter/solver telemetry.
+/// Routes `p.mix_overload_on` to `ExtFeedbackMode.PatchedHeadphone` and otherwise keeps the
+/// External Input jack explicitly `Unpatched`.
+pub fn play_model_detailed(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let ext_mode = if p.mix_overload_on && p.mix_overload_vol > 0.001 {
+        ExtFeedbackMode.PatchedHeadphone
+    } else {
+        ExtFeedbackMode.Unpatched
+    }
+    play_model_with_ext(t, p, profile, ext_mode, .Reduced)
+}
+
+/// Opt-in component-modelled entry point (`play_model(t, patch, profile) -> Sound`)
+/// preserving legacy `play(t, patch)` unchanged.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.engine.Sound {
+    play_model_detailed(t, p, profile).hosted
+}

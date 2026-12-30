@@ -1,0 +1,67 @@
+{
+  "engine": "junox",
+  "revision": "60",
+  "hardware_target": "Roland Juno-60 (Voice Board + OPH189 MN3009 Stereo BBD Chorus)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Roland Juno-60 audio recordings or BBD clock captures exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "vca_bus_mono / stereo_out_lr",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_junox_mn3009_bbd",
+      "script": "references/hardware/offline/junox_bbd_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Measured equivalent + Approximation",
+      "sample_rate_hz": 48000,
+      "fixtures": [
+        "fixed_clock_delay_25k_50k_77k_100k",
+        "frequency_response_at_clock_extremes",
+        "modulation_modes_I_II_IplusII_correlation_and_folddown"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "juno60_cal_chorus_bypass_I_II_III",
+      "checksum": null,
+      "unit_id": "TBD_JUNO60_UNIT",
+      "revision": "Juno-60 OPH189",
+      "tuning": "A4=440Hz (DCO master crystal)",
+      "patch_settings": "Chorus Off, I, II, I+II at identical VCA/output gain; HPF positions 0..3",
+      "stimulus": "Repeated impulse train + low-level sine sweep + quiet-input noise floor + sustained saw",
+      "controller_timing": "Capture >= 10 s per mode (>= 5 full Chorus I cycles)",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized stereo pair, loopback-calibrated",
+      "load": "10 kOhm stereo line input",
+      "warm_up": "20 min",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "juno60_val_heldout_dreamy_pad_and_pwm",
+      "checksum": null,
+      "unit_id": "TBD_JUNO60_UNIT",
+      "revision": "Juno-60 OPH189",
+      "tuning": "A4=440Hz",
+      "patch_settings": "dreamy_pad, PWM sweep, staggered chord entries across chorus cycle, IR3109 high resonance",
+      "stimulus": "Held-out MIDI phrases + clicks",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized stereo pair",
+      "load": "10 kOhm stereo line input",
+      "warm_up": "20 min",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

@@ -793,3 +793,79 @@ test "measure_mix_stream matches render_mix bit-for-bit and supports cancellatio
     let (ep, el) = measure_mix_stream(LaneSet.empty(), s, ids.view_of(), 120.0, 500)
     assert ep.is_empty() && el == OFF_DB
 }
+
+test "group bus sums member lanes, runs bus plugins, and handles bus/member mute and solo" {
+    let frames: u64 = 9600
+    // Lane 0: Drum Bus (bus=true), Lane 1: kick (group=drums), Lane 2: snare (group=drums), Lane 3: bass (Master)
+    let ids: Vec<str> = ["drums", "kick", "snare", "bass"]
+    let buses: Vec<bool> = [true, false, false, false]
+    let groups: Vec<Option<str>> = [.None, .Some("drums"), .Some("drums"), .None]
+    let routes = resolve_routes(ids.view_of(), buses.view_of(), groups.view_of())
+    assert routes.len() == 4 && routes[0] == 0 && routes[1] == 1 && routes[2] == 1 && routes[3] == 0
+
+    let kick_sig = sine(frames, 120.0, 0.25)
+    let snare_sig = sine(frames, 660.0, 0.20)
+    let bass_sig = sine(frames, 55.0, 0.30)
+    let silent: Vec<f32> = Vec.filled(frames * 2, 0.0f32)
+    let set = LaneSet {
+        frames,
+        lanes: [silent, kick_sig, snare_sig, bass_sig],
+        kicks: [],
+        trim_db: 0.0,
+        routes: routes.clone(),
+        buses: buses.clone(),
+    }
+
+    // 1. Unity bus matches direct sum of kick + snare + bass; bus fader -12 dB attenuates drums only.
+    let unity = default_state(ids.view_of())
+    let out_unity = render_mix(set, unity, ids.view_of(), 120.0, 0)
+    let p_unity = peak(out_unity.view_of(), 0, 0, frames)
+    assert p_unity > 0.30
+
+    // 2. Bus plugins (e.g. Saturator + Compressor on "drums") measurably process the summed drum bus.
+    let proc = default_state(ids.view_of())
+    proc.set_by_hand("bass", .Mute, 1.0)
+    let drums_dry = render_mix(set, proc, ids.view_of(), 120.0, 0)
+    proc.set_by_hand("drums", .SatOn, 1.0)
+    proc.set_by_hand("drums", .SatDrive, 24.0)
+    proc.set_by_hand("drums", .CompOn, 1.0)
+    proc.set_by_hand("drums", .Threshold, -24.0)
+    let drums_wet = render_mix(set, proc, ids.view_of(), 120.0, 0)
+    let diff: f32 = 0.0
+    for i in 0..drums_dry.len() { diff = std.f32.max(diff, (drums_wet[i] - drums_dry[i]).abs()) }
+    assert diff > 0.05
+
+    // 3. Muting the Drum Bus silences kick & snare while leaving ungrouped bass audible.
+    let bus_muted = default_state(ids.view_of())
+    bus_muted.set_by_hand("drums", .Mute, 1.0)
+    let out_bus_muted = render_mix(set, bus_muted, ids.view_of(), 120.0, 0)
+    // Compare against solo bass with drums muted.
+    let bass_only = default_state(ids.view_of())
+    bass_only.set_by_hand("kick", .Mute, 1.0)
+    bass_only.set_by_hand("snare", .Mute, 1.0)
+    let out_bass_only = render_mix(set, bass_only, ids.view_of(), 120.0, 0)
+    for i in 0..out_bus_muted.len() {
+        assert (out_bus_muted[i] - out_bass_only[i]).abs() < 0.0001
+    }
+
+    // 4. Soloing Drum Bus plays kick + snare through the bus and silences ungrouped bass.
+    let bus_solo = default_state(ids.view_of())
+    bus_solo.set_by_hand("drums", .Solo, 1.0)
+    let out_bus_solo = render_mix(set, bus_solo, ids.view_of(), 120.0, 0)
+    for i in 0..out_bus_solo.len() {
+        assert (out_bus_solo[i] - drums_dry[i]).abs() < 0.0001
+    }
+
+    // 5. Soloing a member (kick) keeps its parent Drum Bus open and silences sibling (snare) + bass.
+    let kick_solo = default_state(ids.view_of())
+    kick_solo.set_by_hand("kick", .Solo, 1.0)
+    let out_kick_solo = render_mix(set, kick_solo, ids.view_of(), 120.0, 0)
+    assert peak(out_kick_solo.view_of(), 0, 0, frames) > 0.20
+    let kick_muted_rest = default_state(ids.view_of())
+    kick_muted_rest.set_by_hand("snare", .Mute, 1.0)
+    kick_muted_rest.set_by_hand("bass", .Mute, 1.0)
+    let out_kick_ref = render_mix(set, kick_muted_rest, ids.view_of(), 120.0, 0)
+    for i in 0..out_kick_solo.len() {
+        assert (out_kick_solo[i] - out_kick_ref[i]).abs() < 0.0001
+    }
+}

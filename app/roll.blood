@@ -1,0 +1,369 @@
+/// The piano roll: the notes of one clip, to read and never to change. Pure state and geometry.
+namespace retake.app
+
+pub const ROLL_TOP: f32 = 56.0
+pub const ROLL_BARS: f32 = 24.0
+priv const ROLL_ROW_MIN: f32 = 9.0
+priv const ROLL_ROW_MAX: f32 = 22.0
+/// A melody shows at least this many semitones, so its shape is not blown up.
+priv const ROLL_LEAST: i64 = 24
+
+@derive(Copy)
+pub enum RollAction {
+    /// The clip at the selection, or close the open roll.
+    Toggle
+    /// The clip under a point of the timeline.
+    OpenAt { x: f32, y: f32, w: f32 }
+    Seek { x: f32 }
+    /// `y` is from the top of the notes.
+    Point { x: f32, y: f32 }
+    Leave
+    Scroll { dy: f32, precise: bool }
+}
+
+pub struct Roll {
+    /// These three name the clip, so it is found again in a new take.
+    pub lane: str
+    pub pattern: str
+    pub bar: u64
+    /// The clip in seconds, when `span` was set.
+    pub start: f32
+    pub end: f32
+    pub span: Span
+    /// The first row on screen.
+    pub top: u64 = 0
+    pub wheel: f32 = 0.0
+    pub hover: Option<RollHit> = .None
+}
+
+/// The note under the pointer: which sounding, and which row of a chord.
+@derive(Copy, Eq)
+pub struct RollHit { pub at: f32, pub note: u64, pub row: u64 }
+
+/// One key, or one sound of a drum lane.
+pub struct RollRow { pub midi: Option<i64>, pub name: str }
+
+/// One key of one sounding note.
+pub struct RollNote {
+    pub row: u64
+    pub start: f32
+    pub len: f32
+    /// Index into `TakeView.notes`.
+    pub note: u64
+    pub at: str
+    pub velocity: Option<u64>
+    /// Relative to the loudest key of its chord included.
+    pub db: f32
+}
+
+pub struct RollView { pub lane: u64, pub clip: ClipView, pub rows: Vec<RollRow>, pub notes: Vec<RollNote> }
+
+pub fn black_key(midi: i64) -> bool {
+    let k = midi % 12
+    k == 1 || k == 3 || k == 6 || k == 8 || k == 10
+}
+
+fn roll_w(s: State) -> f32 { s.win_w - 201.0 }
+fn roll_h(s: State) -> f32 { layout_of(s).body_h - ROLL_TOP - ROLL_BARS }
+
+/// The clip of the open roll with its lane, as the person left it.
+fn roll_clip(s: State) -> Option<MovedClip> {
+    let .Some(r) = s.roll else { return .None }
+    let .Some(t) = s.cur else { return .None }
+    for lane in 0..std.num.min(t.lane_ids.len(), t.clips.len()) {
+        if t.lane_ids[lane] != r.lane { continue }
+        let list = shown_clips(s, t, lane) ?? t.clips[lane].clone()
+        for c in list {
+            if c.bars != 0 && c.bar == r.bar && c.pattern == r.pattern { return .Some(MovedClip { lane, clip: c.clone() }) }
+        }
+    }
+    .None
+}
+
+/// Rows from high to low for keys, then the sounds without a pitch in the order of the lane.
+pub fn roll_view(s: State) -> Option<RollView> {
+    let .Some(found) = roll_clip(s) else { return .None }
+    let .Some(t) = s.cur else { return .None }
+    let clip = found.clip
+    let lane = found.lane
+    let first = ((clip.bar - 1) * t.beats_per_bar * 4).to_f32()
+    let last = first + (clip.bars * t.beats_per_bar * 4).to_f32()
+    let raw: Vec<(Option<i64>, str, RollNote)> = []
+    let low: i64 = 1000
+    let high: i64 = -1000
+    let blocks = shown_blocks(s, t, lane) ?? t.blocks[lane].clone()
+    for b in blocks {
+        if b.note >= t.notes.len() || t.notes[b.note].pattern != clip.pattern { continue }
+        // The written place decides: a note played early still belongs to its own clip.
+        let step = block_step(b, t.beats_per_bar)
+        if step < first || step >= last { continue }
+        let value = value_of(s, t, b.note)
+        let level = match value.level { .Some(d) => d.db.to_f32(), .None => 0.0f32 }
+        let loudest: u64 = 1
+        for x in value.velocities { loudest = std.num.max(loudest, x) }
+        let keys: Vec<i64> = []
+        if value.pitch is .Some(text) {
+            for one in text.split(" ") { if retake.song.parse_pitch(one) is .Some(m) { keys.push(m.to_i64()) } }
+        }
+        if keys.is_empty() {
+            let name = if value.audio is .Some(a) { folder_name(a.file) } else { t.notes[b.note].sound.clone() }
+            raw.push((.None, name, RollNote { row: 0, start: b.start, len: b.len, note: b.note, at: b.at.clone(), velocity: .None, db: level }))
+            continue
+        }
+        for i in 0..keys.len() {
+            low = std.num.min(low, keys[i])
+            high = std.num.max(high, keys[i])
+            let velocity: Option<u64> = if i < value.velocities.len() { .Some(value.velocities[i]) } else { .None }
+            let softer: f32 = if velocity is .Some(x) { 20.0 * std.f32.log10(std.num.max(x, 1).to_f32() / loudest.to_f32()) } else { 0.0 }
+            raw.push((.Some(keys[i]), "", RollNote { row: 0, start: b.start, len: b.len, note: b.note, at: b.at.clone(), velocity, db: level + softer }))
+        }
+    }
+    let rows: Vec<RollRow> = []
+    if high >= low {
+        low = low - 2
+        high = high + 2
+        let missing = ROLL_LEAST - (high - low + 1)
+        if missing > 0 {
+            low = low - missing / 2
+            high = high + missing - missing / 2
+        }
+        low = std.num.max(low, 0)
+        high = std.num.min(high, 127)
+        let k = high
+        while k >= low {
+            rows.push(RollRow { midi: .Some(k), name: key_name(k, t.flats) })
+            k -= 1
+        }
+    }
+    let keys = rows.len()
+    let sounds: Vec<str> = []
+    if lane < t.lane_sounds.len() {
+        for name in t.lane_sounds[lane] {
+            for x in raw { if x.0.is_none() && x.1 == name { sounds.push(name.clone()); break } }
+        }
+    }
+    for x in raw { if x.0.is_none() && !sounds.contains(x.1) { sounds.push(x.1.clone()) } }
+    for name in sounds { rows.push(RollRow { midi: .None, name: name.clone() }) }
+    let notes: Vec<RollNote> = []
+    for x in raw {
+        let row: u64 = if x.0 is .Some(m) { (high - m).to_u64() } else {
+            let at: u64 = 0
+            for i in 0..sounds.len() { if sounds[i] == x.1 { at = i } }
+            keys + at
+        }
+        notes.push(RollNote { row, start: x.2.start, len: x.2.len, note: x.2.note, at: x.2.at.clone(), velocity: x.2.velocity, db: x.2.db })
+    }
+    .Some(RollView { lane, clip, rows, notes })
+}
+
+/// `format_pitch` stops at C0 and B8, but the rows can go past them.
+priv fn key_name(midi: i64, flats: bool) -> str {
+    if midi < 12 || midi > 119 { return "" }
+    retake.song.format_pitch(midi.to_u64(), flats)
+}
+
+/// Row height, first row and the row after the last one on screen.
+pub fn roll_rows(count: u64, top: u64, h: f32) -> (f32, u64, u64) {
+    if count == 0 || h < ROLL_ROW_MIN { return (ROLL_ROW_MIN, 0, 0) }
+    let row = std.f32.clamp(std.f32.floor(h / count.to_f32()), ROLL_ROW_MIN, ROLL_ROW_MAX)
+    let fit = std.num.min(count, std.num.max(std.f32.floor(h / row).to_u64(), 1))
+    let first = std.num.min(top, count - fit)
+    (row, first, first + fit)
+}
+
+/// The note under a point. The last one drawn wins, as the eye expects.
+fn roll_hit(s: State, x: f32, y: f32) -> Option<RollHit> {
+    let .Some(r) = s.roll else { return .None }
+    let .Some(view) = roll_view(s) else { return .None }
+    let w = roll_w(s)
+    let (row_h, first, after) = roll_rows(view.rows.len(), r.top, roll_h(s))
+    if y < 0.0 { return .None }
+    let row = first + (y / row_h).to_u64()
+    if row >= after { return .None }
+    let found: Option<RollHit> = .None
+    for n in view.notes {
+        if n.row != row { continue }
+        let x0 = r.span.x(n.start, w)
+        let x1 = std.f32.max(r.span.x(n.start + n.len, w), x0 + 4.0)
+        if x >= x0 && x < x1 { found = .Some(RollHit { at: n.start, note: n.note, row }) }
+    }
+    found
+}
+
+/// "C#4   at 5.2.3   2 sixteenths   velocity 96   -3 dB".
+fn roll_words(s: State, view: RollView) -> str {
+    let .Some(r) = s.roll else { return "" }
+    let .Some(t) = s.cur else { return "" }
+    let .Some(h) = r.hover else { return "" }
+    for n in view.notes {
+        if n.note != h.note || n.row != h.row || n.start != h.at { continue }
+        let value = value_of(s, t, n.note)
+        let words = "${view.rows[n.row].name}   at ${n.at}   ${sixteenths(value.len.to_f32())}"
+        if n.velocity is .Some(x) { words = "${words}   velocity ${x}" }
+        if n.db != 0.0 { words = "${words}   ${number(n.db)} dB" }
+        if value.from is .Some(from) { words = "${words}   glide from ${from}" }
+        if locked(s, t, n.note) { words = "${words}   locked" }
+        return words
+    }
+    ""
+}
+
+/// The clip that the selection means: a whole selected clip, else the one around a selected
+/// note or range of one lane.
+priv fn clip_to_read(s: State, t: TakeView) -> Option<MovedClip> {
+    let chosen = selected_clips(s, t)
+    if !chosen.is_empty() { return .Some(MovedClip { lane: chosen[0].lane, clip: chosen[0].clip.clone() }) }
+    let .Some(sel) = s.select else { return .None }
+    let .Some(lane) = sel.lane else { return .None }
+    clip_around(s, t, lane, (sel.start + sel.end) * 0.5)
+}
+
+priv fn clip_around(s: State, t: TakeView, lane: u64, at: f32) -> Option<MovedClip> {
+    if lane >= t.clips.len() { return .None }
+    let list = shown_clips(s, t, lane) ?? t.clips[lane].clone()
+    for c in list {
+        if c.bars != 0 && at >= c.start && at < c.end { return .Some(MovedClip { lane, clip: c.clone() }) }
+    }
+    .None
+}
+
+priv fn open_roll(mut s: State, m: MovedClip) {
+    let .Some(t) = s.cur else { return }
+    if s.recording.is_some() { s.notice = "Finish recording before opening the notes."; return }
+    if s.replay.id != 0 { s.replay = Replay {} }
+    cancel_drag(mut s)
+    cancel_clip(mut s)
+    s.drag = .None
+    s.hover = .None
+    s.grab = .None
+    s.cursor = .Default
+    enter_automation(mut s)
+    // The clip becomes the selection, so M, L and A mean this clip.
+    s.picked = .None
+    s.group = .None
+    s.select = .Some(Select { start: m.clip.start, end: m.clip.end, lane: .Some(m.lane) })
+    s.roll = .Some(Roll {
+        lane: t.lane_ids[m.lane].clone(), pattern: m.clip.pattern.clone(), bar: m.clip.bar,
+        start: m.clip.start, end: m.clip.end, span: Span { t0: m.clip.start, dur: m.clip.end - m.clip.start },
+    })
+    s.notice = ""
+}
+
+fn roll_action(mut s: State, action: RollAction) {
+    let .Some(t) = s.cur else { return }
+    match action {
+        .Toggle => {
+            if s.roll.is_some() { s.roll = .None; return }
+            if clip_to_read(s, t) is .Some(m) { open_roll(mut s, m) } else { s.notice = "Select a clip, then press P." }
+        },
+        .OpenAt { x, y, w } => {
+            let lay = layout_of(s)
+            let heights = strip_heights(s)
+            for lane in lay.first_lane..lay.after_lane {
+                let top = lane_top(lay, heights, lane)
+                if y < top || y >= top + lay.row_h { continue }
+                if clip_around(s, t, lane, shown_span(s).time(x, w)) is .Some(m) { open_roll(mut s, m); return }
+            }
+            // No clip there: the press selects as usual.
+            update(mut s, Msg.Timeline { p: .Down { x, y, w } })
+        },
+        .Seek { x } => if s.roll is .Some(r) { seek(mut s, std.f32.clamp(r.span.time(x, roll_w(s)), r.start, r.end)) },
+        .Point { x, y } => {
+            let hit = roll_hit(s, x, y)
+            if s.roll.take() is .Some(r) { r.hover = hit; s.roll = .Some(move r) }
+        },
+        .Leave => if s.roll.take() is .Some(r) { r.hover = .None; s.roll = .Some(move r) },
+        .Scroll { dy, precise } => {
+            let .Some(view) = roll_view(s) else { return }
+            let h = roll_h(s)
+            let .Some(r) = s.roll.take() else { return }
+            let (row_h, first, after) = roll_rows(view.rows.len(), r.top, h)
+            if !precise || r.wheel * dy < 0.0 { r.wheel = 0.0 }
+            r.wheel = r.wheel + if precise { dy } else if dy < 0.0 { -3.0 * row_h } else if dy > 0.0 { 3.0 * row_h } else { 0.0 }
+            let steps = (r.wheel.abs() / row_h).to_u64()
+            let down = r.wheel > 0.0
+            r.wheel = r.wheel - steps.to_f32() * row_h * if down { 1.0 } else { -1.0 }
+            r.top = if down { std.num.min(first + steps, view.rows.len() - (after - first)) } else { first - std.num.min(first, steps) }
+            if steps != 0 { r.hover = .None }
+            s.roll = .Some(move r)
+        },
+    }
+}
+
+/// Zoom and pan stay inside the clip.
+priv fn roll_span(mut s: State, factor: f32, frac: f32, by: f32) {
+    let .Some(r) = s.roll.take() else { return }
+    let whole = r.end - r.start
+    let local = Span { t0: r.span.t0 - r.start, dur: r.span.dur }
+    let next = pan_by(zoom_at(local, factor, std.f32.clamp(frac, 0.0, 1.0), whole), by * local.dur, whole)
+    r.span = Span { t0: r.start + next.t0, dur: next.dur }
+    r.hover = .None
+    s.roll = .Some(move r)
+}
+
+/// True if the open roll took the message. It never lets an edit reach the hidden timeline.
+fn route_roll(mut s: State, msg: Msg) -> bool {
+    let .Some(r) = s.roll else { return false }
+    match msg {
+        .Close => {
+            // A menu above the roll closes first.
+            if s.take_menu || s.settings_open || s.sound_menu || s.track_menu || s.midi_map_open || s.midi_learn || s.scope_menu.is_some() { return false }
+            s.roll = .None
+        },
+        .Zoom { factor, frac } => roll_span(mut s, factor, frac, 0.0),
+        .Pan { frac } => roll_span(mut s, 1.0, 0.0, frac),
+        .ZoomStep { dir } => {
+            let at = r.span.x(s.pos, 1.0)
+            roll_span(mut s, if dir > 0 { 0.6667 } else { 1.5 }, if at >= 0.0 && at <= 1.0 { at } else { 0.5 }, 0.0)
+        },
+        .ZoomFit | .WholeSong | .ZoomSmart { .. } => roll_span(mut s, 100000.0, 0.0, 0.0),
+        .DeleteNote | .CutClips | .PasteClips | .DuplicateClips | .SplitClips | .SelectAll | .Unlock | .DeleteActiveTrack =>
+            s.notice = "The piano roll is read-only. Press Esc to edit in the timeline.",
+        // These work on the timeline or the side panel, so they go back to it.
+        .Undo | .UndoLast | .UndoMark { .. } | .MarkDown | .MarkPress { .. } | .MarkSelection | .OpenMark { .. } | .StepMark { .. } |
+        .Energy { .. } | .Mixer | .ToggleRecord | .TrackMenu | .DeleteMenu | .MidiLearn | .Drawer | .ShowTab { .. } => {
+            s.roll = .None
+            return false
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// After a new take or a failed edit: follow the clip, or close when it is gone.
+fn sync_roll(mut s: State) {
+    if s.roll.is_none() { return }
+    let .Some(m) = roll_clip(s) else {
+        s.roll = .None
+        s.notice = "This clip is not in the new take."
+        return
+    }
+    let .Some(r) = s.roll.take() else { return }
+    if r.start != m.clip.start || r.end != m.clip.end {
+        r.start = m.clip.start
+        r.end = m.clip.end
+        r.span = Span { t0: r.start, dur: r.end - r.start }
+    }
+    r.hover = .None
+    s.roll = .Some(move r)
+}
+
+/// Turns the page of a zoomed roll when the playhead leaves it.
+fn follow_roll(mut s: State, was: f32) -> bool {
+    let .Some(r) = s.roll else { return false }
+    let end = r.span.t0 + r.span.dur
+    if !s.playing || was < r.span.t0 || was > end || (s.pos >= r.span.t0 && s.pos < end) { return false }
+    if s.pos < r.start || s.pos >= r.end { return false }
+    let t0 = std.f32.clamp(s.pos, r.start, std.f32.max(r.end - r.span.dur, r.start))
+    let next = r.clone()
+    next.span = Span { t0, dur: r.span.dur }
+    next.hover = .None
+    s.roll = .Some(move next)
+    true
+}
+
+/// Left edge and width of the time axis on screen, for the trackpad gestures.
+fn gesture_axis(s: State) -> (f32, f32) {
+    let lay = layout_of(s)
+    if s.roll.is_some() { (lay.time_x, roll_w(s)) } else { (lay.time_x, lay.time_w) }
+}

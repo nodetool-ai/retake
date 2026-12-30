@@ -92,7 +92,7 @@ pub fn choose_armed_sound(mut s: State, sound: str) {
 
 /// Toggle record-arm on `lane`. Arming another lane moves the arm; clicking the armed lane disarms it.
 pub fn arm_lane(mut s: State, lane: u64) {
-    if s.cur is .Some(t) && audio_lane(t, lane) { return }
+    if s.cur is .Some(t) && (audio_lane(t, lane) || bus_lane(t, lane)) { return }
     if lane >= lane_count(s) { return }
     s.sound_menu = false
     if s.recording is .Some(_) {
@@ -133,7 +133,7 @@ pub fn toggle_record(mut s: State) {
     } else {
         0u64
     }
-    if s.cur is .Some(view) && audio_lane(view, lane) {
+    if s.cur is .Some(view) && (audio_lane(view, lane) || bus_lane(view, lane)) {
         s.notice = "Choose an instrument track to record MIDI."
         return
     }

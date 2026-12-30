@@ -65,6 +65,7 @@ pub enum Msg {
     History { action: HistoryAction }
     Memory { action: MemoryAction }
     Energy { action: EnergyAction }
+    Roll { action: RollAction }
     Preview { action: ReplayAction }
     Variant { action: VariantAction }
     TogglePlay
@@ -244,6 +245,8 @@ pub struct State {
     pub moment_drag: Option<MomentDrag> = .None
     pub energy: Energy = Energy {}
     pub curve_drafts: Vec<Energy> = []
+    /// The open piano roll.
+    pub roll: Option<Roll> = .None
     pub replay: Replay = Replay {}
     pub replay_seq: u64 = 0
     pub takes: Vec<TakeItem> = []
@@ -1135,6 +1138,7 @@ priv fn zoom_to(mut s: State, start: f32, end: f32) {
 /// While the song plays, the view turns the page when the playhead leaves it. A view that
 /// the person moved away from the playhead stays where it is.
 pub fn follow(mut s: State, was: f32) -> bool {
+    if s.roll.is_some() { return follow_roll(mut s, was) }
     let span = shown_span(s)
     let end = span.t0 + span.dur
     if s.loop_drag.is_some() || !s.playing || s.span.dur >= song_seconds(s) || was < span.t0 || was > end { return false }
@@ -1251,6 +1255,7 @@ pub fn update(mut s: State, move msg: Msg) {
     if history_busy(s, msg) { return }
     if leaves_scope_menu(msg) { s.scope_menu = .None }
     if s.energy.take != 0 && route_energy(mut s, msg) { return }
+    if route_roll(mut s, msg) { return }
     if s.replay.id != 0 && route_replay(mut s, msg) { return }
     if s.track_menu && s.track_deleting {
         // An edit shortcut must never act on the selection behind the picker.
@@ -1264,6 +1269,7 @@ pub fn update(mut s: State, move msg: Msg) {
     match move msg {
         .History { action } => history_action(mut s, action),
         .Energy { action } => energy_action(mut s, action),
+        .Roll { action } => roll_action(mut s, action),
         .Memory { action } => memory_action(mut s, move action),
         .Preview { action } => replay_action(mut s, action),
         .Variant { action } => variant_action(mut s, action),
@@ -2187,6 +2193,7 @@ pub fn apply_event(mut s: State, move ev: IoEvent) {
             if s.native_menu || s.tab == .Takes { s.out.push(.Io { cmd: .ListTakes }) }
             // If an agent changed instruments while a lane is armed, refresh prepared notes.
             if s.armed is .Some(_) { request_prepare(mut s) }
+            sync_roll(mut s)
         },
         .Peaks { take, peaks, lufs } => {
             if s.cur.take() is .Some(v) {
@@ -2258,7 +2265,7 @@ pub fn apply_event(mut s: State, move ev: IoEvent) {
             s.take_menu = false
             whole_song(mut s)
         },
-        .HandDone { upto, error } => hand_done(mut s, upto, error),
+        .HandDone { upto, error } => { hand_done(mut s, upto, error); sync_roll(mut s) },
     }
 }
 
