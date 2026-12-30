@@ -1,0 +1,14 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vpos_15v,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.9 to +15.1 V,KLM-198 +15V regulated rail,none,N/A,Circuit-derived
+vneg_15v,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.1 to -14.9 V,KLM-198 -15V regulated rail,none,N/A,Circuit-derived
+trig_diff_out,AGND,V,0.0 V,10-22 kOhm,~1 kOhm,0.0 to +14.5 Vpk positive spike,After C_trig/R_trig and 1S1555 steering diode,none,N/A,Circuit-derived
+bt_vm,AGND,V,0.0 V (virtual GND),R_in (180-390 kOhm),N/A,-1.0 to +1.0 mV (linear) / +-20 mV (sat),Bridged-T uPC4558C inverting input,none (internal bench),N/A,Circuit-derived
+bt_vt,AGND,V,0.0 V,R1 || C1 || C2,N/A,-1.5 to +1.5 Vpk,Bridged-T center T-junction node,none (internal bench),N/A,Circuit-derived
+bt_vout,AGND,V,0.0 V,N/A,<100 Ohm,-13.5 to +13.5 Vpk (nom +-7..11 Vpk),Bridged-T op-amp output (BD/Tom/Conga/Bongo),pitch (Hz) / level,0.2 unit/V (5.0 V/unit),Circuit-derived
+tt_vm,AGND,V,0.0 V (virtual GND),R_in (47-82 kOhm),N/A,-1.0 to +1.0 mV,Twin-T uPC4558C inverting input,none (internal bench),N/A,Circuit-derived
+tt_v1_lp,AGND,V,0.0 V,R_a || R_b || C_c,N/A,-4.0 to +4.0 Vpk,Twin-T low-pass T-junction (C_c=2C),none (internal bench),N/A,Circuit-derived
+tt_v2_hp,AGND,V,0.0 V,C_a || C_b || R_c,N/A,-4.0 to +4.0 Vpk,Twin-T high-pass T-junction (R_c=R/2),none (internal bench),N/A,Circuit-derived
+tt_vout,AGND,V,0.0 V,N/A,<100 Ohm,-13.5 to +13.5 Vpk (nom +-1.4..6.0 Vpk),Twin-T op-amp output (SD/RS/Clave/Cowbell),pitch (Hz) / level,0.2 unit/V (5.0 V/unit),Circuit-derived
+noise_bus,AGND,V,0.0 V (AC-coupled),high-Z,~2.2 kOhm,-1.5 to +1.5 Vpk broadband white,2SC945 avalanche noise buffer output,none,N/A,Approximation
+metallic_bus,AGND,V,0.0 V (AC-coupled),high-Z,~4.7 kOhm,-3.0 to +3.0 Vpk inharmonic squares,6-osc KLM-198 metallic sum + diode clamp,none,N/A,Approximation
+voice_bus_raw,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-13.5 to +13.5 Vpk (nom +-5.0 Vpk),KLM-198 voice output before host limiter,level / raw Sound,1.0 Retake sample = 5.0 V,Circuit-derived

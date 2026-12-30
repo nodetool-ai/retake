@@ -1,0 +1,24 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+IC_OPAMP,uPC4558C / NJM4558D dual op-amp,V_sat=+-13.5V A_ol=20000 (+-15V rails),unverified,datasheet nom,27.0,Circuit-derived (S1),fixed,Active inverting stage for KLM-198 bridged-T and twin-T resonators
+Q_NOISE,2SC945 NPN BJT (reverse E-B),Avalanche white noise bus (+-1.5 Vpk),unverified,specimen spread,27.0,Approximation (S1),fixed,Reverse-biased base-emitter junction white noise generator
+D_TRIG,1S1555 / 1N4148 silicon diode,I_s=2.52e-9 A n=1.752 V_f~0.55V,unverified,datasheet nom,27.0,Circuit-derived (S1),fixed,Positive-edge trigger steering and cowbell/metallic soft clamp
+C_TRIG_R_TRIG,RC trigger differentiator,C=10 nF R=22 kOhm (18k Twin-T),unverified,+-10%,27.0,Circuit-derived (S1),fixed,Differentiates 1.5 ms trigger pulse into sharp resonator excitation spike
+BD_C1_C2,Film capacitor (x2),33 nF (0.033 uF),unverified,+-5%,27.0,Circuit-derived (S1/S3),fixed,Bass Drum Bridged-T resonator caps (f0=58.49 Hz)
+BD_R1_R2_RIN,Carbon/metal film resistors,R1=6.8 kOhm R2=1.0 MOhm R_in=180 kOhm,unverified,+-5%,27.0,Circuit-derived (S1/S3),fixed,Bass Drum Bridged-T tuning & decay (tau=33.0 ms); R_pitch=2.7 kOhm tau_p=10 ms
+TOM_C1_C2,Film capacitor (x2),22 nF (0.022 uF),unverified,+-5%,27.0,Circuit-derived (S1/S3),fixed,Tom Bridged-T resonator caps (f0=115.84 Hz)
+TOM_R1_R2_RIN,Resistors,R1=3.9 kOhm R2=1.0 MOhm R_in=180 kOhm,unverified,+-5%,27.0,Circuit-derived (S1/S3),fixed,Tom Bridged-T tuning & decay (tau=22.0 ms); R_pitch=6.8 kOhm tau_p=7 ms
+CONGA_C1_C2,Film capacitor (x2),15 nF (0.015 uF),unverified,+-5%,27.0,Circuit-derived (S1/S3),fixed,Conga Bridged-T resonator caps (f0=204.20 Hz)
+CONGA_R1_R2_RIN,Resistors,R1=2.7 kOhm R2=1.0 MOhm R_in=270 kOhm,unverified,+-5%,27.0,Circuit-derived (S1/S3),fixed,Conga Bridged-T tuning & decay (tau=15.0 ms)
+BONGO_C1_C2,Film capacitor (x2),10 nF (0.010 uF),unverified,+-5%,27.0,Circuit-derived (S1/S3),fixed,Bongo Bridged-T resonator caps (f0=375.13 Hz)
+BONGO_R1_R2_RIN,Resistors,R1=1.8 kOhm R2=1.0 MOhm R_in=390 kOhm,unverified,+-5%,27.0,Circuit-derived (S1/S3),fixed,Bongo Bridged-T tuning & decay (tau=10.0 ms)
+SD_BODY_TT,Twin-T network (R/C/R_fb),R=15 kOhm C=47 nF R_fb=560 kOhm R_in=68 kOhm,unverified,+-5%,27.0,Circuit-derived (S1/S2),fixed,Snare Drum body Twin-T resonator (f0=231.72 Hz tau=26.32 ms)
+SD_SNAP_ENV,RC decay + snare filters,C=0.10 uF R=330 kOhm HP=1.4kHz BP=3.2kHz,unverified,+-10%,27.0,Circuit-derived / Approximation,fixed,Snare wire noise VCA envelope (tau=33.0 ms T60=228 ms)
+RS_LOW_TT,Twin-T network (low wood),R=22 kOhm C=15 nF R_fb=470 kOhm R_in=47 kOhm,unverified,+-5%,27.0,Circuit-derived (S1/S2),fixed,Rimshot low wood mode (f0=504.36 Hz tau=7.05 ms)
+RS_HIGH_TT,Twin-T network (high crack),R=10 kOhm C=10 nF R_fb=470 kOhm R_in=47 kOhm,unverified,+-5%,27.0,Circuit-derived (S1/S2),fixed,Rimshot high crack mode (f0=1625.06 Hz tau=4.70 ms)
+CLAVE_TT,High-Q Twin-T network,R=6.8 kOhm C=10 nF R_fb=1.0 MOhm R_in=47 kOhm,unverified,+-5%,27.0,Circuit-derived (S1/S2),fixed,Clave Twin-T resonator (f0=2356.38 Hz Q~74 tau=10.0 ms)
+CB_TT_A,Cowbell Twin-T A,R=27 kOhm C=10 nF R_fb=2.2 MOhm R_in=82 kOhm,unverified,+-5%,27.0,Circuit-derived (S1/S2),fixed,Cowbell lower resonator (f0=596.65 Hz tau=22.0 ms)
+CB_TT_B,Cowbell Twin-T B,R=18 kOhm C=10 nF R_fb=2.2 MOhm R_in=82 kOhm,unverified,+-5%,27.0,Circuit-derived (S1/S2),fixed,Cowbell upper resonator (f0=891.40 Hz ratio=1.494 tau=22.0 ms)
+METAL_OSC_6X,6-osc inharmonic square bank,263 391 587 845 1185 1690 Hz + diode clamp,unverified,+-10%,27.0,Approximation (S1),fixed,Shared KLM-198 metallic source feeding Cymbal and Hi-Hat filters
+CY_ENV_FLT,Cymbal RC VCA + HP/BP,C=1.0 uF R=220 kOhm HP=3.2kHz BP=6.8kHz,unverified,+-10%,27.0,Circuit-derived / Approximation,fixed,Cymbal decay tau=220.0 ms (T60=1520 ms)
+HH_ENV_FLT,Hi-Hat RC VCA + HP/BP,C_ch=47 nF C_oh=470 nF R=220 kOhm HP=5.8kHz BP=8.4kHz,unverified,+-10%,27.0,Circuit-derived / Approximation,fixed,Closed Hi-Hat tau=10.34 ms (T60=71 ms) / Open tau=103.4 ms (T60=714 ms)
+CABASA_ENV_FLT,Cabasa RC A/D + HP/BP,C_att=22 nF R_att=100k C_dec=68 nF R_dec=220k HP=4.5k BP=7.2k,unverified,+-10%,27.0,Circuit-derived / Approximation,fixed,Cabasa/Maracas soft attack 2.2 ms and crisp shaker decay tau=14.96 ms

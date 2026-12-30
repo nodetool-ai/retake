@@ -1,0 +1,70 @@
+{
+  "engine": "kr55",
+  "revision": "rev1",
+  "hardware_target": "Korg KR-55 (KLM-198 Tone Generator PCB, +-15 V rails) / MiniPops 7 lineage",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Korg KR-55 or MiniPops 7 recordings or KLM-198 scope traces exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 5.0,
+    "probe_node": "voice_bus_raw (1.0 Retake sample = 5.0 V at KLM-198 voice output bus)",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_kr55_rev1_klm198",
+      "script": "references/hardware/offline/kr55_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "bridged_t_bd_tom_conga_bongo",
+        "twin_t_sd_rs_clave_cowbell",
+        "clave_twin_t_convergence_2x_4x_8x",
+        "cowbell_dual_resonator_ratio",
+        "rc_envelope_snare_cymbal_hihat_cabasa"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "kr55_cal_isolated_voices_normal_and_accent",
+      "checksum": null,
+      "unit_id": "TBD_KORG_KR55_UNIT",
+      "revision": "KLM-198",
+      "tuning": "Factory trimmers after 30 min warm-up",
+      "patch_settings": "All 11 individual voices (BD, SD, RS, Tom, Conga, Bongo, Clave, Cowbell, Cymbal, CH/OH, Cabasa) at normal and accented trigger",
+      "stimulus": "Direct KLM-198 voice trigger pulse + main output bus capture",
+      "controller_timing": "Isolated single hits (2 s spacing) + rapid 16th-note retrigger",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "kr55_val_heldout_patterns_and_choke",
+      "checksum": null,
+      "unit_id": "TBD_KORG_KR55_UNIT",
+      "revision": "KLM-198",
+      "tuning": "Factory trimmers",
+      "patch_settings": "Built-in Rock / Bossanova / Disco patterns + Open-to-Closed Hi-Hat choke",
+      "stimulus": "Internal sequencer at 120 BPM",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized",
+      "load": "10 kOhm unbalanced line input",
+      "warm_up": "30 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

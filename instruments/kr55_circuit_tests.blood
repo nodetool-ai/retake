@@ -1,0 +1,364 @@
+namespace retake.instruments.kr55
+
+// Comprehensive circuit-level & musical verification suite for Korg KR-55 (KLM-198) / MiniPops 7.
+// Every test name includes both `kr55` and `circuit` so both
+// `blood test instruments --release -k kr55` and `-k circuit` execute them.
+
+priv fn measure_ring(
+    samples: Vec<f64>,
+    sr: f64,
+    start_sec: f64,
+    end_sec: f64,
+) -> (f64, f64) {
+    let i0 = std.num.max(1u64, (start_sec * sr).to_u64())
+    let i1 = std.num.min(samples.len() - 1, (end_sec * sr).to_u64())
+    let first_zc: f64 = -1.0
+    let last_zc: f64 = -1.0
+    let zc_cnt: u64 = 0
+    for i in i0..i1 {
+        let y0 = samples[i - 1]
+        let y1 = samples[i]
+        if y0 <= 0.0 && y1 > 0.0 {
+            let frac = -y0 / (y1 - y0)
+            let t = ((i - 1).to_f64() + frac) / sr
+            if first_zc < 0.0 {
+                first_zc = t
+            } else {
+                last_zc = t
+                zc_cnt += 1
+            }
+        }
+    }
+    let freq = if zc_cnt >= 1 && last_zc > first_zc {
+        zc_cnt.to_f64() / (last_zc - first_zc)
+    } else {
+        0.0
+    }
+
+    let mid = (i0 + i1) / 2
+    let q_len = std.num.max(1u64, (mid - i0) / 2)
+    let sq_a: f64 = 0.0
+    let sq_b: f64 = 0.0
+    for k in 0..q_len {
+        let sa = samples[i0 + k]
+        let sb = samples[i1 - q_len + k]
+        sq_a += sa * sa
+        sq_b += sb * sb
+    }
+    let rms_a = (sq_a / q_len.to_f64()).sqrt()
+    let rms_b = (sq_b / q_len.to_f64()).sqrt()
+    let dt_win = (((i1 - q_len / 2).to_f64()) - ((i0 + q_len / 2).to_f64())) / sr
+    let tau = if rms_a > 1.0e-12 && rms_b > 1.0e-12 && rms_a > rms_b {
+        dt_win / (rms_a / rms_b).ln()
+    } else {
+        0.0
+    }
+    (freq, tau)
+}
+
+priv fn sound_rms_peak(s: retake.engine.Sound) -> (f64, f64) {
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let a = v.abs()
+        if a > peak { peak = a }
+        sq += v * v
+    }
+    let rms = if s.samples.is_empty() { 0.0 } else { (sq / s.samples.len().to_f64()).sqrt() }
+    (rms, peak)
+}
+
+/// Zero-crossing rate proxy for spectral brightness (high-freq voices > low-freq voices).
+priv fn sound_zcr_hz(s: retake.engine.Sound) -> f64 {
+    let n = s.frames()
+    if n < 4 { return 0.0 }
+    let zc: u64 = 0
+    let prev = s.samples[0].to_f64()
+    for i in 1..n {
+        let cur = s.samples[i * 2].to_f64()
+        if (prev <= 0.0 && cur > 0.0) || (prev >= 0.0 && cur < 0.0) {
+            zc += 1
+        }
+        prev = cur
+    }
+    0.5 * zc.to_f64() * retake.instruments.RATE / n.to_f64()
+}
+
+// ============================================================================
+// 1. Bridged-T Resonator Voices (BD, Tom, Conga, Bongo) vs Offline Ref
+// ============================================================================
+
+test "kr55 circuit bridged-t resonators frequency decay and pitch drop" {
+    let sr = 4.0 * retake.instruments.RATE // 192 kHz matching kr55_ref.py
+    let h = 1.0 / sr
+
+    // A) Bass Drum: C=33 nF, R1=6.8 kOhm, R2=1.0 MOhm, R_in=180 kOhm, R_pitch=2.7 kOhm (tau_p=10 ms)
+    //    Offline ref: f0_theo=58.49 Hz, f0_meas=58.40 Hz, tau_meas=31.81 ms, peak=7.234 V
+    let n_bd = (0.25 * sr).to_u64()
+    let trig_bd = RcTriggerPulse.new(12.0, 22000.0, 10.0e-9, 0.0015)
+    let bd = BridgedTResonator.new(33.0e-9, 6800.0, 1.0e6, 180000.0, 2700.0, 0.010)
+    let buf_bd = Vec.filled<f64>(n_bd, 0.0)
+    let peak_bd: f64 = 0.0
+    for i in 0..n_bd {
+        let y = bd.tick(trig_bd.tick(h), h)
+        assert y.is_finite()
+        buf_bd[i] = y
+        if y.abs() > peak_bd { peak_bd = y.abs() }
+    }
+    assert bd.stats.failures == 0
+    assert bd.stats.half_step_retries == 0
+    // Verify early pitch is strictly higher than settled pitch (RC pitch-drop transient!)
+    let (f_bd_early, _) = measure_ring(buf_bd, sr, 0.001, 0.030)
+    let (f_bd, tau_bd) = measure_ring(buf_bd, sr, 0.035, 0.1175)
+    assert f_bd_early > f_bd * 1.15
+    assert (1200.0 * std.f64.log2(f_bd / 58.49)).abs() < 5.0
+    assert (tau_bd * 1000.0 - 31.81).abs() < 2.0
+    assert (peak_bd - 7.234).abs() < 0.25
+
+    // B) Tom: C=22 nF, R1=3.9 kOhm, R2=1.0 MOhm -> f0=115.84 Hz, tau=22.0 ms
+    let n_tom = (0.18 * sr).to_u64()
+    let trig_tom = RcTriggerPulse.new(12.0, 22000.0, 10.0e-9, 0.0015)
+    let tom_r = BridgedTResonator.new(22.0e-9, 3900.0, 1.0e6, 180000.0, 6800.0, 0.007)
+    let buf_tom = Vec.filled<f64>(n_tom, 0.0)
+    for i in 0..n_tom {
+        let y = tom_r.tick(trig_tom.tick(h), h)
+        assert y.is_finite()
+        buf_tom[i] = y
+    }
+    assert tom_r.stats.failures == 0
+    let (f_tom, tau_tom) = measure_ring(buf_tom, sr, 0.035, 0.095)
+    assert (1200.0 * std.f64.log2(f_tom / 115.84)).abs() < 5.0
+    assert (tau_tom * 1000.0 - 21.57).abs() < 1.5
+
+    // C) Conga: C=15 nF, R1=2.7 kOhm, R2=1.0 MOhm -> f0=204.20 Hz, tau=15.0 ms
+    let n_cg = (0.14 * sr).to_u64()
+    let trig_cg = RcTriggerPulse.new(12.0, 22000.0, 10.0e-9, 0.0015)
+    let cg = BridgedTResonator.new(15.0e-9, 2700.0, 1.0e6, 270000.0)
+    let buf_cg = Vec.filled<f64>(n_cg, 0.0)
+    for i in 0..n_cg {
+        let y = cg.tick(trig_cg.tick(h), h)
+        assert y.is_finite()
+        buf_cg[i] = y
+    }
+    assert cg.stats.failures == 0
+    let (f_cg, tau_cg) = measure_ring(buf_cg, sr, 0.008, 0.068)
+    assert (1200.0 * std.f64.log2(f_cg / 204.20)).abs() < 5.0
+    assert (tau_cg * 1000.0 - 14.68).abs() < 1.0
+
+    // D) Bongo: C=10 nF, R1=1.8 kOhm, R2=1.0 MOhm -> f0=375.13 Hz, tau=10.0 ms
+    let n_bg = (0.10 * sr).to_u64()
+    let trig_bg = RcTriggerPulse.new(12.0, 22000.0, 10.0e-9, 0.0015)
+    let bg = BridgedTResonator.new(10.0e-9, 1800.0, 1.0e6, 390000.0)
+    let buf_bg = Vec.filled<f64>(n_bg, 0.0)
+    for i in 0..n_bg {
+        let y = bg.tick(trig_bg.tick(h), h)
+        assert y.is_finite()
+        buf_bg[i] = y
+    }
+    assert bg.stats.failures == 0
+    let (f_bg, tau_bg) = measure_ring(buf_bg, sr, 0.008, 0.068)
+    assert (1200.0 * std.f64.log2(f_bg / 375.13)).abs() < 5.0
+    assert (tau_bg * 1000.0 - 9.86).abs() < 0.8
+}
+
+// ============================================================================
+// 2. Twin-T Resonator Voices (Snare Body, Rimshot, Clave, Cowbell) & Convergence
+// ============================================================================
+
+test "kr55 circuit twin-t resonators frequency decay cowbell ratio and convergence" {
+    let sr = 4.0 * retake.instruments.RATE // 192 kHz
+    let h = 1.0 / sr
+
+    // A) Snare Body: R=15k, C=47nF, R_fb=560k -> f0=231.72 Hz, tau=26.32 ms
+    let n_sd = (0.14 * sr).to_u64()
+    let t_sd = RcTriggerPulse.new(12.0, 18000.0, 10.0e-9, 0.0012)
+    let sd = TwinTResonator.new(15000.0, 47.0e-9, 560000.0, 68000.0)
+    let buf_sd = Vec.filled<f64>(n_sd, 0.0)
+    for i in 0..n_sd { buf_sd[i] = sd.tick(t_sd.tick(h), h) }
+    assert sd.stats.failures == 0
+    let (f_sd, tau_sd) = measure_ring(buf_sd, sr, 0.005, 0.071)
+    assert (1200.0 * std.f64.log2(f_sd / 231.72)).abs() < 4.0
+    assert (tau_sd * 1000.0 - 26.32).abs() < 1.5
+
+    // B) Rimshot Dual Modes: 504.36 Hz (low) + 1625.06 Hz (high)
+    let n_rs = (0.06 * sr).to_u64()
+    let t_r1 = RcTriggerPulse.new(12.0, 18000.0, 10.0e-9, 0.0012)
+    let t_r2 = RcTriggerPulse.new(12.0, 18000.0, 10.0e-9, 0.0012)
+    let rs_lo = TwinTResonator.new(22000.0, 15.0e-9, 470000.0, 47000.0)
+    let rs_hi = TwinTResonator.new(10000.0, 10.0e-9, 470000.0, 47000.0)
+    let buf_r1 = Vec.filled<f64>(n_rs, 0.0)
+    let buf_r2 = Vec.filled<f64>(n_rs, 0.0)
+    for i in 0..n_rs {
+        buf_r1[i] = rs_lo.tick(t_r1.tick(h), h)
+        buf_r2[i] = rs_hi.tick(t_r2.tick(h), h)
+    }
+    assert rs_lo.stats.failures == 0 && rs_hi.stats.failures == 0
+    let (f_r1, tau_r1) = measure_ring(buf_r1, sr, 0.005, 0.030)
+    let (f_r2, tau_r2) = measure_ring(buf_r2, sr, 0.005, 0.030)
+    assert (1200.0 * std.f64.log2(f_r1 / 504.36)).abs() < 4.0
+    assert (1200.0 * std.f64.log2(f_r2 / 1625.06)).abs() < 4.0
+    assert (tau_r1 * 1000.0 - 7.05).abs() < 0.6
+    assert (tau_r2 * 1000.0 - 4.70).abs() < 0.5
+
+    // C) Cowbell Dual Twin-T: 596.65 Hz & 891.40 Hz, ratio = 1.494
+    let n_cb = (0.14 * sr).to_u64()
+    let t_ca = RcTriggerPulse.new(12.0, 18000.0, 10.0e-9, 0.0012)
+    let t_cb = RcTriggerPulse.new(12.0, 18000.0, 10.0e-9, 0.0012)
+    let cb_a = TwinTResonator.new(27000.0, 10.0e-9, 2.2e6, 82000.0)
+    let cb_b = TwinTResonator.new(18000.0, 10.0e-9, 2.2e6, 82000.0)
+    let buf_ca = Vec.filled<f64>(n_cb, 0.0)
+    let buf_cb = Vec.filled<f64>(n_cb, 0.0)
+    for i in 0..n_cb {
+        buf_ca[i] = cb_a.tick(t_ca.tick(h), h)
+        buf_cb[i] = cb_b.tick(t_cb.tick(h), h)
+    }
+    assert cb_a.stats.failures == 0 && cb_b.stats.failures == 0
+    let (f_ca, tau_ca) = measure_ring(buf_ca, sr, 0.005, 0.060)
+    let (f_cb, tau_cb) = measure_ring(buf_cb, sr, 0.005, 0.060)
+    assert (1200.0 * std.f64.log2(f_ca / 596.65)).abs() < 3.0
+    assert (1200.0 * std.f64.log2(f_cb / 891.40)).abs() < 3.0
+    assert ((f_cb / f_ca) - 1.494).abs() < 0.005
+    assert (tau_ca * 1000.0 - 22.0).abs() < 1.5
+    assert (tau_cb * 1000.0 - 22.0).abs() < 1.5
+
+    // D) Clave Twin-T Step-Size Convergence (2x vs 4x vs 8x) matching kr55_ref.py
+    let f_clave: [f64; 3] = [0.0; 3]
+    let factors: [u64; 3] = [2, 4, 8]
+    for fi in 0..3u64 {
+        let srf = factors[fi].to_f64() * retake.instruments.RATE
+        let hf = 1.0 / srf
+        let nf = (0.06 * srf).to_u64()
+        let tc = RcTriggerPulse.new(12.0, 18000.0, 10.0e-9, 0.0012)
+        let cl = TwinTResonator.new(6800.0, 10.0e-9, 1.0e6, 47000.0)
+        let bc = Vec.filled<f64>(nf, 0.0)
+        for i in 0..nf { bc[i] = cl.tick(tc.tick(hf), hf) }
+        assert cl.stats.failures == 0
+        let (fc, _) = measure_ring(bc, srf, 0.005, 0.030)
+        f_clave[fi] = fc
+    }
+    let err_2x = (1200.0 * std.f64.log2(f_clave[0] / 2356.38)).abs()
+    let err_4x = (1200.0 * std.f64.log2(f_clave[1] / 2356.38)).abs()
+    let err_8x = (1200.0 * std.f64.log2(f_clave[2] / 2356.38)).abs()
+    let delta_4x_8x = (1200.0 * std.f64.log2(f_clave[1] / f_clave[2])).abs()
+    assert err_2x < 5.0
+    assert err_4x < err_2x
+    assert err_8x < err_4x
+    assert delta_4x_8x < 2.0
+}
+
+// ============================================================================
+// 3. Nonlinear Op-Amp Rail Saturation Under Extreme Accent Drive
+// ============================================================================
+
+test "kr55 circuit opamp rail saturation stability under high accent drive" {
+    let sr = 2.0 * retake.instruments.RATE
+    let h = 1.0 / sr
+    // Drive Conga Bridged-T hard with low R_in = 47 kOhm and +15 V rail trigger
+    let trig = RcTriggerPulse.new(15.0, 22000.0, 10.0e-9, 0.0020)
+    let res = BridgedTResonator.new(15.0e-9, 2700.0, 1.0e6, 47000.0)
+    let peak: f64 = 0.0
+    let n = (0.12 * sr).to_u64()
+    for _ in 0..n {
+        let y = res.tick(trig.tick(h), h)
+        assert y.is_finite()
+        if y.abs() > peak { peak = y.abs() }
+    }
+    assert res.stats.failures == 0
+    // Smoothly hits and stays strictly bounded by V_SAT_OPAMP = 13.5 V
+    assert peak > 12.5 && peak <= V_SAT_OPAMP + 1.0e-6
+}
+
+// ============================================================================
+// 4. RC Envelopes, Noise & Metallic Shaping (Snare, Cymbal, Hi-Hat, Cabasa)
+// ============================================================================
+
+test "kr55 circuit rc envelopes noise and metallic spectral shaping" {
+    let dt = retake.instruments.INV_RATE
+
+    // A) Exact RC envelope decay ratios: Open Hi-Hat (0.47 uF) vs Closed Hi-Hat (0.047 uF)
+    let env_ch = RcDecayEnvelope.new(0.047e-6, 220000.0, 0.00025)
+    let env_oh = RcDecayEnvelope.new(0.47e-6, 220000.0, 0.00025)
+    let v_ch_30ms: f64 = 0.0
+    let v_oh_30ms: f64 = 0.0
+    let n_30ms = (0.030 * retake.instruments.RATE).to_u64()
+    for _ in 0..n_30ms {
+        v_ch_30ms = env_ch.tick(dt)
+        v_oh_30ms = env_oh.tick(dt)
+    }
+    // Closed hat decays ~e^(-30/10.34) ~= 0.055; Open hat decays ~e^(-30/103.4) ~= 0.748
+    assert v_ch_30ms > 0.03 && v_ch_30ms < 0.08
+    assert v_oh_30ms > 0.70 && v_oh_30ms < 0.80
+
+    // B) Cabasa soft RC attack (2.2 ms): peak occurs after sample 0 and decays cleanly
+    let env_cab = RcDecayEnvelope.new(0.068e-6, 220000.0, 0.0022)
+    let cab_peak: f64 = 0.0
+    let cab_peak_idx: u64 = 0
+    for i in 0..4800u64 {
+        let v = env_cab.tick(dt)
+        assert v.is_finite()
+        if v > cab_peak { cab_peak = v; cab_peak_idx = i }
+    }
+    assert cab_peak_idx > 100 && cab_peak_idx < 400 // peak around 4-5 ms
+
+    // C) Spectral separation: Hi-Hat, Cymbal, Cabasa are bright; Bass Drum is deep sub/low
+    let t = retake.engine.Trigger { sound: "kr55", gate: 0.1, hz: [], from_hz: 0.0, gain: 0.9, vowel: "", seed: 42, beat: 0.5 }
+    let s_bd = play(t, bass_drum())
+    let s_hh = play(t, hihat_closed())
+    let s_cy = play(t, cymbal())
+    let s_cb = play(t, cabasa())
+
+    let zcr_bd = sound_zcr_hz(s_bd)
+    let zcr_hh = sound_zcr_hz(s_hh)
+    let zcr_cy = sound_zcr_hz(s_cy)
+    let zcr_cb = sound_zcr_hz(s_cb)
+    assert zcr_bd < 250.0
+    assert zcr_hh > 3500.0
+    assert zcr_cy > 2500.0
+    assert zcr_cb > 3500.0
+}
+
+// ============================================================================
+// 5. All 12 Voices & Factory Presets End-to-End Verification
+// ============================================================================
+
+test "kr55 circuit all presets play_model clean finite and responsive" {
+    let t = retake.engine.Trigger { sound: "kr55", gate: 0.1, hz: [], from_hz: 0.0, gain: 0.9, vowel: "", seed: 777, beat: 0.5 }
+    let presets: [Patch; 14] = [
+        bass_drum(), snare(), rimshot(), tom(), tom_low(), tom_high(),
+        conga(), bongo(), clave(), cowbell(), cymbal(),
+        hihat_closed(), hihat_open(), cabasa(),
+    ]
+
+    for idx in 0..14u64 {
+        let out = play_model(t, presets[idx], 2)
+        assert out.is_clean()
+        assert out.volts_per_unit == VOLTS_PER_UNIT
+        assert !out.blocks.is_empty()
+        let (rms_raw, pk_raw) = sound_rms_peak(out.raw)
+        let (rms_h, pk_h) = sound_rms_peak(out.hosted)
+        assert rms_raw > 0.005 && pk_raw > 0.04
+        assert rms_h > 0.002 && pk_h > 0.02 && pk_h <= 0.65
+    }
+
+    // Verify tune parameter shifts resonator pitch upward cleanly (tom_high > tom > tom_low)
+    let z_lo = sound_zcr_hz(play(t, tom_low()))
+    let z_mid = sound_zcr_hz(play(t, tom()))
+    let z_hi = sound_zcr_hz(play(t, tom_high()))
+    assert z_hi > z_mid && z_mid > z_lo
+
+    // Verify decay parameter lengthens duration cleanly
+    let s_short = play(t, Patch { decay: 0.1, ..bass_drum() })
+    let s_long = play(t, Patch { decay: 0.9, ..bass_drum() })
+    assert s_long.frames() > s_short.frames()
+
+    // Verify convenience play_* entry points all return finite non-silent Sound
+    let (_, pk_bd) = sound_rms_peak(play_bd(t, bass_drum()))
+    let (_, pk_sd) = sound_rms_peak(play_sd(t, snare()))
+    let (_, pk_rs) = sound_rms_peak(play_rs(t, rimshot()))
+    let (_, pk_cb) = sound_rms_peak(play_cowbell(t, cowbell()))
+    let (_, pk_cl) = sound_rms_peak(play_clave(t, clave()))
+    let (_, pk_oh) = sound_rms_peak(play_hihat_open(t, hihat_open()))
+    assert pk_bd > 0.05 && pk_sd > 0.05 && pk_rs > 0.05 && pk_cb > 0.05 && pk_cl > 0.05 && pk_oh > 0.05
+}
