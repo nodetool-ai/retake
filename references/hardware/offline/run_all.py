@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Master runner executing all 11 Retake offline hardware circuit/DSP reference scripts."""
+"""Master runner executing all 15 Retake offline hardware circuit/DSP reference scripts."""
 
 from __future__ import annotations
 
@@ -21,6 +21,10 @@ SCRIPTS = [
     ("sdsv_ref.py", "Simmons SDS-V (1981) Analog Drum Synthesizer"),
     ("dr110_ref.py", "Boss DR-110 Dr. Rhythm Graphic (1983)"),
     ("kr55_ref.py", "Korg KR-55 (KLM-198) / MiniPops 7"),
+    ("tr909_ref.py", "Roland TR-909 Rhythm Composer (Rev 1, 1983)"),
+    ("linndrum_ref.py", "Linn Electronics LinnDrum (LM-2, 1982)"),
+    ("dmx_ref.py", "Oberheim DMX (1981)"),
+    ("drumtraks_ref.py", "Sequential Circuits Drumtraks (Model 400, 1984)"),
 ]
 
 

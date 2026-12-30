@@ -230,6 +230,39 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_kr55_tom", "instruments/kr55.blood", "play_tom", false),
         binfo("rt_kr55_ch", "instruments/kr55.blood", "play_hihat_closed", false),
         binfo("rt_kr55_cabasa", "instruments/kr55.blood", "play_cabasa", false),
+        binfo("rt_909_bd", "instruments/tr909.blood", "bd", false),
+        binfo("rt_909_bd_punchy", "instruments/tr909.blood", "bd", false),
+        binfo("rt_909_sd", "instruments/tr909.blood", "sd", false),
+        binfo("rt_909_hc", "instruments/tr909.blood", "hc", false),
+        binfo("rt_909_rs", "instruments/tr909.blood", "rs", false),
+        binfo("rt_909_ch", "instruments/tr909.blood", "ch", false),
+        binfo("rt_909_oh", "instruments/tr909.blood", "oh", false),
+        binfo("rt_909_cr", "instruments/tr909.blood", "cr", false),
+        binfo("rt_909_rd", "instruments/tr909.blood", "rd", false),
+        binfo("rt_linn_bd", "instruments/linndrum.blood", "bass", false),
+        binfo("rt_linn_sd", "instruments/linndrum.blood", "snare", false),
+        binfo("rt_linn_cp", "instruments/linndrum.blood", "clap", false),
+        binfo("rt_linn_ch", "instruments/linndrum.blood", "hat_closed", false),
+        binfo("rt_linn_oh", "instruments/linndrum.blood", "hat_open", false),
+        binfo("rt_linn_tom", "instruments/linndrum.blood", "tom_mid", false),
+        binfo("rt_linn_cb", "instruments/linndrum.blood", "cowbell", false),
+        binfo("rt_linn_cr", "instruments/linndrum.blood", "crash", false),
+        binfo("rt_dmx_bd", "instruments/dmx.blood", "bass", false),
+        binfo("rt_dmx_sd", "instruments/dmx.blood", "snare", false),
+        binfo("rt_dmx_cp", "instruments/dmx.blood", "clap", false),
+        binfo("rt_dmx_rim", "instruments/dmx.blood", "rimshot", false),
+        binfo("rt_dmx_ch", "instruments/dmx.blood", "hat_closed", false),
+        binfo("rt_dmx_oh", "instruments/dmx.blood", "hat_open", false),
+        binfo("rt_dmx_tom", "instruments/dmx.blood", "tom_med", false),
+        binfo("rt_dmx_cr", "instruments/dmx.blood", "crash", false),
+        binfo("rt_drumtraks_bd", "instruments/drumtraks.blood", "bass", false),
+        binfo("rt_drumtraks_sd", "instruments/drumtraks.blood", "snare", false),
+        binfo("rt_drumtraks_cp", "instruments/drumtraks.blood", "clap", false),
+        binfo("rt_drumtraks_rim", "instruments/drumtraks.blood", "rimshot", false),
+        binfo("rt_drumtraks_ch", "instruments/drumtraks.blood", "hat_closed", false),
+        binfo("rt_drumtraks_oh", "instruments/drumtraks.blood", "hat_open", false),
+        binfo("rt_drumtraks_tom", "instruments/drumtraks.blood", "tom1", false),
+        binfo("rt_drumtraks_cb", "instruments/drumtraks.blood", "cowbell", false),
         binfo("rt_sampler_break", "instruments/sampler.blood", "break_chop", true),
         binfo("rt_sampler_drill", "instruments/sampler.blood", "drill_snare", true),
         binfo("rt_sampler_bounce", "instruments/sampler.blood", "bouncing_ball", true),
@@ -461,6 +494,39 @@ pub fn play_builtin_with_banks(
     if s == "rt_kr55_tom" { return .Some(kr55.play_tom(t, kr55.tom())) }
     if s == "rt_kr55_ch" { return .Some(kr55.play_hihat_closed(t, kr55.hihat_closed())) }
     if s == "rt_kr55_cabasa" { return .Some(kr55.play_cabasa(t, kr55.cabasa())) }
+    if s == "rt_909_bd" { return .Some(tr909.bd(t, tr909.bd_classic())) }
+    if s == "rt_909_bd_punchy" { return .Some(tr909.bd(t, tr909.bd_punchy())) }
+    if s == "rt_909_sd" { return .Some(tr909.sd(t, tr909.sd_classic())) }
+    if s == "rt_909_hc" { return .Some(tr909.hc(t, tr909.hc_classic())) }
+    if s == "rt_909_rs" { return .Some(tr909.rs(t, tr909.rs_classic())) }
+    if s == "rt_909_ch" { return .Some(tr909.ch(t, tr909.ch_classic())) }
+    if s == "rt_909_oh" { return .Some(tr909.oh(t, tr909.oh_classic())) }
+    if s == "rt_909_cr" { return .Some(tr909.cr(t, tr909.cr_classic())) }
+    if s == "rt_909_rd" { return .Some(tr909.rd(t, tr909.rd_classic())) }
+    if s == "rt_linn_bd" { return .Some(linndrum.bass(t, linndrum.bass_patch())) }
+    if s == "rt_linn_sd" { return .Some(linndrum.snare(t, linndrum.snare_patch())) }
+    if s == "rt_linn_cp" { return .Some(linndrum.clap(t, linndrum.clap_patch())) }
+    if s == "rt_linn_ch" { return .Some(linndrum.hat_closed(t, linndrum.hat_closed_patch())) }
+    if s == "rt_linn_oh" { return .Some(linndrum.hat_open(t, linndrum.hat_open_patch())) }
+    if s == "rt_linn_tom" { return .Some(linndrum.tom_mid(t, linndrum.tom_mid_patch())) }
+    if s == "rt_linn_cb" { return .Some(linndrum.cowbell(t, linndrum.cowbell_patch())) }
+    if s == "rt_linn_cr" { return .Some(linndrum.crash(t, linndrum.crash_patch())) }
+    if s == "rt_dmx_bd" { return .Some(dmx.bass(t, dmx.bass_patch())) }
+    if s == "rt_dmx_sd" { return .Some(dmx.snare(t, dmx.snare_patch())) }
+    if s == "rt_dmx_cp" { return .Some(dmx.clap(t, dmx.clap_patch())) }
+    if s == "rt_dmx_rim" { return .Some(dmx.rimshot(t, dmx.rimshot_patch())) }
+    if s == "rt_dmx_ch" { return .Some(dmx.hat_closed(t, dmx.hat_closed_patch())) }
+    if s == "rt_dmx_oh" { return .Some(dmx.hat_open(t, dmx.hat_open_patch())) }
+    if s == "rt_dmx_tom" { return .Some(dmx.tom_med(t, dmx.tom_med_patch())) }
+    if s == "rt_dmx_cr" { return .Some(dmx.crash(t, dmx.crash_patch())) }
+    if s == "rt_drumtraks_bd" { return .Some(drumtraks.bass(t, drumtraks.bass_patch())) }
+    if s == "rt_drumtraks_sd" { return .Some(drumtraks.snare(t, drumtraks.snare_patch())) }
+    if s == "rt_drumtraks_cp" { return .Some(drumtraks.clap(t, drumtraks.clap_patch())) }
+    if s == "rt_drumtraks_rim" { return .Some(drumtraks.rimshot(t, drumtraks.rimshot_patch())) }
+    if s == "rt_drumtraks_ch" { return .Some(drumtraks.hat_closed(t, drumtraks.hat_closed_patch())) }
+    if s == "rt_drumtraks_oh" { return .Some(drumtraks.hat_open(t, drumtraks.hat_open_patch())) }
+    if s == "rt_drumtraks_tom" { return .Some(drumtraks.tom1(t, drumtraks.tom1_patch())) }
+    if s == "rt_drumtraks_cb" { return .Some(drumtraks.cowbell(t, drumtraks.cowbell_patch())) }
     if s == "rt_sampler_break" {
         return .Some(if sampler_bank is .Some(sb) { sampler.play_builtin_cached(t, sampler.SRC_BREAK, sampler.break_chop(), sb) } else { sampler.play_builtin(t, sampler.SRC_BREAK, sampler.break_chop()) })
     }
