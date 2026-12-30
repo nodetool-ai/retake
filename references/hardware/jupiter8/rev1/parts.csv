@@ -1,0 +1,12 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+Q_EXP_1_2,2SC1583 (x16),Matched dual NPN expo pair,unverified,datasheet spec,26.85,Circuit-derived (S1),fixed,VCO-1 and VCO-2 exponential current converters per voice (8 voices)
+C_OSC_1_2,Polystyrene film,1.0 nF,unverified,+-2%,26.85,Circuit-derived (S1),fixed,Discrete triangle-core VCO timing capacitors
+C_HPF,Film capacitor,47 nF,unverified,+-5%,26.85,Circuit-derived (S1),fixed,Per-voice non-resonant 1-pole HPF between VCO mixer and IR3109 VCF
+IC_VCF,IR3109 (x8),Quad-OTA 4-pole VCF IC,unverified,custom IC,26.85,Circuit-derived (S1/S2) / Approximation (internals),fixed,4 matched OTA integrator stages with on-chip exponential bias control
+C_VCF_0_3,Polystyrene film (x32),220 pF,unverified,+-2%,26.85,Circuit-derived (S1/S2),fixed,Four 220 pF filter integration caps per IR3109 voice card
+R_VCF_DIV,Metal film divider,47 kOhm / 1 kOhm,unverified,+-1%,26.85,Circuit-derived (S1/S2),fixed,OTA differential input attenuator gamma = 1k / (47k + 1k) = 0.020833
+Q_SLOPE,JFET analog switch,12 dB (v1) / 24 dB (v3),unverified,standard,26.85,Circuit-derived (S1),fixed,Selects 2-pole or 4-pole audio output tap while stage-4 drives resonance
+IC_RES,BA662A (x8),OTA resonance feedback IC,unverified,custom IC,26.85,Circuit-derived (S1) / Approximation (sat),fitted,Stage-4 to stage-1 nonlinear resonance return; fb_sat_v = 0.65 V nominal
+IC_EG_1_2,IR3R01 (x16),Hardware ADSR EG IC,unverified,custom IC,26.85,Approximation (S1),fitted,Dual per-voice exponential RC ADSR envelopes (ENV-1 & ENV-2)
+IC_VCA,BA662A (x8),OTA VCA IC,unverified,custom IC,26.85,Circuit-derived (S1) / Approximation (sat),fitted,Per-voice OTA VCA with soft differential headroom saturation (~2.0 V)
+IC_OPAMP,TL082 / uPC4558C,Dual op-amp,unverified,standard,26.85,Circuit-derived (S1),fixed,VCO waveshapers, mixer, HPF buffer, LFO and voice summing bus

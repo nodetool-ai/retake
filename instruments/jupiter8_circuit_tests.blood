@@ -1,0 +1,418 @@
+namespace retake.instruments.jupiter8
+
+// Comprehensive circuit-level & musical verification suite for the Roland Jupiter-8 (JP-8, Rev 1).
+// Every test name includes both `jupiter8` and `circuit` so
+// `blood test instruments --release -k jupiter8` and `-k circuit` both select all tests.
+
+priv fn goertzel_mag(samples: Vec<f64>, start: u64, len: u64, freq_hz: f64) -> f64 {
+    let w = retake.instruments.TAU * freq_hz * retake.instruments.INV_RATE
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let n_f = len.to_f64()
+    for i in 0..len {
+        let win = 0.5 - 0.5 * (retake.instruments.TAU * i.to_f64() / n_f).cos()
+        let x = samples[start + i] * win
+        let ang = w * i.to_f64()
+        re += x * ang.cos()
+        im -= x * ang.sin()
+    }
+    4.0 * (re * re + im * im).sqrt() / n_f
+}
+
+priv fn make_trig(hz: Vec<f64>, gate: f64, gain: f64, seed: u64, max_frames: u64 = 0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: "jupiter8",
+        gate,
+        hz: hz.clone(),
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+        max_frames,
+    }
+}
+
+priv fn nominal_prof(os: u64 = 4) -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        oversample: os,
+        tolerance_scale: 0.0,
+        noise_enabled: false,
+        ..default_profile()
+    }
+}
+
+// ============================================================================
+// 1. IR3109 Switchable 12 dB/oct vs 24 dB/oct Slope, Resonance, Overdrive & Convergence
+// ============================================================================
+
+test "jupiter8 circuit IR3109 12dB vs 24dB slope resonance overdrive and convergence" {
+    let p2 = nominal_prof(2)
+    let p4 = nominal_prof(4)
+    let n: u64 = 4096
+
+    // A) Small-signal 12 dB/oct (2-pole) vs 24 dB/oct (4-pole) at fc = 1000 Hz, res = 0.0
+    //    Plus 2x vs 4x step-size convergence at passband 200 Hz.
+    let vcf2_200 = Jp8Ir3109Vcf.new(p2, 1, 0, 0.0, false)
+    let vcf4_200 = Jp8Ir3109Vcf.new(p4, 1, 0, 0.0, false)
+    let vcf24_1k = Jp8Ir3109Vcf.new(p4, 1, 0, 0.0, false)
+    let vcf24_2k = Jp8Ir3109Vcf.new(p4, 1, 0, 0.0, false)
+    let vcf24_4k = Jp8Ir3109Vcf.new(p4, 1, 0, 0.0, false)
+    let vcf12_1k = Jp8Ir3109Vcf.new(p4, 1, 0, 0.0, true)
+    let vcf12_2k = Jp8Ir3109Vcf.new(p4, 1, 0, 0.0, true)
+    let vcf12_4k = Jp8Ir3109Vcf.new(p4, 1, 0, 0.0, true)
+
+    let b2_200 = Vec.filled<f64>(n, 0.0)
+    let b4_200 = Vec.filled<f64>(n, 0.0)
+    let b24_1k = Vec.filled<f64>(n, 0.0)
+    let b24_2k = Vec.filled<f64>(n, 0.0)
+    let b24_4k = Vec.filled<f64>(n, 0.0)
+    let b12_1k = Vec.filled<f64>(n, 0.0)
+    let b12_2k = Vec.filled<f64>(n, 0.0)
+    let b12_4k = Vec.filled<f64>(n, 0.0)
+
+    for i in 0..n {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let x200 = 0.05 * (retake.instruments.TAU * 200.0 * t).sin()
+        let x1k  = 0.05 * (retake.instruments.TAU * 1000.0 * t).sin()
+        let x2k  = 0.05 * (retake.instruments.TAU * 2000.0 * t).sin()
+        let x4k  = 0.05 * (retake.instruments.TAU * 4000.0 * t).sin()
+        b2_200[i] = vcf2_200.tick(x200, 1000.0)
+        b4_200[i] = vcf4_200.tick(x200, 1000.0)
+        b24_1k[i] = vcf24_1k.tick(x1k, 1000.0)
+        b24_2k[i] = vcf24_2k.tick(x2k, 1000.0)
+        b24_4k[i] = vcf24_4k.tick(x4k, 1000.0)
+        b12_1k[i] = vcf12_1k.tick(x1k, 1000.0)
+        b12_2k[i] = vcf12_2k.tick(x2k, 1000.0)
+        b12_4k[i] = vcf12_4k.tick(x4k, 1000.0)
+    }
+
+    let g2_200 = goertzel_mag(b2_200, 1024, 2048, 200.0) / 0.05
+    let g4_200 = goertzel_mag(b4_200, 1024, 2048, 200.0) / 0.05
+    let step_diff_db = (20.0 * std.f64.log10(g2_200 / g4_200)).abs()
+    assert step_diff_db < 0.10
+
+    let g24_1k = goertzel_mag(b24_1k, 1024, 2048, 1000.0) / 0.05
+    let g24_2k = goertzel_mag(b24_2k, 1024, 2048, 2000.0) / 0.05
+    let g24_4k = goertzel_mag(b24_4k, 1024, 2048, 4000.0) / 0.05
+
+    let g12_1k = goertzel_mag(b12_1k, 1024, 2048, 1000.0) / 0.05
+    let g12_2k = goertzel_mag(b12_2k, 1024, 2048, 2000.0) / 0.05
+    let g12_4k = goertzel_mag(b12_4k, 1024, 2048, 4000.0) / 0.05
+
+    // 24 dB/oct: ~0.25 (-12 dB) at fc, steeper ~ -21.4 dB/oct from 2k to 4k
+    assert (g24_1k - 0.25).abs() < 0.03
+    // 12 dB/oct: ~0.50 (-6 dB) at fc, gentler ~ -10.8 dB/oct from 2k to 4k
+    assert (g12_1k - 0.50).abs() < 0.04
+
+    let slope24 = 20.0 * std.f64.log10(g24_4k / g24_2k)
+    let slope12 = 20.0 * std.f64.log10(g12_4k / g12_2k)
+    assert slope24 < -19.0 && slope24 > -25.0
+    assert slope12 < -9.5 && slope12 > -13.0
+    assert slope24 < slope12 - 8.0
+    assert vcf24_4k.stats.failures == 0 && vcf12_4k.stats.failures == 0
+
+    // B) Resonance peaking in both 12 dB and 24 dB modes (res = 0.72, fc = 1000 Hz)
+    let v_r24_lo = Jp8Ir3109Vcf.new(p4, 2, 0, 0.72, false)
+    let v_r24_pk = Jp8Ir3109Vcf.new(p4, 2, 0, 0.72, false)
+    let v_r12_lo = Jp8Ir3109Vcf.new(p4, 2, 0, 0.72, true)
+    let v_r12_pk = Jp8Ir3109Vcf.new(p4, 2, 0, 0.72, true)
+    let br24_lo = Vec.filled<f64>(n, 0.0)
+    let br24_pk = Vec.filled<f64>(n, 0.0)
+    let br12_lo = Vec.filled<f64>(n, 0.0)
+    let br12_pk = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let xlo = 0.04 * (retake.instruments.TAU * 120.0 * t).sin()
+        let xpk = 0.04 * (retake.instruments.TAU * 1000.0 * t).sin()
+        br24_lo[i] = v_r24_lo.tick(xlo, 1000.0)
+        br24_pk[i] = v_r24_pk.tick(xpk, 1000.0)
+        br12_lo[i] = v_r12_lo.tick(xlo, 1000.0)
+        br12_pk[i] = v_r12_pk.tick(xpk, 1000.0)
+    }
+    let gr24_lo = goertzel_mag(br24_lo, 1024, 2048, 120.0) / 0.04
+    let gr24_pk = goertzel_mag(br24_pk, 1024, 2048, 1000.0) / 0.04
+    let gr12_lo = goertzel_mag(br12_lo, 1024, 2048, 120.0) / 0.04
+    let gr12_pk = goertzel_mag(br12_pk, 1024, 2048, 1000.0) / 0.04
+    assert gr24_pk > gr24_lo * 3.5
+    assert gr12_pk > gr12_lo * 5.0
+    assert gr24_lo < 0.35
+
+    // C) Large-signal overdrive harmonics (0.08 V vs 2.40 V @ 300 Hz, fc = 2500 Hz)
+    let v_lo = Jp8Ir3109Vcf.new(p4, 3, 0, 0.20, false)
+    let v_hi = Jp8Ir3109Vcf.new(p4, 3, 0, 0.20, false)
+    let blo = Vec.filled<f64>(n, 0.0)
+    let bhi = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        let s = (retake.instruments.TAU * 300.0 * t).sin()
+        blo[i] = v_lo.tick(0.08 * s, 2500.0)
+        bhi[i] = v_hi.tick(2.40 * s, 2500.0)
+    }
+    let h3_lo = goertzel_mag(blo, 1024, 2048, 900.0) / goertzel_mag(blo, 1024, 2048, 300.0)
+    let h3_hi = goertzel_mag(bhi, 1024, 2048, 900.0) / goertzel_mag(bhi, 1024, 2048, 300.0)
+    assert h3_lo < 0.005
+    assert h3_hi > 0.04
+    assert v_hi.stats.failures == 0
+
+    // D) Self-oscillation at res = 0.98, fc = 880 Hz
+    let p_osc = retake.instruments.circuit.ModelProfile {
+        oversample: 4,
+        tolerance_scale: 0.0,
+        noise_enabled: true,
+        ..default_profile()
+    }
+    let v_osc = Jp8Ir3109Vcf.new(p_osc, 99, 0, 0.98, false)
+    let peak_osc: f64 = 0.0
+    let zc: u64 = 0
+    let prev_y: f64 = 0.0
+    for i in 0..19200u64 {
+        let y = v_osc.tick(0.0, 880.0)
+        if i >= 9600 {
+            if y.abs() > peak_osc { peak_osc = y.abs() }
+            if prev_y <= 0.0 && y > 0.0 { zc += 1 }
+        }
+        prev_y = y
+    }
+    let est_hz = zc.to_f64() / 0.20
+    assert peak_osc > 0.20 && peak_osc < 1.25
+    assert (est_hz - 880.0).abs() / 880.0 < 0.035
+    assert v_osc.stats.failures == 0
+}
+
+// ============================================================================
+// 2. Discrete Per-Voice 1-Pole HPF Attenuation
+// ============================================================================
+
+priv fn measure_hpf_gain(fc_hz: f64, probe_hz: f64) -> f64 {
+    let hpf = Jp8Hpf.new(47.0e-9)
+    let n: u64 = 8192
+    let y = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() * retake.instruments.INV_RATE
+        y[i] = hpf.tick((retake.instruments.TAU * probe_hz * t).sin(), fc_hz)
+    }
+    goertzel_mag(y, 2048, 4096, probe_hz)
+}
+
+test "jupiter8 circuit discrete 1-pole HPF attenuation and cutoff accuracy" {
+    let g_byp_60  = measure_hpf_gain(15.0, 60.0)
+    let g_250_60  = measure_hpf_gain(250.0, 60.0)
+    let g_250_250 = measure_hpf_gain(250.0, 250.0)
+    let g_1k_60   = measure_hpf_gain(1000.0, 60.0)
+    let g_1k_1k   = measure_hpf_gain(1000.0, 1000.0)
+    let g_1k_4k   = measure_hpf_gain(1000.0, 4000.0)
+
+    // Near-unity at 60 Hz when HPF is bypassed (15 Hz)
+    assert g_byp_60 > 0.94
+    // Exact -3 dB (0.7071) at corner frequencies 250 Hz and 1000 Hz
+    assert (g_250_250 - 0.7071).abs() < 0.03
+    assert (g_1k_1k - 0.7071).abs() < 0.03
+    // Monotonic low-frequency attenuation as HPF rises
+    assert g_byp_60 > g_250_60 && g_250_60 > g_1k_60
+    assert g_1k_60 < 0.08
+    // Passband 4 kHz stays open even at 1 kHz HPF
+    assert g_1k_4k > 0.94
+}
+
+// ============================================================================
+// 3. Audio-Rate Cross-Modulation (VCO-2 -> VCO-1) Spectral Richness
+// ============================================================================
+
+test "jupiter8 circuit VCO cross-modulation spectral richness" {
+    let sr_os = retake.instruments.RATE * 4.0
+    let n: u64 = 4800
+
+    let v_off = Jp8VcoPair.new(10, 20, 0, sr_os, false)
+    let v_on  = Jp8VcoPair.new(10, 20, 0, sr_os, false)
+    v_off.p1 = 0.0
+    v_off.p2 = 0.0
+    v_on.p1 = 0.0
+    v_on.p2 = 0.0
+
+    let b_off = Vec.filled<f64>(n, 0.0)
+    let b_on  = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let acc_off: f64 = 0.0
+        let acc_on: f64 = 0.0
+        for _ in 0..4u64 {
+            // VCO-1 = 220 Hz Triangle, VCO-2 = 330 Hz Sine, mix = 0.0 (listen to VCO-1 only)
+            acc_off += v_off.tick_sub(220.0, 330.0, sr_os, 0, 0, 0.5, 0.0, false, 0.0).2
+            acc_on  += v_on.tick_sub(220.0, 330.0, sr_os, 0, 0, 0.5, 0.65, false, 0.0).2
+        }
+        b_off[i] = acc_off * 0.25
+        b_on[i]  = acc_on * 0.25
+    }
+
+    // Measure sidebands |220 - 330| = 110 Hz and 220 + 330 = 550 Hz
+    let sb110_off = goertzel_mag(b_off, 480, 4096, 110.0)
+    let sb550_off = goertzel_mag(b_off, 480, 4096, 550.0)
+    let sb110_on  = goertzel_mag(b_on, 480, 4096, 110.0)
+    let sb550_on  = goertzel_mag(b_on, 480, 4096, 550.0)
+
+    // Sidebands must be negligible with X-Mod off and strong (> +25 dB higher) with X-Mod active.
+    assert sb110_off < 0.002 && sb550_off < 0.002
+    assert sb110_on > sb110_off * 20.0
+    assert sb550_on > sb550_off * 20.0
+    assert sb550_on > 0.03
+}
+
+// ============================================================================
+// 4. VCO-1 -> VCO-2 Fractional Hard Sync
+// ============================================================================
+
+test "jupiter8 circuit VCO hard sync harmonic locking" {
+    let sr_os = retake.instruments.RATE * 4.0
+    let n: u64 = 4800
+
+    let v_free = Jp8VcoPair.new(11, 22, 0, sr_os, false)
+    let v_sync = Jp8VcoPair.new(11, 22, 0, sr_os, false)
+    v_free.p1 = 0.0
+    v_free.p2 = 0.0
+    v_sync.p1 = 0.0
+    v_sync.p2 = 0.0
+
+    let b_free = Vec.filled<f64>(n, 0.0)
+    let b_sync = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let acc_f: f64 = 0.0
+        let acc_s: f64 = 0.0
+        for _ in 0..4u64 {
+            // VCO-1 master = 200 Hz saw, VCO-2 slave = 530 Hz saw (non-integer 2.65x ratio), listen to VCO-2 only
+            acc_f += v_free.tick_sub(200.0, 530.0, sr_os, 1, 1, 0.5, 0.0, false, 1.0).2
+            acc_s += v_sync.tick_sub(200.0, 530.0, sr_os, 1, 1, 0.5, 0.0, true, 1.0).2
+        }
+        b_free[i] = acc_f * 0.25
+        b_sync[i] = acc_s * 0.25
+    }
+
+    // Free-running VCO-2 has peak at 530 Hz and near-zero energy at master 200 Hz / 600 Hz.
+    let free_530 = goertzel_mag(b_free, 480, 4096, 530.0)
+    let free_200 = goertzel_mag(b_free, 480, 4096, 200.0)
+    let sync_200 = goertzel_mag(b_sync, 480, 4096, 200.0)
+    let sync_600 = goertzel_mag(b_sync, 480, 4096, 600.0)
+    let sync_530 = goertzel_mag(b_sync, 480, 4096, 530.0)
+
+    assert free_530 > 0.50
+    assert free_200 < 0.02
+    // Hard-synced VCO-2 locks to master period (200 Hz fundamental + 600 Hz 3rd harmonic), collapsing free 530 Hz!
+    assert sync_200 > 0.12
+    assert sync_600 > 0.15
+    assert sync_530 < free_530 * 0.15
+}
+
+// ============================================================================
+// 5. Dual IR3R01 Envelopes, Polarity Invert & Retrigger
+// ============================================================================
+
+test "jupiter8 circuit dual IR3R01 envelopes polarity invert and retrigger" {
+    // A) Partial-charge retrigger rises smoothly without snapping to 0
+    let env = Jp8Ir3r01Env.new(0.40, 0.35, 0.50, 0.35, 1.0)
+    for _ in 0..12000u64 { let _ = env.tick(true) }
+    let v_mid: f64 = 0.0
+    for _ in 0..400u64 { v_mid = env.tick(false) }
+    assert v_mid > 0.10 && v_mid < 0.48
+    let v_retrig = env.tick(true)
+    assert v_retrig >= v_mid
+
+    // B) ENV-1 polarity invert flips VCF cutoff direction while ENV-2 VCA level stays identical
+    let base_p = Jupiter8Patch {
+        vcf_freq: 0.50, vcf_env_amt: 0.45, vcf_env_source: 0, vcf_kybd: 0.0,
+        env1_a: 0.02, env1_d: 0.35, env1_s: 0.20, env1_r: 0.25, env1_pol: 0,
+        env2_a: 0.01, env2_d: 0.40, env2_s: 0.70, env2_r: 0.25,
+    }
+    let inv_p = Jupiter8Patch { env1_pol: 1, ..base_p }
+    let prof = nominal_prof(2)
+    let trig = make_trig([261.625565], 0.12, 0.85, 42)
+
+    let out_pos = render_model(trig, base_p, prof)
+    let out_inv = render_model(trig, inv_p, prof)
+    assert out_pos.is_clean() && out_inv.is_clean()
+
+    let cut_pos: f64 = 0.0
+    let cut_inv: f64 = 0.0
+    for tr in out_pos.hosted.traces {
+        if tr.name == "cutoff" {
+            for j in 0..tr.frames.len() {
+                if tr.frames[j].to_u64() >= 480 { cut_pos = tr.values[j].to_f64(); break }
+            }
+        }
+    }
+    for tr in out_inv.hosted.traces {
+        if tr.name == "cutoff" {
+            for j in 0..tr.frames.len() {
+                if tr.frames[j].to_u64() >= 480 { cut_inv = tr.values[j].to_f64(); break }
+            }
+        }
+    }
+    assert cut_pos > cut_inv * 4.0
+}
+
+// ============================================================================
+// 6. All Presets, Finite Outputs, Determinism, Capped-Prefix & Voice Spread
+// ============================================================================
+
+test "jupiter8 circuit presets finite outputs determinism capped-prefix and spread" {
+    let presets: Vec<Jupiter8Patch> = [
+        lush_jp8_strings(),
+        bright_arp_pluck(),
+        xmod_bell_pad(),
+        classic_jp_brass(),
+        sync_poly_lead(),
+        warm_2pole_keys(),
+        deep_jp_bass(),
+    ]
+    let prof = default_profile()
+    let chord: Vec<f64> = [261.625565, 329.627557, 391.995436]
+
+    for p in presets {
+        let trig = make_trig(chord, 0.14, 0.85, 808)
+        let res = render_model(trig, p, prof)
+        assert res.is_clean()
+        assert res.solver.failures == 0
+        assert res.blocks.len() == 5
+        assert res.hosted.frames() > 4800
+
+        let peak: f64 = 0.0
+        for i in 0..res.hosted.samples.len() {
+            let v = res.hosted.samples[i].to_f64()
+            assert v.is_finite()
+            if v.abs() > peak { peak = v.abs() }
+        }
+        assert peak > 0.02 && peak <= 0.70
+    }
+
+    // Determinism: two identical calls to `play` produce bit-identical audio
+    let t_det = make_trig(chord, 0.10, 0.85, 1337)
+    let a = play(t_det, classic_jp_brass())
+    let b = play(t_det, classic_jp_brass())
+    assert a.samples.len() == b.samples.len()
+    for i in 0..a.samples.len() {
+        assert a.samples[i] == b.samples[i]
+    }
+
+    // Capped-prefix equality: `max_frames = 2048` matches the first 2048 frames of the full render exactly
+    let cap_n: u64 = 2048
+    let t_cap = make_trig(chord, 0.10, 0.85, 1337, cap_n)
+    let capped = play(t_cap, classic_jp_brass())
+    assert capped.frames() == cap_n
+    for i in 0..(cap_n * 2) {
+        assert capped.samples[i] == a.samples[i]
+    }
+
+    // Per-voice analog tolerance spread: nominal (0.0) vs vintage spread (1.0) differ measurably
+    let p_nom = nominal_prof(2)
+    let p_vint = retake.instruments.circuit.ModelProfile {
+        oversample: 2,
+        tolerance_scale: 1.0,
+        noise_enabled: false,
+        ..default_profile()
+    }
+    let s_nom = play_model(t_cap, classic_jp_brass(), p_nom)
+    let s_vint = play_model(t_cap, classic_jp_brass(), p_vint)
+    let diff_acc: f64 = 0.0
+    for i in 0..s_nom.samples.len() {
+        diff_acc += (s_nom.samples[i].to_f64() - s_vint.samples[i].to_f64()).abs()
+    }
+    assert diff_acc > 1.0e-3
+}

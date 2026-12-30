@@ -1,0 +1,13 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,Module Board +15V rail,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,Module Board -15V rail,none,N/A,Circuit-derived
+vco1_out,AGND,V,0.0 V (AC-coupled),~47 kOhm,~1 kOhm,-5.0 to +5.0 Vpk,VCO-1 waveshaper output (tri/saw/pulse/sq),pitch (Hz) & pwm,0.2 unit/V,Approximation
+vco2_out,AGND,V,0.0 V (AC-coupled),~47 kOhm,~1 kOhm,-5.0 to +5.0 Vpk,VCO-2 output (sine/saw/pulse/noise) & X-Mod feed,none,0.2 unit/V,Approximation
+vco_mix_out,AGND,V,0.0 V (AC-coupled),~47 kOhm,~1 kOhm,-2.5 to +2.5 Vpk,VCO-1/VCO-2 balance slider sum into HPF,none,0.5 unit/V,Circuit-derived
+hpf_out,AGND,V,0.0 V (AC-coupled),~47 kOhm,~1 kOhm,-2.5 to +2.5 Vpk,Per-voice 1-pole HPF output into IR3109 VCF,none,0.5 unit/V,Circuit-derived
+vcf_node_v1,AGND,V,0.0 V nominal,high-Z JFET,~1 kOhm,-2.0 to +2.0 Vpk,IR3109 Stage 2 output (12 dB/oct tap),cutoff (Hz),1.0 unit/V,Circuit-derived
+vcf_node_v3,AGND,V,0.0 V nominal,high-Z JFET,~1 kOhm,-2.0 to +2.0 Vpk,IR3109 Stage 4 output (24 dB/oct tap & res return),cutoff (Hz),1.0 unit/V,Circuit-derived
+env1_out,AGND,V,0.0 to +1.0 V norm,N/A,~1 kOhm,0.0 to +1.0 V (invertible),IR3R01 ENV-1 output (VCO/PWM/VCF mod),none,1.0 unit/V,Approximation
+env2_out,AGND,V,0.0 to +1.0 V norm,N/A,~1 kOhm,0.0 to +1.0 V,IR3R01 ENV-2 output (VCA/VCF mod),level (voice 0),1.0 unit/V,Approximation
+vca_out,AGND,V,0.0 V (AC-coupled),~47 kOhm,~1 kOhm,-2.0 to +2.0 Vpk,BA662A VCA output per voice,none,1.0 unit/V,Approximation
+stereo_out_lr,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,Master L/R output bus before host limiter,raw Sound L/R,1.0 Retake sample = 1.0 V,Approximation

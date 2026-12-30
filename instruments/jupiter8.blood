@@ -1,0 +1,1087 @@
+namespace retake.instruments.jupiter8
+
+// Physical component-level circuit model of the Roland Jupiter-8 (JP-8, Rev 1).
+//
+// Voice architecture per polyphonic voice (8 voices across two 4-voice Module Boards, +/-15 V rails):
+// - Dual discrete triangle-core VCOs (2SC1583 exponential converters, 1 nF timing caps):
+//   * VCO-1: 16'/8'/4'/2' range, Triangle / Sawtooth / PWM Pulse / Square,
+//            plus VCO-2 -> VCO-1 audio-rate exponential Cross-Modulation (X-Mod)
+//   * VCO-2: +/-24 st coarse + fine detune, Sine / Sawtooth / PWM Pulse / Noise,
+//            VCO-1 -> VCO-2 fractional Hard Sync, keyboard tracking on/off
+// - Discrete per-voice non-resonant 1-pole RC HPF (C_hpf = 47 nF, trapezoidal CapCompanion)
+//   placed between VCO mixer and IR3109 LPF
+// - Switchable 12 dB/oct (2-pole tap v1) & 24 dB/oct (4-pole tap v3) Roland IR3109 Quad-OTA LPF
+//   (4 x 220 pF polystyrene caps, 47k/1k input divider gamma = 1/48, instantaneous BA662A
+//    resonance feedback from stage 4, full coupled 4x4 damped Newton solver)
+// - Dual Roland IR3R01 exponential RC ADSR envelopes:
+//   * ENV-1: polarity invert (+ / -), routes to VCO pitch, PWM, and VCF cutoff
+//   * ENV-2: primary VCA envelope, also selectable as VCF cutoff source
+// - BA662A OTA VCA with differential headroom saturation (~2.0 V)
+// - Deterministic per-voice analog component tolerance spread across 8 physical voice cards
+//
+// Per-block provenance (see `references/hardware/jupiter8/rev1/sources.md`):
+// - Per-voice 1-pole HPF & IR3109 4-stage OTA topology / 12dB-24dB tap: Circuit-derived
+// - VCO waveforms/X-Mod/Hard Sync, IR3109/BA662 IC internals, IR3R01 EGs, spreads: Approximation
+// - Hardware specimen validation status: unverified.
+
+/// Regulated Jupiter-8 Module Board analog supply rails (Volts).
+pub const VPOS_RAIL: f64 = 15.0
+pub const VNEG_RAIL: f64 = -15.0
+
+// Component & noise stream IDs for deterministic unit/voice/event seed derivation.
+const COMP_VCO1_PITCH: u64 = 101
+const COMP_VCO2_PITCH: u64 = 102
+const COMP_VCO_PW: u64 = 103
+const COMP_VCF_CAP0: u64 = 201
+const COMP_VCF_CAP1: u64 = 202
+const COMP_VCF_CAP2: u64 = 203
+const COMP_VCF_CAP3: u64 = 204
+const COMP_VCF_CUTOFF: u64 = 205
+const COMP_VCF_RES: u64 = 206
+const COMP_ENV1_TIME: u64 = 301
+const COMP_ENV2_TIME: u64 = 302
+const STREAM_VCO2_NOISE: u64 = 1000
+const STREAM_VCF_THERMAL: u64 = 2000
+const STREAM_LFO_SH: u64 = 3000
+
+/// Front-panel patch parameters for the Roland Jupiter-8.
+@derive(Copy)
+pub struct Jupiter8Patch {
+    // --- VCO-1 ---
+    /// 0 = 16' (-12 st), 1 = 8' (0 st), 2 = 4' (+12 st), 3 = 2' (+24 st)
+    pub vco1_range: i64 = 1,
+    /// 0 = Triangle, 1 = Sawtooth, 2 = Pulse (PWM), 3 = Square (50%)
+    pub vco1_wave: i64 = 1,
+    /// Audio-rate VCO-2 -> VCO-1 Cross-Modulation depth [0.0 .. 1.0]
+    pub vco1_xmod: f64 = 0.0,
+
+    // --- VCO-2 ---
+    /// Coarse tuning in semitones [-24.0 .. +24.0]
+    pub vco2_range_semi: f64 = 0.0,
+    /// Fine detune in cents [-50.0 .. +50.0]
+    pub vco2_fine_cents: f64 = 6.0,
+    /// 0 = Sine, 1 = Sawtooth, 2 = Pulse (PWM), 3 = Noise
+    pub vco2_wave: i64 = 1,
+    /// VCO-1 -> VCO-2 Hard Sync enable
+    pub vco2_sync: bool = false,
+    /// VCO-2 keyboard tracking enable (false = fixed reference pitch)
+    pub vco2_kybd: bool = true,
+
+    // --- VCO Mixer & Modulation ---
+    /// Balance between VCO-1 (0.0) and VCO-2 (1.0)
+    pub vco_mix: f64 = 0.50,
+    /// Base pulse width [0.05 .. 0.50]
+    pub pw: f64 = 0.50,
+    /// PWM modulation depth [0.0 .. 1.0]
+    pub pwm_depth: f64 = 0.0,
+    /// 0 = Manual, 1 = LFO, 2 = ENV-1
+    pub pwm_source: i64 = 0,
+    /// ENV-1 pitch modulation depth [-1.0 .. +1.0] (scaled by env1_pol)
+    pub vco_env1_amt: f64 = 0.0,
+    /// 0 = Both VCOs, 1 = VCO-1 only, 2 = VCO-2 only
+    pub vco_env1_dest: i64 = 2,
+    /// LFO pitch modulation depth [0.0 .. 1.0]
+    pub vco_lfo_amt: f64 = 0.0,
+
+    // --- Discrete 1-Pole HPF (pre-VCF) ---
+    /// Continuous HPF slider [0.0 .. 1.0] -> 15 Hz .. 4500 Hz
+    pub hpf_freq: f64 = 0.0,
+
+    // --- Switchable 12 dB / 24 dB IR3109 LPF ---
+    /// 0 = 24 dB/oct (4-pole), 1 = 12 dB/oct (2-pole)
+    pub vcf_slope: i64 = 0,
+    /// Filter cutoff slider [0.0 .. 1.0]
+    pub vcf_freq: f64 = 0.62,
+    /// Filter resonance slider [0.0 .. 1.0]
+    pub vcf_res: f64 = 0.18,
+    /// Envelope modulation amount to VCF cutoff [0.0 .. 1.0]
+    pub vcf_env_amt: f64 = 0.35,
+    /// 0 = ENV-1, 1 = ENV-2
+    pub vcf_env_source: i64 = 0,
+    /// LFO modulation amount to VCF cutoff [0.0 .. 1.0]
+    pub vcf_lfo_amt: f64 = 0.0,
+    /// Keyboard follow to VCF cutoff [0.0 .. 1.0]
+    pub vcf_kybd: f64 = 0.55,
+    /// Pre-VCF mixer drive into IR3109 input divider [0.2 .. 3.0]
+    pub vcf_drive: f64 = 1.0,
+
+    // --- ENV-1 (IR3R01 Modulation Envelope) ---
+    pub env1_a: f64 = 0.02,
+    pub env1_d: f64 = 0.42,
+    pub env1_s: f64 = 0.35,
+    pub env1_r: f64 = 0.35,
+    /// 0 = Normal (+), 1 = Inverted (-)
+    pub env1_pol: i64 = 0,
+
+    // --- ENV-2 (IR3R01 VCA / VCF Envelope) ---
+    pub env2_a: f64 = 0.01,
+    pub env2_d: f64 = 0.45,
+    pub env2_s: f64 = 0.72,
+    pub env2_r: f64 = 0.35,
+
+    // --- VCA, LFO & Global ---
+    pub vca_level: f64 = 0.65,
+    pub lfo_rate: f64 = 0.42,
+    pub lfo_delay: f64 = 0.08,
+    /// 0 = Triangle, 1 = Sine, 2 = Saw, 3 = Random (S&H)
+    pub lfo_wave: i64 = 0,
+    pub portamento: f64 = 0.0,
+    /// Stereo voice pan spread across polyphonic voices [0.0 .. 1.0]
+    pub stereo_spread: f64 = 0.35,
+    /// Per-voice analog tolerance spread scaling [0.0 .. 1.0]
+    pub analog_spread: f64 = 0.35,
+    pub output_gain: f64 = 0.72,
+}
+
+// ============================================================================
+// Iconic Roland Jupiter-8 Factory Presets
+// ============================================================================
+
+/// Classic lush wide Jupiter-8 strings: detuned dual saw + gentle PWM, 24 dB/oct filter, slow swell.
+pub fn lush_jp8_strings() -> Jupiter8Patch {
+    Jupiter8Patch {
+        vco1_range: 1, vco1_wave: 1, vco1_xmod: 0.0,
+        vco2_range_semi: 0.0, vco2_fine_cents: 9.0, vco2_wave: 2, vco2_sync: false,
+        vco_mix: 0.48, pw: 0.46, pwm_depth: 0.55, pwm_source: 1,
+        vco_lfo_amt: 0.06,
+        hpf_freq: 0.14,
+        vcf_slope: 0, vcf_freq: 0.58, vcf_res: 0.16, vcf_env_amt: 0.24, vcf_env_source: 0, vcf_kybd: 0.65,
+        env1_a: 0.42, env1_d: 0.55, env1_s: 0.72, env1_r: 0.52,
+        env2_a: 0.38, env2_d: 0.58, env2_s: 0.80, env2_r: 0.55,
+        lfo_rate: 0.34, lfo_delay: 0.18, lfo_wave: 1,
+        stereo_spread: 0.55, analog_spread: 0.45, output_gain: 0.70,
+    }
+}
+
+/// Crisp rhythmic Jupiter-8 arpeggio pluck: saw + narrow pulse, punchy ENV-1 filter snap.
+pub fn bright_arp_pluck() -> Jupiter8Patch {
+    Jupiter8Patch {
+        vco1_range: 1, vco1_wave: 1, vco1_xmod: 0.0,
+        vco2_range_semi: 12.0, vco2_fine_cents: -5.0, vco2_wave: 2, vco2_sync: false,
+        vco_mix: 0.42, pw: 0.28, pwm_depth: 0.25, pwm_source: 2,
+        hpf_freq: 0.18,
+        vcf_slope: 0, vcf_freq: 0.30, vcf_res: 0.32, vcf_env_amt: 0.62, vcf_env_source: 0, vcf_kybd: 0.60,
+        env1_a: 0.0, env1_d: 0.28, env1_s: 0.12, env1_r: 0.26,
+        env2_a: 0.0, env2_d: 0.34, env2_s: 0.18, env2_r: 0.30,
+        stereo_spread: 0.40, analog_spread: 0.30, output_gain: 0.74,
+    }
+}
+
+/// Signature JP-8 Cross-Modulation metallic bell pad: VCO-2 sine FM-modulating VCO-1 triangle into 12 dB/oct VCF.
+pub fn xmod_bell_pad() -> Jupiter8Patch {
+    Jupiter8Patch {
+        vco1_range: 1, vco1_wave: 0, vco1_xmod: 0.52,
+        vco2_range_semi: 7.0, vco2_fine_cents: 4.0, vco2_wave: 0, vco2_sync: false,
+        vco_mix: 0.22,
+        hpf_freq: 0.26,
+        vcf_slope: 1, vcf_freq: 0.56, vcf_res: 0.28, vcf_env_amt: 0.38, vcf_env_source: 0, vcf_kybd: 0.70,
+        env1_a: 0.04, env1_d: 0.62, env1_s: 0.28, env1_r: 0.58,
+        env2_a: 0.08, env2_d: 0.68, env2_s: 0.64, env2_r: 0.62,
+        lfo_rate: 0.26, lfo_delay: 0.22, lfo_wave: 1, vcf_lfo_amt: 0.10,
+        stereo_spread: 0.60, analog_spread: 0.40, output_gain: 0.72,
+    }
+}
+
+/// Fat 1980s Jupiter-8 polyphonic brass: dual detuned saws, medium ENV-1 filter bloom, 24 dB/oct warmth.
+pub fn classic_jp_brass() -> Jupiter8Patch {
+    Jupiter8Patch {
+        vco1_range: 1, vco1_wave: 1, vco1_xmod: 0.0,
+        vco2_range_semi: 0.0, vco2_fine_cents: 11.0, vco2_wave: 1, vco2_sync: false,
+        vco_mix: 0.50,
+        vco_lfo_amt: 0.05,
+        hpf_freq: 0.08,
+        vcf_slope: 0, vcf_freq: 0.34, vcf_res: 0.22, vcf_env_amt: 0.56, vcf_env_source: 0, vcf_kybd: 0.62,
+        vcf_drive: 1.25,
+        env1_a: 0.14, env1_d: 0.48, env1_s: 0.54, env1_r: 0.34,
+        env2_a: 0.06, env2_d: 0.50, env2_s: 0.78, env2_r: 0.36,
+        lfo_rate: 0.48, lfo_delay: 0.28, lfo_wave: 0,
+        stereo_spread: 0.45, analog_spread: 0.40, output_gain: 0.74,
+    }
+}
+
+/// Aggressive VCO-1 -> VCO-2 Hard Sync poly lead with ENV-1 sweeping VCO-2 pitch across harmonics.
+pub fn sync_poly_lead() -> Jupiter8Patch {
+    Jupiter8Patch {
+        vco1_range: 1, vco1_wave: 1, vco1_xmod: 0.0,
+        vco2_range_semi: 7.0, vco2_fine_cents: 0.0, vco2_wave: 1, vco2_sync: true,
+        vco_mix: 0.78,
+        vco_env1_amt: 0.65, vco_env1_dest: 2,
+        hpf_freq: 0.16,
+        vcf_slope: 0, vcf_freq: 0.66, vcf_res: 0.34, vcf_env_amt: 0.28, vcf_env_source: 0, vcf_kybd: 0.70,
+        vcf_drive: 1.35,
+        env1_a: 0.01, env1_d: 0.46, env1_s: 0.18, env1_r: 0.30,
+        env2_a: 0.005, env2_d: 0.42, env2_s: 0.80, env2_r: 0.28,
+        stereo_spread: 0.25, analog_spread: 0.25, output_gain: 0.72,
+    }
+}
+
+/// Silky 12 dB/oct (2-pole) electric keys: triangle + pulse blend, airy upper harmonics, moderate HPF clarity.
+pub fn warm_2pole_keys() -> Jupiter8Patch {
+    Jupiter8Patch {
+        vco1_range: 1, vco1_wave: 0, vco1_xmod: 0.0,
+        vco2_range_semi: 12.0, vco2_fine_cents: 4.0, vco2_wave: 2, vco2_sync: false,
+        vco_mix: 0.36, pw: 0.36, pwm_depth: 0.18, pwm_source: 1,
+        hpf_freq: 0.20,
+        vcf_slope: 1, vcf_freq: 0.46, vcf_res: 0.24, vcf_env_amt: 0.44, vcf_env_source: 0, vcf_kybd: 0.68,
+        env1_a: 0.0, env1_d: 0.44, env1_s: 0.24, env1_r: 0.38,
+        env2_a: 0.0, env2_d: 0.56, env2_s: 0.42, env2_r: 0.42,
+        lfo_rate: 0.38, lfo_delay: 0.15, lfo_wave: 1,
+        stereo_spread: 0.42, analog_spread: 0.35, output_gain: 0.74,
+    }
+}
+
+/// Punchy dual-VCO 16' + 8' analog bass with 24 dB/oct resonant snap and tight envelopes.
+pub fn deep_jp_bass() -> Jupiter8Patch {
+    Jupiter8Patch {
+        vco1_range: 0, vco1_wave: 1, vco1_xmod: 0.0,
+        vco2_range_semi: 0.0, vco2_fine_cents: -8.0, vco2_wave: 2, vco2_sync: false,
+        vco_mix: 0.45, pw: 0.35,
+        hpf_freq: 0.0,
+        vcf_slope: 0, vcf_freq: 0.24, vcf_res: 0.36, vcf_env_amt: 0.58, vcf_env_source: 0, vcf_kybd: 0.40,
+        vcf_drive: 1.40,
+        env1_a: 0.0, env1_d: 0.30, env1_s: 0.14, env1_r: 0.20,
+        env2_a: 0.0, env2_d: 0.38, env2_s: 0.35, env2_r: 0.22,
+        stereo_spread: 0.0, analog_spread: 0.20, output_gain: 0.76,
+    }
+}
+
+// ============================================================================
+// Default Profile & Provenance Ledger
+// ============================================================================
+
+/// Default component-model profile for Roland Jupiter-8 (4x oversampling = 192 kHz internal).
+pub fn default_profile(
+    unit_seed: u64 = 0x4A50385245563130u64,
+    tolerance_scale: f64 = 1.0,
+) -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .Legacy,
+        unit_seed,
+        model_version: 1,
+        trim_id: 0,
+        oversample: 4,
+        temp_kelvin: retake.instruments.circuit.T_NOMINAL,
+        tolerance_scale: std.f64.clamp(tolerance_scale, 0.0, 2.0),
+        noise_enabled: true,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+/// Truthful per-block provenance ledger for the Roland Jupiter-8 circuit model.
+pub fn jupiter8_block_tags() -> Vec<retake.instruments.circuit.BlockTag> {
+    [
+        retake.instruments.circuit.BlockTag.new(
+            "vco1_vco2_xmod_sync",
+            .Approximation,
+            "Dual discrete triangle-core VCOs with VCO-1->VCO-2 fractional hard sync and VCO-2->VCO-1 audio-rate exponential X-Mod; oversampled PolyBLEP cores; hardware unverified",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "hpf_discrete_1pole",
+            .CircuitDerived,
+            "Per-voice non-resonant 1-pole RC HPF (C_hpf = 47 nF, trapezoidal CapCompanion) between VCO mixer and IR3109 VCF; hardware unverified",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "vcf_ir3109_12db_24db",
+            .CircuitDerived,
+            "4x220pF IR3109 quad-OTA coupled 4x4 Newton solver with switchable 12 dB/oct (v1) & 24 dB/oct (v3) output tap and instantaneous BA662A stage-4 resonance loop; IC internals Approximation; hardware unverified",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "env1_env2_ir3r01",
+            .Approximation,
+            "Dual IR3R01 exponential RC ADSR envelopes (ENV-1 polarity invert + VCO/PWM/VCF routing; ENV-2 VCA/VCF); hardware unverified",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "vca_ba662_and_voice_spread",
+            .Approximation,
+            "BA662A OTA VCA with differential tanh headroom saturation and deterministic 8-voice analog tolerance spread; hardware unverified",
+        ),
+    ]
+}
+
+// ============================================================================
+// Helper Conversions (Sliders & IR3R01 Timing)
+// ============================================================================
+
+priv fn slider_to_attack_sec(s: f64) -> f64 {
+    0.0012 * std.f64.pow(2500.0, std.f64.clamp(s, 0.0, 1.0))
+}
+
+priv fn slider_to_decay_sec(s: f64) -> f64 {
+    0.002 * std.f64.pow(6000.0, std.f64.clamp(s, 0.0, 1.0))
+}
+
+/// Maps JP-8 HPF slider [0..1] to cutoff frequency in Hz (15 Hz .. 4500 Hz).
+pub fn hpf_slider_to_hz(s: f64) -> f64 {
+    15.0 * std.f64.pow(300.0, std.f64.clamp(s, 0.0, 1.0))
+}
+
+// ============================================================================
+// 1. Dual Discrete Triangle-Core VCOs with Hard Sync & Audio-Rate X-Mod
+// ============================================================================
+
+/// Dual discrete triangle-core VCO pair per voice (VCO-1 & VCO-2).
+/// Runs at the internal oversampled rate `sr_os` for clean audio-rate X-Mod sidebands
+/// and exact fractional sub-sample Hard Sync resets.
+/// [Provenance: Circuit-derived (routing) / Approximation (PolyBLEP cores)]
+@derive(Copy)
+pub struct Jp8VcoPair {
+    pub p1: f64 = 0.0,
+    pub p2: f64 = 0.0,
+    pub noise_lp: f64 = 0.0,
+    pub noise_coeff: f64 = 0.35,
+    pub noise_rng: retake.engine.Rng,
+    pub noise_enabled: bool = true,
+}
+
+pub fn Jp8VcoPair.new(
+    unit_seed: u64,
+    event_seed: u64,
+    voice_idx: u64,
+    sr_os: f64,
+    noise_enabled: bool,
+) -> Jp8VcoPair {
+    let phase_rng = retake.engine.Rng.new(
+        retake.instruments.circuit.event_component_seed(event_seed, voice_idx, 1),
+    )
+    let p1 = phase_rng.unit()
+    let p2 = phase_rng.unit()
+    let noise_rng = retake.engine.Rng.new(
+        retake.instruments.circuit.noise_stream_seed(unit_seed, event_seed, STREAM_VCO2_NOISE + voice_idx),
+    )
+    // Analog noise LPF corner at 10.5 kHz to avoid digital harshness.
+    let noise_coeff = 1.0 - (-retake.instruments.TAU * 10500.0 / std.f64.max(sr_os, 48000.0)).exp()
+    Jp8VcoPair { p1, p2, noise_lp: 0.0, noise_coeff, noise_rng, noise_enabled }
+}
+
+@inline
+priv fn eval_tri(p: f64) -> f64 {
+    if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p }
+}
+
+@inline
+priv fn eval_saw(p: f64, dt: f64) -> f64 {
+    2.0 * p - 1.0 - retake.instruments.poly_blep(p, dt)
+}
+
+@inline
+priv fn eval_pulse(p: f64, dt: f64, pw: f64) -> f64 {
+    let raw = if p < pw { 1.0 } else { -1.0 }
+    let rise = raw + retake.instruments.poly_blep(p, dt)
+    let fall_p = retake.instruments.wrap_phase(p - pw)
+    rise - retake.instruments.poly_blep(fall_p, dt) - (2.0 * pw - 1.0)
+}
+
+/// Evaluates one internal oversampled step of VCO-1 and VCO-2, returning `(vco1, vco2, mixed)`.
+@inline
+pub fn Jp8VcoPair.tick_sub(
+    mut v: Jp8VcoPair,
+    f1_base_hz: f64,
+    f2_hz: f64,
+    sr_os: f64,
+    vco1_wave: i64,
+    vco2_wave: i64,
+    pw: f64,
+    xmod_depth: f64,
+    sync_on: bool,
+    vco_mix: f64,
+) -> (f64, f64, f64) {
+    let inv_sr = 1.0 / std.f64.max(sr_os, 48000.0)
+    let f2 = std.f64.clamp(f2_hz, 2.0, 0.42 * sr_os)
+    let dt2 = f2 * inv_sr
+    let pw_c = std.f64.clamp(pw, 0.05, 0.50)
+
+    // 1. Evaluate VCO-2 first so its instantaneous audio output drives VCO-1 X-Mod.
+    v.p2 += dt2
+    if v.p2 >= 1.0 { v.p2 -= 1.0 }
+
+    let out2: f64 = if vco2_wave == 0 {
+        // Sine from triangle-to-sine diode/diff-pair shaper (clean fundamental + subtle odd warmth)
+        let s = (retake.instruments.TAU * v.p2).sin()
+        s - 0.015 * s * s * s
+    } else if vco2_wave == 1 {
+        eval_saw(v.p2, dt2)
+    } else if vco2_wave == 2 {
+        eval_pulse(v.p2, dt2, pw_c)
+    } else {
+        if v.noise_enabled {
+            let w = v.noise_rng.noise()
+            v.noise_lp = retake.instruments.flush_denormal(v.noise_lp + v.noise_coeff * (w - v.noise_lp))
+            v.noise_lp
+        } else {
+            0.0
+        }
+    }
+
+    // 2. VCO-2 -> VCO-1 audio-rate exponential Cross-Modulation (+/- 2.5 octaves at depth = 1.0).
+    let xm = std.f64.clamp(xmod_depth, 0.0, 1.0)
+    let f1_inst = if xm > 1.0e-6 {
+        let mod_oct = std.f64.clamp(xm * 2.5 * out2, -4.0, 4.0)
+        std.f64.clamp(f1_base_hz * std.f64.exp2(mod_oct), 4.0, 0.42 * sr_os)
+    } else {
+        std.f64.clamp(f1_base_hz, 4.0, 0.42 * sr_os)
+    }
+    let dt1 = f1_inst * inv_sr
+    v.p1 += dt1
+    let master_wrapped = false
+    let wrap_frac: f64 = 0.0
+    if v.p1 >= 1.0 {
+        v.p1 -= 1.0
+        master_wrapped = true
+        wrap_frac = if dt1 > 1.0e-12 { v.p1 / dt1 } else { 0.0 }
+    }
+
+    // 3. VCO-1 -> VCO-2 fractional Hard Sync reset on VCO-1 wrap.
+    if sync_on && master_wrapped && vco2_wave != 3 {
+        v.p2 = retake.instruments.wrap_phase(wrap_frac * dt2)
+        // Re-evaluate VCO-2 at synced phase for zero 1-sample sync lag.
+        if vco2_wave == 0 {
+            let s = (retake.instruments.TAU * v.p2).sin()
+            out2 = s - 0.015 * s * s * s
+        } else if vco2_wave == 1 {
+            out2 = eval_saw(v.p2, dt2)
+        } else if vco2_wave == 2 {
+            out2 = eval_pulse(v.p2, dt2, pw_c)
+        }
+    }
+
+    // 4. Evaluate VCO-1 waveform (0=Tri, 1=Saw, 2=Pulse, 3=Square 50%).
+    let out1: f64 = if vco1_wave == 0 {
+        eval_tri(v.p1)
+    } else if vco1_wave == 1 {
+        eval_saw(v.p1, dt1)
+    } else if vco1_wave == 2 {
+        eval_pulse(v.p1, dt1, pw_c)
+    } else {
+        eval_pulse(v.p1, dt1, 0.50)
+    }
+
+    let mix_amt = std.f64.clamp(vco_mix, 0.0, 1.0)
+    let mixed = (1.0 - mix_amt) * out1 + mix_amt * out2
+    (out1, out2, mixed)
+}
+
+// ============================================================================
+// 2. Discrete Per-Voice 1-Pole Non-Resonant RC HPF (Trapezoidal CapCompanion)
+// ============================================================================
+
+/// Per-voice discrete non-resonant 1-pole RC High-Pass Filter (C_hpf = 47 nF)
+/// positioned between the VCO mixer and the IR3109 VCF on the JP-8 Module Board.
+/// [Provenance: Circuit-derived]
+@derive(Copy)
+pub struct Jp8Hpf {
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub x_prev: f64 = 0.0,
+}
+
+pub fn Jp8Hpf.new(c_farad: f64 = 47.0e-9) -> Jp8Hpf {
+    Jp8Hpf {
+        cap: retake.instruments.circuit.CapCompanion.new(c_farad, 0.0),
+        x_prev: 0.0,
+    }
+}
+
+/// Advances one internal step `dt` (seconds) at cutoff `fc_hz` using exact trapezoidal KCL:
+///   `i_cap = g_c * (vin - v_out) + i_eq = g_eff * v_out`
+///   `=> v_out = (g_c * vin + i_eq) / (g_c + g_eff)`
+@inline
+pub fn Jp8Hpf.step_sub(mut h: Jp8Hpf, vin: f64, fc_hz: f64, dt: f64) -> f64 {
+    let fc = std.f64.clamp(fc_hz, 5.0, 16000.0)
+    let g_eff = retake.instruments.TAU * fc * h.cap.c
+    let g_c = h.cap.conductance(dt)
+    let i_eq = h.cap.history_current(dt)
+    let v_out = (g_c * vin + i_eq) / (g_c + g_eff)
+    h.cap.commit(vin - v_out, dt)
+    retake.instruments.flush_denormal(v_out)
+}
+
+/// Host-rate convenience wrapper (2x internal trapezoidal sub-stepping) for standalone HPF bench tests.
+@inline
+pub fn Jp8Hpf.tick(mut h: Jp8Hpf, x: f64, fc_hz: f64) -> f64 {
+    let dt = 0.5 * retake.instruments.INV_RATE
+    let x_mid = 0.5 * (h.x_prev + x)
+    h.x_prev = x
+    let _ = h.step_sub(x_mid, fc_hz, dt)
+    h.step_sub(x, fc_hz, dt)
+}
+
+// ============================================================================
+// 3. Switchable 12 dB/oct & 24 dB/oct Roland IR3109 Quad-OTA LPF
+// ============================================================================
+
+@derive(Copy)
+priv struct Ir3109Caps {
+    c0: retake.instruments.circuit.CapCompanion,
+    c1: retake.instruments.circuit.CapCompanion,
+    c2: retake.instruments.circuit.CapCompanion,
+    c3: retake.instruments.circuit.CapCompanion,
+}
+
+/// Evaluates IR3109 OTA control current I_abc (Amps) for small-signal single-pole cutoff `fc_hz`.
+@inline
+pub fn ir3109_bias_current(fc_hz: f64, c_f: f64, gamma_ota: f64, v_t: f64) -> f64 {
+    (4.0 * retake.instruments.PI * v_t * c_f * fc_hz) / std.f64.max(gamma_ota, 1.0e-6)
+}
+
+/// Switchable 12 dB/oct (2-pole tap `v1`) and 24 dB/oct (4-pole tap `v3`) Roland IR3109
+/// Quad-OTA LPF with instantaneous BA662A resonance feedback from stage 4 (`v3`).
+/// Solved via coupled 4x4 damped Newton (`solve_transient_step`) with physical 220 pF
+/// polystyrene capacitors, 47k/1k input divider (`gamma = 1/48`), and thermal voltage `V_T(T)`.
+/// [Provenance: Circuit-derived (topology & OTA equations) / Approximation (IC internals)]
+@derive(Copy)
+pub struct Jp8Ir3109Vcf {
+    pub caps: Ir3109Caps,
+    pub v_nodes: retake.instruments.circuit.NodeVec,
+    pub guard: retake.instruments.circuit.SafeOutputGuard,
+    pub stats: retake.instruments.circuit.SolverStats,
+    pub rc: retake.instruments.circuit.RateConverter,
+    pub v_t: f64,
+    /// Input divider 1k / (47k + 1k) = 0.0208333...
+    pub gamma_ota: f64 = 0.020833333333333332,
+    /// BA662A resonance feedback OTA saturation voltage (Volts).
+    pub fb_sat_v: f64 = 0.65,
+    /// Resonance loop gain `k_res` (`k_res = 4.0` is linear self-oscillation onset).
+    pub k_res: f64 = 0.0,
+    /// Output slope select: `false` = 24 dB/oct (tap v3), `true` = 12 dB/oct (tap v1).
+    pub slope_12db: bool = false,
+    /// JFET stage buffer leakage conductance (1 / 1 GOhm).
+    pub g_buf: f64 = 1.0e-9,
+    pub prev_cutoff_hz: f64 = 1000.0,
+    pub prev_in: f64 = 0.0,
+    pub thermal_rng: retake.engine.Rng,
+    pub noise_enabled: bool = true,
+}
+
+pub fn Jp8Ir3109Vcf.new(
+    profile: retake.instruments.circuit.ModelProfile,
+    event_seed: u64,
+    voice_idx: u64,
+    res01: f64,
+    slope_12db: bool,
+) -> Jp8Ir3109Vcf {
+    let tol = profile.tolerance_scale
+    let u = profile.unit_seed
+    let c_nom = 220.0e-12
+    let c0 = c_nom * retake.instruments.circuit.component_spread(u, voice_idx, COMP_VCF_CAP0, 0.02, tol)
+    let c1 = c_nom * retake.instruments.circuit.component_spread(u, voice_idx, COMP_VCF_CAP1, 0.02, tol)
+    let c2 = c_nom * retake.instruments.circuit.component_spread(u, voice_idx, COMP_VCF_CAP2, 0.02, tol)
+    let c3 = c_nom * retake.instruments.circuit.component_spread(u, voice_idx, COMP_VCF_CAP3, 0.02, tol)
+
+    let r_off = retake.instruments.circuit.component_offset(u, voice_idx, COMP_VCF_RES, 0.015, tol)
+    let r = std.f64.clamp(res01 + r_off, 0.0, 1.0)
+    let k_res = 4.45 * std.f64.pow(r, 0.95)
+
+    let dc_v = retake.instruments.circuit.NodeVec.zero(4)
+    let os = std.num.max(profile.oversample, 2)
+    Jp8Ir3109Vcf {
+        caps: Ir3109Caps {
+            c0: retake.instruments.circuit.CapCompanion.new(c0, 0.0),
+            c1: retake.instruments.circuit.CapCompanion.new(c1, 0.0),
+            c2: retake.instruments.circuit.CapCompanion.new(c2, 0.0),
+            c3: retake.instruments.circuit.CapCompanion.new(c3, 0.0),
+        },
+        v_nodes: dc_v,
+        guard: retake.instruments.circuit.SafeOutputGuard.new(dc_v),
+        stats: retake.instruments.circuit.SolverStats {},
+        rc: retake.instruments.circuit.RateConverter.new(os),
+        v_t: retake.instruments.circuit.thermal_voltage(profile.temp_kelvin),
+        k_res,
+        slope_12db,
+        thermal_rng: retake.engine.Rng.new(
+            retake.instruments.circuit.noise_stream_seed(u, event_seed, STREAM_VCF_THERMAL + voice_idx),
+        ),
+        noise_enabled: profile.noise_enabled,
+    }
+}
+
+/// Advances one internal oversampled step of the coupled 4-pole IR3109 OTA network.
+/// Returns `v1` in 12 dB/oct mode or `v3` in 24 dB/oct mode.
+pub fn Jp8Ir3109Vcf.step_internal(
+    mut v: Jp8Ir3109Vcf,
+    x_prev: f64,
+    x_curr: f64,
+    fc_hz: f64,
+    dt: f64,
+) -> f64 {
+    let os_rate = 1.0 / dt
+    let fc = std.f64.clamp(fc_hz, 10.0, std.f64.min(22000.0, 0.38 * os_rate))
+    let c_avg = 0.25 * (v.caps.c0.c + v.caps.c1.c + v.caps.c2.c + v.caps.c3.c)
+    let i_abc = ir3109_bias_current(fc, c_avg, v.gamma_ota, v.v_t)
+    let ota_p = retake.instruments.circuit.OtaParams { i_abc, n: 1.0, v_t: v.v_t }
+    let gamma = v.gamma_ota
+    let fb_v = v.fb_sat_v
+    let inv_fb = 1.0 / fb_v
+    let k_res = v.k_res
+    let g_buf = v.g_buf
+
+    let therm = if v.noise_enabled { 3.5e-6 * v.thermal_rng.noise() } else { 0.0 }
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        max_iters: 8,
+        v_scale: 1.0,
+        i_scale: std.f64.max(i_abc, 1.0e-7),
+        tol: 1.0e-9,
+        step_tol: 1.0e-9,
+        max_step_v: 4.0,
+    }
+
+    let step = retake.instruments.circuit.solve_transient_step(
+        v.caps,
+        v.v_nodes,
+        dt,
+        x_curr,
+        cfg,
+        mut v.stats,
+        mut v.guard,
+        { cs, xv, h_dt, frac =>
+            let v0 = xv.v[0]
+            let v1 = xv.v[1]
+            let v2 = xv.v[2]
+            let v3 = xv.v[3]
+            let vin = x_prev + (x_curr - x_prev) * frac + therm
+
+            // Instantaneous BA662A resonance feedback from stage 4 (v3)
+            let (fb_t, fb_s2) = retake.instruments.circuit.tanh_sech2(v3 * inv_fb)
+            let u0 = vin - k_res * fb_v * fb_t
+            let du0_dv3 = -k_res * fb_s2
+
+            let o0 = retake.instruments.circuit.ota_iv(gamma * (u0 - v0), ota_p)
+            let o1 = retake.instruments.circuit.ota_iv(gamma * (v0 - v1), ota_p)
+            let o2 = retake.instruments.circuit.ota_iv(gamma * (v1 - v2), ota_p)
+            let o3 = retake.instruments.circuit.ota_iv(gamma * (v2 - v3), ota_p)
+
+            let gm0 = o0.g * gamma
+            let gm1 = o1.g * gamma
+            let gm2 = o2.g * gamma
+            let gm3 = o3.g * gamma
+
+            let ic0 = cs.c0.eval(v0, h_dt)
+            let ic1 = cs.c1.eval(v1, h_dt)
+            let ic2 = cs.c2.eval(v2, h_dt)
+            let ic3 = cs.c3.eval(v3, h_dt)
+
+            let res = retake.instruments.circuit.NodeVec.from_4(
+                ic0.i + g_buf * v0 - o0.i,
+                ic1.i + g_buf * v1 - o1.i,
+                ic2.i + g_buf * v2 - o2.i,
+                ic3.i + g_buf * v3 - o3.i,
+            )
+
+            let jac = retake.instruments.circuit.Jacobian.zero(4)
+            jac.set(0, 0, ic0.g + g_buf + gm0)
+            jac.set(0, 3, -gm0 * du0_dv3)
+            jac.set(1, 0, -gm1)
+            jac.set(1, 1, ic1.g + g_buf + gm1)
+            jac.set(2, 1, -gm2)
+            jac.set(2, 2, ic2.g + g_buf + gm2)
+            jac.set(3, 2, -gm3)
+            jac.set(3, 3, ic3.g + g_buf + gm3)
+
+            retake.instruments.circuit.ResidualEval { res, jac, ok: true }
+        },
+        { cs, xv, h_dt =>
+            let next = cs
+            next.c0.commit(xv.v[0], h_dt)
+            next.c1.commit(xv.v[1], h_dt)
+            next.c2.commit(xv.v[2], h_dt)
+            next.c3.commit(xv.v[3], h_dt)
+            next
+        },
+        { cs => cs },
+    )
+
+    v.caps = step.state
+    v.v_nodes = step.x
+    let tap = if v.slope_12db { step.x.v[1] } else { step.x.v[3] }
+    tap * step.fade_gain
+}
+
+/// Processes one host-rate sample through the oversampled IR3109 VCF (for standalone filter bench tests).
+pub fn Jp8Ir3109Vcf.tick(mut v: Jp8Ir3109Vcf, x: f64, cutoff_hz: f64) -> f64 {
+    let fac = v.rc.factor
+    let dt = v.rc.step_dt(retake.instruments.RATE)
+    let up = v.rc.upsample_into(x)
+    let out: [f64; 8] = [0.0; 8]
+    let fc0 = v.prev_cutoff_hz
+    let prev_s = v.prev_in
+
+    for k in 0..fac {
+        let fc_k = retake.instruments.circuit.interp_control(fc0, cutoff_hz, k, fac)
+        let cur_s = up[k]
+        out[k] = v.step_internal(prev_s, cur_s, fc_k, dt)
+        prev_s = cur_s
+    }
+
+    v.prev_in = prev_s
+    v.prev_cutoff_hz = cutoff_hz
+    v.rc.decimate_from(out)
+}
+
+// ============================================================================
+// 4. Roland IR3R01 Exponential RC ADSR Envelope & BA662A OTA VCA
+// ============================================================================
+
+/// Roland IR3R01 exponential RC ADSR envelope generator.
+/// Charges toward 1.25 V overshoot rail during Attack (tripping at 1.0 V),
+/// discharges toward Sustain during Decay, and discharges to 0 V during Release.
+/// [Provenance: Approximation]
+@derive(Copy)
+pub struct Jp8Ir3r01Env {
+    /// 0 = Attack, 1 = Decay, 2 = Sustain, 3 = Release, 4 = Idle
+    pub stage: i64 = 0,
+    pub v_cap: f64 = 0.0,
+    pub att_coeff: f64 = 0.1,
+    pub dec_coeff: f64 = 0.01,
+    pub rel_coeff: f64 = 0.01,
+    pub sustain: f64 = 0.72,
+    pub prev_gate: bool = false,
+}
+
+pub fn Jp8Ir3r01Env.new(a_s: f64, d_s: f64, s_lvl: f64, r_s: f64, time_scale: f64) -> Jp8Ir3r01Env {
+    let a_sec = std.f64.max(0.0005, slider_to_attack_sec(a_s) * time_scale)
+    let d_sec = std.f64.max(0.001, slider_to_decay_sec(d_s) * time_scale)
+    let r_sec = std.f64.max(0.001, slider_to_decay_sec(r_s) * time_scale)
+    Jp8Ir3r01Env {
+        stage: 0,
+        v_cap: 0.0,
+        att_coeff: 1.0 - (-1.609437912 / (a_sec * retake.instruments.RATE)).exp(),
+        dec_coeff: 1.0 - (-4.605170186 / (d_sec * retake.instruments.RATE)).exp(),
+        rel_coeff: 1.0 - (-4.605170186 / (r_sec * retake.instruments.RATE)).exp(),
+        sustain: std.f64.clamp(s_lvl, 0.0, 1.0),
+        prev_gate: false,
+    }
+}
+
+@inline
+pub fn Jp8Ir3r01Env.tick(mut e: Jp8Ir3r01Env, gate_open: bool) -> f64 {
+    if gate_open && !e.prev_gate {
+        e.stage = 0
+    } else if !gate_open && e.stage < 3 {
+        e.stage = 3
+    }
+    e.prev_gate = gate_open
+
+    if e.stage == 0 {
+        e.v_cap += e.att_coeff * (1.25 - e.v_cap)
+        if e.v_cap >= 1.0 {
+            e.v_cap = 1.0
+            e.stage = 1
+        }
+    } else if e.stage == 1 {
+        e.v_cap += e.dec_coeff * (e.sustain - e.v_cap)
+        if (e.v_cap - e.sustain).abs() < 1.0e-5 {
+            e.v_cap = e.sustain
+            e.stage = 2
+        }
+    } else if e.stage == 2 {
+        e.v_cap = e.sustain
+    } else if e.stage == 3 {
+        e.v_cap += e.rel_coeff * (0.0 - e.v_cap)
+        if e.v_cap <= 1.0e-5 {
+            e.v_cap = 0.0
+            e.stage = 4
+        }
+    } else {
+        e.v_cap = 0.0
+    }
+    e.v_cap
+}
+
+/// BA662A OTA VCA transfer function with differential headroom saturation (~2.0 V).
+@inline
+pub fn ba662_vca_process(v_in: f64, env_v: f64, vca_gain: f64) -> f64 {
+    let raw = v_in * std.f64.clamp(env_v, 0.0, 1.5) * vca_gain
+    2.0 * (raw * 0.5).tanh()
+}
+
+// ============================================================================
+// 5. Polyphonic Voice Card & Full Render Entry Points
+// ============================================================================
+
+@derive(Copy)
+priv struct Jp8VoiceCard {
+    vcos: Jp8VcoPair,
+    hpf: Jp8Hpf,
+    vcf: Jp8Ir3109Vcf,
+    env1: Jp8Ir3r01Env,
+    env2: Jp8Ir3r01Env,
+    dc: retake.instruments.DcBlocker,
+    cur_midi: f64 = 60.0,
+    target_midi: f64 = 60.0,
+    vco1_cal_cents: f64 = 0.0,
+    vco2_cal_cents: f64 = 0.0,
+    pw_cal: f64 = 0.0,
+    cutoff_cal_semi: f64 = 0.0,
+    prev_vco_hpf: f64 = 0.0,
+    prev_fc_hz: f64 = 1000.0,
+    pan_l: f64 = 1.0,
+    pan_r: f64 = 1.0,
+}
+
+priv fn copy_traces(src: retake.engine.Sound, mut dst: retake.engine.Sound) {
+    for ti in 0..src.traces.len() {
+        let tr = src.traces[ti]
+        dst.traces.push(retake.engine.Trace {
+            name: tr.name.clone(),
+            unit: tr.unit.clone(),
+            chord_note: tr.chord_note,
+            frames: tr.frames.clone(),
+            values: tr.values.clone(),
+        })
+    }
+}
+
+/// Full component-level Jupiter-8 render returning unprocessed `raw` hardware audio (1.0 V/unit)
+/// and Retake `hosted` audio with limiter stats, solver stats, and truthful per-block provenance.
+pub fn render_model(
+    t: retake.engine.Trigger,
+    p: Jupiter8Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let rel_sec = std.f64.min(slider_to_decay_sec(p.env2_r), 3.5)
+    let raw = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_voices = pitches.len()
+    let norm = 1.0 / (n_voices.to_f64()).sqrt()
+
+    let tol_eff = std.f64.clamp(
+        profile.tolerance_scale * std.f64.clamp(p.analog_spread, 0.0, 1.0),
+        0.0,
+        2.0,
+    )
+    let voice_prof = retake.instruments.circuit.ModelProfile {
+        oversample: std.num.max(profile.oversample, 2),
+        tolerance_scale: tol_eff,
+        ..profile
+    }
+    let os_fac = retake.instruments.circuit.RateConverter.new(voice_prof.oversample).factor
+    let sr_os = retake.instruments.RATE * os_fac.to_f64()
+    let dt_os = 1.0 / sr_os
+
+    let from_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { 0.0 }
+    let vco1_range_semi = (std.num.clamp(p.vco1_range, 0, 3) - 1).to_f64() * 12.0
+    let slope_12db = p.vcf_slope != 0
+    let spread = std.f64.clamp(p.stereo_spread, 0.0, 1.0)
+
+    let voices: Vec<Jp8VoiceCard> = []
+    for k in 0..n_voices {
+        let target_m = retake.instruments.hz_to_midi(pitches[k])
+        let start_m = if k == 0 && t.from_hz > 0.0 { from_midi } else { target_m }
+        let phys_v = k % 8
+
+        let c_v1 = retake.instruments.circuit.component_offset(profile.unit_seed, phys_v, COMP_VCO1_PITCH, 2.5, tol_eff)
+        let c_v2 = retake.instruments.circuit.component_offset(profile.unit_seed, phys_v, COMP_VCO2_PITCH, 2.5, tol_eff)
+        let c_pw = retake.instruments.circuit.component_offset(profile.unit_seed, phys_v, COMP_VCO_PW, 0.008, tol_eff)
+        let c_cut = retake.instruments.circuit.component_offset(profile.unit_seed, phys_v, COMP_VCF_CUTOFF, 0.25, tol_eff)
+        let e1_sc = retake.instruments.circuit.component_spread(profile.unit_seed, phys_v, COMP_ENV1_TIME, 0.05, tol_eff)
+        let e2_sc = retake.instruments.circuit.component_spread(profile.unit_seed, phys_v, COMP_ENV2_TIME, 0.05, tol_eff)
+
+        // Subtle alternating stereo spread across polyphonic voices (0 when single voice or spread=0).
+        let pan_pos: f64 = if n_voices <= 1 || spread <= 1.0e-6 {
+            0.0
+        } else {
+            let frac = (k.to_f64() / (n_voices - 1).to_f64()) * 2.0 - 1.0
+            frac * spread * 0.55
+        }
+        let ang = (pan_pos * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
+        let pan_l = ang.cos() * 1.4142135623730951
+        let pan_r = ang.sin() * 1.4142135623730951
+
+        voices.push(Jp8VoiceCard {
+            vcos: Jp8VcoPair.new(profile.unit_seed, t.seed, phys_v, sr_os, profile.noise_enabled),
+            hpf: Jp8Hpf.new(47.0e-9),
+            vcf: Jp8Ir3109Vcf.new(voice_prof, t.seed, phys_v, p.vcf_res, slope_12db),
+            env1: Jp8Ir3r01Env.new(p.env1_a, p.env1_d, p.env1_s, p.env1_r, e1_sc),
+            env2: Jp8Ir3r01Env.new(p.env2_a, p.env2_d, p.env2_s, p.env2_r, e2_sc),
+            dc: retake.instruments.DcBlocker.new(10.0),
+            cur_midi: start_m,
+            target_midi: target_m,
+            vco1_cal_cents: c_v1,
+            vco2_cal_cents: c_v2,
+            pw_cal: c_pw,
+            cutoff_cal_semi: c_cut,
+            pan_l,
+            pan_r,
+        })
+    }
+
+    // Global LFO setup
+    let lfo_rate_hz = 0.12 * std.f64.pow(200.0, std.f64.clamp(p.lfo_rate, 0.0, 1.0))
+    let lfo_delay_sec = if p.lfo_delay < 0.005 { 0.0 } else { 3.2 * p.lfo_delay * p.lfo_delay }
+    let lfo_phase: f64 = 0.0
+    let lfo_delay_env: f64 = if lfo_delay_sec <= 0.001 { 1.0 } else { 0.0 }
+    let lfo_rng = retake.engine.Rng.new(
+        retake.instruments.circuit.noise_stream_seed(profile.unit_seed, t.seed, STREAM_LFO_SH),
+    )
+    let lfo_sh_val: f64 = 0.0
+
+    let hpf_fc_hz = hpf_slider_to_hz(p.hpf_freq)
+    let vca_db = (std.f64.clamp(p.vca_level, 0.0, 1.0) - 0.5) * 18.0
+    let vca_gain = retake.instruments.db_to_gain(vca_db) * 0.82
+    let drive = std.f64.clamp(p.vcf_drive, 0.2, 3.0)
+    let env1_sign = if p.env1_pol == 0 { 1.0 } else { -1.0 }
+    let vco_lfo_depth = 6.0 * p.vco_lfo_amt * p.vco_lfo_amt
+    let glide_sec = if p.portamento > 0.002 {
+        0.004 * std.f64.pow(220.0, p.portamento)
+    } else if t.from_hz > 0.0 {
+        0.08
+    } else {
+        0.0
+    }
+    let glide_coeff = if glide_sec > 0.0 {
+        1.0 - (-1.0 / (glide_sec * retake.instruments.RATE)).exp()
+    } else {
+        1.0
+    }
+
+    let n_frames = raw.frames()
+    for i in 0..n_frames {
+        let s = i.to_f64() * retake.instruments.INV_RATE
+        let gate_open = s < t.gate
+
+        // Advance global LFO
+        let prev_lp = lfo_phase
+        lfo_phase = retake.instruments.wrap_phase(lfo_phase + lfo_rate_hz * retake.instruments.INV_RATE)
+        if lfo_phase < prev_lp {
+            lfo_sh_val = lfo_rng.noise()
+        }
+        let lfo_raw: f64 = if p.lfo_wave == 0 {
+            if lfo_phase < 0.5 { 4.0 * lfo_phase - 1.0 } else { 3.0 - 4.0 * lfo_phase }
+        } else if p.lfo_wave == 1 {
+            (retake.instruments.TAU * lfo_phase).sin()
+        } else if p.lfo_wave == 2 {
+            2.0 * lfo_phase - 1.0
+        } else {
+            lfo_sh_val
+        }
+        if lfo_delay_sec > 0.001 && gate_open {
+            let wait_t = 0.30 * lfo_delay_sec
+            let ramp_t = std.f64.max(0.01, 0.70 * lfo_delay_sec)
+            if s > wait_t {
+                lfo_delay_env = std.f64.clamp((s - wait_t) / ramp_t, 0.0, 1.0)
+            }
+        }
+        let lfo_val = lfo_raw * lfo_delay_env
+
+        let sum_l: f64 = 0.0
+        let sum_r: f64 = 0.0
+        let trace_level: f64 = 0.0
+        let trace_cutoff: f64 = 0.0
+        let trace_pw: f64 = 0.5
+
+        for k in 0..n_voices {
+            voices[k].cur_midi += glide_coeff * (voices[k].target_midi - voices[k].cur_midi)
+            let e1_raw = voices[k].env1.tick(gate_open)
+            let e2 = voices[k].env2.tick(gate_open)
+            let e1 = e1_raw * env1_sign
+
+            // VCO-1 & VCO-2 frequencies with ENV-1, LFO, and per-voice analog trims
+            let env1_pitch_semi = e1 * p.vco_env1_amt * 24.0
+            let e1_to_v1 = if p.vco_env1_dest == 0 || p.vco_env1_dest == 1 { env1_pitch_semi } else { 0.0 }
+            let e1_to_v2 = if p.vco_env1_dest == 0 || p.vco_env1_dest == 2 { env1_pitch_semi } else { 0.0 }
+            let lfo_semi = lfo_val * vco_lfo_depth
+
+            let m1 = voices[k].cur_midi + vco1_range_semi + e1_to_v1 + lfo_semi + voices[k].vco1_cal_cents / 100.0
+            let f1_hz = retake.instruments.midi_to_hz(m1)
+
+            let base_m2 = if p.vco2_kybd { voices[k].cur_midi } else { 60.0 }
+            let m2 = base_m2 + p.vco2_range_semi + (p.vco2_fine_cents + voices[k].vco2_cal_cents) / 100.0 + e1_to_v2 + lfo_semi
+            let f2_hz = retake.instruments.midi_to_hz(m2)
+
+            // PWM modulation
+            let pwm_mod: f64 = if p.pwm_source == 0 {
+                0.0
+            } else if p.pwm_source == 1 {
+                0.5 * (lfo_val + 1.0) * p.pwm_depth
+            } else {
+                std.f64.clamp(e1_raw * p.pwm_depth, 0.0, 1.0)
+            }
+            let pw_eff = std.f64.clamp(p.pw - 0.42 * pwm_mod + voices[k].pw_cal, 0.05, 0.50)
+
+            // VCF cutoff calculation
+            let vcf_env_val = if p.vcf_env_source == 0 { e1 } else { e2 }
+            let base_oct = p.vcf_freq * 10.0
+            let kybd_semi = (voices[k].cur_midi - 60.0) * p.vcf_kybd
+            let env_oct = vcf_env_val * p.vcf_env_amt * 8.2
+            let lfo_oct = lfo_val * p.vcf_lfo_amt * 4.0
+            let total_oct = base_oct + (kybd_semi + voices[k].cutoff_cal_semi) / 12.0 + env_oct + lfo_oct
+            let fc_hz = 16.3516 * std.f64.exp2(std.f64.clamp(total_oct, -1.0, 10.4))
+
+            // Oversampled internal loop: VCO-1/2 (X-Mod & Hard Sync) -> 1-pole HPF -> IR3109 VCF -> decimator
+            let sub_out: [f64; 8] = [0.0; 8]
+            let prev_fc = voices[k].prev_fc_hz
+            let prev_x = voices[k].prev_vco_hpf
+            for sub in 0..os_fac {
+                let fc_sub = retake.instruments.circuit.interp_control(prev_fc, fc_hz, sub, os_fac)
+                let (_, _, vco_mix_v) = voices[k].vcos.tick_sub(
+                    f1_hz, f2_hz, sr_os,
+                    p.vco1_wave, p.vco2_wave, pw_eff,
+                    p.vco1_xmod, p.vco2_sync, p.vco_mix,
+                )
+                let hpf_v = voices[k].hpf.step_sub(vco_mix_v * drive * 0.72, hpf_fc_hz, dt_os)
+                sub_out[sub] = voices[k].vcf.step_internal(prev_x, hpf_v, fc_sub, dt_os)
+                prev_x = hpf_v
+            }
+            voices[k].prev_vco_hpf = prev_x
+            voices[k].prev_fc_hz = fc_hz
+
+            let vcf_host = voices[k].vcf.rc.decimate_from(sub_out)
+            let vca_v = voices[k].dc.process(ba662_vca_process(vcf_host, e2, vca_gain))
+
+            sum_l += vca_v * voices[k].pan_l
+            sum_r += vca_v * voices[k].pan_r
+
+            if n_voices == 1 {
+                raw.trace("pitch", "Hz", i, f1_hz)
+            } else {
+                raw.trace_note(k, "pitch", "Hz", i, f1_hz)
+            }
+            if k == 0 {
+                trace_level = e2 * t.gain
+                trace_cutoff = fc_hz
+                trace_pw = pw_eff
+            }
+        }
+
+        raw.set(i, sum_l * norm, sum_r * norm)
+        raw.trace("level", "", i, trace_level)
+        raw.trace("cutoff", "Hz", i, trace_cutoff)
+        if (p.vco1_wave == 2 || p.vco2_wave == 2) && p.pwm_depth > 0.01 {
+            raw.trace("pwm", "", i, trace_pw)
+        }
+    }
+
+    let agg_solver = retake.instruments.circuit.SolverStats {}
+    for k in 0..n_voices {
+        agg_solver.merge(voices[k].vcf.stats)
+    }
+
+    let host_gain = p.output_gain * t.gain
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw, host_gain, 0.0, 0.50, 0.66, profile.host_limit,
+    )
+    copy_traces(raw, mut hosted)
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: agg_solver,
+        profile,
+        blocks: jupiter8_block_tags(),
+        volts_per_unit: 1.0,
+    }
+}
+
+/// Opt-in component-modelled Jupiter-8 entry point accepting an explicit `ModelProfile`.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    patch: Jupiter8Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.engine.Sound {
+    render_model(t, patch, profile).hosted
+}
+
+/// Standard Retake entry point for the Roland Jupiter-8.
+pub fn play(t: retake.engine.Trigger, patch: Jupiter8Patch) -> retake.engine.Sound {
+    play_model(t, patch, default_profile())
+}

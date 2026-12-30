@@ -1,0 +1,68 @@
+{
+  "engine": "jupiter8",
+  "revision": "rev1",
+  "hardware_target": "Roland Jupiter-8 (JP-8, 8-Voice Polyphonic Analog Synthesizer, Rev 1 Module Boards)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Roland Jupiter-8 audio recordings or voice-card oscilloscope captures exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 1.0,
+    "probe_node": "stereo_out_lr",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_jupiter8_rev1_voice",
+      "script": "references/hardware/offline/jupiter8_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 48000,
+      "fixtures": [
+        "hpf_1pole_response_15hz_250hz_1000hz",
+        "ir3109_12db_vs_24db_slope_and_2x_4x_convergence",
+        "ir3109_resonance_overdrive_and_self_oscillation",
+        "vco2_to_vco1_xmod_sideband_generation"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "jp8_cal_vcf_12db_24db_and_hpf",
+      "checksum": null,
+      "unit_id": "TBD_JP8_UNIT",
+      "revision": "JP-8 Rev 1",
+      "tuning": "A4=440Hz (auto-tuned)",
+      "patch_settings": "Single VCO saw, HPF at 0/25/50/75/100%, VCF 12dB vs 24dB across 5 cutoffs & 5 resonance levels",
+      "stimulus": "Low-level sine sweep + multi-level drive tones + quiet-input self-oscillation",
+      "controller_timing": "Steady-state 4 s per setting",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized stereo pair, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "jp8_val_xmod_sync_and_presets",
+      "checksum": null,
+      "unit_id": "TBD_JP8_UNIT",
+      "revision": "JP-8 Rev 1",
+      "tuning": "A4=440Hz",
+      "patch_settings": "VCO2->VCO1 X-Mod sweep, VCO1->VCO2 Hard Sync sweep, ENV1 inverted VCF modulation, 8-voice chord spread",
+      "stimulus": "Held-out MIDI phrases + chromatic scale across all 8 voices",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized stereo pair",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}
