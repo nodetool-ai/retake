@@ -1,0 +1,46 @@
+{
+  "master": {
+    "level": { "value": -2.0, "held": false },
+    "ceiling": { "value": -1.5, "held": false },
+    "reverb": { "value": 2.6, "held": false },
+    "echo": { "value": 0.125, "held": false },
+    "repeats": { "value": 28.0, "held": false }
+  },
+  "lanes": {
+    "bd": {
+      "level": { "value": 0.0, "held": false },
+      "pan": { "value": 0.0, "held": false }
+    },
+    "sd": {
+      "level": { "value": 0.0, "held": false },
+      "pan": { "value": -4.0, "held": false },
+      "space": { "value": -18.0, "held": false }
+    },
+    "perc": {
+      "level": { "value": 0.0, "held": false },
+      "pan": { "value": 14.0, "held": false },
+      "space": { "value": -16.0, "held": false },
+      "echo": { "value": -24.0, "held": false }
+    },
+    "hats": {
+      "level": { "value": -1.0, "held": false },
+      "pan": { "value": -12.0, "held": false },
+      "space": { "value": -22.0, "held": false }
+    },
+    "bass": {
+      "level": { "value": 2.0, "held": false },
+      "pan": { "value": 0.0, "held": false }
+    },
+    "organ": {
+      "level": { "value": 1.5, "held": false },
+      "pan": { "value": -8.0, "held": false },
+      "space": { "value": -14.0, "held": false }
+    },
+    "lead": {
+      "level": { "value": 1.0, "held": false },
+      "pan": { "value": 10.0, "held": false },
+      "space": { "value": -12.0, "held": false },
+      "echo": { "value": -16.0, "held": false }
+    }
+  }
+}

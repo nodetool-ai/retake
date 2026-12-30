@@ -1,0 +1,69 @@
+namespace song.track_demo_kr55
+
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        [
+            info("kr55_conga", "kr55_conga", false),
+            info("kr55_bongo", "kr55_bongo", false),
+            info("kr55_clave", "kr55_clave", false),
+            info("kr55_oh", "kr55_oh", false),
+            info("prophet_bass", "prophet_bass", true),
+            info("b3_warm", "b3_warm", false),
+        ]
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "kr55_conga" { return kr55_conga(t) }
+        if t.sound == "kr55_bongo" { return kr55_bongo(t) }
+        if t.sound == "kr55_clave" { return kr55_clave(t) }
+        if t.sound == "kr55_oh" { return kr55_oh(t) }
+        if t.sound == "prophet_bass" { return prophet_bass(t) }
+        if t.sound == "b3_warm" { return b3_warm(t) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+priv fn info(sound: str, symbol: str, mono: bool) -> retake.engine.SoundInfo {
+    retake.engine.SoundInfo {
+        sound: sound.clone(),
+        file: "instruments/band.blood",
+        symbol: symbol.clone(),
+        mono,
+    }
+}
+
+/// Korg KR-55 Conga (active bridged-T resonator, KLM-198).
+pub fn kr55_conga(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.kr55.play_conga(t, retake.instruments.kr55.conga())
+}
+
+/// Korg KR-55 Bongo (active bridged-T resonator, KLM-198).
+pub fn kr55_bongo(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.kr55.play_bongo(t, retake.instruments.kr55.bongo())
+}
+
+/// Korg KR-55 Clave (3-node active twin-T resonator, KLM-198).
+pub fn kr55_clave(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.kr55.play_clave(t, retake.instruments.kr55.clave())
+}
+
+/// Korg KR-55 Open Hi-Hat (6-oscillator metallic cluster + RC VCA).
+pub fn kr55_oh(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.kr55.play_hihat_open(t, retake.instruments.kr55.hihat_open())
+}
+
+/// Sequential Circuits Prophet-5 punchy analog bass.
+pub fn prophet_bass(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.prophetx.punchy_synth_bass()
+    p.output_gain = 0.30
+    retake.instruments.prophetx.play(t, p)
+}
+
+/// Hammond B-3 warm sustained lounge organ with slow Leslie 122 chorale.
+pub fn b3_warm(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.hammondx.whiter_shade()
+    p.output_gain = 0.28
+    retake.instruments.hammondx.play(t, p)
+}

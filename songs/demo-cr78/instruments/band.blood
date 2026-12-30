@@ -1,0 +1,77 @@
+namespace song.track_demo_cr78
+
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        [
+            info("rt_cr78_metal", "cr78_metal", false),
+            info("rt_cr78_guiro", "cr78_guiro", false),
+            info("cr78_tamb", "cr78_tamb", false),
+            info("cr78_oh", "cr78_oh", false),
+            info("cr78_guiro_short", "cr78_guiro_short", false),
+            info("prophet_warm", "prophet_warm", false),
+        ]
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "rt_cr78_metal" { return cr78_metal(t) }
+        if t.sound == "rt_cr78_guiro" { return cr78_guiro(t) }
+        if t.sound == "cr78_tamb" { return cr78_tamb(t) }
+        if t.sound == "cr78_oh" { return cr78_oh(t) }
+        if t.sound == "cr78_guiro_short" { return cr78_guiro_short(t) }
+        if t.sound == "prophet_warm" { return prophet_warm(t) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+priv fn info(sound: str, symbol: str, mono: bool) -> retake.engine.SoundInfo {
+    retake.engine.SoundInfo {
+        sound: sound.clone(),
+        file: "instruments/band.blood",
+        symbol: symbol.clone(),
+        mono,
+    }
+}
+
+/// Roland CR-78 Metallic Beat (3-osc metallic cluster -> bridged-T BP -> 2SC945 VCA), gain-staged for dry headroom.
+pub fn cr78_metal(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.cr78.preset_metal_beat()
+    p.level = 0.22
+    retake.instruments.cr78.metal_beat(t, p)
+}
+
+/// Roland CR-78 Long Guiro (330 ms woody relaxation-scraped bridged-T voice), gain-staged for dry headroom.
+pub fn cr78_guiro(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.cr78.preset_guiro_long()
+    p.level = 0.22
+    retake.instruments.cr78.guiro_long(t, p)
+}
+
+/// Roland CR-78 Tambourine (76 Hz jingle-rattle VCA over metallic cluster + avalanche noise).
+pub fn cr78_tamb(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.cr78.preset_tambourine()
+    p.level = 0.22
+    retake.instruments.cr78.tambourine(t, p)
+}
+
+/// Roland CR-78 Open Hi-Hat (180 ms 2SC945 BJT VCA metallic shimmer).
+pub fn cr78_oh(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.cr78.preset_hihat_open()
+    p.level = 0.24
+    retake.instruments.cr78.hihat_open(t, p)
+}
+
+/// Roland CR-78 Short Guiro (110 ms woody relaxation-scraped bridged-T voice).
+pub fn cr78_guiro_short(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.cr78.preset_guiro_short()
+    p.level = 0.24
+    retake.instruments.cr78.guiro_short(t, p)
+}
+
+/// Sequential Circuits Prophet-5 Rev 2 warm discrete-OTA string pad for late-70s chords.
+pub fn prophet_warm(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let p = retake.instruments.prophetx.warm_rev2_strings()
+    p.output_gain = 0.24
+    retake.instruments.prophetx.play(t, p)
+}
