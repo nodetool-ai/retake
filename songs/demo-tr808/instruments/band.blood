@@ -1,0 +1,29 @@
+namespace song.track_demo_tr808
+
+/// Roland TR-808 + Minimoog Model D + Juno-60 demo kit.
+/// Uses built-in `rt_808_*`, `rt_moog_*`, and `rt_juno_*` voices alongside
+/// direct TR-808 Low Tom (`tr808_lt`) and High Tom (`tr808_ht`) circuit models.
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        [
+            retake.engine.SoundInfo { sound: "tr808_lt", file: "instruments/band.blood", symbol: "tom_low", mono: false },
+            retake.engine.SoundInfo { sound: "tr808_ht", file: "instruments/band.blood", symbol: "tom_high", mono: false },
+        ]
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "tr808_lt" { return tom_low(t) }
+        if t.sound == "tr808_ht" { return tom_high(t) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+priv fn tom_low(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.tr808.lt(t, retake.instruments.tr808.lt_classic())
+}
+
+priv fn tom_high(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.tr808.ht(t, retake.instruments.tr808.ht_classic())
+}

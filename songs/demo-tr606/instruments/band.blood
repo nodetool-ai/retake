@@ -1,0 +1,35 @@
+namespace song.track_demo_tr606
+
+/// Roland TR-606 Drumatix + Minimoog Model D + Juno-60 demo kit.
+/// Uses built-in `rt_606_*`, `rt_moog_*`, and `rt_juno_*` voices alongside
+/// direct TR-606 Low/High Toms (`tr606_lt`, `tr606_ht`) and Minimoog Acid Ladder (`moog_acid`).
+pub struct Band {}
+
+impl retake.engine.Kit for Band {
+    fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
+        [
+            retake.engine.SoundInfo { sound: "tr606_lt", file: "instruments/band.blood", symbol: "tom_low", mono: false },
+            retake.engine.SoundInfo { sound: "tr606_ht", file: "instruments/band.blood", symbol: "tom_high", mono: false },
+            retake.engine.SoundInfo { sound: "moog_acid", file: "instruments/band.blood", symbol: "moog_acid", mono: true },
+        ]
+    }
+
+    fn play(kit: Band, t: retake.engine.Trigger) -> retake.engine.Sound {
+        if t.sound == "tr606_lt" { return tom_low(t) }
+        if t.sound == "tr606_ht" { return tom_high(t) }
+        if t.sound == "moog_acid" { return moog_acid(t) }
+        retake.instruments.play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+priv fn tom_low(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.tr606.lt(t, retake.instruments.tr606.lt_classic())
+}
+
+priv fn tom_high(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.tr606.ht(t, retake.instruments.tr606.ht_classic())
+}
+
+priv fn moog_acid(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.moogx.play(t, retake.instruments.moogx.acid_ladder())
+}
