@@ -1,0 +1,13 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vdd_digital,DGND,V,+5.0 V,N/A,<0.5 Ohm,+4.85 to +5.15 V,Mainboard +5 V rail,none,N/A,Circuit-derived
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,Voice board +15 V rail,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,Voice board -15 V rail,none,N/A,Circuit-derived
+pit_clk_ch1..6,DGND,Hz,TTL 0..5 V,CMOS/TTL,<100 Ohm,17.39 kHz to 39.22 kHz,Intel 8253 PIT timer outputs (15 steps),clock (Hz),exact Hz,Circuit-derived
+eprom_data_d0..d7,DGND,code,TTL 8-bit,TTL,<100 Ohm,0 to 255 offset binary,EPROM / synthetic 8-bit sample latch,none,127.5 = 0.0,Approximation
+dac_iref_vca,AGND,A,0..2.0 mA,10 kOhm,current src,15 levels + accent,Multiplying DAC reference current pin,level (normalized),L/15 * accent,Circuit-derived
+dac_zoh_out,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.7 to +2.7 Vpk,8-bit DAC I-to-V op-amp ZOH staircase output,none,1.0 Retake sample = 2.0 Vpk,Circuit-derived
+vcf_in_sum,AGND,V,0.0 V (virtual gnd),100 kOhm,virtual gnd,-2.7 to +2.7 Vpk,CEM3320 Pin 1 audio summing node,cutoff (Hz),1.0 Retake sample = 2.0 Vpk,Circuit-derived
+vcf_pole1..4,AGND,V,0.0 V nominal,1 MOhm (IC internal),high-Z buffer,-3.0 to +3.0 Vpk,CEM3320 pole capacitors C_P1..C_P4,none,0.5 unit/V,Circuit-derived
+vcf_out,AGND,V,0.0 V nominal,1 MOhm,~1 kOhm,-3.0 to +3.0 Vpk,CEM3320 Pin 10 4-pole LP output,none,0.5 unit/V,Circuit-derived
+hat_choke_cv,AGND,V,0.0 to 1.0 norm,>1 MOhm,22 kOhm,0.0 to 1.0 (tau 2.2 ms),Channel 5 Hi-Hat choke RC mute gate,level (composite),multiplicative gate,Approximation
+sum_bus_out,AGND,V,0.0 V (AC-coupled),10 kOhm,<100 Ohm,-11.5 to +11.5 Vpk,TL082 / MC1458 summing & line output buffer,raw Sound output,1.0 Retake sample = 2.0 Vpk,Approximation

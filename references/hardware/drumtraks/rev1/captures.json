@@ -1,0 +1,65 @@
+{
+  "engine": "drumtraks",
+  "revision": "rev1",
+  "hardware_target": "Sequential Circuits Drumtraks (Model 400, 1984) 6-Channel Hybrid 8-Bit DAC + CEM3320 Drum Machine",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "eprom_policy": "Copyrighted Sequential Circuits factory EPROMs are NOT shipped. Clean original 8-bit synthesized percussion tables (plus optional user ROM table input) drive the modeled hardware DAC + CEM3320/op-amp signal chain.",
+  "notes": "No physical Sequential Circuits Drumtraks recordings exist in this repository. All entries below are deterministic offline reference simulation fixtures or planned hardware capture protocols.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "dac_zoh_out / vcf_in_sum / sum_bus_out",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_drumtraks_rev1_bench",
+      "script": "references/hardware/offline/drumtraks_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "dac_8bit_sqnr_and_15step_8253_zoh_sweep",
+        "cem3320_channel_filter_4pole_response_and_convergence",
+        "vca_15level_scaling_and_tl082_buffer_saturation"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "drumtraks_cal_clock_and_vca_steps",
+      "checksum": null,
+      "unit_id": "TBD_SCI_DRUMTRAKS_400_1984",
+      "revision": "Model 400 Rev 1 (1984)",
+      "patch_settings": "All 13 voices across tuning steps 0..14 and volume levels 1..15 + accent, individual channel outputs and master mix",
+      "stimulus": "MIDI / internal sequencer single-voice triggers with diagnostic test EPROM (1 kHz sine + impulse)",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "drumtraks_val_heldout_cem3320_and_choke",
+      "checksum": null,
+      "unit_id": "TBD_SCI_DRUMTRAKS_400_1984",
+      "revision": "Model 400 Rev 1 (1984)",
+      "patch_settings": "Held-out intermediate tuning steps (2, 5, 9, 12), Open->Closed Hi-Hat choke at 45 ms / 110 ms, full 6-channel accented pattern overdrive into TL082 master bus",
+      "stimulus": "Multi-channel accented pattern + hi-hat choke sequence",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

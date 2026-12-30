@@ -1,0 +1,369 @@
+namespace retake.instruments.drumtraks
+
+// Comprehensive circuit & musical verification suite for Sequential Circuits Drumtraks (Model 400, 1984).
+// Every test name includes both `circuit` and `drumtraks` so both
+// `blood test instruments --release -k circuit` and `-k drumtraks` execute them.
+
+priv fn dt_trig(sound: str, seed: u64, gain: f64 = 1.0, max_frames: u64 = 0) -> retake.engine.Trigger {
+    let empty_hz: Vec<f64> = []
+    retake.engine.Trigger {
+        sound: sound.clone(),
+        gate: 0.25,
+        hz: empty_hz,
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+        max_frames,
+    }
+}
+
+priv fn has_trace(s: retake.engine.Sound, name: str) -> bool {
+    for tr in s.traces {
+        if tr.name == name { return true }
+    }
+    false
+}
+
+priv fn dft_mag(samples: Vec<f64>, fs: f64, freq_hz: f64) -> f64 {
+    let n = samples.len()
+    if n == 0 { return 0.0 }
+    let nf = n.to_f64()
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let w_sum: f64 = 0.0
+    for i in 0..n {
+        let i_f = i.to_f64()
+        let w = 0.5 * (1.0 - (retake.instruments.TAU * i_f / nf).cos())
+        let ang = retake.instruments.TAU * freq_hz * i_f / fs
+        let xw = samples[i] * w
+        re += xw * ang.cos()
+        im -= xw * ang.sin()
+        w_sum += w
+    }
+    2.0 * (re * re + im * im).sqrt() / std.f64.max(w_sum, 1.0e-12)
+}
+
+priv fn ratio_db(num: f64, den: f64) -> f64 {
+    20.0 * std.f64.log10(std.f64.max(num, 1.0e-12) / std.f64.max(den, 1.0e-12))
+}
+
+priv fn rms_range(s: retake.engine.Sound, start_frame: u64, end_frame: u64) -> f64 {
+    let n = s.frames()
+    let a = std.num.min(start_frame, n)
+    let b = std.num.min(end_frame, n)
+    if b <= a { return 0.0 }
+    let sq: f64 = 0.0
+    for i in a..b {
+        let l = s.samples[i * 2].to_f64()
+        let r = s.samples[i * 2 + 1].to_f64()
+        sq += 0.5 * (l * l + r * r)
+    }
+    (sq / (b - a).to_f64()).sqrt()
+}
+
+priv fn assert_healthy_sound(s: retake.engine.Sound, min_rms: f64, max_peak: f64) {
+    assert s.frames() > 240
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let av = v.abs()
+        if av > peak { peak = av }
+        sq += v * v
+    }
+    let rms = (sq / s.samples.len().to_f64()).sqrt()
+    assert peak < max_peak
+    assert rms > min_rms
+}
+
+// ============================================================================
+// 1. 8-Bit DAC Quantization & 15-Step 8253 Pitch Clock Divider vs Offline Ref
+// ============================================================================
+
+test "circuit drumtraks: 8-bit dac sqnr and 15-step 8253 pitch clock tuning match offline ref" {
+    // A. 8-bit offset-binary quantization SQNR on full-scale 500 Hz sine at nominal clock (step 7)
+    let f_clk_nom = pit_clock_hz(NOMINAL_TUNE_STEP)
+    assert (f_clk_nom - 25974.02597).abs() < 0.02
+    assert (pit_clock_hz(0) - 17391.30435).abs() < 0.02
+    assert (pit_clock_hz(14) - 39215.68627).abs() < 0.02
+
+    // Strict monotonicity across all 15 programmable clock steps
+    for s in 1..15u64 {
+        assert pit_clock_hz(s) > pit_clock_hz(s - 1)
+    }
+
+    let n_rom: u64 = 2048
+    let f_tone_nom = 500.0
+    let sig_sq: f64 = 0.0
+    let err_sq: f64 = 0.0
+    let sine_rom = Vec.filled<f64>(n_rom, 0.0)
+    for i in 0..n_rom {
+        let x_ideal = (retake.instruments.TAU * f_tone_nom * i.to_f64() / f_clk_nom).sin()
+        sine_rom[i] = x_ideal
+        let code = quantize_8bit_code(x_ideal)
+        assert code <= 255
+        let x_q = dac_reconstruct_norm(code)
+        sig_sq += x_ideal * x_ideal
+        let d = x_q - x_ideal
+        err_sq += d * d
+    }
+    let sqnr_db = 10.0 * std.f64.log10(sig_sq / std.f64.max(err_sq, 1.0e-15))
+    // Offline ref `drumtraks_ref.py`: 49.953 dB
+    assert (sqnr_db - 49.953).abs() < 0.15
+
+    // B. End-to-end user ROM playback at step 0 (334.78 Hz), step 7 (500.00 Hz), step 14 (754.90 Hz)
+    let steps: [u64; 3] = [0, 7, 14]
+    let exp_freqs: [f64; 3] = [334.78, 500.00, 754.90]
+    for k in 0..3u64 {
+        let p = Patch {
+            voice: .Bass,
+            tune_step: steps[k],
+            level_step: 15,
+            accent: false,
+            cutoff_hz: 12000.0,
+            resonance: 0.0,
+            filter_track: 0.0,
+            drive: 1.0,
+            ..bass_patch()
+        }
+        let out = play_model_with_rom(dt_trig("dt_tune", 10 + k, 1.0), p, nominal_profile(), sine_rom.clone())
+        assert out.is_clean()
+        assert has_trace(out.hosted, "clock")
+        // Measure steady window [240 .. 1680] at 48 kHz
+        let win: u64 = 1440
+        let buf = Vec.filled<f64>(win, 0.0)
+        for i in 0..win {
+            buf[i] = out.raw.samples[(240 + i) * 2].to_f64()
+        }
+        let target_f = exp_freqs[k]
+        let mag_target = dft_mag(buf, retake.instruments.RATE, target_f)
+        let mag_off = dft_mag(buf, retake.instruments.RATE, target_f * 1.35)
+        assert mag_target > 0.70
+        assert mag_target > mag_off * 12.0
+    }
+}
+
+// ============================================================================
+// 2. CEM3320 4-Pole Channel Filter Cutoff, Convergence & Rolloff vs Offline Ref
+// ============================================================================
+
+test "circuit drumtraks: cem3320 channel filter cutoff rolloff and 2x 4x 8x convergence" {
+    let fs2 = 2.0 * retake.instruments.RATE
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt2 = 1.0 / fs2
+    let dt4 = 1.0 / fs4
+    let dt8 = 0.5 * dt4
+
+    // A. Step-size convergence (2x / 4x / 8x < 0.1 dB on passband probe at fc = 2400 Hz)
+    let f2 = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 19, 2, 2400.0, 0.20, false,
+    )
+    let f4 = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 19, 4, 2400.0, 0.20, false,
+    )
+    let f8 = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 19, 8, 2400.0, 0.20, false,
+    )
+
+    let skip2: u64 = 960
+    let win2: u64 = 960
+    let b2 = Vec.filled<f64>(win2, 0.0)
+    for n in 0..(skip2 + win2) {
+        let x = 0.25 * (retake.instruments.TAU * 500.0 * n.to_f64() * dt2).sin()
+        let y = f2.step_dt(x, 2400.0, 0.20, dt2)
+        if n >= skip2 { b2[n - skip2] = y }
+    }
+
+    let skip4: u64 = 1920
+    let win4: u64 = 1920
+    let b4 = Vec.filled<f64>(win4, 0.0)
+    let b8 = Vec.filled<f64>(win4, 0.0)
+    for n in 0..(skip4 + win4) {
+        let t0 = n.to_f64() * dt4
+        let x0 = 0.25 * (retake.instruments.TAU * 500.0 * t0).sin()
+        let xh = 0.25 * (retake.instruments.TAU * 500.0 * (t0 + dt8)).sin()
+        let y4 = f4.step_dt(x0, 2400.0, 0.20, dt4)
+        let _ = f8.step_dt(x0, 2400.0, 0.20, dt8)
+        let y8 = f8.step_dt(xh, 2400.0, 0.20, dt8)
+        if n >= skip4 {
+            b4[n - skip4] = y4
+            b8[n - skip4] = y8
+        }
+    }
+    let db2 = ratio_db(dft_mag(b2, fs2, 500.0), 0.25)
+    let db4 = ratio_db(dft_mag(b4, fs4, 500.0), 0.25)
+    let db8 = ratio_db(dft_mag(b8, fs4, 500.0), 0.25)
+    assert (db2 - db4).abs() < 0.1
+    assert (db4 - db8).abs() < 0.1
+    assert f2.stats.failures == 0 && f4.stats.failures == 0 && f8.stats.failures == 0
+
+    // B. 4-pole rolloff at fc = 1800 Hz, res = 0.0 (cross-check against `drumtraks_ref.py`: -12.057 dB at fc, -27.996 dB at 2*fc)
+    let flt_fc = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 23, 4, 1800.0, 0.0, false,
+    )
+    let flt_2fc = retake.instruments.prophetx.Cem3320Filter.new(
+        retake.instruments.prophetx.Cem3320Params.nominal(), 23, 4, 1800.0, 0.0, false,
+    )
+    let b_fc = Vec.filled<f64>(win4, 0.0)
+    let b_2fc = Vec.filled<f64>(win4, 0.0)
+    for n in 0..(skip4 + win4) {
+        let t0 = n.to_f64() * dt4
+        let y1 = flt_fc.step_dt(0.10 * (retake.instruments.TAU * 1800.0 * t0).sin(), 1800.0, 0.0, dt4)
+        let y2 = flt_2fc.step_dt(0.10 * (retake.instruments.TAU * 3600.0 * t0).sin(), 1800.0, 0.0, dt4)
+        if n >= skip4 {
+            b_fc[n - skip4] = y1
+            b_2fc[n - skip4] = y2
+        }
+    }
+    let g_fc = ratio_db(dft_mag(b_fc, fs4, 1800.0), 0.10)
+    let g_2fc = ratio_db(dft_mag(b_2fc, fs4, 3600.0), 0.10)
+    assert (g_fc - (-12.057)).abs() < 0.6
+    assert (g_2fc - (-27.996)).abs() < 0.8
+
+    // C. Rendered Drumtraks Snare: lower CEM3320 cutoff audibly darkens HF content
+    let p_dark = Patch { cutoff_hz: 650.0, resonance: 0.05, ..snare_patch() }
+    let p_open = Patch { cutoff_hz: 9000.0, resonance: 0.05, ..snare_patch() }
+    let od = play_model(dt_trig("dt_dark", 55, 1.0), p_dark, nominal_profile())
+    let oo = play_model(dt_trig("dt_open", 55, 1.0), p_open, nominal_profile())
+    assert od.is_clean() && oo.is_clean()
+    let hf_dark: f64 = 0.0
+    let hf_open: f64 = 0.0
+    for i in 1..4000u64 {
+        hf_dark += (od.raw.samples[i * 2].to_f64() - od.raw.samples[(i - 1) * 2].to_f64()).abs()
+        hf_open += (oo.raw.samples[i * 2].to_f64() - oo.raw.samples[(i - 1) * 2].to_f64()).abs()
+    }
+    assert hf_open > hf_dark * 3.0
+}
+
+// ============================================================================
+// 3. 15-Level VCA Scaling, Accent & TL082 Output Buffer Saturation vs Offline Ref
+// ============================================================================
+
+test "circuit drumtraks: 15-level vca scaling accent and tl082 buffer saturation match offline ref" {
+    // A. Direct 15-level multiplying DAC VCA scaling (exact match to `drumtraks_ref.py`)
+    assert dac_vca_voltage(255, 0, false) == 0.0
+    assert (dac_vca_voltage(255, 1, false) - (2.0 / 15.0)).abs() < 1.0e-6
+    assert (dac_vca_voltage(255, 8, false) - (2.0 * 8.0 / 15.0)).abs() < 1.0e-6
+    assert (dac_vca_voltage(255, 15, false) - 2.0).abs() < 1.0e-6
+    assert (dac_vca_voltage(255, 15, true) - 2.7).abs() < 1.0e-6
+
+    // Rendered monotonic scaling across levels 0, 4, 8, 15, and 15+Accent
+    let o0 = play_model(dt_trig("v0", 71, 1.0), Patch { level_step: 0, ..snare_patch() }, nominal_profile())
+    let o4 = play_model(dt_trig("v4", 71, 1.0), Patch { level_step: 4, ..snare_patch() }, nominal_profile())
+    let o8 = play_model(dt_trig("v8", 71, 1.0), Patch { level_step: 8, ..snare_patch() }, nominal_profile())
+    let o15 = play_model(dt_trig("v15", 71, 1.0), Patch { level_step: 15, ..snare_patch() }, nominal_profile())
+    let oacc = play_model(dt_trig("vacc", 71, 1.0), Patch { level_step: 15, accent: true, ..snare_patch() }, nominal_profile())
+    assert o0.is_clean() && o4.is_clean() && o8.is_clean() && o15.is_clean() && oacc.is_clean()
+
+    let r0 = rms_range(o0.raw, 0, 4800)
+    let r4 = rms_range(o4.raw, 0, 4800)
+    let r8 = rms_range(o8.raw, 0, 4800)
+    let r15 = rms_range(o15.raw, 0, 4800)
+    let racc = rms_range(oacc.raw, 0, 4800)
+    assert r0 < 1.0e-6
+    assert r4 > 0.01 && r8 > r4 * 1.8 && r15 > r8 * 1.7 && racc > r15 * 1.25
+
+    // B. TL082 / MC1458 output buffer saturation matches `drumtraks_ref.py`
+    // Offline ref: 1.0 Vpk -> 0.9988 Vpk, 16.0 Vpk -> 10.2944 Vpk (< 12 V rail headroom)
+    let v_lin = tl082_output_buffer(1.0)
+    let v_sat = tl082_output_buffer(16.0)
+    assert (v_lin - 0.9988).abs() < 0.002
+    assert (v_sat - 10.2944).abs() < 0.01
+    assert v_sat < 12.0
+    // Subtle positive/negative swing asymmetry under heavy drive
+    let v_neg = tl082_output_buffer(-16.0)
+    assert v_sat.abs() > v_neg.abs()
+}
+
+// ============================================================================
+// 4. Channel 5 Hi-Hat Choke Verification
+// ============================================================================
+
+test "circuit drumtraks: channel 5 hi-hat choke cuts open hi-hat cleanly" {
+    // A. Unchoked vs choked Open Hi-Hat via `choke_ms = 50.0`
+    let p_open = hat_open_patch()
+    let p_choked = Patch { choke_ms: 50.0, ..hat_open_patch() }
+    let o_open = play_model(dt_trig("oh_open", 88, 1.0), p_open, nominal_profile())
+    let o_choked = play_model(dt_trig("oh_choke", 88, 1.0), p_choked, nominal_profile())
+    assert o_open.is_clean() && o_choked.is_clean()
+
+    // Before choke (0..40 ms = frames 0..1920), RMS should match closely
+    let pre_open = rms_range(o_open.raw, 0, 1920)
+    let pre_choked = rms_range(o_choked.raw, 0, 1920)
+    assert (pre_open - pre_choked).abs() < 0.01
+
+    // After choke settles (> 68 ms = frame 3264..end), choked open hat must be silenced
+    assert o_open.raw.frames() > o_choked.raw.frames() * 2
+    let tail_open = rms_range(o_open.raw, 3600, 9600)
+    let tail_choked = rms_range(o_choked.raw, 3264, o_choked.raw.frames())
+    assert tail_open > 0.05
+    assert tail_choked < 0.005
+
+    // B. Two-hit Channel 5 Open -> Closed Hi-Hat choke sequence (`play_hat_choke`)
+    let seq = play_hat_choke(
+        dt_trig("oh_seq", 91, 1.0),
+        dt_trig("ch_seq", 92, 1.0),
+        0.060,
+        hat_open_patch(),
+        hat_closed_patch(),
+        default_profile(),
+    )
+    assert seq.is_clean()
+    assert_healthy_sound(seq.hosted, 0.004, 0.72)
+    // After Closed Hi-Hat finishes (~60 ms + 90 ms = 150 ms), sequence is shorter than unchoked Open Hi-Hat
+    assert seq.raw.frames() < o_open.raw.frames()
+}
+
+// ============================================================================
+// 5. All 13 Drumtraks Voices, Presets, Entry Points & Provenance Manifest
+// ============================================================================
+
+test "circuit drumtraks: all 13 voices presets entry points finite healthy and provenance" {
+    let presets: [Patch; 15] = [
+        bass_patch(),
+        bass_low(),
+        snare_patch(),
+        snare_punch(),
+        rimshot_patch(),
+        tom1_patch(),
+        tom2_patch(),
+        crash_patch(),
+        ride_patch(),
+        hat_closed_patch(),
+        hat_open_patch(),
+        clap_patch(),
+        tambourine_patch(),
+        cowbell_patch(),
+        cabasa_patch(),
+    ]
+
+    for k in 0..15u64 {
+        let out = play_model(dt_trig("dt_all", 500 + k, 0.95), presets[k], default_profile())
+        assert out.is_clean()
+        assert out.solver.failures == 0
+        assert out.volts_per_unit == NOMINAL_AUDIO_VOLTS
+        assert out.blocks.len() >= 5
+        assert_healthy_sound(out.hosted, 0.002, 0.72)
+        assert has_trace(out.hosted, "clock")
+        assert has_trace(out.hosted, "cutoff")
+        assert has_trace(out.hosted, "level")
+    }
+
+    // All 13 convenience voice entry points
+    assert_healthy_sound(bass(dt_trig("bass", 1, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(snare(dt_trig("snare", 2, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(rimshot(dt_trig("rim", 3, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(tom1(dt_trig("tom1", 4, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(tom2(dt_trig("tom2", 5, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(crash(dt_trig("crash", 6, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(ride(dt_trig("ride", 7, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(hat_closed(dt_trig("ch", 8, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(hat_open(dt_trig("oh", 9, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(clap(dt_trig("clap", 10, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(tambourine(dt_trig("tamb", 11, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(cowbell(dt_trig("cb", 12, 0.95)), 0.002, 0.72)
+    assert_healthy_sound(cabasa(dt_trig("cab", 13, 0.95)), 0.002, 0.72)
+}

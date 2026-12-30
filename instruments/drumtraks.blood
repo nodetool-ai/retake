@@ -1,0 +1,985 @@
+namespace retake.instruments.drumtraks
+
+// Component-level physical circuit model of the Sequential Circuits Drumtraks (Model 400, 1984)
+// hybrid 8-bit DAC + CEM3320 analog low-pass filter drum machine.
+//
+// Hardware architecture (see `references/hardware/drumtraks/rev1/`):
+// - Power rails: +5 V digital (LM7805), +/-15 V regulated analog (LM7815 / LM7915)
+// - Clock & pitch tuning: Z80A @ 4 MHz + 2x Intel 8253 Programmable Interval Timers (2.0 MHz
+//   master clock) providing 15 discrete integer-divided sample clocks (17.39 kHz .. 39.22 kHz)
+//   with Zero-Order Hold (ZOH) staircase playback per voice channel
+// - Sample memory: 13 percussion voices across 6 hardware channels (Ch 1 Bass; Ch 2 Snare/Rimshot;
+//   Ch 3 Tom1/Tom2; Ch 4 Crash/Ride; Ch 5 Closed/Open Hi-Hat with exclusive choke; Ch 6 Clap/
+//   Tambourine/Cowbell/Cabasa). Copyrighted SCI factory EPROMs are NOT shipped; clean original
+//   8-bit synthesized percussion tables (plus optional user ROM table input) drive the exact
+//   hardware DAC + CEM3320/op-amp signal chain.
+// - DAC & VCA: 8-bit multiplying DAC (AM6080 / DAC0808 / MC1408 class, 256 offset-binary levels)
+//   with 15-level digital-to-analog reference current scaling (1..15 + mute) and Accent boost
+// - Analog channel filter: Curtis CEM3320 4-pole low-pass VCF (`retake.instruments.prophetx.Cem3320Filter`,
+//   4 x 300 pF, 100 kOhm, Pin 8/9 resonance OTA) smoothing ZOH clock staircasing at 4x oversampling
+// - Output stage: TL082 / MC1458 inverting summing amplifier & line output buffer (+/-11.5 V swing
+//   compliance on +/-15 V rails)
+//
+// Boundary calibration: 1.0 Retake sample (raw pre-host) == NOMINAL_AUDIO_VOLTS (2.0 V peak).
+// Hardware validation status: unverified (see `references/hardware/drumtraks/rev1/validation.md`).
+
+/// Volts corresponding to unity (1.0) raw Retake sample amplitude at DAC / VCF / summing bus.
+pub const NOMINAL_AUDIO_VOLTS: f64 = 2.0
+
+/// Master clock feeding the Intel 8253 Programmable Interval Timers (2.0 MHz).
+pub const PIT_MASTER_CLOCK_HZ: f64 = 2000000.0
+
+/// 15-step programmable 8253 integer divider counts (step 0 = lowest, step 7 = nominal ~25.97 kHz, step 14 = highest).
+pub const PIT_DIVIDERS_15: [u64; 15] = [
+    115, 109, 103, 97, 92, 87, 82, 77, 73, 69, 65, 61, 58, 54, 51,
+]
+
+/// Nominal center tuning step (index 7 -> divider 77 -> 25974.03 Hz).
+pub const NOMINAL_TUNE_STEP: u64 = 7
+
+/// Nominal 8253 sample clock frequency at center step 7 (Hz).
+pub const NOMINAL_CLOCK_HZ: f64 = 2000000.0 / 77.0
+
+/// Channel 5 Hi-Hat choke RC gate component values (tau = 2.2 ms).
+pub const C_CHOKE_F: f64 = 100.0e-9
+pub const R_CHOKE_OHM: f64 = 22000.0
+
+/// TL082 / MC1458 summing & output buffer rail compliance parameters (+/-15 V rails).
+pub const TL082_V_SAT: f64 = 11.5
+pub const TL082_ASYM: f64 = 0.015
+
+/// Sequential Circuits Drumtraks (Model 400) 13-voice percussion bank.
+@derive(Copy, std.Eq)
+pub enum VoiceKind {
+    Bass,
+    Snare,
+    Rimshot,
+    Tom1,
+    Tom2,
+    Crash,
+    Ride,
+    HatClosed,
+    HatOpen,
+    Clap,
+    Tambourine,
+    Cowbell,
+    Cabasa,
+}
+
+/// Hardware voice channel index (0..5) for each of the 13 Drumtraks sounds.
+pub fn VoiceKind.channel(v: VoiceKind) -> u64 {
+    match v {
+        .Bass => 0,
+        .Snare => 1,
+        .Rimshot => 1,
+        .Tom1 => 2,
+        .Tom2 => 2,
+        .Crash => 3,
+        .Ride => 3,
+        .HatClosed => 4,
+        .HatOpen => 4,
+        .Clap => 5,
+        .Tambourine => 5,
+        .Cowbell => 5,
+        .Cabasa => 5,
+    }
+}
+
+/// Unique voice index (0..12) for deterministic component tolerance seeding.
+pub fn VoiceKind.voice_id(v: VoiceKind) -> u64 {
+    match v {
+        .Bass => 0,
+        .Snare => 1,
+        .Rimshot => 2,
+        .Tom1 => 3,
+        .Tom2 => 4,
+        .Crash => 5,
+        .Ride => 6,
+        .HatClosed => 7,
+        .HatOpen => 8,
+        .Clap => 9,
+        .Tambourine => 10,
+        .Cowbell => 11,
+        .Cabasa => 12,
+    }
+}
+
+/// Front-panel & channel calibration parameters for a Sequential Circuits Drumtraks voice.
+@derive(Copy)
+pub struct Patch {
+    /// Voice selection from the 13-voice Model 400 bank.
+    pub voice: VoiceKind = .Bass,
+    /// 15-step programmable 8253 PIT pitch clock divider (`0..14`, `7` = nominal 25.97 kHz).
+    pub tune_step: u64 = 7,
+    /// 15-level digital-to-analog VCA scaling (`0` = mute, `1..15` active hardware levels).
+    pub level_step: u64 = 15,
+    /// Hardware Accent boost (`1.35x` / `+2.61 dB` DAC reference current boost).
+    pub accent: bool = false,
+    /// CEM3320 4-pole low-pass channel filter base cutoff frequency (Hz).
+    pub cutoff_hz: f64 = 2400.0,
+    /// CEM3320 Pin 8/9 resonance `[0.0 .. 0.85]`.
+    pub resonance: f64 = 0.12,
+    /// Cutoff tracking amount with 8253 pitch clock ratio `[0.0 .. 1.0]`.
+    pub filter_track: f64 = 0.35,
+    /// Pre-TL082 summing bus drive multiplier `[0.25 .. 6.0]` (1.0 = nominal).
+    pub drive: f64 = 1.0,
+    /// Optional Channel 5 Hi-Hat choke time in milliseconds (`0.0` = unchoked).
+    pub choke_ms: f64 = 0.0,
+    /// Stereo pan `[-1.0 .. +1.0]`.
+    pub pan: f64 = 0.0,
+    /// Host output level scaling.
+    pub level: f64 = 0.46,
+}
+
+// ============================================================================
+// Factory Drumtraks (Model 400) 13-Voice Presets
+// ============================================================================
+
+pub fn bass_patch() -> Patch {
+    Patch {
+        voice: .Bass,
+        tune_step: 7,
+        level_step: 15,
+        accent: false,
+        cutoff_hz: 2200.0,
+        resonance: 0.14,
+        filter_track: 0.30,
+        drive: 1.05,
+        pan: 0.0,
+        level: 0.48,
+    }
+}
+
+pub fn bass_low() -> Patch {
+    Patch {
+        tune_step: 3,
+        cutoff_hz: 1650.0,
+        accent: true,
+        ..bass_patch()
+    }
+}
+
+pub fn snare_patch() -> Patch {
+    Patch {
+        voice: .Snare,
+        tune_step: 7,
+        level_step: 15,
+        accent: false,
+        cutoff_hz: 5200.0,
+        resonance: 0.12,
+        filter_track: 0.35,
+        drive: 1.05,
+        pan: 0.0,
+        level: 0.46,
+    }
+}
+
+pub fn snare_punch() -> Patch {
+    Patch {
+        tune_step: 9,
+        cutoff_hz: 6200.0,
+        accent: true,
+        ..snare_patch()
+    }
+}
+
+pub fn rimshot_patch() -> Patch {
+    Patch {
+        voice: .Rimshot,
+        tune_step: 7,
+        level_step: 14,
+        accent: false,
+        cutoff_hz: 5800.0,
+        resonance: 0.10,
+        filter_track: 0.35,
+        drive: 1.0,
+        pan: -0.10,
+        level: 0.44,
+    }
+}
+
+pub fn tom1_patch() -> Patch {
+    Patch {
+        voice: .Tom1,
+        tune_step: 8,
+        level_step: 14,
+        accent: false,
+        cutoff_hz: 2800.0,
+        resonance: 0.16,
+        filter_track: 0.40,
+        drive: 1.0,
+        pan: -0.25,
+        level: 0.46,
+    }
+}
+
+pub fn tom2_patch() -> Patch {
+    Patch {
+        voice: .Tom2,
+        tune_step: 5,
+        level_step: 14,
+        accent: false,
+        cutoff_hz: 2100.0,
+        resonance: 0.16,
+        filter_track: 0.40,
+        drive: 1.0,
+        pan: 0.28,
+        level: 0.46,
+    }
+}
+
+pub fn crash_patch() -> Patch {
+    Patch {
+        voice: .Crash,
+        tune_step: 7,
+        level_step: 13,
+        accent: false,
+        cutoff_hz: 11000.0,
+        resonance: 0.06,
+        filter_track: 0.20,
+        drive: 1.0,
+        pan: 0.32,
+        level: 0.38,
+    }
+}
+
+pub fn ride_patch() -> Patch {
+    Patch {
+        voice: .Ride,
+        tune_step: 7,
+        level_step: 13,
+        accent: false,
+        cutoff_hz: 10500.0,
+        resonance: 0.06,
+        filter_track: 0.20,
+        drive: 1.0,
+        pan: 0.22,
+        level: 0.38,
+    }
+}
+
+pub fn hat_closed_patch() -> Patch {
+    Patch {
+        voice: .HatClosed,
+        tune_step: 7,
+        level_step: 13,
+        accent: false,
+        cutoff_hz: 10800.0,
+        resonance: 0.08,
+        filter_track: 0.20,
+        drive: 1.0,
+        pan: -0.22,
+        level: 0.38,
+    }
+}
+
+pub fn hat_open_patch() -> Patch {
+    Patch {
+        voice: .HatOpen,
+        tune_step: 7,
+        level_step: 13,
+        accent: false,
+        cutoff_hz: 10400.0,
+        resonance: 0.08,
+        filter_track: 0.20,
+        drive: 1.0,
+        choke_ms: 0.0,
+        pan: -0.22,
+        level: 0.38,
+    }
+}
+
+pub fn clap_patch() -> Patch {
+    Patch {
+        voice: .Clap,
+        tune_step: 7,
+        level_step: 14,
+        accent: false,
+        cutoff_hz: 5600.0,
+        resonance: 0.14,
+        filter_track: 0.30,
+        drive: 1.05,
+        pan: 0.12,
+        level: 0.44,
+    }
+}
+
+pub fn tambourine_patch() -> Patch {
+    Patch {
+        voice: .Tambourine,
+        tune_step: 7,
+        level_step: 12,
+        accent: false,
+        cutoff_hz: 10800.0,
+        resonance: 0.06,
+        filter_track: 0.20,
+        drive: 1.0,
+        pan: 0.18,
+        level: 0.38,
+    }
+}
+
+pub fn cowbell_patch() -> Patch {
+    Patch {
+        voice: .Cowbell,
+        tune_step: 7,
+        level_step: 13,
+        accent: false,
+        cutoff_hz: 4800.0,
+        resonance: 0.12,
+        filter_track: 0.35,
+        drive: 1.0,
+        pan: -0.16,
+        level: 0.42,
+    }
+}
+
+pub fn cabasa_patch() -> Patch {
+    Patch {
+        voice: .Cabasa,
+        tune_step: 7,
+        level_step: 12,
+        accent: false,
+        cutoff_hz: 9600.0,
+        resonance: 0.08,
+        filter_track: 0.20,
+        drive: 1.0,
+        pan: -0.14,
+        level: 0.38,
+    }
+}
+
+// ============================================================================
+// Component-Level Hardware Primitives (SI Units)
+// ============================================================================
+
+/// Default Drumtraks ModelProfile (4x oversampling, vintage component spread, noise enabled).
+pub fn default_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .ProphetRev3,
+        unit_seed: 0x4452554D54524B34u64, // "DRUMTRK4"
+        oversample: 4,
+        temp_kelvin: retake.instruments.circuit.T_NOMINAL,
+        tolerance_scale: 1.0,
+        noise_enabled: true,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+/// Clean nominal bench profile (zero component spread, no thermal noise floor).
+pub fn nominal_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        tolerance_scale: 0.0,
+        noise_enabled: false,
+        ..default_profile()
+    }
+}
+
+/// Returns the Intel 8253 PIT integer divider count `N` for `tune_step` in `0..14`.
+@inline
+pub fn pit_divider(tune_step: u64) -> u64 {
+    let idx = std.num.min(tune_step, 14u64)
+    PIT_DIVIDERS_15[idx]
+}
+
+/// Returns the exact 8253 PIT sample clock frequency (Hz) for `tune_step` in `0..14`.
+@inline
+pub fn pit_clock_hz(tune_step: u64) -> f64 {
+    PIT_MASTER_CLOCK_HZ / pit_divider(tune_step).to_f64()
+}
+
+/// Quantizes a normalized `[-1, +1]` sample to an 8-bit offset-binary DAC code `[0..255]`.
+@inline
+pub fn quantize_8bit_code(x_norm: f64) -> u64 {
+    let c = std.f64.clamp(x_norm, -1.0, 1.0)
+    let q = ((c + 1.0) * 127.5).round()
+    let qi = std.f64.clamp(q, 0.0, 255.0).to_u64()
+    qi
+}
+
+/// Reconstructs normalized `[-1, +1]` amplitude from an 8-bit offset-binary DAC code `[0..255]`.
+@inline
+pub fn dac_reconstruct_norm(code_8bit: u64) -> f64 {
+    let c = std.num.min(code_8bit, 255u64).to_f64()
+    (c - 127.5) / 127.5
+}
+
+/// Evaluates the 8-bit multiplying DAC (AM6080 / DAC0808 class) output voltage (Volts)
+/// with 15-level digital-to-analog reference current scaling (`0` = mute, `1..15` active) and Accent.
+@inline
+pub fn dac_vca_voltage(
+    code_8bit: u64,
+    level_step: u64,
+    accent: bool = false,
+    v_full_scale: f64 = NOMINAL_AUDIO_VOLTS,
+) -> f64 {
+    let lvl = std.num.min(level_step, 15u64)
+    if lvl == 0 { return 0.0 }
+    let x_dac = dac_reconstruct_norm(code_8bit)
+    let scale = lvl.to_f64() / 15.0
+    let acc_mul = if accent { 1.35 } else { 1.0 }
+    x_dac * v_full_scale * scale * acc_mul
+}
+
+/// TL082 / MC1458 summing amplifier & output buffer on +/-15 V rails with smooth rail saturation
+/// and subtle positive/negative swing asymmetry.
+@inline
+pub fn tl082_output_buffer(
+    v_in: f64,
+    v_sat: f64 = TL082_V_SAT,
+    asym: f64 = TL082_ASYM,
+) -> f64 {
+    let u = v_in / std.f64.max(v_sat, 1.0e-6)
+    let (th, _) = retake.instruments.circuit.tanh_sech2(u)
+    v_sat * (th + asym * th * th)
+}
+
+/// Fast RC mute gate (`C_choke = 100 nF`, `R_choke = 22 kOhm`, tau = 2.2 ms) solved via
+/// trapezoidal `CapCompanion` KCL for Channel 5 Open -> Closed Hi-Hat choke.
+@derive(Copy)
+pub struct ChokeRcGate {
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub r_ohm: f64,
+    pub choked: bool = false,
+    pub v: f64 = 1.0,
+}
+
+pub fn ChokeRcGate.new(c_farad: f64 = C_CHOKE_F, r_ohm: f64 = R_CHOKE_OHM) -> ChokeRcGate {
+    ChokeRcGate {
+        cap: retake.instruments.circuit.CapCompanion.new(c_farad, 1.0),
+        r_ohm: std.f64.max(r_ohm, 1.0),
+        choked: false,
+        v: 1.0,
+    }
+}
+
+pub fn ChokeRcGate.engage(mut g: ChokeRcGate) {
+    if !g.choked {
+        g.choked = true
+        g.cap = retake.instruments.circuit.CapCompanion {
+            c: g.cap.c,
+            v_prev: g.v,
+            i_prev: -g.v / g.r_ohm,
+        }
+    }
+}
+
+@inline
+pub fn ChokeRcGate.step_dt(mut g: ChokeRcGate, dt: f64) -> f64 {
+    if !g.choked { return g.v }
+    let g_c = g.cap.conductance(dt)
+    let i_eq = g.cap.history_current(dt)
+    let g_r = 1.0 / g.r_ohm
+    let v_now = retake.instruments.flush_denormal(-i_eq / (g_c + g_r))
+    g.cap.commit(v_now, dt)
+    g.v = v_now
+    v_now
+}
+
+// ============================================================================
+// Clean Original 8-Bit Synthesized Percussion Tables (No Copyrighted SCI EPROMs)
+// ============================================================================
+
+/// Synthesizes a clean, original 8-bit offset-binary percussion table `[0..255]` at the
+/// nominal 8253 sample rate (`NOMINAL_CLOCK_HZ = 25974.03 Hz`) for any of the 13 voices.
+pub fn synth_eprom_table(voice: VoiceKind) -> Vec<u64> {
+    let fs = NOMINAL_CLOCK_HZ
+    let dt = 1.0 / fs
+    let rng = retake.engine.Rng.new(retake.instruments.mix_seed(0x4454524Bu64, voice.voice_id() + 1))
+
+    let dur_s = match voice {
+        .Bass => 0.28,
+        .Snare => 0.24,
+        .Rimshot => 0.095,
+        .Tom1 => 0.30,
+        .Tom2 => 0.36,
+        .Crash => 0.65,
+        .Ride => 0.54,
+        .HatClosed => 0.075,
+        .HatOpen => 0.44,
+        .Clap => 0.25,
+        .Tambourine => 0.19,
+        .Cowbell => 0.20,
+        .Cabasa => 0.12,
+    }
+    let n = (dur_s * fs).round().to_u64()
+    let tbl = Vec.filled<u64>(n, 128u64)
+
+    let ph0: f64 = 0.0
+    let ph1: f64 = 0.0
+    let ph2: f64 = 0.0
+    let lp_s: f64 = 0.0
+    let hp_prev_x: f64 = 0.0
+    let hp_prev_y: f64 = 0.0
+
+    // 6-partial metallic cluster phases for Crash / Ride / Hats / Tambourine
+    let m_freqs: [f64; 6] = [318.0, 471.0, 623.0, 811.0, 1147.0, 1693.0]
+    let m_ph: [f64; 6] = [0.11, 0.29, 0.47, 0.63, 0.79, 0.91]
+
+    for i in 0..n {
+        let t = i.to_f64() * dt
+        let w = rng.noise()
+        // Simple 1-pole HP for crisp noise components
+        let hp_w = 0.82 * (hp_prev_y + w - hp_prev_x)
+        hp_prev_x = w
+        hp_prev_y = hp_w
+
+        let x: f64 = match voice {
+            .Bass => {
+                // Punchy 80s kick: 155 Hz -> 48 Hz exponential pitch drop + beater click
+                let f = 48.0 + 107.0 * (-t / 0.018).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f * dt)
+                let body = (retake.instruments.TAU * ph0).sin() * (-t / 0.095).exp()
+                let sub = (retake.instruments.TAU * ph0 * 2.0).sin() * 0.18 * (-t / 0.035).exp()
+                let click = (w * 0.55 + (retake.instruments.TAU * 1450.0 * t).sin() * 0.45) * (-t / 0.0028).exp()
+                let raw = body * 0.92 + sub + click * 0.55
+                let (sat, _) = retake.instruments.circuit.tanh_sech2(raw * 1.25)
+                sat * 0.96
+            }
+            .Snare => {
+                // 80s rock snare: 185 Hz shell + 315 Hz overtone + crisp snare wires
+                let f_sh = 175.0 + 55.0 * (-t / 0.014).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f_sh * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + (f_sh * 1.72) * dt)
+                let shell = ((retake.instruments.TAU * ph0).sin() * 0.65 + (retake.instruments.TAU * ph1).sin() * 0.25)
+                    * (-t / 0.052).exp()
+                let snap = (hp_w * 0.72 + w * 0.28) * (-t / 0.068).exp()
+                let crack = w * (-t / 0.003).exp() * 0.45
+                let raw = shell * 0.85 + snap * 0.85 + crack
+                let (sat, _) = retake.instruments.circuit.tanh_sech2(raw * 1.15)
+                sat * 0.95
+            }
+            .Rimshot => {
+                // Woody/metallic cross-stick click
+                ph0 = retake.instruments.wrap_phase(ph0 + 435.0 * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + 915.0 * dt)
+                ph2 = retake.instruments.wrap_phase(ph2 + 1740.0 * dt)
+                let modes = (retake.instruments.TAU * ph0).sin() * 0.50 * (-t / 0.018).exp()
+                    + (retake.instruments.TAU * ph1).sin() * 0.35 * (-t / 0.012).exp()
+                    + (retake.instruments.TAU * ph2).sin() * 0.25 * (-t / 0.007).exp()
+                let imp = hp_w * (-t / 0.0022).exp() * 0.65
+                let (sat, _) = retake.instruments.circuit.tanh_sech2((modes + imp) * 1.2)
+                sat * 0.94
+            }
+            .Tom1 => {
+                // High/Mid rock tom: 225 Hz -> 128 Hz sweep + skin transient
+                let f = 128.0 + 97.0 * (-t / 0.028).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + (f * 1.58) * dt)
+                let body = (retake.instruments.TAU * ph0).sin() * (-t / 0.095).exp()
+                    + (retake.instruments.TAU * ph1).sin() * 0.24 * (-t / 0.042).exp()
+                let slap = hp_w * (-t / 0.0045).exp() * 0.42
+                let (sat, _) = retake.instruments.circuit.tanh_sech2((body * 0.9 + slap) * 1.15)
+                sat * 0.94
+            }
+            .Tom2 => {
+                // Low floor tom: 152 Hz -> 78 Hz sweep + skin transient
+                let f = 78.0 + 74.0 * (-t / 0.036).exp()
+                ph0 = retake.instruments.wrap_phase(ph0 + f * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + (f * 1.55) * dt)
+                let body = (retake.instruments.TAU * ph0).sin() * (-t / 0.125).exp()
+                    + (retake.instruments.TAU * ph1).sin() * 0.22 * (-t / 0.055).exp()
+                let slap = hp_w * (-t / 0.005).exp() * 0.36
+                let (sat, _) = retake.instruments.circuit.tanh_sech2((body * 0.92 + slap) * 1.15)
+                sat * 0.94
+            }
+            .Crash => {
+                let metal: f64 = 0.0
+                for m in 0..6u64 {
+                    m_ph[m] = retake.instruments.wrap_phase(m_ph[m] + (m_freqs[m] * 2.15) * dt)
+                    let sq = if m_ph[m] < 0.5 { 1.0 } else { -1.0 }
+                    metal += sq * 0.16
+                }
+                let env = (-t / 0.21).exp()
+                let attack = 1.0 - (-t / 0.0015).exp()
+                let raw = (metal * 0.52 + hp_w * 0.72) * env * attack
+                let (sat, _) = retake.instruments.circuit.tanh_sech2(raw * 1.2)
+                sat * 0.92
+            }
+            .Ride => {
+                let metal: f64 = 0.0
+                for m in 0..6u64 {
+                    m_ph[m] = retake.instruments.wrap_phase(m_ph[m] + (m_freqs[m] * 2.45) * dt)
+                    let sq = if m_ph[m] < 0.5 { 1.0 } else { -1.0 }
+                    metal += sq * 0.14
+                }
+                ph0 = retake.instruments.wrap_phase(ph0 + 812.0 * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + 1645.0 * dt)
+                let ping = ((retake.instruments.TAU * ph0).sin() * 0.45 + (retake.instruments.TAU * ph1).sin() * 0.35)
+                    * (-t / 0.045).exp()
+                let wash = (metal * 0.50 + hp_w * 0.55) * (-t / 0.175).exp()
+                let (sat, _) = retake.instruments.circuit.tanh_sech2((ping + wash) * 1.15)
+                sat * 0.92
+            }
+            .HatClosed => {
+                let metal: f64 = 0.0
+                for m in 0..6u64 {
+                    m_ph[m] = retake.instruments.wrap_phase(m_ph[m] + (m_freqs[m] * 3.1) * dt)
+                    let sq = if m_ph[m] < 0.5 { 1.0 } else { -1.0 }
+                    metal += sq * 0.16
+                }
+                let env = (-t / 0.019).exp()
+                let raw = (metal * 0.48 + hp_w * 0.75) * env
+                let (sat, _) = retake.instruments.circuit.tanh_sech2(raw * 1.2)
+                sat * 0.92
+            }
+            .HatOpen => {
+                let metal: f64 = 0.0
+                for m in 0..6u64 {
+                    m_ph[m] = retake.instruments.wrap_phase(m_ph[m] + (m_freqs[m] * 3.1) * dt)
+                    let sq = if m_ph[m] < 0.5 { 1.0 } else { -1.0 }
+                    metal += sq * 0.16
+                }
+                let env = (-t / 0.145).exp()
+                let raw = (metal * 0.48 + hp_w * 0.75) * env
+                let (sat, _) = retake.instruments.circuit.tanh_sech2(raw * 1.2)
+                sat * 0.92
+            }
+            .Clap => {
+                // 3 staggered ~11 ms micro-bursts + resonant bandpass tail
+                let b0 = (-t / 0.0045).exp()
+                let b1 = if t >= 0.0105 { (-(t - 0.0105) / 0.0045).exp() } else { 0.0 }
+                let b2 = if t >= 0.0215 { (-(t - 0.0215) / 0.0055).exp() } else { 0.0 }
+                let tail = if t >= 0.0215 { (-(t - 0.0215) / 0.068).exp() * 0.65 } else { 0.0 }
+                let env = std.f64.min(1.3, b0 + b1 * 0.95 + b2 * 0.90 + tail)
+                lp_s = 0.62 * lp_s + 0.38 * hp_w
+                let raw = lp_s * env * 1.55
+                let (sat, _) = retake.instruments.circuit.tanh_sech2(raw * 1.15)
+                sat * 0.94
+            }
+            .Tambourine => {
+                let jingle: f64 = 0.0
+                for m in 0..6u64 {
+                    m_ph[m] = retake.instruments.wrap_phase(m_ph[m] + (m_freqs[m] * 3.9) * dt)
+                    jingle += (retake.instruments.TAU * m_ph[m]).sin() * 0.18
+                }
+                let e1 = (-t / 0.014).exp() * 0.65
+                let e2 = if t >= 0.016 { (-(t - 0.016) / 0.052).exp() } else { 0.0 }
+                let raw = (jingle * 0.58 + hp_w * 0.65) * (e1 + e2)
+                let (sat, _) = retake.instruments.circuit.tanh_sech2(raw * 1.15)
+                sat * 0.92
+            }
+            .Cowbell => {
+                // Classic 80s dual-oscillator metallic cowbell (545 Hz + 818 Hz + 1365 Hz)
+                ph0 = retake.instruments.wrap_phase(ph0 + 545.0 * dt)
+                ph1 = retake.instruments.wrap_phase(ph1 + 818.0 * dt)
+                ph2 = retake.instruments.wrap_phase(ph2 + 1365.0 * dt)
+                let sq0 = if ph0 < 0.5 { 1.0 } else { -1.0 }
+                let sq1 = if ph1 < 0.5 { 1.0 } else { -1.0 }
+                let s2 = (retake.instruments.TAU * ph2).sin()
+                let env = (-t / 0.058).exp() * 0.80 + (-t / 0.012).exp() * 0.35
+                let raw = (sq0 * 0.45 + sq1 * 0.40 + s2 * 0.18) * env
+                let (sat, _) = retake.instruments.circuit.tanh_sech2(raw * 1.15)
+                sat * 0.94
+            }
+            .Cabasa => {
+                // Granular bead scrape (modulated HF noise bursts)
+                let mod_g = 0.55 + 0.45 * (retake.instruments.TAU * 115.0 * t).sin()
+                let env = (1.0 - (-t / 0.008).exp()) * (-t / 0.032).exp()
+                let raw = hp_w * mod_g * env * 1.35
+                let (sat, _) = retake.instruments.circuit.tanh_sech2(raw * 1.15)
+                sat * 0.92
+            }
+        }
+
+        // Smooth end fade (last 3 ms) to avoid abrupt ROM truncation pop
+        let rem = (n - 1 - i).to_f64() * dt
+        let fade = if rem < 0.003 { rem / 0.003 } else { 1.0 }
+        tbl[i] = quantize_8bit_code(x * fade)
+    }
+
+    tbl
+}
+
+/// Converts an arbitrary user-supplied floating-point ROM table into 8-bit offset-binary codes `[0..255]`.
+pub fn quantize_user_rom(user_rom: Vec<f64>) -> Vec<u64> {
+    let n = user_rom.len()
+    let out = Vec.filled<u64>(n, 128u64)
+    for i in 0..n {
+        out[i] = quantize_8bit_code(user_rom[i])
+    }
+    out
+}
+
+/// Builds the truthful per-block provenance manifest for a Drumtraks render.
+pub fn block_tags(voice: VoiceKind, has_user_rom: bool) -> Vec<retake.instruments.circuit.BlockTag> {
+    let rom_note = if has_user_rom {
+        "User-supplied ROM table quantized to 8-bit offset binary [0..255]"
+    } else {
+        "Clean original synthesized 8-bit percussion table (copyrighted SCI EPROMs NOT shipped)"
+    }
+    let tags: Vec<retake.instruments.circuit.BlockTag> = [
+        retake.instruments.circuit.BlockTag.new("eprom_table", .Approximation, rom_note),
+        retake.instruments.circuit.BlockTag.new(
+            "pit_8253_clock_zoh",
+            .CircuitDerived,
+            "Intel 8253 15-step programmable integer pitch clock divider (2.0 MHz / N) + ZOH staircase (unverified on hardware)",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "dac_8bit_vca_15level",
+            .CircuitDerived,
+            "AM6080/DAC0808 8-bit multiplying DAC with 15-level reference current VCA scaling & Accent boost",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "cem3320_channel_vcf",
+            .CircuitDerived,
+            "Curtis CEM3320 4-pole analog low-pass voice channel filter (4x 300 pF, 100 kOhm; internal OTA Approximation)",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "tl082_output_buffer",
+            .Approximation,
+            "TL082/MC1458 summing amp & line output buffer (+/-11.5 V compliance on +/-15 V rails)",
+        ),
+    ]
+    if voice == .HatOpen || voice == .HatClosed {
+        tags.push(retake.instruments.circuit.BlockTag.new(
+            "ch5_hihat_choke",
+            .Approximation,
+            "Channel 5 exclusive Hi-Hat choke RC mute gate (100 nF, 22 kOhm, tau = 2.2 ms)",
+        ))
+    }
+    tags
+}
+
+// ============================================================================
+// Full Voice Channel Render (`play_model_with_rom`, `play_model`, `play`)
+// ============================================================================
+
+/// Renders a Sequential Circuits Drumtraks voice hit with optional user ROM table and full
+/// component-level circuit diagnostics, keeping raw hardware output separate from Retake hosting.
+pub fn play_model_with_rom(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+    user_rom: Vec<f64>,
+) -> retake.instruments.circuit.CircuitOutput {
+    let has_user_rom = !user_rom.is_empty()
+    let rom_codes = if has_user_rom {
+        quantize_user_rom(user_rom)
+    } else {
+        synth_eprom_table(p.voice)
+    }
+    let rom_len = rom_codes.len()
+
+    let us = profile.unit_seed
+    let sc = std.f64.clamp(profile.tolerance_scale, 0.0, 2.0)
+    let ch_idx = p.voice.channel()
+    let voice_id = p.voice.voice_id()
+
+    // 15-step 8253 PIT variable sample clock
+    let tune_step = std.num.min(p.tune_step, 14u64)
+    let f_clk = pit_clock_hz(tune_step)
+    let clk_ratio = f_clk / NOMINAL_CLOCK_HZ
+
+    // Effective 15-level VCA step modulated by trigger velocity `t.gain`
+    let vel_gain = std.f64.clamp(t.gain, 0.0, 1.25)
+    let eff_level_step = if p.level_step == 0 || vel_gain <= 0.001 {
+        0u64
+    } else {
+        let scaled = (p.level_step.to_f64() * std.f64.min(vel_gain, 1.0)).round()
+        std.num.min(15u64, std.num.max(1u64, scaled.to_u64()))
+    }
+    let eff_accent = p.accent || vel_gain > 1.05
+
+    // Duration determined by ROM length at variable 8253 clock + CEM3320 filter ring tail
+    let rom_dur_s = rom_len.to_f64() / std.f64.max(f_clk, 1000.0)
+    let choke_s = if p.choke_ms > 0.0 { p.choke_ms * 1.0e-3 } else { 0.0 }
+    let target_dur_s = if choke_s > 0.0 {
+        std.f64.min(rom_dur_s + 0.025, choke_s + 0.030)
+    } else {
+        rom_dur_s + 0.025
+    }
+    let dur_s = std.f64.clamp(target_dur_s, 0.04, 2.5)
+    let raw = retake.engine.Sound.new_capped(dur_s, t.max_frames)
+    let n_frames = raw.frames()
+
+    // CEM3320 4-pole analog channel filter (reusing Retake's coupled 4-node nodal solver)
+    let vcf_params = retake.instruments.prophetx.Cem3320Params.for_voice(profile, ch_idx, 1.0)
+    let track = std.f64.clamp(p.filter_track, 0.0, 1.0)
+    let fc_tol = retake.instruments.circuit.component_spread(us, voice_id, 401, 0.025, sc)
+    let fc_eff = std.f64.clamp(
+        p.cutoff_hz * std.f64.pow(clk_ratio, track) * fc_tol,
+        120.0,
+        18000.0,
+    )
+    let res01 = std.f64.clamp(p.resonance, 0.0, 0.85)
+    let os_fac = std.num.max(2u64, std.num.min(8u64, profile.oversample))
+    let vcf = retake.instruments.prophetx.Cem3320Filter.new(
+        vcf_params,
+        retake.instruments.mix_seed(us, ch_idx + 400),
+        os_fac,
+        fc_eff,
+        res01,
+        profile.noise_enabled,
+    )
+
+    // Channel 5 Hi-Hat choke RC mute gate
+    let choke_gate = ChokeRcGate.new(C_CHOKE_F, R_CHOKE_OHM)
+
+    let dt_host = retake.instruments.INV_RATE
+    let dt_os = vcf.rates.step_dt(retake.instruments.RATE)
+    let drive = std.f64.clamp(p.drive, 0.25, 6.0)
+    let phase: f64 = 0.0
+    let out_buf: [f64; 8] = [0.0; 8]
+    let level_norm = eff_level_step.to_f64() / 15.0
+
+    for i in 0..n_frames {
+        let t_frame = i.to_f64() * dt_host
+
+        for s in 0..os_fac {
+            let t_os = t_frame + s.to_f64() * dt_os
+            if choke_s > 0.0 && t_os >= choke_s {
+                choke_gate.engage()
+            }
+            let g_choke = choke_gate.step_dt(dt_os)
+
+            // 8253 variable-clock ZOH lookup into 8-bit ROM
+            let idx = phase.floor().to_u64()
+            let code: u64 = if idx < rom_len { rom_codes[idx] } else { 128u64 }
+            phase += f_clk * dt_os
+
+            // 8-bit multiplying DAC + 15-level VCA + Choke gate
+            let v_dac = dac_vca_voltage(code, eff_level_step, eff_accent, NOMINAL_AUDIO_VOLTS) * g_choke
+            let th = if vcf.noise_enabled { vcf.rng.noise() * vcf.thermal_noise_v } else { 0.0 }
+
+            // CEM3320 4-pole analog channel filter (coupled nodal KCL at oversampled rate)
+            let v_flt = vcf.step_dt(v_dac + th, fc_eff, res01, dt_os)
+
+            // TL082 / MC1458 summing amp & line output buffer
+            out_buf[s] = tl082_output_buffer(v_flt * drive, TL082_V_SAT, TL082_ASYM)
+        }
+
+        let v_out = vcf.rates.decimate_from(out_buf)
+        let sample_raw = v_out / NOMINAL_AUDIO_VOLTS
+        raw.set(i, sample_raw, sample_raw)
+        raw.trace("clock", "Hz", i, f_clk)
+        raw.trace("cutoff", "Hz", i, fc_eff)
+        raw.trace("level", "", i, level_norm * choke_gate.v)
+    }
+
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw,
+        p.level,
+        p.pan,
+        0.54,
+        0.66,
+        profile.host_limit,
+    )
+    hosted.traces = raw.traces.clone()
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: vcf.stats,
+        profile,
+        blocks: block_tags(p.voice, has_user_rom),
+        volts_per_unit: NOMINAL_AUDIO_VOLTS,
+    }
+}
+
+/// Renders a Drumtraks voice with full component-level circuit diagnostics using built-in 8-bit tables.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let empty_rom: Vec<f64> = []
+    play_model_with_rom(t, p, profile, empty_rom)
+}
+
+/// Renders a Drumtraks voice using a user-supplied ROM table, returning hosted stereo `Sound`.
+pub fn play_with_rom(t: retake.engine.Trigger, p: Patch, user_rom: Vec<f64>) -> retake.engine.Sound {
+    play_model_with_rom(t, p, default_profile(), user_rom).hosted
+}
+
+/// Standard Retake entry point returning hosted stereo `Sound`.
+pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    play_model(t, p, default_profile()).hosted
+}
+
+/// Renders a hardware Channel 5 Open Hi-Hat choked by a Closed Hi-Hat at `choke_delay_sec`.
+pub fn play_hat_choke(
+    open_trig: retake.engine.Trigger,
+    closed_trig: retake.engine.Trigger,
+    choke_delay_sec: f64,
+    p_open: Patch = hat_open_patch(),
+    p_closed: Patch = hat_closed_patch(),
+    profile: retake.instruments.circuit.ModelProfile = default_profile(),
+) -> retake.instruments.circuit.CircuitOutput {
+    let delay_s = std.f64.max(choke_delay_sec, 0.005)
+    let po = Patch { voice: .HatOpen, choke_ms: delay_s * 1000.0, ..p_open }
+    let pc = Patch { voice: .HatClosed, choke_ms: 0.0, ..p_closed }
+    let out_o = play_model(open_trig, po, profile)
+    let out_c = play_model(closed_trig, pc, profile)
+
+    let offset = (delay_s * retake.instruments.RATE).round().to_u64()
+    let total_frames = std.num.max(out_o.raw.frames(), offset + out_c.raw.frames())
+    let raw = retake.engine.Sound.new_capped(total_frames.to_f64() * retake.instruments.INV_RATE, 0)
+    let n_out = raw.frames()
+    for i in 0..n_out {
+        let l: f64 = 0.0
+        let r: f64 = 0.0
+        if i < out_o.raw.frames() {
+            l += out_o.raw.samples[i * 2].to_f64()
+            r += out_o.raw.samples[i * 2 + 1].to_f64()
+        }
+        if i >= offset && (i - offset) < out_c.raw.frames() {
+            let j = i - offset
+            l += out_c.raw.samples[j * 2].to_f64()
+            r += out_c.raw.samples[j * 2 + 1].to_f64()
+        }
+        raw.set(i, l, r)
+    }
+
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw,
+        p_open.level,
+        p_open.pan,
+        0.54,
+        0.66,
+        profile.host_limit,
+    )
+    let combined_solver = out_o.solver
+    combined_solver.merge(out_c.solver)
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: combined_solver,
+        profile,
+        blocks: block_tags(.HatOpen, false),
+        volts_per_unit: NOMINAL_AUDIO_VOLTS,
+    }
+}
+
+/// Convenience entry point for a Channel 5 Open->Closed Hi-Hat choke sequence.
+pub fn hat_choke(
+    open_trig: retake.engine.Trigger,
+    closed_trig: retake.engine.Trigger,
+    choke_delay_sec: f64,
+    p_open: Patch = hat_open_patch(),
+    p_closed: Patch = hat_closed_patch(),
+) -> retake.engine.Sound {
+    play_hat_choke(open_trig, closed_trig, choke_delay_sec, p_open, p_closed, default_profile()).hosted
+}
+
+// ============================================================================
+// Convenience 13-Voice Entry Points (matching `drumx.blood` / `sdsv.blood`)
+// ============================================================================
+
+pub fn bass(t: retake.engine.Trigger, p: Patch = bass_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn snare(t: retake.engine.Trigger, p: Patch = snare_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn rimshot(t: retake.engine.Trigger, p: Patch = rimshot_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tom1(t: retake.engine.Trigger, p: Patch = tom1_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tom2(t: retake.engine.Trigger, p: Patch = tom2_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn crash(t: retake.engine.Trigger, p: Patch = crash_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn ride(t: retake.engine.Trigger, p: Patch = ride_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn hat_closed(t: retake.engine.Trigger, p: Patch = hat_closed_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn hat_open(t: retake.engine.Trigger, p: Patch = hat_open_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn clap(t: retake.engine.Trigger, p: Patch = clap_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tambourine(t: retake.engine.Trigger, p: Patch = tambourine_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn cowbell(t: retake.engine.Trigger, p: Patch = cowbell_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn cabasa(t: retake.engine.Trigger, p: Patch = cabasa_patch()) -> retake.engine.Sound { play(t, p) }

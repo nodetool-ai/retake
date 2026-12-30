@@ -1,0 +1,21 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+U_PSU_5V,LM7805,+5.0 V digital regulator,unverified,+-2%,26.85,Circuit-derived,fixed,Digital rail for Z80A, 8253 PITs, EPROMs, and address counters
+U_PSU_POS,LM7815,+15.0 V analog regulator,unverified,+-2%,26.85,Circuit-derived,fixed,Positive analog rail for CEM3320 filters, DACs, and TL082/1458 op-amps
+U_PSU_NEG,LM7915,-15.0 V analog regulator,unverified,+-2%,26.85,Circuit-derived,fixed,Negative analog rail for CEM3320 filters, DACs, and TL082/1458 op-amps
+U_CPU,Z80A,4.0 MHz 8-bit CPU,unverified,crystal +-50 ppm,26.85,Circuit-derived,fixed,Sequencer, panel scan, and 8253/DAC latch controller
+U_PIT1..U_PIT2,Intel 8253 / uPD8253,2x 3-ch Programmable Interval Timer,unverified,exact integer divider,26.85,Circuit-derived,fixed,6 independent voice sample clocks (2.0 MHz master / N_div, 15 tuning steps)
+U_ROM1..U_ROM6,2764 / 27128 EPROM,8-bit percussion sample memory,unverified,N/A,26.85,Approximation (original synth tables),fixed,Copyrighted SCI EPROMs NOT shipped; clean original 8-bit tables or user ROM drive DAC
+U_DAC1..U_DAC6,AM6080 / DAC0808 / MC1408,8-bit multiplying current DAC,unverified,+-0.5 LSB,26.85,Circuit-derived,fixed,256-level offset-binary conversion with ZOH staircasing at 8253 clock rate
+R_VCA_LADDER,4-bit R-2R / reference ladder,15-level DAC I_ref scaling,unverified,+-1%,26.85,Circuit-derived,fixed,Digital-to-analog 15-level voice volume (1..15 + mute) and Accent boost
+U_VCF1..U_VCF4,CEM3320,4-pole OTA VCF IC,unverified,IC lot spread,26.85,Circuit-derived (pinout) / Approximation (internal cells),fixed,Curtis 4-pole analog low-pass voice channel filters smoothing ZOH staircasing
+C_P1..C_P4,Polystyrene capacitor,300 pF,unverified,+-2.5%,26.85,Circuit-derived,fixed,4 CEM3320 integrating pole capacitors per filtered channel
+R_IN_VCF,Metal film resistor,100 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,DAC I-to-V output summing resistor into CEM3320 Pin 1
+R_F1..R_F4,Metal film resistor,100 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,CEM3320 stage feedback resistors
+R_LEAK,Effective pole shunt,500 MOhm,unverified,est.,26.85,Approximation,fitted,Models finite capacitor/buffer DC leakage on CEM3320 pole nodes
+R_RES_IN,Pin 8/9 res OTA input,3.6 kOhm,unverified,datasheet nominal,26.85,Circuit-derived (S2 datasheet),fixed,CEM3320 resonance VCA input impedance
+C_CHOKE,Film capacitor,100 nF,unverified,+-5%,26.85,Approximation,fixed,Channel 5 Hi-Hat choke fast RC mute capacitor
+R_CHOKE,Metal film resistor,22 kOhm,unverified,+-1%,26.85,Approximation,fixed,Channel 5 Hi-Hat choke discharge resistor (tau = 2.2 ms)
+U_SUM,TL082 / MC1458,Dual JFET/BJT Op-Amp,unverified,V_sat ~+-11.5 V,26.85,Approximation,fixed,6-channel inverting summing amplifier and master line output buffer
+R_SUM,Metal film resistor,10 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Channel summing resistors into master TL082/1458 virtual ground
+C_OUT,Electrolytic coupling cap,10 uF,unverified,+-20%,26.85,Circuit-derived,fixed,Master line output AC coupling capacitor into 10 kOhm load
+R_LOAD,Output load impedance,10 kOhm,unverified,nominal,26.85,Circuit-derived,fixed,Standard line-level output termination impedance
