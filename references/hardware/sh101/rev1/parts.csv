@@ -1,0 +1,17 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+IC15,CEM3340,Voltage Controlled Oscillator IC,unverified,datasheet spec,27.0,Circuit-derived (S1/S2),fixed,Triangle-core VCO with 1 V/oct expo converter; f = 3*I_freq/(2*Vcc*C44)
+C44,Polystyrene cap,1000 pF,unverified,+-2%,27.0,Circuit-derived (S1/S2),fixed,CEM3340 Pin 11 timing capacitor; I_freq(440 Hz) = 4.40 uA at Vcc = +15 V
+R113,Metal film resistor,360 kOhm,unverified,+-1%,27.0,Circuit-derived (S1/S2),fixed,CEM3340 Pin 13 linear FM / scale reference resistor
+R114_R115,Metal film resistors,100 kOhm,unverified,+-1%,27.0,Circuit-derived (S1),fixed,1 V/oct pitch CV & modulation summing resistors into CEM3340 Pin 15
+IC16,CD4013BE,Dual D-type CMOS flip-flop,unverified,datasheet spec,27.0,Circuit-derived (S1/S3),fixed,Divide-by-2 (-1 oct sq) and divide-by-4 (-2 oct sq) phase-locked to VCO
+D_SUB,1S2473 / diode-AND gate,Logic gating,unverified,standard,27.0,Circuit-derived (S1),fixed,Combines FF1 and FF2 outputs to form -2 oct 25% duty-cycle sub pulse
+Q_NOISE,2SC945 (reverse-biased EB),Avalanche white noise source,unverified,unit-dependent,27.0,Approximation (S1),fitted,Buffered white noise source band-limited below 11 kHz
+IC17,M5218L / uPC4558,Dual op-amp source mixer,unverified,standard,27.0,Circuit-derived (S1) / Approximation (sat),fixed,Sums Pulse/Saw/Sub/Noise sliders into IR3109 VCF input with soft overload
+R131_R134,Carbon film resistors,100 kOhm (x4),unverified,+-5%,27.0,Circuit-derived (S1),fixed,Source mixer summing resistors for Pulse/Saw/Sub/Noise channels
+IC18,IR3109,Quad-OTA 4-pole VCF IC,unverified,custom IC,27.0,Circuit-derived (S1/S4) / Approximation (internals),fixed,Roland custom quad OTA with on-chip exponential current source
+C53_C56,Polystyrene caps (x4),220 pF,unverified,+-2%,27.0,Circuit-derived (S1/S4),fixed,Four matched IR3109 integrator stage capacitors
+R_OTA_TOP,Carbon film resistors (x4),47 kOhm,unverified,+-2%,27.0,Circuit-derived (S1/S4),fixed,Upper leg of IR3109 OTA differential input attenuator
+R_OTA_BOT,Carbon film resistors (x4),1.0 kOhm,unverified,+-2%,27.0,Circuit-derived (S1/S4),fixed,Lower leg of IR3109 OTA differential input attenuator (gamma = 1/48)
+IC19,BA662A,OTA VCA IC,unverified,custom IC,27.0,Circuit-derived (S1) / Approximation (internals),fixed,Final voice VCA with ENV or fast de-clicked RC GATE control path
+C_ENV,Tantalum/film timing cap,1.0 uF,unverified,+-10%,27.0,Approximation (S1),fitted,ADSR timing capacitor charging toward 1.25x overshoot rail on attack
+IC14,uPC4558 / CMOS S&H,Modulator / LFO,unverified,standard,27.0,Approximation (S1),fixed,Triangle/Square/Random-S&H/Noise LFO driving VCO pitch/PWM and VCF cutoff

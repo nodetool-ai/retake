@@ -1,0 +1,376 @@
+namespace retake.instruments.sh101_circuit_tests
+
+// Comprehensive component-level circuit verification tests for the Roland SH-101
+// (`instruments/sh101.blood`). Every test name includes both `sh101` and `circuit`.
+
+priv fn make_trigger(hz: f64, gate: f64, seed: u64 = 101, max_frames: u64 = 0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: "sh101",
+        gate,
+        hz: [hz],
+        from_hz: 0.0,
+        gain: 1.0,
+        vowel: "",
+        seed,
+        beat: 0.5,
+        max_frames,
+    }
+}
+
+test "sh101 circuit DC operating point and KCL balance" {
+    let nom = retake.instruments.sh101.sh101_nominal_profile()
+
+    // 1. Nominal zero-offset DC operating point at v_in = 0 V
+    let vcf0 = retake.instruments.sh101.Sh101Ir3109Vcf.new(nom, 1, 0.5, 1000.0)
+    let dc0 = vcf0.solve_dc(0.0, 1000.0)
+    for k in 0..4u64 {
+        assert dc0.v[k].is_finite()
+        assert dc0.v[k].abs() < 1.0e-11
+    }
+
+    // 2. Non-zero DC input (0.5 V) at k_res = 0: matches exact 4-stage JFET buffer droop
+    let vcf_lin = retake.instruments.sh101.Sh101Ir3109Vcf.new(nom, 2, 0.0, 1000.0)
+    let dc_lin = vcf_lin.solve_dc(0.5, 1000.0)
+    let gm_1k = retake.instruments.TAU * 1000.0 * retake.instruments.sh101.IR3109_C_POLE
+    let stage_gain = 1.0 / (1.0 + vcf_lin.g_buf / gm_1k)
+    let expected_v3 = 0.5 * stage_gain * stage_gain * stage_gain * stage_gain
+    assert (dc_lin.v[3] - expected_v3).abs() < 1.0e-4
+
+    // 3. Non-zero DC input (0.1 V) with resonance feedback: DC gain ~= 1 / (1 + k_res)
+    let vcf_res = retake.instruments.sh101.Sh101Ir3109Vcf.new(nom, 3, 0.45, 1000.0)
+    let dc_res = vcf_res.solve_dc(0.1, 1000.0)
+    let expected_res = 0.1 / (1.0 + vcf_res.k_res)
+    assert (dc_res.v[3] - expected_res).abs() < 2.0e-3
+
+    // 4. Vintage profile with physical mV OTA offsets converges to bounded finite DC
+    let vint = retake.instruments.sh101.sh101_default_profile()
+    let vcf_v = retake.instruments.sh101.Sh101Ir3109Vcf.new(vint, 4, 0.25, 1000.0)
+    let dc_v = vcf_v.solve_dc(0.0, 1000.0)
+    for k in 0..4u64 {
+        assert dc_v.v[k].is_finite()
+        assert dc_v.v[k].abs() < 0.25
+    }
+}
+
+test "sh101 circuit CEM3340 timing law and CD4013 sub-oscillator octave ratios" {
+    // 1. Exact CEM3340 datasheet timing law: I_freq = (2 * Vcc * C_t * f) / 3
+    //    With Vcc = 15 V and C44 = 1000 pF, I_freq(440 Hz) == 4.40 uA.
+    let i_440 = retake.instruments.sh101.cem3340_freq_to_current(440.0)
+    assert (i_440 - 4.4e-6).abs() < 1.0e-12
+    let f_back = retake.instruments.sh101.cem3340_current_to_freq(i_440)
+    assert (f_back - 440.0).abs() < 1.0e-9
+
+    let nom = retake.instruments.sh101.sh101_nominal_profile()
+    let n: u64 = 4800 // 100 ms = exact 44 cycles of 440 Hz, 22 of 220 Hz, 11 of 110 Hz
+    let f0: f64 = 440.0
+
+    // Mode 0: Saw @ 440 Hz and Sub -1 oct square @ 220 Hz
+    let vco0 = retake.instruments.sh101.Sh101Cem3340Vco.new(nom, 10, 0.0)
+    let saw_buf = Vec.filled<f64>(n, 0.0)
+    let sub1_buf = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let o = vco0.tick(f0, 0.5, 0)
+        saw_buf[i] = o.saw_v
+        sub1_buf[i] = o.sub_v
+    }
+    let (saw_440, _) = retake.instruments.circuit.dft_bin_hann(saw_buf, 440.0)
+    let (sub1_220, _) = retake.instruments.circuit.dft_bin_hann(sub1_buf, 220.0)
+    let (sub1_440, _) = retake.instruments.circuit.dft_bin_hann(sub1_buf, 440.0)
+    assert saw_440 > 1.0
+    assert sub1_220 > 2.0
+    // 50% square has negligible even 2nd harmonic
+    assert sub1_220 > sub1_440 * 15.0
+
+    // Mode 1: Sub -2 oct square @ 110 Hz
+    let vco1 = retake.instruments.sh101.Sh101Cem3340Vco.new(nom, 11, 0.0)
+    let sub2_sq = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        sub2_sq[i] = vco1.tick(f0, 0.5, 1).sub_v
+    }
+    let (s2sq_110, _) = retake.instruments.circuit.dft_bin_hann(sub2_sq, 110.0)
+    let (s2sq_220, _) = retake.instruments.circuit.dft_bin_hann(sub2_sq, 220.0)
+    assert s2sq_110 > 2.0
+    assert s2sq_110 > s2sq_220 * 12.0
+
+    // Mode 2: Sub -2 oct 25% pulse @ 110 Hz (has strong 220 Hz even 2nd harmonic!)
+    let vco2 = retake.instruments.sh101.Sh101Cem3340Vco.new(nom, 12, 0.0)
+    let sub2_p25 = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        sub2_p25[i] = vco2.tick(f0, 0.5, 2).sub_v
+    }
+    let (s2p_110, _) = retake.instruments.circuit.dft_bin_hann(sub2_p25, 110.0)
+    let (s2p_220, _) = retake.instruments.circuit.dft_bin_hann(sub2_p25, 220.0)
+    assert s2p_110 > 1.3
+    assert s2p_220 > 0.9 // 25% pulse H2/H1 == cos(pi/4) ~= 0.707
+}
+
+test "sh101 circuit IR3109 cutoff sweep resonance peak and solver convergence" {
+    let nom = retake.instruments.sh101.sh101_nominal_profile()
+    let fc: f64 = 1000.0
+    let v_amp: f64 = 0.02
+
+    // 1. Small-signal 4-pole cutoff sweep (100 Hz, 1000 Hz, 2000 Hz) at res = 0
+    let freqs: [f64; 3] = [100.0, 1000.0, 2000.0]
+    let gains_db: [f64; 3] = [0.0; 3]
+    for fi in 0..3u64 {
+        let f_hz = freqs[fi]
+        let vcf = retake.instruments.sh101.Sh101Ir3109Vcf.new(nom, 20 + fi, 0.0, fc)
+        let n_warm: u64 = 960
+        let n_meas: u64 = 1920
+        let buf = Vec.filled<f64>(n_meas, 0.0)
+        for i in 0..(n_warm + n_meas) {
+            let x = v_amp * (retake.instruments.TAU * f_hz * i.to_f64() * retake.instruments.INV_RATE).sin()
+            let y = vcf.tick(x, fc)
+            if i >= n_warm { buf[i - n_warm] = y }
+        }
+        assert vcf.stats.failures == 0
+        let (amp, _) = retake.instruments.circuit.dft_bin_hann(buf, f_hz)
+        gains_db[fi] = 20.0 * std.f64.log10(std.f64.max(amp / v_amp, 1.0e-12))
+    }
+    // 4-pole theoretical: 100 Hz ~= 0 dB, 1000 Hz ~= -12.04 dB, 2000 Hz ~= -27.96 dB
+    assert gains_db[0].abs() < 0.35
+    assert (gains_db[1] - (-12.04)).abs() < 0.45
+    assert gains_db[2] < -26.0
+
+    // 2. Resonance sweep at 1000 Hz: gain increases monotonically with resonance
+    let res_vals: [f64; 3] = [0.0, 0.50, 0.80]
+    let res_db: [f64; 3] = [0.0; 3]
+    for ri in 0..3u64 {
+        let vcf = retake.instruments.sh101.Sh101Ir3109Vcf.new(nom, 30 + ri, res_vals[ri], fc)
+        let n_warm: u64 = 1440
+        let n_meas: u64 = 1920
+        let buf = Vec.filled<f64>(n_meas, 0.0)
+        for i in 0..(n_warm + n_meas) {
+            let x = 0.01 * (retake.instruments.TAU * fc * i.to_f64() * retake.instruments.INV_RATE).sin()
+            let y = vcf.tick(x, fc)
+            if i >= n_warm { buf[i - n_warm] = y }
+        }
+        assert vcf.stats.failures == 0
+        let (amp, _) = retake.instruments.circuit.dft_bin_hann(buf, fc)
+        res_db[ri] = 20.0 * std.f64.log10(std.f64.max(amp / 0.01, 1.0e-12))
+    }
+    assert res_db[2] > res_db[1]
+    assert res_db[1] > res_db[0]
+
+    // 3. Step-size convergence: 4x vs 8x oversampling agrees within < 0.1 dB in linear passband (500 Hz)
+    let p4 = retake.instruments.circuit.ModelProfile { oversample: 4, ..nom }
+    let p8 = retake.instruments.circuit.ModelProfile { oversample: 8, ..nom }
+    let vcf4 = retake.instruments.sh101.Sh101Ir3109Vcf.new(p4, 40, 0.25, 1200.0)
+    let vcf8 = retake.instruments.sh101.Sh101Ir3109Vcf.new(p8, 40, 0.25, 1200.0)
+    let n_w: u64 = 960
+    let n_m: u64 = 1920
+    let b4 = Vec.filled<f64>(n_m, 0.0)
+    let b8 = Vec.filled<f64>(n_m, 0.0)
+    for i in 0..(n_w + n_m) {
+        let x = 0.05 * (retake.instruments.TAU * 500.0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+        let y4 = vcf4.tick(x, 1200.0)
+        let y8 = vcf8.tick(x, 1200.0)
+        if i >= n_w {
+            b4[i - n_w] = y4
+            b8[i - n_w] = y8
+        }
+    }
+    let (a4, _) = retake.instruments.circuit.dft_bin_hann(b4, 500.0)
+    let (a8, _) = retake.instruments.circuit.dft_bin_hann(b8, 500.0)
+    let diff_db = (20.0 * std.f64.log10(a4 / std.f64.max(a8, 1.0e-12))).abs()
+    assert diff_db < 0.10
+    assert vcf4.stats.failures == 0 && vcf8.stats.failures == 0
+}
+
+test "sh101 circuit IR3109 self-oscillation frequency and amplitude" {
+    let nom = retake.instruments.sh101.sh101_nominal_profile()
+    let targets: [f64; 2] = [440.0, 880.0]
+
+    for ti in 0..2u64 {
+        let fc_osc = targets[ti]
+        let vcf = retake.instruments.sh101.Sh101Ir3109Vcf.new(nom, 50 + ti, 0.97, fc_osc)
+        let n_tot: u64 = 12000 // 250 ms
+        let n_skip: u64 = 9600 // skip first 200 ms startup
+        let tail = Vec.filled<f64>(n_tot - n_skip, 0.0)
+        let peak: f64 = 0.0
+        for i in 0..n_tot {
+            // Tiny 20 mV single-sample kick to seed oscillation deterministically in clean mode
+            let kick = if i == 0 { 0.02 } else { 0.0 }
+            let y = vcf.tick(kick, fc_osc)
+            assert y.is_finite()
+            if i >= n_skip {
+                tail[i - n_skip] = y
+                if y.abs() > peak { peak = y.abs() }
+            }
+        }
+        assert vcf.stats.failures == 0
+        assert peak > 0.15 && peak < 2.5
+
+        // Measure self-oscillation frequency via positive zero-crossings
+        let zc_first: f64 = -1.0
+        let zc_last: f64 = -1.0
+        let zc_count: u64 = 0
+        for i in 1..tail.len() {
+            if tail[i - 1] <= 0.0 && tail[i] > 0.0 {
+                let frac = -tail[i - 1] / (tail[i] - tail[i - 1])
+                let pos = (i - 1).to_f64() + frac
+                if zc_count == 0 { zc_first = pos }
+                zc_last = pos
+                zc_count += 1
+            }
+        }
+        assert zc_count >= 12
+        let avg_period = (zc_last - zc_first) / (zc_count - 1).to_f64()
+        let meas_hz = retake.instruments.RATE / avg_period
+        let rel_err = (meas_hz - fc_osc).abs() / fc_osc
+        assert rel_err < 0.025
+    }
+}
+
+test "sh101 circuit IR3109 nonlinear THD and source mixer overload" {
+    let nom = retake.instruments.sh101.sh101_nominal_profile()
+    let f0: f64 = 200.0
+    let fc: f64 = 1000.0
+
+    // Measure H3/H1 ratio at low drive (0.05 V) vs high drive (2.0 V)
+    let drives: [f64; 2] = [0.05, 2.0]
+    let h3_rel_db: [f64; 2] = [0.0; 2]
+    for di in 0..2u64 {
+        let v_drv = drives[di]
+        let vcf = retake.instruments.sh101.Sh101Ir3109Vcf.new(nom, 60 + di, 0.35, fc)
+        let n_warm: u64 = 960
+        let n_meas: u64 = 2400 // 50 ms = exact 10 cycles of 200 Hz
+        let buf = Vec.filled<f64>(n_meas, 0.0)
+        for i in 0..(n_warm + n_meas) {
+            let x = v_drv * (retake.instruments.TAU * f0 * i.to_f64() * retake.instruments.INV_RATE).sin()
+            let y = vcf.tick(x, fc)
+            if i >= n_warm { buf[i - n_warm] = y }
+        }
+        assert vcf.stats.failures == 0
+        let hs = retake.instruments.circuit.measure_harmonics_db(buf, f0, 5)
+        h3_rel_db[di] = hs[2] - hs[0]
+    }
+    // Nonlinear OTA compression must produce substantially stronger 3rd harmonic at 2.0 V vs 0.05 V
+    assert h3_rel_db[1] > h3_rel_db[0] + 25.0
+
+    // Source mixer soft saturation: pushing all 3 oscillators compresses smoothly below headroom
+    let mixer = retake.instruments.sh101.Sh101SourceMixer.new(nom, 0.0)
+    let vco_hi = retake.instruments.sh101.Sh101VcoOut { saw_v: 4.0, pulse_v: 4.0, sub_v: 4.0, noise_v: 0.0 }
+    let vco_lo = retake.instruments.sh101.Sh101VcoOut { saw_v: 0.2, pulse_v: 0.2, sub_v: 0.2, noise_v: 0.0 }
+    let out_hi = mixer.process(vco_hi, 1.0, 1.0, 1.0, 0.0)
+    let out_lo = mixer.process(vco_lo, 1.0, 1.0, 1.0, 0.0)
+    assert out_hi.is_finite() && out_lo.is_finite()
+    // 20x input ratio compresses heavily in soft saturation (< 12x output ratio)
+    assert out_hi / out_lo < 12.0
+    assert out_hi < mixer.sat_headroom_v * 1.1
+}
+
+test "sh101 circuit ADSR RC timing and VCA gate independence" {
+    // Choose sliders that yield clean measurable times:
+    // env_a = 0.35 -> ~16.5 ms, env_d = 0.40 -> ~60 ms, env_s = 0.40, env_r = 0.35 -> ~39 ms
+    let a_s: f64 = 0.35
+    let d_s: f64 = 0.40
+    let s_lvl: f64 = 0.40
+    let r_s: f64 = 0.35
+    let expected_att = retake.instruments.sh101.slider_to_attack_sec(a_s)
+    let expected_rel = retake.instruments.sh101.slider_to_decay_sec(r_s)
+
+    let env = retake.instruments.sh101.Sh101Adsr.new(a_s, d_s, s_lvl, r_s, 1.0)
+    let gate_samps: u64 = 9600 // 200 ms
+    let total_samps: u64 = 16000
+    let t_peak: f64 = 0.0
+    let v_gate_off: f64 = 0.0
+    let t_rel_90: f64 = 0.0
+
+    for i in 0..total_samps {
+        let gate_open = i < gate_samps
+        let v = env.tick(gate_open, false)
+        assert v.is_finite() && v >= 0.0 && v <= 1.0001
+        if t_peak == 0.0 && v >= 0.999 {
+            t_peak = (i + 1).to_f64() * retake.instruments.INV_RATE
+        }
+        if i == gate_samps - 1 {
+            v_gate_off = v
+        }
+        if !gate_open && t_rel_90 == 0.0 && v <= 0.1 * v_gate_off {
+            t_rel_90 = (i - gate_samps + 1).to_f64() * retake.instruments.INV_RATE
+        }
+    }
+
+    assert (t_peak - expected_att).abs() / expected_att < 0.05
+    assert (v_gate_off - s_lvl).abs() < 0.02
+    // 90% release = 0.5 * t_rel (since t_rel is calibrated to 99% = 4.605*tau)
+    let exp_rel_90 = 0.5 * expected_rel
+    assert (t_rel_90 - exp_rel_90).abs() / exp_rel_90 < 0.05
+
+    // Verify fast VCA gate path rises in < 3 ms and falls in < 6 ms independently of slow ADSR
+    let vgate = retake.instruments.sh101.Sh101VcaGate.new()
+    for _ in 0..144u64 { let _ = vgate.tick(true) } // 3 ms
+    assert vgate.v_gate > 0.98
+    for _ in 0..288u64 { let _ = vgate.tick(false) } // 6 ms
+    assert vgate.v_gate < 0.02
+}
+
+test "sh101 circuit factory presets finite outputs and solver cleanliness" {
+    let presets: Vec<retake.instruments.sh101.Sh101Patch> = [
+        retake.instruments.sh101.acid_bass(),
+        retake.instruments.sh101.sub_lead(),
+        retake.instruments.sh101.electro_pluck(),
+        retake.instruments.sh101.pwm_arp(),
+        retake.instruments.sh101.self_osc_perc(),
+        retake.instruments.sh101.retro_square(),
+        retake.instruments.sh101.lfo_sh_blip(),
+        retake.instruments.sh101.warm_mono_lead(),
+    ]
+    let prof = retake.instruments.sh101.sh101_default_profile()
+
+    for pi in 0..presets.len() {
+        let p = presets[pi]
+        let t = make_trigger(110.0, 0.15, 700 + pi)
+        let out = retake.instruments.sh101.render_model(t, p, prof)
+        assert out.is_clean()
+        assert out.solver.failures == 0
+        assert out.limiter.non_finite_count == 0
+        assert out.blocks.len() == 6
+        assert out.volts_per_unit == retake.instruments.sh101.NOMINAL_AUDIO_VOLTS
+
+        let fp_raw = retake.instruments.circuit.fingerprint_sound(out.raw)
+        let fp_host = retake.instruments.circuit.fingerprint_sound(out.hosted)
+        assert fp_raw.all_finite && fp_host.all_finite
+        assert fp_raw.rms > 1.0e-3
+        assert fp_host.rms > 1.0e-3
+        assert out.hosted.frames() == out.raw.frames()
+    }
+
+    // Also smoke-test top-level `play` and `play_model`
+    let s1 = retake.instruments.sh101.play(make_trigger(220.0, 0.10, 42), retake.instruments.sh101.acid_bass())
+    let s2 = retake.instruments.sh101.play_model(make_trigger(220.0, 0.10, 42), retake.instruments.sh101.acid_bass(), prof)
+    assert s1.frames() == s2.frames()
+    assert retake.instruments.circuit.fingerprint_sound(s1).sample_hash == retake.instruments.circuit.fingerprint_sound(s2).sample_hash
+}
+
+test "sh101 circuit determinism and capped-prefix equality" {
+    let patch = retake.instruments.sh101.acid_bass()
+    let prof = retake.instruments.sh101.sh101_default_profile()
+
+    // 1. Exact determinism across repeated renders with identical trigger & profile
+    let t_full = make_trigger(110.0, 0.12, 999, 0)
+    let r1 = retake.instruments.sh101.render_model(t_full, patch, prof)
+    let r2 = retake.instruments.sh101.render_model(t_full, patch, prof)
+    let fp1 = retake.instruments.circuit.fingerprint_sound(r1.hosted)
+    let fp2 = retake.instruments.circuit.fingerprint_sound(r2.hosted)
+    assert fp1.sample_hash == fp2.sample_hash
+    assert r1.hosted.frames() == r2.hosted.frames()
+
+    // 2. Different unit_seed produces measurably different vintage component output
+    let prof_b = retake.instruments.circuit.ModelProfile { unit_seed: 0x1122334455667788u64, ..prof }
+    let rb = retake.instruments.sh101.render_model(t_full, patch, prof_b)
+    assert retake.instruments.circuit.fingerprint_sound(rb.hosted).sample_hash != fp1.sample_hash
+
+    // 3. Capped-prefix equality: capped render (max_frames = 1234) equals exact first 1234 frames of full render
+    let cap_n: u64 = 1234
+    assert r1.hosted.frames() > cap_n
+    let t_cap = make_trigger(110.0, 0.12, 999, cap_n)
+    let r_cap = retake.instruments.sh101.render_model(t_cap, patch, prof)
+    assert r_cap.raw.frames() == cap_n
+    assert r_cap.hosted.frames() == cap_n
+    for i in 0..(cap_n * 2) {
+        assert r_cap.raw.samples[i] == r1.raw.samples[i]
+        assert r_cap.hosted.samples[i] == r1.hosted.samples[i]
+    }
+}

@@ -1,0 +1,13 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,Main Board +15 V analog rail,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,Main Board -15 V analog rail,none,N/A,Circuit-derived
+vco_saw_out,AGND,V,0.0 V (AC-coupled),~100 kOhm,~1 kOhm,-5.0 to +5.0 Vpk,CEM3340 Pin 8 post-coupling cap,pitch (Hz),0.2 unit/V,Circuit-derived
+vco_pulse_out,AGND,V,0.0 V (AC-coupled),~100 kOhm,~1 kOhm,-5.0 to +5.0 Vpk,CEM3340 Pin 4 post-coupling cap,pwm,0.2 unit/V,Circuit-derived
+sub_osc_out,AGND,V,0.0 V (AC-coupled),~100 kOhm,~1 kOhm,-5.0 to +5.0 Vpk,CD4013BE sub-mode switch post-coupling cap,none,0.2 unit/V,Circuit-derived
+source_mix_out,AGND,V,0.0 V nominal,~48 kOhm,~1 kOhm,-4.0 to +4.0 Vpk,IC17 M5218L source mixer output into VCF,none,0.5 unit/V (1.0 unit = 2.0 Vpk),Circuit-derived
+vcf_pole0,AGND,V,0.0 V nominal,>100 MOhm,OTA + JFET buf,-4.0 to +4.0 Vpk,IR3109 stage 1 cap C53,none,0.5 unit/V,Circuit-derived
+vcf_pole1,AGND,V,0.0 V nominal,>100 MOhm,OTA + JFET buf,-4.0 to +4.0 Vpk,IR3109 stage 2 cap C54,none,0.5 unit/V,Circuit-derived
+vcf_pole2,AGND,V,0.0 V nominal,>100 MOhm,OTA + JFET buf,-4.0 to +4.0 Vpk,IR3109 stage 3 cap C55,none,0.5 unit/V,Circuit-derived
+vcf_pole3_out,AGND,V,0.0 V nominal,>100 MOhm,OTA + JFET buf,-4.0 to +4.0 Vpk,IR3109 stage 4 cap C56 / VCF output,cutoff (Hz),0.5 unit/V (1.0 unit = 2.0 Vpk),Circuit-derived
+env_cap_v,AGND,V,0.0 V idle,>10 MOhm,Buffer op-amp,0.0 to +10.0 V (norm 0..1),ADSR timing capacitor C_env,level,0.1 unit/V,Approximation
+vca_out_line,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,BA662A VCA output / rear 1/4-inch Output jack before host limiter,raw Sound L/R,1.0 Retake sample = 2.0 Vpk,Circuit-derived

@@ -1,0 +1,1109 @@
+namespace retake.instruments.sh101
+
+// Component-level circuit model of the Roland SH-101 monophonic analog synthesizer
+// (Main Board 052-490, +-15 V analog rails), built on `retake.instruments.circuit`:
+// - IC15 CEM3340 VCO core (C44 = 1000 pF timing cap, I_freq = 10 V * C_t * f_osc)
+//   with PolyBLEP sawtooth + finite flyback & variable-width pulse comparator
+// - IC16 CD4013BE dual D-flip-flop sub-oscillator divider phase-locked to VCO resets
+//   (-1 oct square, -2 oct square, -2 oct 25% pulse via diode-AND gating)
+// - Independent avalanche white-noise source (band-limited < 11 kHz)
+// - IC17 M5218L source mixer with asymmetric soft saturation & optional vintage bleed
+// - IC18 Roland IR3109 quad-OTA 4-pole 24 dB/oct low-pass VCF (4 x 220 pF CapCompanion,
+//   gamma = 1k/(1k+47k), coupled 4x4 analytic Jacobian, instantaneous BA662 resonance
+//   feedback solved via damped Newton-Raphson `solve_transient_step`, 4x oversampling)
+// - IC19 Roland BA662A OTA VCA (ENV or fast de-clicked RC GATE mode)
+// - Discrete/CMOS RC ADSR envelope (1.25x overshoot attack rail, GATE or LFO trigger)
+// - IC14 Modulator / LFO (Triangle, Square, Random S&H, Noise) & RC portamento glide
+//
+// Single Volts <-> Retake sample boundary:
+//   1.0 raw Retake sample == NOMINAL_AUDIO_VOLTS (2.0 V peak).
+// Hardware validation status: `unverified` (no physical SH-101 captures in repo).
+
+/// Volts corresponding to unity (1.0) raw Retake sample at mixer / VCA line output.
+pub const NOMINAL_AUDIO_VOLTS: f64 = 2.0
+/// Main board analog supply rail (+15 V / -15 V).
+pub const VCC_RAIL: f64 = 15.0
+/// CEM3340 Pin 11 polystyrene timing capacitor C44 (1000 pF).
+pub const CEM3340_C_TIMING: f64 = 1000.0e-12
+/// IR3109 polystyrene pole capacitors C53..C56 (220 pF nominal).
+pub const IR3109_C_POLE: f64 = 220.0e-12
+/// IR3109 OTA differential input divider: 1 kOhm / (1 kOhm + 47 kOhm) = 1/48.
+pub const IR3109_GAMMA_OTA: f64 = 1.0 / 48.0
+
+// Deterministic component & independent noise stream IDs
+const COMP_VCO_CAP: u64 = 101
+const COMP_VCO_TUNE: u64 = 102
+const COMP_VCO_PW: u64 = 103
+const COMP_MIX_BLEED: u64 = 110
+const COMP_VCF_CAP0: u64 = 201
+const COMP_VCF_CAP1: u64 = 202
+const COMP_VCF_CAP2: u64 = 203
+const COMP_VCF_CAP3: u64 = 204
+const COMP_VCF_OS0: u64 = 211
+const COMP_VCF_OS1: u64 = 212
+const COMP_VCF_OS2: u64 = 213
+const COMP_VCF_OS3: u64 = 214
+const COMP_VCF_CUTOFF: u64 = 220
+const COMP_VCF_RES: u64 = 221
+const COMP_ENV_TIME: u64 = 301
+const COMP_VCA_GAIN: u64 = 401
+const STREAM_VCO_NOISE: u64 = 1000
+const STREAM_VCF_THERMAL: u64 = 2000
+const STREAM_LFO_RAND: u64 = 3000
+
+/// Patch parameters for the Roland SH-101 synthesizer.
+@derive(Copy)
+pub struct Sh101Patch {
+    /// VCO Range switch: 0 = 16' (-12 st), 1 = 8' (0 st), 2 = 4' (+12 st), 3 = 2' (+24 st)
+    pub vco_range: i64 = 1,
+    /// LFO -> VCO pitch modulation depth (0..1)
+    pub vco_mod: f64 = 0.0,
+    /// Pulse width / PWM depth (0..1: 0 = 50% square, 1 = narrow ~5% pulse)
+    pub vco_pw: f64 = 0.0,
+    /// PWM source: 0 = LFO, 1 = Manual, 2 = ENV
+    pub vco_pw_mode: i64 = 1,
+    /// Sub-oscillator mode: 0 = -1 oct square, 1 = -2 oct square, 2 = -2 oct 25% pulse
+    pub sub_mode: i64 = 0,
+
+    /// Source Mixer sliders (0..1)
+    pub mix_pulse: f64 = 0.0,
+    pub mix_saw: f64 = 0.85,
+    pub mix_sub: f64 = 0.45,
+    pub mix_noise: f64 = 0.0,
+
+    /// IR3109 4-pole VCF controls (0..1)
+    pub vcf_freq: f64 = 0.55,
+    pub vcf_res: f64 = 0.20,
+    pub vcf_env: f64 = 0.45,
+    pub vcf_mod: f64 = 0.0,
+    pub vcf_kybd: f64 = 0.50,
+
+    /// BA662A VCA mode: 0 = ENV (ADSR), 1 = GATE (fast RC gate)
+    pub vca_mode: i64 = 0,
+
+    /// Discrete/CMOS RC ADSR sliders (0..1)
+    pub env_a: f64 = 0.01,
+    pub env_d: f64 = 0.35,
+    pub env_s: f64 = 0.45,
+    pub env_r: f64 = 0.25,
+    /// Envelope trigger mode: 0 = GATE, 1 = LFO clock retrigger
+    pub env_trig_mode: i64 = 0,
+
+    /// Modulator / LFO controls
+    pub lfo_rate: f64 = 0.40,
+    /// LFO waveform: 0 = Triangle, 1 = Square, 2 = Random S&H, 3 = Noise
+    pub lfo_wave: i64 = 0,
+
+    /// Portamento / glide time (0..1)
+    pub portamento: f64 = 0.0,
+    /// Component tolerance spread (0 = exact nominal, 1 = vintage SH-101 spread)
+    pub analog_age: f64 = 0.20,
+    /// Retake host output gain
+    pub output_gain: f64 = 0.65,
+}
+
+// ============================================================================
+// Iconic Roland SH-101 Factory Presets (8 Constructors)
+// ============================================================================
+
+/// Classic squelchy SH-101 acid bassline: saw + -1 oct sub, snappy decay, high IR3109 resonance.
+pub fn acid_bass() -> Sh101Patch {
+    Sh101Patch {
+        vco_range: 0, vco_pw: 0.0, vco_pw_mode: 1, sub_mode: 0,
+        mix_pulse: 0.0, mix_saw: 0.92, mix_sub: 0.55, mix_noise: 0.0,
+        vcf_freq: 0.22, vcf_res: 0.78, vcf_env: 0.68, vcf_mod: 0.0, vcf_kybd: 0.45,
+        vca_mode: 0, env_a: 0.0, env_d: 0.32, env_s: 0.10, env_r: 0.20,
+        portamento: 0.22, analog_age: 0.20, output_gain: 0.68,
+    }
+}
+
+/// Punchy SH-101 sub-heavy mono lead with saw + square + -1 oct sub and smooth glide.
+pub fn sub_lead() -> Sh101Patch {
+    Sh101Patch {
+        vco_range: 1, vco_pw: 0.15, vco_pw_mode: 1, sub_mode: 0,
+        mix_pulse: 0.65, mix_saw: 0.85, mix_sub: 0.75, mix_noise: 0.0,
+        vcf_freq: 0.46, vcf_res: 0.30, vcf_env: 0.48, vcf_mod: 0.0, vcf_kybd: 0.65,
+        vca_mode: 0, env_a: 0.01, env_d: 0.40, env_s: 0.68, env_r: 0.28,
+        lfo_rate: 0.48, lfo_wave: 0, vco_mod: 0.04,
+        portamento: 0.18, analog_age: 0.22, output_gain: 0.64,
+    }
+}
+
+/// Crisp electro bass/pluck using pulse + hollow -2 octave 25% sub pulse.
+pub fn electro_pluck() -> Sh101Patch {
+    Sh101Patch {
+        vco_range: 1, vco_pw: 0.45, vco_pw_mode: 2, sub_mode: 2,
+        mix_pulse: 0.88, mix_saw: 0.25, mix_sub: 0.72, mix_noise: 0.04,
+        vcf_freq: 0.26, vcf_res: 0.42, vcf_env: 0.64, vcf_mod: 0.0, vcf_kybd: 0.55,
+        vca_mode: 0, env_a: 0.0, env_d: 0.24, env_s: 0.08, env_r: 0.18,
+        portamento: 0.0, analog_age: 0.18, output_gain: 0.68,
+    }
+}
+
+/// Animated LFO-driven PWM arpeggio voice with bright resonant filter envelope.
+pub fn pwm_arp() -> Sh101Patch {
+    Sh101Patch {
+        vco_range: 1, vco_pw: 0.78, vco_pw_mode: 0, sub_mode: 0,
+        mix_pulse: 0.95, mix_saw: 0.20, mix_sub: 0.35, mix_noise: 0.02,
+        vcf_freq: 0.36, vcf_res: 0.38, vcf_env: 0.56, vcf_mod: 0.08, vcf_kybd: 0.70,
+        vca_mode: 0, env_a: 0.005, env_d: 0.28, env_s: 0.18, env_r: 0.24,
+        lfo_rate: 0.42, lfo_wave: 0,
+        portamento: 0.0, analog_age: 0.20, output_gain: 0.66,
+    }
+}
+
+/// Pure IR3109 self-oscillating filter zap/percussion with 100% keyboard tracking & fast decay.
+pub fn self_osc_perc() -> Sh101Patch {
+    Sh101Patch {
+        vco_range: 1, vco_pw: 0.0, vco_pw_mode: 1, sub_mode: 0,
+        mix_pulse: 0.0, mix_saw: 0.0, mix_sub: 0.0, mix_noise: 0.22,
+        vcf_freq: 0.24, vcf_res: 1.0, vcf_env: 0.72, vcf_mod: 0.0, vcf_kybd: 1.0,
+        vca_mode: 0, env_a: 0.0, env_d: 0.24, env_s: 0.0, env_r: 0.18,
+        portamento: 0.0, analog_age: 0.12, output_gain: 0.72,
+    }
+}
+
+/// Iconic hollow SH-101 square + -1 oct sub square in crisp GATE VCA mode.
+pub fn retro_square() -> Sh101Patch {
+    Sh101Patch {
+        vco_range: 1, vco_pw: 0.0, vco_pw_mode: 1, sub_mode: 0,
+        mix_pulse: 0.90, mix_saw: 0.0, mix_sub: 0.65, mix_noise: 0.0,
+        vcf_freq: 0.48, vcf_res: 0.22, vcf_env: 0.32, vcf_mod: 0.0, vcf_kybd: 0.75,
+        vca_mode: 1, env_a: 0.01, env_d: 0.30, env_s: 0.55, env_r: 0.20,
+        portamento: 0.0, analog_age: 0.18, output_gain: 0.62,
+    }
+}
+
+/// Classic SH-101 Random Sample & Hold LFO modulating resonant VCF cutoff.
+pub fn lfo_sh_blip() -> Sh101Patch {
+    Sh101Patch {
+        vco_range: 2, vco_pw: 0.30, vco_pw_mode: 1, sub_mode: 1,
+        mix_pulse: 0.72, mix_saw: 0.60, mix_sub: 0.30, mix_noise: 0.05,
+        vcf_freq: 0.40, vcf_res: 0.68, vcf_env: 0.25, vcf_mod: 0.55, vcf_kybd: 0.50,
+        vca_mode: 0, env_a: 0.005, env_d: 0.35, env_s: 0.65, env_r: 0.25,
+        lfo_rate: 0.62, lfo_wave: 2, vco_mod: 0.08,
+        portamento: 0.0, analog_age: 0.22, output_gain: 0.64,
+    }
+}
+
+/// Warm vintage mono lead with gentle triangle vibrato, saw + soft sub, and subtle portamento.
+pub fn warm_mono_lead() -> Sh101Patch {
+    Sh101Patch {
+        vco_range: 1, vco_pw: 0.22, vco_pw_mode: 0, sub_mode: 0,
+        mix_pulse: 0.45, mix_saw: 0.88, mix_sub: 0.42, mix_noise: 0.02,
+        vcf_freq: 0.44, vcf_res: 0.26, vcf_env: 0.36, vcf_mod: 0.04, vcf_kybd: 0.70,
+        vca_mode: 0, env_a: 0.06, env_d: 0.45, env_s: 0.72, env_r: 0.40,
+        lfo_rate: 0.38, lfo_wave: 0, vco_mod: 0.05,
+        portamento: 0.14, analog_age: 0.30, output_gain: 0.64,
+    }
+}
+
+// ============================================================================
+// Default Profiles & Truthful Per-Block Provenance
+// ============================================================================
+
+/// Default SH-101 component-model profile (4x oversampled IR3109, vintage tolerance enabled).
+pub fn sh101_default_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .Legacy,
+        unit_seed: 0x5348313031524556u64,
+        model_version: 1,
+        trim_id: 0,
+        oversample: 4,
+        temp_kelvin: retake.instruments.circuit.T_NOMINAL,
+        tolerance_scale: 1.0,
+        noise_enabled: true,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+/// Clean nominal bench profile: zero component spread, noise disabled, exact nominal SI parts.
+pub fn sh101_nominal_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        tolerance_scale: 0.0,
+        noise_enabled: false,
+        ..sh101_default_profile()
+    }
+}
+
+/// Truthful per-block provenance ledger for the SH-101 signal chain.
+pub fn sh101_block_tags() -> Vec<retake.instruments.circuit.BlockTag> {
+    [
+        retake.instruments.circuit.BlockTag.new(
+            "vco_cem3340",
+            .CircuitDerived,
+            "CEM3340 timing current law (C44=1000pF, Vcc=+15V), PolyBLEP sawtooth + flyback, comparator PWM; hardware specimen unverified",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "sub_cd4013_divider",
+            .CircuitDerived,
+            "CD4013BE rising-edge divide-by-2 (-1 oct sq), divide-by-4 (-2 oct sq), diode-AND -2 oct 25% pulse; hardware specimen unverified",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "source_mixer_ic17",
+            .Approximation,
+            "M5218L summing topology (circuit-derived) with asymmetric soft saturation & optional vintage slider bleed (approximation)",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "vcf_ir3109_quad_ota",
+            .CircuitDerived,
+            "4x220pF coupled OTA ladder, gamma=1/48, instant BA662 resonance loop solved via 4x4 damped Newton; IC saturation approximated, hardware unverified",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "vca_ba662a",
+            .CircuitDerived,
+            "BA662A OTA VCA differential headroom with independent ENV and fast RC GATE control paths; hardware unverified",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "adsr_rc_and_lfo",
+            .Approximation,
+            "Discrete/CMOS exponential RC ADSR (1.25x attack rail, GATE/LFO trig) and 4-wave modulator (Tri/Sq/S&H/Noise)",
+        ),
+    ]
+}
+
+// ============================================================================
+// Circuit Block 1: CEM3340 VCO + CD4013BE Sub-Oscillator + Avalanche Noise
+// ============================================================================
+
+/// CEM3340 datasheet timing law: `f_osc = (3 * I_freq) / (2 * V_cc * C_t)`.
+/// Returns exponential control current `I_freq` in Amps.
+@inline
+pub fn cem3340_freq_to_current(freq_hz: f64, c_timing: f64 = CEM3340_C_TIMING, v_cc: f64 = VCC_RAIL) -> f64 {
+    (2.0 * v_cc * c_timing * freq_hz) / 3.0
+}
+
+/// Inverse CEM3340 timing law: converts `I_freq` (Amps) back to frequency in Hz.
+@inline
+pub fn cem3340_current_to_freq(i_freq: f64, c_timing: f64 = CEM3340_C_TIMING, v_cc: f64 = VCC_RAIL) -> f64 {
+    (3.0 * i_freq) / std.f64.max(2.0 * v_cc * c_timing, 1.0e-18)
+}
+
+/// Outputs of the SH-101 VCO & sub-oscillator block in Volts (AC-coupled, ~2.0 V peak nominal).
+@derive(Copy)
+pub struct Sh101VcoOut {
+    pub saw_v: f64 = 0.0,
+    pub pulse_v: f64 = 0.0,
+    pub sub_v: f64 = 0.0,
+    pub noise_v: f64 = 0.0,
+    pub i_freq_a: f64 = 0.0,
+}
+
+/// CEM3340 VCO + CD4013BE dual flip-flop sub-oscillator + avalanche white noise source.
+/// [Provenance: Circuit-derived (VCO & CD4013) / Approximation (noise spectrum)]
+@derive(Copy)
+pub struct Sh101Cem3340Vco {
+    pub c_timing: f64 = CEM3340_C_TIMING,
+    pub phase: f64 = 0.0,
+    /// CD4013BE flip-flop 1 state (divide-by-2: toggles on every VCO reset)
+    pub ff1: bool = false,
+    /// CD4013BE flip-flop 2 state (divide-by-4: toggles on falling edge of ff1)
+    pub ff2: bool = false,
+    pub saw_lp: f64 = 0.0,
+    pub saw_coeff: f64 = 0.9,
+    pub sub_lp: f64 = 0.0,
+    pub sub_coeff: f64 = 0.85,
+    pub sub_dc: retake.instruments.DcBlocker,
+    pub noise_lp: f64 = 0.0,
+    pub noise_coeff: f64 = 0.75,
+    pub noise_rng: retake.engine.Rng,
+    pub noise_enabled: bool = true,
+}
+
+pub fn Sh101Cem3340Vco.new(
+    profile: retake.instruments.circuit.ModelProfile,
+    event_seed: u64,
+    tol_eff: f64,
+) -> Sh101Cem3340Vco {
+    let phase_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(event_seed, 0, 1))
+    let p0 = if profile.tolerance_scale > 0.0 { phase_rng.unit() } else { 0.0 }
+    let c_t = CEM3340_C_TIMING * retake.instruments.circuit.component_spread(
+        profile.unit_seed, 0, COMP_VCO_CAP, 0.015, tol_eff,
+    )
+    let noise_rng = retake.engine.Rng.new(
+        retake.instruments.circuit.noise_stream_seed(profile.unit_seed, event_seed, STREAM_VCO_NOISE),
+    )
+    // CEM3340 finite saw flyback (~18 kHz), CD4013 sub buffer (~14 kHz), noise LPF (< 11 kHz)
+    let saw_c = 1.0 - (-retake.instruments.TAU * 18000.0 * retake.instruments.INV_RATE).exp()
+    let sub_c = 1.0 - (-retake.instruments.TAU * 14000.0 * retake.instruments.INV_RATE).exp()
+    let noi_c = 1.0 - (-retake.instruments.TAU * 10500.0 * retake.instruments.INV_RATE).exp()
+    Sh101Cem3340Vco {
+        c_timing: c_t,
+        phase: p0,
+        ff1: false,
+        ff2: false,
+        saw_coeff: saw_c,
+        sub_coeff: sub_c,
+        sub_dc: retake.instruments.DcBlocker.new(12.0),
+        noise_coeff: noi_c,
+        noise_rng,
+        noise_enabled: profile.noise_enabled,
+    }
+}
+
+/// Advances one 48 kHz sample of the CEM3340 VCO, CD4013BE sub-divider, and noise source.
+/// `sub_mode`: 0 = -1 oct square, 1 = -2 oct square, 2 = -2 oct 25% pulse.
+@inline
+pub fn Sh101Cem3340Vco.tick(mut v: Sh101Cem3340Vco, freq_hz: f64, pulse_width: f64, sub_mode: i64) -> Sh101VcoOut {
+    let f_target = std.f64.clamp(freq_hz, 4.0, 20000.0)
+    // Convert target frequency to CEM3340 control current I_freq, then integrate with actual C44
+    let i_freq = cem3340_freq_to_current(f_target, CEM3340_C_TIMING, VCC_RAIL)
+    let f_actual = std.f64.clamp(cem3340_current_to_freq(i_freq, v.c_timing, VCC_RAIL), 4.0, 20000.0)
+    let dt = f_actual * retake.instruments.INV_RATE
+    let pw = std.f64.clamp(pulse_width, 0.05, 0.50)
+
+    v.phase += dt
+    if v.phase >= 1.0 {
+        v.phase -= 1.0
+        v.ff1 = !v.ff1
+        if !v.ff1 {
+            v.ff2 = !v.ff2
+        }
+    }
+
+    // 1. CEM3340 Sawtooth (PolyBLEP + subtle finite flyback smoothing)
+    let saw_raw = 2.0 * v.phase - 1.0 - retake.instruments.poly_blep(v.phase, dt)
+    v.saw_lp = retake.instruments.flush_denormal(v.saw_lp + v.saw_coeff * (saw_raw - v.saw_lp))
+    let saw_v = v.saw_lp * NOMINAL_AUDIO_VOLTS
+
+    // 2. CEM3340 Variable-Width Pulse Comparator (DC-compensated AC-coupled output)
+    let p_raw = if v.phase < pw { 1.0 } else { -1.0 }
+    let p_rise = p_raw + retake.instruments.poly_blep(v.phase, dt)
+    let p_fall = retake.instruments.wrap_phase(v.phase - pw)
+    let pulse_norm = p_rise - retake.instruments.poly_blep(p_fall, dt) - (2.0 * pw - 1.0)
+    let pulse_v = pulse_norm * NOMINAL_AUDIO_VOLTS
+
+    // 3. CD4013BE Phase-Locked Sub-Oscillator Divider
+    // Sub-1 phase in [0, 1): 0..0.5 when ff1==false, 0.5..1.0 when ff1==true
+    let sub1_phase = 0.5 * v.phase + (if v.ff1 { 0.5 } else { 0.0 })
+    let sub1_dt = 0.5 * dt
+    // Sub-2 phase in [0, 1): 4 quadrants across (ff2, ff1)
+    let quad: f64 = if !v.ff2 && !v.ff1 {
+        0.0
+    } else if !v.ff2 && v.ff1 {
+        0.25
+    } else if v.ff2 && !v.ff1 {
+        0.50
+    } else {
+        0.75
+    }
+    let sub2_phase = 0.25 * v.phase + quad
+    let sub2_dt = 0.25 * dt
+
+    let sub_norm: f64 = if sub_mode == 0 {
+        // -1 octave 50% square
+        let raw_s = if sub1_phase < 0.5 { 1.0 } else { -1.0 }
+        let s_r = raw_s + retake.instruments.poly_blep(sub1_phase, sub1_dt)
+        let s_f = retake.instruments.wrap_phase(sub1_phase - 0.5)
+        s_r - retake.instruments.poly_blep(s_f, sub1_dt)
+    } else if sub_mode == 1 {
+        // -2 octave 50% square
+        let raw_s = if sub2_phase < 0.5 { 1.0 } else { -1.0 }
+        let s_r = raw_s + retake.instruments.poly_blep(sub2_phase, sub2_dt)
+        let s_f = retake.instruments.wrap_phase(sub2_phase - 0.5)
+        s_r - retake.instruments.poly_blep(s_f, sub2_dt)
+    } else {
+        // -2 octave 25% pulse (FF1 AND FF2 -> high on [0, 0.25), low on [0.25, 1.0))
+        let raw_s = if sub2_phase < 0.25 { 1.0 } else { -1.0 }
+        let s_r = raw_s + retake.instruments.poly_blep(sub2_phase, sub2_dt)
+        let s_f = retake.instruments.wrap_phase(sub2_phase - 0.25)
+        // Remove -0.5 DC mean of 25% pulse via analytic offset + AC coupling
+        (s_r - retake.instruments.poly_blep(s_f, sub2_dt)) + 0.5
+    }
+    v.sub_lp = retake.instruments.flush_denormal(v.sub_lp + v.sub_coeff * (sub_norm - v.sub_lp))
+    let sub_v = v.sub_dc.process(v.sub_lp) * NOMINAL_AUDIO_VOLTS
+
+    // 4. Independent Avalanche White Noise (band-limited < 11 kHz)
+    let noise_v: f64 = if v.noise_enabled {
+        let w = v.noise_rng.noise()
+        v.noise_lp = retake.instruments.flush_denormal(v.noise_lp + v.noise_coeff * (w - v.noise_lp))
+        v.noise_lp * NOMINAL_AUDIO_VOLTS
+    } else {
+        0.0
+    }
+
+    Sh101VcoOut { saw_v, pulse_v, sub_v, noise_v, i_freq_a: i_freq }
+}
+
+// ============================================================================
+// Circuit Block 2: IC17 Source Mixer (Op-Amp Summing + Soft Saturation + Bleed)
+// ============================================================================
+
+/// SH-101 Source Mixer (IC17 M5218L summing bus into IR3109 VCF input).
+/// Models virtual-ground summing of Pulse, Saw, Sub, and Noise sliders, subtle slider
+/// bleed in vintage mode (0.0 in nominal mode), and asymmetric soft overload when
+/// multiple sources are pushed high simultaneously.
+/// [Provenance: Circuit-derived (summing topology) / Approximation (saturation & bleed)]
+@derive(Copy)
+pub struct Sh101SourceMixer {
+    pub bleed: f64 = 0.0,
+    pub sat_headroom_v: f64 = 3.2,
+    pub asym: f64 = 0.035,
+}
+
+pub fn Sh101SourceMixer.new(profile: retake.instruments.circuit.ModelProfile, tol_eff: f64) -> Sh101SourceMixer {
+    let b = if tol_eff > 0.0 {
+        0.0025 * retake.instruments.circuit.component_spread(profile.unit_seed, 0, COMP_MIX_BLEED, 0.3, tol_eff)
+    } else {
+        0.0
+    }
+    Sh101SourceMixer { bleed: b, sat_headroom_v: 3.2, asym: 0.035 }
+}
+
+@inline
+pub fn Sh101SourceMixer.process(
+    m: Sh101SourceMixer,
+    vco: Sh101VcoOut,
+    lvl_pulse: f64,
+    lvl_saw: f64,
+    lvl_sub: f64,
+    lvl_noise: f64,
+) -> f64 {
+    let gp = std.f64.clamp(lvl_pulse, 0.0, 1.0)
+    let gs = std.f64.clamp(lvl_saw, 0.0, 1.0)
+    let gb = std.f64.clamp(lvl_sub, 0.0, 1.0)
+    let gn = std.f64.clamp(lvl_noise, 0.0, 1.0)
+
+    // Subtle analog fader bleed when vintage tolerance > 0 (exact 0 in nominal mode)
+    let raw_v = 0.48 * (
+        vco.pulse_v * (gp + m.bleed)
+        + vco.saw_v * (gs + m.bleed)
+        + vco.sub_v * (gb + m.bleed * 0.5)
+        + vco.noise_v * gn * 0.85
+    )
+
+    // Op-amp / OTA input bus soft saturation with subtle even-harmonic asymmetry
+    let inv_h = 1.0 / m.sat_headroom_v
+    let (t, _) = retake.instruments.circuit.tanh_sech2(raw_v * inv_h)
+    let shaped = t + m.asym * t * t * (1.0 - t.abs())
+    m.sat_headroom_v * shaped
+}
+
+// ============================================================================
+// Circuit Block 3: IC18 Roland IR3109 Quad-OTA 4-Pole 24 dB/oct VCF
+// ============================================================================
+
+/// Four-capacitor reactive state for the IR3109 4-pole OTA ladder.
+@derive(Copy)
+pub struct Sh101Ir3109Caps {
+    pub c0: retake.instruments.circuit.CapCompanion,
+    pub c1: retake.instruments.circuit.CapCompanion,
+    pub c2: retake.instruments.circuit.CapCompanion,
+    pub c3: retake.instruments.circuit.CapCompanion,
+}
+
+/// Computes the IR3109 OTA control current `I_abc` (Amps) for small-signal cutoff `fc_hz`:
+///   `f_c = (gamma_ota * I_abc) / (4 * pi * V_T * C_p)`
+///   => `I_abc = (4 * pi * V_T * C_p * f_c) / gamma_ota`
+@inline
+pub fn ir3109_bias_current(fc_hz: f64, c_p: f64, gamma_ota: f64, v_t: f64) -> f64 {
+    (4.0 * retake.instruments.PI * v_t * c_p * fc_hz) / std.f64.max(gamma_ota, 1.0e-6)
+}
+
+/// Roland SH-101 IR3109 Quad-OTA 4-Pole 24 dB/oct Low-Pass Filter with instantaneous
+/// resonance feedback loop, solved in SI units via `retake.instruments.circuit` damped
+/// Newton-Raphson (`solve_dc_op` & `solve_transient_step`) and 4x `RateConverter`.
+/// [Provenance: Circuit-derived (topology & OTA physics) / Approximation (IC saturation)]
+@derive(Copy)
+pub struct Sh101Ir3109Vcf {
+    pub caps: Sh101Ir3109Caps,
+    pub v_nodes: retake.instruments.circuit.NodeVec,
+    pub v_dc: retake.instruments.circuit.NodeVec,
+    pub guard: retake.instruments.circuit.SafeOutputGuard,
+    pub stats: retake.instruments.circuit.SolverStats,
+    pub rc: retake.instruments.circuit.RateConverter,
+    pub v_t: f64,
+    pub gamma_ota: f64 = IR3109_GAMMA_OTA,
+    pub fb_sat_v: f64 = 0.65,
+    pub k_res: f64 = 0.0,
+    pub g_buf: f64 = 1.0e-9,
+    pub v_os0: f64 = 0.0,
+    pub v_os1: f64 = 0.0,
+    pub v_os2: f64 = 0.0,
+    pub v_os3: f64 = 0.0,
+    pub prev_cutoff_hz: f64 = 1000.0,
+    pub prev_in_v: f64 = 0.0,
+    pub thermal_rng: retake.engine.Rng,
+    pub noise_enabled: bool = true,
+}
+
+pub fn Sh101Ir3109Vcf.new(
+    profile: retake.instruments.circuit.ModelProfile,
+    event_seed: u64,
+    res01: f64,
+    init_cutoff_hz: f64 = 1000.0,
+) -> Sh101Ir3109Vcf {
+    let tol = profile.tolerance_scale
+    let u = profile.unit_seed
+    let c0 = IR3109_C_POLE * retake.instruments.circuit.component_spread(u, 0, COMP_VCF_CAP0, 0.02, tol)
+    let c1 = IR3109_C_POLE * retake.instruments.circuit.component_spread(u, 0, COMP_VCF_CAP1, 0.02, tol)
+    let c2 = IR3109_C_POLE * retake.instruments.circuit.component_spread(u, 0, COMP_VCF_CAP2, 0.02, tol)
+    let c3 = IR3109_C_POLE * retake.instruments.circuit.component_spread(u, 0, COMP_VCF_CAP3, 0.02, tol)
+
+    let os0 = retake.instruments.circuit.component_offset(u, 0, COMP_VCF_OS0, 0.0008, tol)
+    let os1 = retake.instruments.circuit.component_offset(u, 0, COMP_VCF_OS1, 0.0008, tol)
+    let os2 = retake.instruments.circuit.component_offset(u, 0, COMP_VCF_OS2, 0.0008, tol)
+    let os3 = retake.instruments.circuit.component_offset(u, 0, COMP_VCF_OS3, 0.0008, tol)
+
+    let r_off = retake.instruments.circuit.component_offset(u, 0, COMP_VCF_RES, 0.012, tol)
+    let r = std.f64.clamp(res01 + r_off, 0.0, 1.0)
+    // Linear self-oscillation onset (k_res = 4.0) near res01 ~= 0.89, reaching ~4.48 at max.
+    let k_res = 4.48 * std.f64.pow(r, 0.94)
+
+    let dc_zero = retake.instruments.circuit.NodeVec.zero(4)
+    let os_fac = std.num.max(profile.oversample, 2)
+    let vcf = Sh101Ir3109Vcf {
+        caps: Sh101Ir3109Caps {
+            c0: retake.instruments.circuit.CapCompanion.new(c0, 0.0),
+            c1: retake.instruments.circuit.CapCompanion.new(c1, 0.0),
+            c2: retake.instruments.circuit.CapCompanion.new(c2, 0.0),
+            c3: retake.instruments.circuit.CapCompanion.new(c3, 0.0),
+        },
+        v_nodes: dc_zero,
+        v_dc: dc_zero,
+        guard: retake.instruments.circuit.SafeOutputGuard.new(dc_zero),
+        stats: retake.instruments.circuit.SolverStats {},
+        rc: retake.instruments.circuit.RateConverter.new(os_fac),
+        v_t: retake.instruments.circuit.thermal_voltage(profile.temp_kelvin),
+        k_res,
+        v_os0: os0,
+        v_os1: os1,
+        v_os2: os2,
+        v_os3: os3,
+        prev_cutoff_hz: std.f64.clamp(init_cutoff_hz, 10.0, 22000.0),
+        thermal_rng: retake.engine.Rng.new(
+            retake.instruments.circuit.noise_stream_seed(u, event_seed, STREAM_VCF_THERMAL),
+        ),
+        noise_enabled: profile.noise_enabled,
+    }
+    let _ = vcf.solve_dc(0.0, init_cutoff_hz)
+    vcf
+}
+
+@inline
+priv fn ir3109_eval_kcl(
+    cs: Sh101Ir3109Caps,
+    xv: retake.instruments.circuit.NodeVec,
+    v_in: f64,
+    i_abc: f64,
+    k_res: f64,
+    gamma: f64,
+    v_t: f64,
+    fb_v: f64,
+    g_buf: f64,
+    os0: f64,
+    os1: f64,
+    os2: f64,
+    os3: f64,
+    h_dt: f64,
+    is_dc: bool,
+) -> retake.instruments.circuit.ResidualEval {
+    let v0 = xv.v[0]
+    let v1 = xv.v[1]
+    let v2 = xv.v[2]
+    let v3 = xv.v[3]
+    if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() || !v3.is_finite() {
+        return retake.instruments.circuit.ResidualEval {
+            res: retake.instruments.circuit.NodeVec.zero(4),
+            jac: retake.instruments.circuit.Jacobian.zero(4),
+            ok: false,
+        }
+    }
+
+    let inv_fb = 1.0 / fb_v
+    let (fb_t, fb_s2) = retake.instruments.circuit.tanh_sech2(v3 * inv_fb)
+    let u0 = v_in - k_res * fb_v * fb_t
+    let du0_dv3 = -k_res * fb_s2
+
+    let ota0 = retake.instruments.circuit.ota_iv(gamma * (u0 - v0), retake.instruments.circuit.OtaParams { i_abc, n: 1.0, v_t, v_os: os0 })
+    let ota1 = retake.instruments.circuit.ota_iv(gamma * (v0 - v1), retake.instruments.circuit.OtaParams { i_abc, n: 1.0, v_t, v_os: os1 })
+    let ota2 = retake.instruments.circuit.ota_iv(gamma * (v1 - v2), retake.instruments.circuit.OtaParams { i_abc, n: 1.0, v_t, v_os: os2 })
+    let ota3 = retake.instruments.circuit.ota_iv(gamma * (v2 - v3), retake.instruments.circuit.OtaParams { i_abc, n: 1.0, v_t, v_os: os3 })
+
+    let gm0 = ota0.g * gamma
+    let gm1 = ota1.g * gamma
+    let gm2 = ota2.g * gamma
+    let gm3 = ota3.g * gamma
+
+    let ic0 = if is_dc { retake.instruments.circuit.IV {} } else { cs.c0.eval(v0, h_dt) }
+    let ic1 = if is_dc { retake.instruments.circuit.IV {} } else { cs.c1.eval(v1, h_dt) }
+    let ic2 = if is_dc { retake.instruments.circuit.IV {} } else { cs.c2.eval(v2, h_dt) }
+    let ic3 = if is_dc { retake.instruments.circuit.IV {} } else { cs.c3.eval(v3, h_dt) }
+
+    let res = retake.instruments.circuit.NodeVec.from_4(
+        ic0.i + g_buf * v0 - ota0.i,
+        ic1.i + g_buf * v1 - ota1.i,
+        ic2.i + g_buf * v2 - ota2.i,
+        ic3.i + g_buf * v3 - ota3.i,
+    )
+
+    let jac = retake.instruments.circuit.Jacobian.zero(4)
+    jac.set(0, 0, ic0.g + g_buf + gm0)
+    jac.set(0, 3, -gm0 * du0_dv3)
+    jac.set(1, 0, -gm1)
+    jac.set(1, 1, ic1.g + g_buf + gm1)
+    jac.set(2, 1, -gm2)
+    jac.set(2, 2, ic2.g + g_buf + gm2)
+    jac.set(3, 2, -gm3)
+    jac.set(3, 3, ic3.g + g_buf + gm3)
+
+    retake.instruments.circuit.ResidualEval { res, jac, ok: true }
+}
+
+/// Solves the 4-node DC operating point (`G_C = 0, i_C = 0`) and initializes all 4 capacitors.
+pub fn Sh101Ir3109Vcf.solve_dc(mut v: Sh101Ir3109Vcf, v_in_dc: f64, cutoff_hz: f64) -> retake.instruments.circuit.NodeVec {
+    let fc = std.f64.clamp(cutoff_hz, 10.0, 22000.0)
+    let c_avg = 0.25 * (v.caps.c0.c + v.caps.c1.c + v.caps.c2.c + v.caps.c3.c)
+    let i_abc = ir3109_bias_current(fc, c_avg, v.gamma_ota, v.v_t)
+    let cs_dummy = v.caps
+    let k_res = v.k_res
+    let gamma = v.gamma_ota
+    let vt = v.v_t
+    let fb_v = v.fb_sat_v
+    let gb = v.g_buf
+    let os0 = v.v_os0
+    let os1 = v.v_os1
+    let os2 = v.v_os2
+    let os3 = v.v_os3
+
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        v_scale: 1.0,
+        i_scale: std.f64.max(i_abc, 1.0e-7),
+        tol: 1.0e-10,
+        step_tol: 1.0e-10,
+        max_step_v: 2.0,
+    }
+    let dc = retake.instruments.circuit.solve_dc_op(
+        retake.instruments.circuit.NodeVec.from_4(v_in_dc, v_in_dc, v_in_dc, v_in_dc),
+        cfg,
+        { xv => ir3109_eval_kcl(cs_dummy, xv, v_in_dc, i_abc, k_res, gamma, vt, fb_v, gb, os0, os1, os2, os3, 1.0, true) },
+    )
+    v.v_dc = dc.x
+    v.v_nodes = dc.x
+    v.caps = Sh101Ir3109Caps {
+        c0: retake.instruments.circuit.CapCompanion.new(v.caps.c0.c, dc.x.v[0]),
+        c1: retake.instruments.circuit.CapCompanion.new(v.caps.c1.c, dc.x.v[1]),
+        c2: retake.instruments.circuit.CapCompanion.new(v.caps.c2.c, dc.x.v[2]),
+        c3: retake.instruments.circuit.CapCompanion.new(v.caps.c3.c, dc.x.v[3]),
+    }
+    v.guard = retake.instruments.circuit.SafeOutputGuard.new(dc.x)
+    v.prev_in_v = v_in_dc
+    dc.x
+}
+
+/// Steps the coupled 4-pole IR3109 directly by `dt` seconds (Volts in -> AC-referenced Volts out).
+pub fn Sh101Ir3109Vcf.step_dt(mut v: Sh101Ir3109Vcf, v_prev: f64, v_curr: f64, cutoff_hz: f64, dt: f64) -> f64 {
+    let os_rate = 1.0 / dt
+    let fc = std.f64.clamp(cutoff_hz, 8.0, std.f64.min(22000.0, 0.38 * os_rate))
+    let c_avg = 0.25 * (v.caps.c0.c + v.caps.c1.c + v.caps.c2.c + v.caps.c3.c)
+    let i_abc = ir3109_bias_current(fc, c_avg, v.gamma_ota, v.v_t)
+    let k_res = v.k_res
+    let gamma = v.gamma_ota
+    let vt = v.v_t
+    let fb_v = v.fb_sat_v
+    let gb = v.g_buf
+    let os0 = v.v_os0
+    let os1 = v.v_os1
+    let os2 = v.v_os2
+    let os3 = v.v_os3
+
+    let therm = if v.noise_enabled { 4.0e-6 * v.thermal_rng.noise() } else { 0.0 }
+    let cfg = retake.instruments.circuit.NewtonConfig {
+        max_iters: 8,
+        v_scale: 1.0,
+        i_scale: std.f64.max(i_abc, 1.0e-7),
+        tol: 1.0e-9,
+        step_tol: 1.0e-9,
+        max_step_v: 4.0,
+    }
+
+    let step = retake.instruments.circuit.solve_transient_step(
+        v.caps,
+        v.v_nodes,
+        dt,
+        v_curr,
+        cfg,
+        mut v.stats,
+        mut v.guard,
+        { cs, xv, h_dt, frac =>
+            let vin = v_prev + (v_curr - v_prev) * frac + therm
+            ir3109_eval_kcl(cs, xv, vin, i_abc, k_res, gamma, vt, fb_v, gb, os0, os1, os2, os3, h_dt, false)
+        },
+        { cs, xv, h_dt =>
+            let next = cs
+            next.c0.commit(xv.v[0], h_dt)
+            next.c1.commit(xv.v[1], h_dt)
+            next.c2.commit(xv.v[2], h_dt)
+            next.c3.commit(xv.v[3], h_dt)
+            next
+        },
+        { cs => cs },
+    )
+
+    v.caps = step.state
+    v.v_nodes = step.x
+    (step.x.v[3] - v.v_dc.v[3]) * step.fade_gain
+}
+
+/// Processes one host-rate (48 kHz) sample in Volts through the oversampled IR3109 VCF.
+pub fn Sh101Ir3109Vcf.tick(mut v: Sh101Ir3109Vcf, x_v: f64, cutoff_hz: f64) -> f64 {
+    let fac = v.rc.factor
+    let dt = v.rc.step_dt(retake.instruments.RATE)
+    let up = v.rc.upsample_into(x_v)
+    let out: [f64; 8] = [0.0; 8]
+    let fc0 = v.prev_cutoff_hz
+    let prev_s = v.prev_in_v
+
+    for k in 0..fac {
+        let fc_k = retake.instruments.circuit.interp_control(fc0, cutoff_hz, k, fac)
+        let cur_s = up[k]
+        out[k] = v.step_dt(prev_s, cur_s, fc_k, dt)
+        prev_s = cur_s
+    }
+
+    v.prev_in_v = prev_s
+    v.prev_cutoff_hz = cutoff_hz
+    v.rc.decimate_from(out)
+}
+
+// ============================================================================
+// Circuit Block 4: Discrete/CMOS RC ADSR & BA662A VCA + Gate Path
+// ============================================================================
+
+pub fn slider_to_attack_sec(s: f64) -> f64 {
+    0.0010 * std.f64.pow(3000.0, std.f64.clamp(s, 0.0, 1.0))
+}
+
+pub fn slider_to_decay_sec(s: f64) -> f64 {
+    0.0020 * std.f64.pow(5000.0, std.f64.clamp(s, 0.0, 1.0))
+}
+
+/// SH-101 discrete/CMOS exponential RC ADSR envelope generator.
+/// Charges toward a 1.25x overshoot rail on Attack (tripping at 1.0), decays exponentially
+/// toward Sustain, and releases exponentially to 0.0. Supports partial-charge retriggering.
+/// [Provenance: Approximation]
+@derive(Copy)
+pub struct Sh101Adsr {
+    /// 0 = Attack, 1 = Decay, 2 = Sustain, 3 = Release, 4 = Idle
+    pub stage: i64 = 0,
+    pub v_cap: f64 = 0.0,
+    pub att_coeff: f64 = 0.1,
+    pub dec_coeff: f64 = 0.01,
+    pub rel_coeff: f64 = 0.01,
+    pub sustain: f64 = 0.45,
+    pub prev_gate: bool = false,
+}
+
+pub fn Sh101Adsr.new(a_s: f64, d_s: f64, s_lvl: f64, r_s: f64, time_scale: f64 = 1.0) -> Sh101Adsr {
+    let sc = std.f64.clamp(time_scale, 0.5, 1.8)
+    let a_sec = std.f64.max(0.0005, slider_to_attack_sec(a_s) * sc)
+    let d_sec = std.f64.max(0.001, slider_to_decay_sec(d_s) * sc)
+    let r_sec = std.f64.max(0.001, slider_to_decay_sec(r_s) * sc)
+    // ln(1.25 / 0.25) = ln(5) = 1.6094379124341003
+    Sh101Adsr {
+        stage: 0,
+        v_cap: 0.0,
+        att_coeff: 1.0 - (-1.6094379124341003 / (a_sec * retake.instruments.RATE)).exp(),
+        dec_coeff: 1.0 - (-4.605170185988092 / (d_sec * retake.instruments.RATE)).exp(),
+        rel_coeff: 1.0 - (-4.605170185988092 / (r_sec * retake.instruments.RATE)).exp(),
+        sustain: std.f64.clamp(s_lvl, 0.0, 1.0),
+        prev_gate: false,
+    }
+}
+
+/// Retriggers the ADSR from its current capacitor charge (e.g. LFO trigger mode).
+@inline
+pub fn Sh101Adsr.retrigger(mut e: Sh101Adsr) {
+    e.stage = 0
+}
+
+@inline
+pub fn Sh101Adsr.tick(mut e: Sh101Adsr, gate_open: bool, ext_retrig: bool = false) -> f64 {
+    if (gate_open && !e.prev_gate) || (gate_open && ext_retrig) {
+        e.stage = 0
+    } else if !gate_open && e.stage < 3 {
+        e.stage = 3
+    }
+    e.prev_gate = gate_open
+
+    if e.stage == 0 {
+        e.v_cap += e.att_coeff * (1.25 - e.v_cap)
+        if e.v_cap >= 1.0 {
+            e.v_cap = 1.0
+            e.stage = 1
+        }
+    } else if e.stage == 1 {
+        e.v_cap += e.dec_coeff * (e.sustain - e.v_cap)
+        if (e.v_cap - e.sustain).abs() < 1.0e-5 {
+            e.v_cap = e.sustain
+            e.stage = 2
+        }
+    } else if e.stage == 2 {
+        e.v_cap = e.sustain
+    } else if e.stage == 3 {
+        e.v_cap += e.rel_coeff * (0.0 - e.v_cap)
+        if e.v_cap <= 1.0e-5 {
+            e.v_cap = 0.0
+            e.stage = 4
+        }
+    } else {
+        e.v_cap = 0.0
+    }
+    e.v_cap
+}
+
+/// Hardware de-clicked RC gate path for BA662A VCA in GATE mode (~1.5 ms rise / ~3.5 ms fall).
+@derive(Copy)
+pub struct Sh101VcaGate {
+    pub v_gate: f64 = 0.0,
+    pub rise_coeff: f64 = 0.06,
+    pub fall_coeff: f64 = 0.03,
+}
+
+pub fn Sh101VcaGate.new() -> Sh101VcaGate {
+    Sh101VcaGate {
+        v_gate: 0.0,
+        rise_coeff: 1.0 - (-4.60517 / (0.0015 * retake.instruments.RATE)).exp(),
+        fall_coeff: 1.0 - (-4.60517 / (0.0035 * retake.instruments.RATE)).exp(),
+    }
+}
+
+@inline
+pub fn Sh101VcaGate.tick(mut g: Sh101VcaGate, gate_open: bool) -> f64 {
+    let target = if gate_open { 1.0 } else { 0.0 }
+    let coeff = if gate_open { g.rise_coeff } else { g.fall_coeff }
+    g.v_gate = retake.instruments.flush_denormal(g.v_gate + coeff * (target - g.v_gate))
+    g.v_gate
+}
+
+/// Roland BA662A OTA VCA stage: attenuates input voltage into the differential pair
+/// and multiplies by control current `ctrl01` (0..1) with authentic OTA headroom saturation.
+@inline
+pub fn ba662_vca_volts(v_in: f64, ctrl01: f64, v_t: f64, gain_trim: f64 = 1.0) -> f64 {
+    let c = std.f64.clamp(ctrl01, 0.0, 1.2)
+    if c <= 1.0e-9 { return 0.0 }
+    // Input divider into BA662A (~2*V_T / gamma_vca ~= 3.0 V linear headroom)
+    let v_lin = 3.0 * (v_t / retake.instruments.circuit.VT_NOMINAL)
+    let dp = retake.instruments.circuit.diff_pair_iv(v_in * (2.0 * v_t / v_lin), c * gain_trim, 1.0, v_t)
+    v_lin * dp.i_diff
+}
+
+// ============================================================================
+// Circuit Block 5: IC14 Modulator / LFO (Triangle, Square, Random S&H, Noise)
+// ============================================================================
+
+@derive(Copy)
+pub struct Sh101Lfo {
+    pub phase: f64 = 0.0,
+    pub rate_hz: f64 = 2.0,
+    pub wave: i64 = 0,
+    pub sh_held: f64 = 0.0,
+    pub rng: retake.engine.Rng,
+}
+
+pub fn Sh101Lfo.new(rate01: f64, wave: i64, seed: u64) -> Sh101Lfo {
+    let rng = retake.engine.Rng.new(seed)
+    let sh0 = rng.noise()
+    Sh101Lfo {
+        phase: 0.0,
+        rate_hz: 0.15 * std.f64.pow(200.0, std.f64.clamp(rate01, 0.0, 1.0)),
+        wave: std.num.clamp(wave, 0, 3),
+        sh_held: sh0,
+        rng,
+    }
+}
+
+/// Advances one sample and returns `(lfo_val_in_minus1_to_1, rising_clock_edge)`.
+@inline
+pub fn Sh101Lfo.tick(mut l: Sh101Lfo) -> (f64, bool) {
+    let prev_p = l.phase
+    l.phase += l.rate_hz * retake.instruments.INV_RATE
+    let wrapped = l.phase >= 1.0
+    if wrapped {
+        l.phase -= l.phase.floor()
+        l.sh_held = l.rng.noise()
+    }
+    let val: f64 = if l.wave == 0 {
+        // Classic SH-101 triangle
+        let tri = if l.phase < 0.5 { 4.0 * l.phase - 1.0 } else { 3.0 - 4.0 * l.phase }
+        tri - 0.03 * tri * tri * tri
+    } else if l.wave == 1 {
+        // Square
+        if l.phase < 0.5 { 1.0 } else { -1.0 }
+    } else if l.wave == 2 {
+        // Random Sample & Hold
+        l.sh_held
+    } else {
+        // Continuous random noise
+        l.rng.noise()
+    }
+    let _ = prev_p
+    (val, wrapped)
+}
+
+// ============================================================================
+// Full SH-101 Engine Render (`render_model`, `play_model`, `play`)
+// ============================================================================
+
+priv fn copy_traces(src: retake.engine.Sound, mut dst: retake.engine.Sound) {
+    for ti in 0..src.traces.len() {
+        let tr = src.traces[ti]
+        dst.traces.push(retake.engine.Trace {
+            name: tr.name.clone(),
+            unit: tr.unit.clone(),
+            chord_note: tr.chord_note,
+            frames: tr.frames.clone(),
+            values: tr.values.clone(),
+        })
+    }
+}
+
+/// Full component-model render of the Roland SH-101 returning both unprocessed `raw`
+/// hardware audio (1.0 raw unit = `NOMINAL_AUDIO_VOLTS` = 2.0 V) and Retake `hosted`
+/// audio with limiter stats, solver stats, and per-block provenance tags.
+pub fn render_model(
+    t: retake.engine.Trigger,
+    p: Sh101Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let rel_sec = if p.vca_mode == 1 {
+        0.04
+    } else {
+        std.f64.min(slider_to_decay_sec(p.env_r), 3.0)
+    }
+    let raw = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    // SH-101 is a classic monophonic synthesizer (uses primary pitch if chord passed).
+    let target_hz = pitches[0]
+    let target_midi = retake.instruments.hz_to_midi(target_hz)
+    let cur_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { target_midi }
+
+    let tol_eff = std.f64.clamp(
+        profile.tolerance_scale * (0.30 + 0.70 * std.f64.clamp(p.analog_age, 0.0, 1.0)),
+        0.0,
+        2.0,
+    )
+    let eff_prof = retake.instruments.circuit.ModelProfile { tolerance_scale: tol_eff, ..profile }
+
+    // Deterministic per-unit calibration trims (independent of note event seed)
+    let u = profile.unit_seed
+    let pitch_cal_cents = retake.instruments.circuit.component_offset(u, 0, COMP_VCO_TUNE, 1.8, tol_eff)
+    let pw_cal = retake.instruments.circuit.component_offset(u, 0, COMP_VCO_PW, 0.008, tol_eff)
+    let cut_cal_semi = retake.instruments.circuit.component_offset(u, 0, COMP_VCF_CUTOFF, 0.25, tol_eff)
+    let env_scale = retake.instruments.circuit.component_spread(u, 0, COMP_ENV_TIME, 0.045, tol_eff)
+    let vca_trim = retake.instruments.circuit.component_spread(u, 0, COMP_VCA_GAIN, 0.03, tol_eff)
+
+    let range_semi = (std.num.clamp(p.vco_range, 0, 3) - 1).to_f64() * 12.0
+    let base_cut_oct = std.f64.clamp(p.vcf_freq, 0.0, 1.0) * 10.0
+    let init_cut_hz = 16.3516 * std.f64.exp2(std.f64.clamp(base_cut_oct + ((cur_midi - 60.0) * p.vcf_kybd + cut_cal_semi) / 12.0, -0.5, 10.5))
+
+    let vco = Sh101Cem3340Vco.new(eff_prof, t.seed, tol_eff)
+    let mixer = Sh101SourceMixer.new(eff_prof, tol_eff)
+    let vcf = Sh101Ir3109Vcf.new(eff_prof, t.seed, p.vcf_res, init_cut_hz)
+    let env = Sh101Adsr.new(p.env_a, p.env_d, p.env_s, p.env_r, env_scale)
+    let vca_gate = Sh101VcaGate.new()
+    let lfo = Sh101Lfo.new(
+        p.lfo_rate,
+        p.lfo_wave,
+        retake.instruments.circuit.noise_stream_seed(u, t.seed, STREAM_LFO_RAND),
+    )
+    let out_dc = retake.instruments.DcBlocker.new(10.0)
+
+    let glide_sec = if p.portamento > 0.002 {
+        0.004 * std.f64.pow(240.0, std.f64.clamp(p.portamento, 0.0, 1.0))
+    } else if t.from_hz > 0.0 {
+        0.075
+    } else {
+        0.0
+    }
+    let glide_coeff = if glide_sec > 0.0 {
+        1.0 - (-1.0 / (glide_sec * retake.instruments.RATE)).exp()
+    } else {
+        1.0
+    }
+
+    let vco_mod_semi = 7.0 * p.vco_mod * p.vco_mod
+    let v_t = retake.instruments.circuit.thermal_voltage(profile.temp_kelvin)
+
+    let n_frames = raw.frames()
+    for i in 0..n_frames {
+        let s = i.to_f64() * retake.instruments.INV_RATE
+        let gate_open = s < t.gate
+
+        cur_midi += glide_coeff * (target_midi - cur_midi)
+        let (lfo_val, lfo_edge) = lfo.tick()
+        let ext_retrig = (p.env_trig_mode == 1) && lfo_edge
+
+        let env_v = env.tick(gate_open, ext_retrig)
+        let gate_v = vca_gate.tick(gate_open)
+        let vca_ctrl = if p.vca_mode == 1 { gate_v } else { env_v }
+
+        // VCO pitch & PWM
+        let eff_midi = cur_midi + range_semi + lfo_val * vco_mod_semi + pitch_cal_cents / 100.0
+        let vco_hz = retake.instruments.midi_to_hz(std.f64.clamp(eff_midi, -12.0, 140.0))
+
+        let pwm_src = if p.vco_pw_mode == 0 {
+            0.5 * (lfo_val + 1.0) * p.vco_pw
+        } else if p.vco_pw_mode == 2 {
+            env_v * p.vco_pw
+        } else {
+            p.vco_pw
+        }
+        let pw = std.f64.clamp(0.50 - 0.445 * std.f64.clamp(pwm_src, 0.0, 1.0) + pw_cal, 0.05, 0.50)
+
+        // CEM3340 VCO + CD4013BE sub-oscillator + noise -> IC17 source mixer
+        let vco_out = vco.tick(vco_hz, pw, p.sub_mode)
+        let mix_v = mixer.process(vco_out, p.mix_pulse, p.mix_saw, p.mix_sub, p.mix_noise)
+
+        // IR3109 4-pole OTA VCF (exact 1 V/oct tracking when vcf_kybd == 1.0)
+        let kybd_oct = ((cur_midi - 60.0) * std.f64.clamp(p.vcf_kybd, 0.0, 1.0) + cut_cal_semi) / 12.0
+        let env_oct = env_v * std.f64.clamp(p.vcf_env, 0.0, 1.0) * 8.0
+        let lfo_oct = lfo_val * std.f64.clamp(p.vcf_mod, 0.0, 1.0) * 4.0
+        let cutoff_hz = 16.3516 * std.f64.exp2(std.f64.clamp(base_cut_oct + kybd_oct + env_oct + lfo_oct, -0.5, 10.6))
+        let vcf_v = vcf.tick(mix_v, cutoff_hz)
+
+        // BA662A OTA VCA -> AC-coupled mono line out -> single Volts-to-sample boundary
+        let vca_v = ba662_vca_volts(vcf_v, vca_ctrl, v_t, vca_trim)
+        let line_v = out_dc.process(vca_v)
+        let raw_sample = line_v / NOMINAL_AUDIO_VOLTS
+        raw.set(i, raw_sample, raw_sample)
+
+        raw.trace("pitch", "Hz", i, vco_hz)
+        raw.trace("level", "", i, vca_ctrl * t.gain)
+        raw.trace("cutoff", "Hz", i, cutoff_hz)
+        if p.mix_pulse > 0.01 {
+            raw.trace("pwm", "", i, pw)
+        }
+    }
+
+    let host_gain = p.output_gain * t.gain
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw, host_gain, 0.0, 0.56, 0.68, profile.host_limit,
+    )
+    copy_traces(raw, mut hosted)
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: vcf.stats,
+        profile,
+        blocks: sh101_block_tags(),
+        volts_per_unit: NOMINAL_AUDIO_VOLTS,
+    }
+}
+
+/// Opt-in component-modelled entry point with explicit `ModelProfile`.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    patch: Sh101Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.engine.Sound {
+    render_model(t, patch, profile).hosted
+}
+
+/// Renders one note through the Roland SH-101 component-level engine using the default profile.
+pub fn play(t: retake.engine.Trigger, patch: Sh101Patch) -> retake.engine.Sound {
+    play_model(t, patch, sh101_default_profile())
+}

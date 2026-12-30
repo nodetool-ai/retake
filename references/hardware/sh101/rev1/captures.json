@@ -1,0 +1,71 @@
+{
+  "engine": "sh101",
+  "revision": "rev1",
+  "hardware_target": "Roland SH-101 (Main Board 052-490: CEM3340 VCO + CD4013BE Sub + IR3109 VCF + BA662A VCA)",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "notes": "No physical Roland SH-101 audio recordings or oscilloscope captures exist in this repository. All hardware capture entries remain unverified until recorded.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "source_mix_out / vca_out_line",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_sh101_circuit_ref",
+      "script": "references/hardware/offline/sh101_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Approximation",
+      "sample_rate_hz": 48000,
+      "internal_oversample_factor": 4,
+      "fixtures": [
+        "dc_operating_points_nominal_and_offset",
+        "cem3340_timing_law_and_cd4013_sub_divider",
+        "ir3109_4pole_small_signal_and_resonance_sweep",
+        "ir3109_self_oscillation_880hz_k4p35",
+        "ir3109_nonlinear_thd_across_drive_levels",
+        "adsr_rc_timing_10_90_and_peak"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "sh101_cal_vco_sub_and_vcf_sweeps",
+      "checksum": null,
+      "unit_id": "TBD_SH101_UNIT",
+      "revision": "SH-101 Main Board 052-490",
+      "tuning": "A4=440Hz (CV/Gate calibrated 1 V/oct)",
+      "patch_settings": "Isolated Saw, Pulse (PW 50%/25%/10%), Sub (-1 sq, -2 sq, -2 25% pulse), Noise; VCF cutoff & resonance sweeps including self-oscillation",
+      "stimulus": "1 V/oct stepped CV sequence + external low-level sine sweep into VCF + overdrive drive sweep",
+      "controller_timing": "1.0 s gates, 0.5 s release, 3 repeats",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized mono line input, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "sh101_val_heldout_acid_and_perc",
+      "checksum": null,
+      "unit_id": "TBD_SH101_UNIT",
+      "revision": "SH-101 Main Board 052-490",
+      "tuning": "A4=440Hz",
+      "patch_settings": "acid_bass, electro_pluck, pwm_arp, self_osc_perc (held-out control positions)",
+      "stimulus": "Held-out CV/Gate patterns + portamento glides",
+      "controller_timing": "Repeat on second day",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized mono line input",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}
