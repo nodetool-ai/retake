@@ -197,6 +197,39 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_hat_open", "instruments/drumx.blood", "hat_open", false),
         binfo("rt_tom", "instruments/drumx.blood", "tom", false),
         binfo("rt_crash", "instruments/drumx.blood", "crash", false),
+        binfo("rt_808_bd", "instruments/tr808.blood", "bd", false),
+        binfo("rt_808_bd_sub", "instruments/tr808.blood", "bd", false),
+        binfo("rt_808_sd", "instruments/tr808.blood", "sd", false),
+        binfo("rt_808_cp", "instruments/tr808.blood", "cp", false),
+        binfo("rt_808_cb", "instruments/tr808.blood", "cb", false),
+        binfo("rt_808_ch", "instruments/tr808.blood", "ch", false),
+        binfo("rt_808_oh", "instruments/tr808.blood", "oh", false),
+        binfo("rt_808_cy", "instruments/tr808.blood", "cy", false),
+        binfo("rt_606_bd", "instruments/tr606.blood", "bd", false),
+        binfo("rt_606_sd", "instruments/tr606.blood", "sd", false),
+        binfo("rt_606_ch", "instruments/tr606.blood", "ch", false),
+        binfo("rt_606_oh", "instruments/tr606.blood", "oh", false),
+        binfo("rt_606_cy", "instruments/tr606.blood", "cy", false),
+        binfo("rt_cr78_bd", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_sd", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_ch", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_metal", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_guiro", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_sdsv_bass", "instruments/sdsv.blood", "bass", false),
+        binfo("rt_sdsv_snare", "instruments/sdsv.blood", "snare", false),
+        binfo("rt_sdsv_tom_low", "instruments/sdsv.blood", "tom", false),
+        binfo("rt_sdsv_tom_mid", "instruments/sdsv.blood", "tom", false),
+        binfo("rt_sdsv_tom_high", "instruments/sdsv.blood", "tom", false),
+        binfo("rt_dr110_bd", "instruments/dr110.blood", "bd", false),
+        binfo("rt_dr110_sd", "instruments/dr110.blood", "sd", false),
+        binfo("rt_dr110_cp", "instruments/dr110.blood", "cp", false),
+        binfo("rt_dr110_ch", "instruments/dr110.blood", "ch", false),
+        binfo("rt_dr110_oh", "instruments/dr110.blood", "oh", false),
+        binfo("rt_kr55_bd", "instruments/kr55.blood", "play_bd", false),
+        binfo("rt_kr55_sd", "instruments/kr55.blood", "play_sd", false),
+        binfo("rt_kr55_tom", "instruments/kr55.blood", "play_tom", false),
+        binfo("rt_kr55_ch", "instruments/kr55.blood", "play_hihat_closed", false),
+        binfo("rt_kr55_cabasa", "instruments/kr55.blood", "play_cabasa", false),
         binfo("rt_sampler_break", "instruments/sampler.blood", "break_chop", true),
         binfo("rt_sampler_drill", "instruments/sampler.blood", "drill_snare", true),
         binfo("rt_sampler_bounce", "instruments/sampler.blood", "bouncing_ball", true),
@@ -395,6 +428,39 @@ pub fn play_builtin_with_banks(
     if s == "rt_hat_open" { return .Some(drumx.hat_open(t, drumx.hat_open_wash())) }
     if s == "rt_tom" { return .Some(drumx.tom(t, drumx.tom_mid())) }
     if s == "rt_crash" { return .Some(drumx.crash(t, drumx.crash_bronze())) }
+    if s == "rt_808_bd" { return .Some(tr808.bd(t, tr808.bd_classic())) }
+    if s == "rt_808_bd_sub" { return .Some(tr808.bd(t, tr808.bd_sub_long())) }
+    if s == "rt_808_sd" { return .Some(tr808.sd(t, tr808.sd_classic())) }
+    if s == "rt_808_cp" { return .Some(tr808.cp(t, tr808.cp_classic())) }
+    if s == "rt_808_cb" { return .Some(tr808.cb(t, tr808.cb_classic())) }
+    if s == "rt_808_ch" { return .Some(tr808.ch(t, tr808.ch_classic())) }
+    if s == "rt_808_oh" { return .Some(tr808.oh(t, tr808.oh_classic())) }
+    if s == "rt_808_cy" { return .Some(tr808.cy(t, tr808.cy_classic())) }
+    if s == "rt_606_bd" { return .Some(tr606.bd(t, tr606.bd_classic())) }
+    if s == "rt_606_sd" { return .Some(tr606.sd(t, tr606.sd_classic())) }
+    if s == "rt_606_ch" { return .Some(tr606.ch(t, tr606.ch_classic())) }
+    if s == "rt_606_oh" { return .Some(tr606.oh(t, tr606.oh_classic())) }
+    if s == "rt_606_cy" { return .Some(tr606.cy(t, tr606.cy_classic())) }
+    if s == "rt_cr78_bd" { return .Some(cr78.play_preset(t, .BassDrum)) }
+    if s == "rt_cr78_sd" { return .Some(cr78.play_preset(t, .Snare)) }
+    if s == "rt_cr78_ch" { return .Some(cr78.play_preset(t, .HiHatClosed)) }
+    if s == "rt_cr78_metal" { return .Some(cr78.play_preset(t, .MetalBeat)) }
+    if s == "rt_cr78_guiro" { return .Some(cr78.play_preset(t, .GuiroLong)) }
+    if s == "rt_sdsv_bass" { return .Some(sdsv.bass(t, sdsv.bass_80s())) }
+    if s == "rt_sdsv_snare" { return .Some(sdsv.snare(t, sdsv.snare_classic())) }
+    if s == "rt_sdsv_tom_low" { return .Some(sdsv.tom(t, sdsv.tom_low())) }
+    if s == "rt_sdsv_tom_mid" { return .Some(sdsv.tom(t, sdsv.tom_mid())) }
+    if s == "rt_sdsv_tom_high" { return .Some(sdsv.tom(t, sdsv.tom_high())) }
+    if s == "rt_dr110_bd" { return .Some(dr110.bd(t, dr110.bd_classic())) }
+    if s == "rt_dr110_sd" { return .Some(dr110.sd(t, dr110.sd_classic())) }
+    if s == "rt_dr110_cp" { return .Some(dr110.cp(t, dr110.cp_classic())) }
+    if s == "rt_dr110_ch" { return .Some(dr110.ch(t, dr110.ch_classic())) }
+    if s == "rt_dr110_oh" { return .Some(dr110.oh(t, dr110.oh_classic())) }
+    if s == "rt_kr55_bd" { return .Some(kr55.play_bd(t, kr55.bass_drum())) }
+    if s == "rt_kr55_sd" { return .Some(kr55.play_sd(t, kr55.snare())) }
+    if s == "rt_kr55_tom" { return .Some(kr55.play_tom(t, kr55.tom())) }
+    if s == "rt_kr55_ch" { return .Some(kr55.play_hihat_closed(t, kr55.hihat_closed())) }
+    if s == "rt_kr55_cabasa" { return .Some(kr55.play_cabasa(t, kr55.cabasa())) }
     if s == "rt_sampler_break" {
         return .Some(if sampler_bank is .Some(sb) { sampler.play_builtin_cached(t, sampler.SRC_BREAK, sampler.break_chop(), sb) } else { sampler.play_builtin(t, sampler.SRC_BREAK, sampler.break_chop()) })
     }

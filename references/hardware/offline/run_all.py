@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Master runner executing all 5 Retake offline hardware circuit/DSP reference scripts."""
+"""Master runner executing all 11 Retake offline hardware circuit/DSP reference scripts."""
 
 from __future__ import annotations
 
@@ -15,6 +15,12 @@ SCRIPTS = [
     ("moogx_ladder_ref.py", "Minimoog Model D Mixer + 4-Stage Ladder"),
     ("hammondx_b3_ref.py", "Hammond B-3 LC Scanner + AO-28 + Leslie 122"),
     ("dxxx_mk1_ref.py", "Yamaha DX7 Mk1 Integer OPS & 32-Algorithm Vectors"),
+    ("tr808_ref.py", "Roland TR-808 Rhythm Composer (Rev 1)"),
+    ("tr606_ref.py", "Roland TR-606 Drumatix (Rev 1, PCB 052H260)"),
+    ("cr78_ref.py", "Roland CR-78 CompuRhythm (1978, VG-11 Voice Board)"),
+    ("sdsv_ref.py", "Simmons SDS-V (1981) Analog Drum Synthesizer"),
+    ("dr110_ref.py", "Boss DR-110 Dr. Rhythm Graphic (1983)"),
+    ("kr55_ref.py", "Korg KR-55 (KLM-198) / MiniPops 7"),
 ]
 
 
