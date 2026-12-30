@@ -1,0 +1,12 @@
+node_name,reference_ground,units,dc_bias,z_in,z_out,signal_range,probe_location,blood_trace,volts_to_retake_scale,provenance_label
+vcc_analog,AGND,V,+15.0 V,N/A,<0.5 Ohm,+14.7 to +15.3 V,PSU +15 V analog rail,none,N/A,Circuit-derived
+vee_analog,AGND,V,-15.0 V,N/A,<0.5 Ohm,-15.3 to -14.7 V,PSU -15 V analog rail,none,N/A,Circuit-derived
+vdd_digital,DGND,V,+5.0 V,N/A,<0.5 Ohm,+4.85 to +5.15 V,PSU +5 V digital rail,none,N/A,Circuit-derived
+voice_clk,DGND,Hz,TTL 0..+5 V,CMOS,~100 Ohm,12 kHz to 42 kHz,Variable clock oscillator output to address counter,clock (Hz),N/A,Circuit-derived
+eprom_data,DGND,code,TTL 8-bit,CMOS,~100 Ohm,0x00 to 0xFF,EPROM D0..D7 bus into AM6070 DAC,none,8-bit mu-255,Approximation
+dac_zoh_out,AGND,V,0.0 V nominal,1.0 kOhm,<100 Ohm,-2.0 to +2.0 Vpk,AM6070 I-to-V op-amp staircase output,none,0.5 unit/V,Circuit-derived
+lpf_stage1_v1,AGND,V,0.0 V nominal,10 kOhm,1.0 kOhm,-2.0 to +2.0 Vpk,RC pre-filter junction R1/C1/R2,none,0.5 unit/V,Circuit-derived
+lpf_sk_v2,AGND,V,0.0 V nominal,10 kOhm,10 kOhm,-2.4 to +2.4 Vpk,Sallen-Key R2/R3/C2 feedback junction,none,0.5 unit/V,Circuit-derived
+lpf_out_v3,AGND,V,0.0 V nominal,high-Z (TL072),<100 Ohm,-13.5 to +13.5 V clip,Sallen-Key TL072 reconstruction LPF output,cutoff (Hz),0.5 unit/V,Circuit-derived
+hh_env_cv,AGND,V,0.0 V idle,>1 MOhm,2.2-390 kOhm,0.0 to +5.0 V,Hi-Hat RC envelope capacitor C_HH_ENV,level (composite),0.2 unit/V,Circuit-derived
+vca_out_raw,AGND,V,0.0 V (AC-coupled),N/A,~1 kOhm,-2.0 to +2.0 Vpk,Voice-card VCA output before host stage,raw Sound output,1.0 Retake sample = 2.0 Vpk,Approximation

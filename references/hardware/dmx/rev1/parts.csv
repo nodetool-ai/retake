@@ -1,0 +1,23 @@
+designator,device,nominal_value,measured_value,tolerance,temperature_c,provenance,param_status,notes
+U_PSU_POS,LM7815,+15.0 V regulator,unverified,+-2%,26.85,Circuit-derived,fixed,Main PSU positive analog rail for voice cards and mix board
+U_PSU_NEG,LM7915,-15.0 V regulator,unverified,+-2%,26.85,Circuit-derived,fixed,Main PSU negative analog rail for voice cards and mix board
+U_PSU_DIG,LM7805,+5.0 V regulator,unverified,+-2%,26.85,Circuit-derived,fixed,Digital rail for Z80A CPU, address counters, and EPROMs
+U_DAC,AM6070 / DAC-76,8-bit mu-255 companding DAC,unverified,+-0.5 LSB,26.85,Circuit-derived,fixed,Sign-magnitude 8-chord x 16-step companding current-output DAC (0..8031)
+U_EPROM,2732 / 2764,4 KB / 8 KB UV-EPROM,unverified,digital,26.85,Approximation (original tables),fixed,Stores 8-bit companded drum tables (copyrighted factory ROMs NOT shipped)
+U_CTR,CD4040 / 74LS393,12-bit binary address counter,unverified,digital,26.85,Circuit-derived,fixed,Incremented by per-voice variable sample clock to step EPROM addresses
+U_CLK,Voice-card VCO/RC clock,12 kHz - 42 kHz (25 kHz nom.),unverified,+-5%,26.85,Circuit-derived,fixed,Per-voice variable clock oscillator controlled by card Tune trimpot/slider
+U_DYN,CD4051 / R-ladder,Soft (-9.5 dB) / Med (-3.5 dB) / Loud (0 dB),unverified,+-2%,26.85,Circuit-derived,fixed,3-level discrete velocity/accent scaling network on voice-card trigger bus
+U_IV,TL072 / LF353,DAC I-to-V op-amp,unverified,+-13.5 V clip,26.85,Circuit-derived,fixed,Converts AM6070 output current to ZOH staircase voltage
+R1_LPF,Metal film resistor,1.0 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Stage-1 passive RC anti-imaging pre-filter series resistor
+C1_LPF,Polystyrene / film cap,1 / (2*pi*1.5*fc*R1),unverified,+-5%,26.85,Circuit-derived,fixed,Stage-1 passive RC anti-imaging pre-filter shunt capacitor
+R2_LPF,Metal film resistor,10.0 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Stage-2 Sallen-Key 2-pole Butterworth LPF input resistor
+R3_LPF,Metal film resistor,10.0 kOhm,unverified,+-1%,26.85,Circuit-derived,fixed,Stage-2 Sallen-Key 2-pole Butterworth LPF series resistor
+C2_LPF,Polystyrene / film cap,2*Q / (2*pi*fc*R2),unverified,+-5%,26.85,Circuit-derived,fixed,Stage-2 Sallen-Key feedback capacitor (Q = 0.7071 Butterworth)
+C3_LPF,Polystyrene / film cap,1 / (2*Q*2*pi*fc*R3),unverified,+-5%,26.85,Circuit-derived,fixed,Stage-2 Sallen-Key shunt capacitor to AGND
+U_LPF,TL072 / LF353,Unity-gain Sallen-Key buffer,unverified,+-13.5 V clip,26.85,Circuit-derived,fixed,Voice-card reconstruction filter active buffer with soft rail clipping
+U_VCA,CEM3360 / CA3080 / BJT,Voice-card analog VCA,unverified,IC lot spread,26.85,Approximation,fixed,Differential-pair OTA VCA controlling dynamic level and Hi-Hat envelope
+C_HH_ENV,Film / tantalum cap,1.0 uF,unverified,+-5%,26.85,Circuit-derived,fixed,Hi-Hat analog RC decay envelope storage capacitor
+R_HH_CL,Metal film resistor,22.0 kOhm,unverified,+-2%,26.85,Circuit-derived,fixed,Closed Hi-Hat RC discharge resistor (tau = 22.0 ms)
+R_HH_AC,Metal film resistor,42.0 kOhm,unverified,+-2%,26.85,Circuit-derived,fixed,Accent Hi-Hat RC discharge resistor (tau = 42.0 ms)
+R_HH_OP,Pot + series resistor,390.0 kOhm,unverified,+-10%,26.85,Circuit-derived,fixed,Open Hi-Hat RC discharge resistor (tau = 390.0 ms)
+Q_CHOKE,2N3904 NPN + 2.2 kOhm,Choke shunt switch,unverified,+-5%,26.85,Circuit-derived,fixed,Rapidly discharges C_HH_ENV (tau_choke = 2.2 ms) when Closed/Accent chokes Open Hi-Hat

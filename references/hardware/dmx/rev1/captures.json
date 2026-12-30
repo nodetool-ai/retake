@@ -1,0 +1,66 @@
+{
+  "engine": "dmx",
+  "revision": "rev1",
+  "hardware_target": "Oberheim DMX (1981) Hybrid 8-Bit Companding DAC + Analog Voice-Card Drum Machine",
+  "hardware_recordings_present": false,
+  "hardware_validated": false,
+  "status": "unverified",
+  "eprom_notice": "Copyrighted Oberheim factory EPROM dumps are NOT shipped in this repository. Clean original synthesized percussion tables (plus optional user ROM byte table input) drive the exact hardware AM6070 DAC + voice-card analog signal chain.",
+  "notes": "No physical Oberheim DMX recordings exist in this repository. All entries below are deterministic offline reference simulation fixtures or planned hardware capture protocols.",
+  "boundary_calibration": {
+    "volts_per_retake_sample": 2.0,
+    "probe_node": "vca_out_raw",
+    "loopback_latency_samples": null,
+    "interface_gain_db": null,
+    "load_ohm": 10000,
+    "status": "unverified"
+  },
+  "offline_reference_runs": [
+    {
+      "id": "offline_dmx_rev1_bench",
+      "script": "references/hardware/offline/dmx_ref.py",
+      "status": "verified_offline_simulation",
+      "provenance": "Circuit-derived + Digital reconstruction + Approximation",
+      "sample_rate_hz": 192000,
+      "host_rate_hz": 48000,
+      "fixtures": [
+        "am6070_dac_transfer_law_and_snr",
+        "variable_clock_zoh_staircase_and_aliasing",
+        "voice_card_3pole_lpf_convergence_and_response",
+        "vca_3level_dynamics_and_hihat_rc_choke"
+      ]
+    }
+  ],
+  "planned_hardware_captures": [
+    {
+      "capture_id": "dmx_cal_voice_cards_and_tuning",
+      "checksum": null,
+      "unit_id": "TBD_OBERHEIM_DMX_1981",
+      "revision": "Rev 1 (1981 Oberheim DMX)",
+      "patch_settings": "Individual voice-card outputs for Bass, Snare, Hi-Hat (Closed/Accent/Open + choke), Small/Med/Large Toms, Rimshot, Clap, Tambourine, Shaker, Crash, Ride at min/center/max Tune trim",
+      "stimulus": "Internal sequencer Soft, Med, and Loud triggers + Open-to-Closed Hi-Hat choke sequence",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min minimum",
+      "repeats": 3,
+      "split": "calibration",
+      "status": "unverified"
+    },
+    {
+      "capture_id": "dmx_val_heldout_clock_and_lpf",
+      "checksum": null,
+      "unit_id": "TBD_OBERHEIM_DMX_1981",
+      "revision": "Rev 1 (1981 Oberheim DMX)",
+      "patch_settings": "Held-out intermediate Tune clock settings and direct pre-LPF vs post-LPF voice-card probe comparisons",
+      "stimulus": "Known synthetic test EPROM (1 kHz sine + impulse) installed in test voice card",
+      "sample_rate": 96000,
+      "interface_gain": "Fixed unnormalized, loopback-calibrated",
+      "load": "10 kOhm line input",
+      "warm_up": "20 min minimum",
+      "repeats": 3,
+      "split": "validation",
+      "status": "unverified"
+    }
+  ]
+}

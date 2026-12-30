@@ -1,0 +1,384 @@
+namespace retake.instruments.dmx
+
+// Comprehensive circuit & musical verification suite for Oberheim DMX (1981).
+// Every test name includes both `circuit` and `dmx` so both
+// `blood test instruments --release -k circuit` and `-k dmx` execute them.
+
+priv fn dmx_trig(sound: str, seed: u64, gain: f64 = 0.9, max_frames: u64 = 0) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: sound.clone(),
+        gate: 0.25,
+        hz: [],
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed,
+        beat: 0.5,
+        max_frames,
+    }
+}
+
+priv fn has_trace(s: retake.engine.Sound, name: str) -> bool {
+    for tr in s.traces {
+        if tr.name == name { return true }
+    }
+    false
+}
+
+priv fn dft_mag(samples: Vec<f64>, fs: f64, freq_hz: f64) -> f64 {
+    let n = samples.len()
+    if n == 0 { return 0.0 }
+    let nf = n.to_f64()
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let w_sum: f64 = 0.0
+    for i in 0..n {
+        let i_f = i.to_f64()
+        let w = 0.5 * (1.0 - (retake.instruments.TAU * i_f / nf).cos())
+        let ang = retake.instruments.TAU * freq_hz * i_f / fs
+        let xw = samples[i] * w
+        re += xw * ang.cos()
+        im -= xw * ang.sin()
+        w_sum += w
+    }
+    2.0 * (re * re + im * im).sqrt() / std.f64.max(w_sum, 1.0e-12)
+}
+
+priv fn ratio_db(num: f64, den: f64) -> f64 {
+    20.0 * std.f64.log10(std.f64.max(num, 1.0e-12) / std.f64.max(den, 1.0e-12))
+}
+
+priv fn rms_range(s: retake.engine.Sound, start_frame: u64, end_frame: u64) -> f64 {
+    let n = s.frames()
+    let a = std.num.min(start_frame, n)
+    let b = std.num.min(end_frame, n)
+    if b <= a { return 0.0 }
+    let sq: f64 = 0.0
+    for i in a..b {
+        let l = s.samples[i * 2].to_f64()
+        let r = s.samples[i * 2 + 1].to_f64()
+        sq += 0.5 * (l * l + r * r)
+    }
+    (sq / (b - a).to_f64()).sqrt()
+}
+
+priv fn assert_healthy_sound(s: retake.engine.Sound, min_rms: f64, max_peak: f64) {
+    assert s.frames() > 240
+    let peak: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..s.samples.len() {
+        let v = s.samples[i].to_f64()
+        assert v.is_finite()
+        let av = v.abs()
+        if av > peak { peak = av }
+        sq += v * v
+    }
+    let rms = (sq / s.samples.len().to_f64()).sqrt()
+    assert peak < max_peak
+    assert rms > min_rms
+}
+
+// ============================================================================
+// 1. AM6070 / DAC-76 8-Bit Companding DAC Transfer Law & Quantization SNR
+// ============================================================================
+
+test "circuit dmx: am6070 companding dac transfer law and snr match offline ref" {
+    assert am6070_decode_level(0) == 0
+    assert am6070_decode_level(1) == 2
+    assert am6070_decode_level(127) == 8031
+
+    // Strict monotonicity & odd symmetry across all 128 magnitude codes
+    let prev = am6070_decode_level(0)
+    for m in 1..128u64 {
+        let cur = am6070_decode_level(m)
+        assert cur > prev
+        prev = cur
+        let vp = am6070_decode_volts(m.to_u8(), NOMINAL_AUDIO_VOLTS)
+        let vn = am6070_decode_volts((128u64 | m).to_u8(), NOMINAL_AUDIO_VOLTS)
+        assert (vp + vn).abs() < 1.0e-12
+    }
+
+    // Exact chord step doubling: [2, 4, 8, 16, 32, 64, 128, 256]
+    for c in 0..8u64 {
+        let base = c * 16u64
+        let step_sz = am6070_decode_level(base + 1u64) - am6070_decode_level(base)
+        assert step_sz == (2u64 << c)
+    }
+
+    // Dynamic range = 72.075 dB
+    let dr_db = ratio_db(8031.0, 2.0)
+    assert (dr_db - 72.075).abs() < 0.01
+
+    // Quantization SNR at -3, -20, -40 dBFS matching `dmx_ref.py` (37.02, 37.90, 33.71 dB)
+    let levels_db: [f64; 3] = [-3.0, -20.0, -40.0]
+    let ref_snr: [f64; 3] = [37.02, 37.90, 33.71]
+    for k in 0..3u64 {
+        let amp = std.f64.pow(10.0, levels_db[k] / 20.0)
+        let sig_sq: f64 = 0.0
+        let err_sq: f64 = 0.0
+        for i in 0..1000u64 {
+            let x = amp * (retake.instruments.TAU * 1000.0 * i.to_f64() / 25000.0).sin()
+            let code = am6070_encode(x)
+            let y = am6070_decode_volts(code, 1.0)
+            sig_sq += x * x
+            let e = y - x
+            err_sq += e * e
+        }
+        let snr = 10.0 * std.f64.log10(sig_sq / std.f64.max(err_sq, 1.0e-18))
+        assert (snr - ref_snr[k]).abs() < 0.15
+    }
+}
+
+// ============================================================================
+// 2. Variable-Clock Tuning & ZOH Staircase Playback vs Offline Ref
+// ============================================================================
+
+test "circuit dmx: variable clock tuning and zoh staircase match offline ref" {
+    // Build synthetic 1 kHz sine EPROM sampled at nominal 25 kHz
+    let rom_len: u64 = 2500
+    let rom = Vec.filled<u8>(rom_len, 0u8)
+    for k in 0..rom_len {
+        let x = 0.8 * (retake.instruments.TAU * 1000.0 * k.to_f64() / 25000.0).sin()
+        rom[k] = am6070_encode(x)
+    }
+
+    // Play through DMX voice card at 14 kHz (tuned down), 25 kHz (nom), 36 kHz (tuned up)
+    let p_lo = Patch { voice: .Snare, dynamics: .Loud, clock_hz: 14000.0, lpf_cutoff_hz: 5500.0, ..snare_patch() }
+    let p_nom = Patch { voice: .Snare, dynamics: .Loud, clock_hz: 25000.0, lpf_cutoff_hz: 5500.0, ..snare_patch() }
+    let p_hi = Patch { voice: .Snare, dynamics: .Loud, clock_hz: 36000.0, lpf_cutoff_hz: 5500.0, ..snare_patch() }
+
+    let o_lo = play_model_with_rom(dmx_trig("clk_lo", 11, 1.0), p_lo, rom.clone(), nominal_profile(), true)
+    let o_nom = play_model_with_rom(dmx_trig("clk_nom", 11, 1.0), p_nom, rom.clone(), nominal_profile(), true)
+    let o_hi = play_model_with_rom(dmx_trig("clk_hi", 11, 1.0), p_hi, rom.clone(), nominal_profile(), true)
+    assert o_lo.is_clean() && o_nom.is_clean() && o_hi.is_clean()
+
+    // Slower sample clock stretches EPROM playback duration
+    assert o_lo.raw.frames() > o_nom.raw.frames()
+    assert o_nom.raw.frames() > o_hi.raw.frames()
+
+    // Verify pitched fundamental frequencies: 560 Hz, 1000 Hz, 1440 Hz
+    let win: u64 = 1200
+    let skip: u64 = 600
+    let b_lo = Vec.filled<f64>(win, 0.0)
+    let b_nom = Vec.filled<f64>(win, 0.0)
+    let b_hi = Vec.filled<f64>(win, 0.0)
+    for i in 0..win {
+        b_lo[i] = o_lo.raw.samples[(skip + i) * 2].to_f64()
+        b_nom[i] = o_nom.raw.samples[(skip + i) * 2].to_f64()
+        b_hi[i] = o_hi.raw.samples[(skip + i) * 2].to_f64()
+    }
+    let fs = retake.instruments.RATE
+    assert dft_mag(b_lo, fs, 560.0) > dft_mag(b_lo, fs, 1000.0) * 5.0
+    assert dft_mag(b_nom, fs, 1000.0) > dft_mag(b_nom, fs, 560.0) * 5.0
+    assert dft_mag(b_hi, fs, 1440.0) > dft_mag(b_hi, fs, 1000.0) * 5.0
+
+    // Verify LPF suppresses the 13.44 kHz ZOH image on the 14 kHz tuned-down playback
+    let fund_14k = dft_mag(b_lo, fs, 560.0)
+    let img_14k = dft_mag(b_lo, fs, 13440.0)
+    assert ratio_db(fund_14k, img_14k) > 35.0
+}
+
+// ============================================================================
+// 3. Voice-Card 3-Pole Reconstruction LPF Convergence & Per-Card Responses
+// ============================================================================
+
+test "circuit dmx: voice card 3pole lpf convergence and card cutoffs match offline ref" {
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+    let dt8 = 0.5 * dt4
+
+    // A. Step-size convergence (4x vs 8x < 0.1 dB) on 6 kHz Snare card LPF with 2 kHz probe
+    let f4 = DmxVoiceCardLpf.new(6000.0)
+    let f8 = DmxVoiceCardLpf.new(6000.0)
+    let skip: u64 = 1920
+    let win: u64 = 1920
+    let b4 = Vec.filled<f64>(win, 0.0)
+    let b8 = Vec.filled<f64>(win, 0.0)
+    for n in 0..(skip + win) {
+        let t0 = n.to_f64() * dt4
+        let x0 = (retake.instruments.TAU * 2000.0 * t0).sin()
+        let xh = (retake.instruments.TAU * 2000.0 * (t0 + dt8)).sin()
+        let y4 = f4.step_dt(x0, dt4)
+        let _ = f8.step_dt(x0, dt8)
+        let y8 = f8.step_dt(xh, dt8)
+        if n >= skip {
+            b4[n - skip] = y4
+            b8[n - skip] = y8
+        }
+    }
+    let db4 = ratio_db(dft_mag(b4, fs4, 2000.0), 1.0)
+    let db8 = ratio_db(dft_mag(b8, fs4, 2000.0), 1.0)
+    assert (db4 - db8).abs() < 0.1
+    // Offline ref (`dmx_ref.py`): 4x = -0.33573 dB
+    assert (db4 - (-0.33573)).abs() < 0.05
+    assert f4.stats.failures == 0 && f8.stats.failures == 0
+
+    // B. Per-card 25 kHz clock attenuation: Bass (2.2 kHz) << Snare (6.0 kHz) << HiHat (9.5 kHz)
+    let fcs: [f64; 3] = [2200.0, 6000.0, 9500.0]
+    let ref_25k: [f64; 3] = [-61.409, -35.800, -24.672]
+    for c in 0..3u64 {
+        let lpf = DmxVoiceCardLpf.new(fcs[c])
+        let buf = Vec.filled<f64>(win, 0.0)
+        for n in 0..(skip + win) {
+            let x = (retake.instruments.TAU * 25000.0 * n.to_f64() * dt4).sin()
+            let y = lpf.step_dt(x, dt4)
+            if n >= skip { buf[n - skip] = y }
+        }
+        let g25 = ratio_db(dft_mag(buf, fs4, 25000.0), 1.0)
+        assert (g25 - ref_25k[c]).abs() < 0.5
+        assert lpf.stats.failures == 0
+    }
+}
+
+// ============================================================================
+// 4. 3-Level Soft / Med / Loud Dynamics & Discrete BJT/OTA VCA
+// ============================================================================
+
+test "circuit dmx: 3level soft med loud dynamics and vca match offline ref" {
+    let v_t = retake.instruments.circuit.VT_NOMINAL
+    let v_soft = dmx_ota_vca(1.0, DYN_SOFT_GAIN, v_t)
+    let v_med = dmx_ota_vca(1.0, DYN_MED_GAIN, v_t)
+    let v_loud = dmx_ota_vca(1.0, DYN_LOUD_GAIN, v_t)
+
+    // Cross-check against `dmx_ref.py`: 0.31684 V, 0.63218 V, 0.94588 V
+    assert (v_soft - 0.31684).abs() < 0.002
+    assert (v_med - 0.63218).abs() < 0.002
+    assert (v_loud - 0.94588).abs() < 0.002
+    assert (ratio_db(v_soft, v_loud) - (-9.5)).abs() < 0.05
+    assert (ratio_db(v_med, v_loud) - (-3.5)).abs() < 0.05
+
+    // Rendered Snare Soft / Med / Loud RMS scaling
+    let os = play_model(dmx_trig("sn_s", 55, 0.9), Patch { dynamics: .Soft, ..snare_patch() }, nominal_profile())
+    let om = play_model(dmx_trig("sn_m", 55, 0.9), Patch { dynamics: .Med, ..snare_patch() }, nominal_profile())
+    let ol = play_model(dmx_trig("sn_l", 55, 0.9), Patch { dynamics: .Loud, ..snare_patch() }, nominal_profile())
+    assert os.is_clean() && om.is_clean() && ol.is_clean()
+
+    let rms_s = rms_range(os.raw, 0, 3000)
+    let rms_m = rms_range(om.raw, 0, 3000)
+    let rms_l = rms_range(ol.raw, 0, 3000)
+    assert (ratio_db(rms_s, rms_l) - (-9.5)).abs() < 0.1
+    assert (ratio_db(rms_m, rms_l) - (-3.5)).abs() < 0.1
+
+    // Dynamics.Auto quantizes Trigger.gain into the 3 discrete hardware steps
+    assert dynamics_gain(.Auto, 0.25) == DYN_SOFT_GAIN
+    assert dynamics_gain(.Auto, 0.60) == DYN_MED_GAIN
+    assert dynamics_gain(.Auto, 0.95) == DYN_LOUD_GAIN
+}
+
+// ============================================================================
+// 5. Hi-Hat Analog RC Decay & Transistor Choke Discharge vs Offline Ref
+// ============================================================================
+
+test "circuit dmx: hihat rc decay and transistor choke match offline ref" {
+    let fs4 = 4.0 * retake.instruments.RATE
+    let dt4 = 1.0 / fs4
+
+    // A. Direct RC envelope 1*tau check for Closed (22 ms), Accent (42 ms), Open (390 ms)
+    let r_vals: [f64; 3] = [R_HH_CLOSED_OHM, R_HH_ACCENT_OHM, R_HH_OPEN_OHM]
+    let inv_e = (-1.0f64).exp()
+    for k in 0..3u64 {
+        let env = DmxRcChokeEnv.new(C_HH_ENV_F, r_vals[k], R_HH_CHOKE_OHM)
+        env.trigger(1.0)
+        let tau = C_HH_ENV_F * r_vals[k]
+        let steps = (tau * fs4).round().to_u64()
+        let v: f64 = 1.0
+        for _ in 0..steps {
+            v = env.step_dt(dt4)
+        }
+        assert (v - inv_e).abs() < 1.0e-3
+    }
+
+    // B. Open Hi-Hat choked at 50 ms matches `dmx_ref.py` (39.71 dB drop in 10 ms)
+    let env_ch = DmxRcChokeEnv.new(C_HH_ENV_F, R_HH_OPEN_OHM, R_HH_CHOKE_OHM)
+    env_ch.trigger(1.0)
+    let idx_50 = (0.050 * fs4).round().to_u64()
+    let idx_60 = (0.060 * fs4).round().to_u64()
+    let v_pre: f64 = 0.0
+    let v_post: f64 = 0.0
+    for i in 1..=idx_60 {
+        if i == idx_50 {
+            v_pre = env_ch.v
+            env_ch.choke()
+        }
+        let v = env_ch.step_dt(dt4)
+        if i == idx_60 { v_post = v }
+    }
+    let drop_db = ratio_db(v_pre, v_post)
+    assert (drop_db - 39.71).abs() < 0.25
+
+    // C. Rendered Open Hi-Hat with choke_ms=50.0 vs unchoked Open Hi-Hat
+    let o_open = play_model(dmx_trig("hh_o", 77, 0.9), hat_open_patch(), nominal_profile())
+    let o_choked = play_model(
+        dmx_trig("hh_c", 77, 0.9),
+        Patch { choke_ms: 50.0, ..hat_open_patch() },
+        nominal_profile(),
+    )
+    assert o_open.is_clean() && o_choked.is_clean()
+    // Before 50 ms (frames 0..2000), both are identical
+    let pre_diff = (rms_range(o_open.raw, 0, 2000) - rms_range(o_choked.raw, 0, 2000)).abs()
+    assert pre_diff < 1.0e-5
+    // After 65 ms (frames 3120..7200), choked Hi-Hat is deeply attenuated (> 30 dB below open)
+    let post_open = rms_range(o_open.raw, 3120, 7200)
+    let post_choked = rms_range(o_choked.raw, 3120, 7200)
+    assert ratio_db(post_open, post_choked) > 30.0
+}
+
+// ============================================================================
+// 6. All 14 DMX Voices, Convenience Entry Points, Provenance & Zero NaN/Inf
+// ============================================================================
+
+test "circuit dmx: all 14 voices presets entry points provenance and finite health" {
+    let presets: [Patch; 14] = [
+        bass_patch(),
+        snare_patch(),
+        hat_closed_patch(),
+        hat_open_patch(),
+        hat_accent_patch(),
+        tom_small_patch(),
+        tom_med_patch(),
+        tom_large_patch(),
+        rimshot_patch(),
+        clap_patch(),
+        tambourine_patch(),
+        shaker_patch(),
+        crash_patch(),
+        ride_patch(),
+    ]
+
+    for k in 0..14u64 {
+        let out = play_model(dmx_trig("dmx_all", 1000 + k, 0.9), presets[k], default_profile())
+        assert out.is_clean()
+        assert out.solver.failures == 0
+        assert out.volts_per_unit == NOMINAL_AUDIO_VOLTS
+        assert out.blocks.len() >= 5
+        assert_healthy_sound(out.hosted, 0.002, 0.72)
+        assert has_trace(out.hosted, "clock")
+        assert has_trace(out.hosted, "cutoff")
+        assert has_trace(out.hosted, "level")
+    }
+
+    // All 14 per-voice convenience entry points
+    assert_healthy_sound(bass(dmx_trig("bd", 1, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(snare(dmx_trig("sd", 2, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(hat_closed(dmx_trig("hc", 3, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(hat_open(dmx_trig("ho", 4, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(hat_accent(dmx_trig("ha", 5, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(tom_small(dmx_trig("ts", 6, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(tom_med(dmx_trig("tm", 7, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(tom_large(dmx_trig("tl", 8, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(rimshot(dmx_trig("rs", 9, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(clap(dmx_trig("cp", 10, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(tambourine(dmx_trig("tb", 11, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(shaker(dmx_trig("sh", 12, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(crash(dmx_trig("cr", 13, 0.9)), 0.002, 0.72)
+    assert_healthy_sound(ride(dmx_trig("rd", 14, 0.9)), 0.002, 0.72)
+
+    // User-supplied custom ROM entry point (`play_rom`)
+    let custom = Vec.filled<u8>(1024, 0u8)
+    for i in 0..1024u64 {
+        let env = (-i.to_f64() / 300.0).exp()
+        let x = 0.75 * env * (retake.instruments.TAU * 440.0 * i.to_f64() / 25000.0).sin()
+        custom[i] = am6070_encode(x)
+    }
+    assert_healthy_sound(play_rom(dmx_trig("user_rom", 99, 0.9), snare_patch(), custom), 0.002, 0.72)
+}

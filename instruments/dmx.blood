@@ -1,0 +1,953 @@
+namespace retake.instruments.dmx
+
+// Component-level physical circuit model of the Oberheim DMX (1981) hybrid drum machine.
+//
+// Hardware architecture (see `references/hardware/dmx/rev1/`):
+// - Power rails: +/-15.0 V regulated analog (LM7815/LM7915), +5.0 V digital (LM7805)
+// - Sample memory: 8-bit mu-255 companded EPROM byte tables (`2732`/`2764` class).
+//   NOTE: Copyrighted Oberheim factory EPROM dumps are NOT shipped. Clean original
+//   synthesized percussion tables (plus optional user-supplied `Vec<u8>` ROM tables
+//   via `play_rom` / `play_model_with_rom`) drive the exact hardware signal chain.
+// - DAC: AMD AM6070 / PMI DAC-76 8-bit sign-magnitude piecewise-linear mu-255
+//   companding current-output DAC (8 chords x 16 steps, 0..8031 normalized steps,
+//   72.075 dB dynamic range) + TL072 I-to-V converter.
+// - Per-voice variable sample clock & binary address counter (`CD4040`/`74LS393`)
+//   producing a true Zero-Order Hold (ZOH) staircase at `f_clk` (12..42 kHz).
+// - 3-level velocity/accent scaling (`Soft` -9.5 dB / `Med` -3.5 dB / `Loud` 0.0 dB).
+// - Voice-card 3-pole analog reconstruction LPF (`R1, C1` RC pre-filter + 2-pole
+//   Sallen-Key Butterworth LPF `R2, R3, C2, C3` with TL072 +/-13.5 V rail clip),
+//   solved via coupled 3-node KCL + trapezoidal `CapCompanion` + damped Newton.
+// - Discrete BJT / OTA VCA (`diff_pair_iv`) + analog RC decay envelope (`CapCompanion`)
+//   with Hi-Hat Closed/Accent/Open decay and transistor choke discharge (`R_choke = 2.2 kOhm`).
+//
+// Boundary calibration: 1.0 Retake sample (raw pre-host) == NOMINAL_AUDIO_VOLTS (2.0 V peak).
+// Hardware validation status: unverified (see `references/hardware/dmx/rev1/validation.md`).
+
+/// Volts corresponding to unity (1.0) raw Retake sample amplitude at voice-card output.
+pub const NOMINAL_AUDIO_VOLTS: f64 = 2.0
+
+/// TL072 / LF353 op-amp output rail saturation ceiling on +/-15 V rails (Volts).
+pub const OPAMP_CLIP_V: f64 = 13.5
+
+/// AM6070 / DAC-76 maximum normalized magnitude level (chord 7, step 15).
+pub const AM6070_MAX_LEVEL: f64 = 8031.0
+
+/// DMX 3-level discrete velocity / accent gains (Soft -9.5 dB, Med -3.5 dB, Loud 0.0 dB).
+pub const DYN_SOFT_GAIN: f64 = 0.33496543915782767
+pub const DYN_MED_GAIN: f64 = 0.6683439175686146
+pub const DYN_LOUD_GAIN: f64 = 1.0
+
+/// Voice-card LPF passive component nominal values (SI units).
+pub const R1_LPF_OHM: f64 = 1000.0
+pub const R2_LPF_OHM: f64 = 10000.0
+pub const R3_LPF_OHM: f64 = 10000.0
+pub const Q_SK_BUTTERWORTH: f64 = 0.7071067811865476
+
+/// Hi-Hat analog RC decay & choke component values (SI units).
+pub const C_HH_ENV_F: f64 = 1.0e-6
+pub const R_HH_CLOSED_OHM: f64 = 22000.0
+pub const R_HH_ACCENT_OHM: f64 = 42000.0
+pub const R_HH_OPEN_OHM: f64 = 390000.0
+pub const R_HH_CHOKE_OHM: f64 = 2200.0
+
+/// Voice-card OTA VCA linear input scale (Volts).
+pub const VCA_V_LIN: f64 = 2.4
+
+/// All 14 Oberheim DMX voice-card percussion voices.
+@derive(Copy, std.Eq)
+pub enum VoiceKind {
+    Bass,
+    Snare,
+    HatClosed,
+    HatOpen,
+    HatAccent,
+    TomSmall,
+    TomMed,
+    TomLarge,
+    Rimshot,
+    Clap,
+    Tambourine,
+    Shaker,
+    Crash,
+    Ride,
+}
+
+/// DMX 3-level front-panel / sequencer velocity & accent scaling.
+@derive(Copy, std.Eq)
+pub enum Dynamics {
+    /// Automatically quantizes `Trigger.gain` onto the 3-level DMX Soft/Med/Loud ladder.
+    Auto,
+    /// Soft dynamic level (-9.5 dB).
+    Soft,
+    /// Medium dynamic level (-3.5 dB).
+    Med,
+    /// Loud / Accented dynamic level (0.0 dB).
+    Loud,
+}
+
+/// Front-panel & voice-card trim parameters for an Oberheim DMX voice.
+@derive(Copy)
+pub struct Patch {
+    /// DMX voice card & sound selection.
+    pub voice: VoiceKind = .Snare,
+    /// 3-level velocity/accent switch (Auto maps Trigger.gain to Soft/Med/Loud).
+    pub dynamics: Dynamics = .Auto,
+    /// Variable sample-clock tuning trim in semitones (-12.0 .. +12.0).
+    pub tune: f64 = 0.0,
+    /// Optional explicit sample-clock override in Hz (0.0 = voice card nominal clock).
+    pub clock_hz: f64 = 0.0,
+    /// Optional explicit 3-pole reconstruction LPF cutoff in Hz (0.0 = voice card nominal LPF).
+    pub lpf_cutoff_hz: f64 = 0.0,
+    /// Analog VCA RC decay trim [0.0 .. 1.0] (0.5 = factory nominal; active on Hi-Hat/Cymbals).
+    pub decay: f64 = 0.50,
+    /// Optional Hi-Hat choke time in milliseconds (0.0 = no choke; >0 triggers Q_CHOKE shunt).
+    pub choke_ms: f64 = 0.0,
+    /// Stereo pan [-1.0 .. +1.0].
+    pub pan: f64 = 0.0,
+    /// Host output level scaling.
+    pub level: f64 = 0.46,
+}
+
+// ============================================================================
+// Factory DMX Presets
+// ============================================================================
+
+pub fn bass_patch() -> Patch { Patch { voice: .Bass, pan: 0.0, level: 0.48 } }
+pub fn bass_soft() -> Patch { Patch { voice: .Bass, dynamics: .Soft, pan: 0.0, level: 0.48 } }
+pub fn bass_loud() -> Patch { Patch { voice: .Bass, dynamics: .Loud, pan: 0.0, level: 0.48 } }
+pub fn snare_patch() -> Patch { Patch { voice: .Snare, pan: 0.0, level: 0.46 } }
+pub fn snare_loud() -> Patch { Patch { voice: .Snare, dynamics: .Loud, pan: 0.0, level: 0.46 } }
+pub fn hat_closed_patch() -> Patch { Patch { voice: .HatClosed, pan: -0.22, level: 0.38 } }
+pub fn hat_open_patch() -> Patch { Patch { voice: .HatOpen, pan: -0.22, level: 0.38 } }
+pub fn hat_accent_patch() -> Patch { Patch { voice: .HatAccent, dynamics: .Loud, pan: -0.22, level: 0.40 } }
+pub fn tom_small_patch() -> Patch { Patch { voice: .TomSmall, pan: -0.34, level: 0.44 } }
+pub fn tom_med_patch() -> Patch { Patch { voice: .TomMed, pan: -0.06, level: 0.44 } }
+pub fn tom_large_patch() -> Patch { Patch { voice: .TomLarge, pan: 0.32, level: 0.46 } }
+pub fn rimshot_patch() -> Patch { Patch { voice: .Rimshot, pan: -0.14, level: 0.42 } }
+pub fn clap_patch() -> Patch { Patch { voice: .Clap, pan: 0.04, level: 0.44 } }
+pub fn tambourine_patch() -> Patch { Patch { voice: .Tambourine, pan: 0.24, level: 0.36 } }
+pub fn shaker_patch() -> Patch { Patch { voice: .Shaker, pan: -0.26, level: 0.36 } }
+pub fn crash_patch() -> Patch { Patch { voice: .Crash, pan: 0.30, level: 0.38 } }
+pub fn ride_patch() -> Patch { Patch { voice: .Ride, pan: -0.28, level: 0.38 } }
+
+// ============================================================================
+// Profiles & Provenance
+// ============================================================================
+
+/// Default Oberheim DMX ModelProfile (4x oversampling = 192 kHz, vintage spread, noise on).
+pub fn default_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        rev: .Legacy,
+        unit_seed: 0x4F42444D58313938u64, // "OBDMX198"
+        oversample: 4,
+        temp_kelvin: retake.instruments.circuit.T_NOMINAL,
+        tolerance_scale: 1.0,
+        noise_enabled: true,
+        host_limit: true,
+        provenance: .CircuitDerived,
+    }
+}
+
+/// Clean nominal bench profile (zero component spread, no noise floor).
+pub fn nominal_profile() -> retake.instruments.circuit.ModelProfile {
+    retake.instruments.circuit.ModelProfile {
+        tolerance_scale: 0.0,
+        noise_enabled: false,
+        ..default_profile()
+    }
+}
+
+/// Builds the truthful per-block provenance manifest for an Oberheim DMX render.
+pub fn block_tags(voice: VoiceKind, custom_rom: bool) -> Vec<retake.instruments.circuit.BlockTag> {
+    let rom_note = if custom_rom {
+        "User-supplied 8-bit EPROM byte table driving hardware AM6070 DAC"
+    } else {
+        "Clean original synthesized 8-bit companded percussion table (copyrighted factory EPROMs NOT shipped)"
+    }
+    let tags: Vec<retake.instruments.circuit.BlockTag> = [
+        retake.instruments.circuit.BlockTag.new(
+            "eprom_table",
+            .Approximation,
+            rom_note,
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "am6070_dac",
+            .DigitalReconstruction,
+            "AMD AM6070 / PMI DAC-76 8-bit sign-magnitude mu-255 companding DAC (0..8031, 72.075 dB)",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "variable_clock_zoh",
+            .CircuitDerived,
+            "Per-voice variable clock address counter & Zero-Order Hold staircase (12..42 kHz)",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "voice_card_lpf",
+            .CircuitDerived,
+            "3-pole analog reconstruction LPF (RC pre-filter + Sallen-Key Butterworth + TL072 clip) via 3-node KCL",
+        ),
+        retake.instruments.circuit.BlockTag.new(
+            "vca_and_dynamics",
+            .CircuitDerived,
+            "3-level Soft/Med/Loud attenuator + discrete BJT/OTA VCA & trapezoidal RC decay/choke",
+        ),
+    ]
+    if voice == .HatClosed || voice == .HatOpen || voice == .HatAccent {
+        tags.push(retake.instruments.circuit.BlockTag.new(
+            "hihat_rc_choke",
+            .CircuitDerived,
+            "Shared Hi-Hat voice card RC decay (22/42/390 ms) + 2N3904 2.2 kOhm choke shunt",
+        ))
+    }
+    tags
+}
+
+// ============================================================================
+// 1. AMD AM6070 / PMI DAC-76 8-Bit Companding DAC
+// ============================================================================
+
+/// Exact AM6070 / DAC-76 7-bit magnitude (chord c in 0..7, step s in 0..15) -> 0..8031.
+@inline
+pub fn am6070_decode_level(mag7: u64) -> u64 {
+    let m = std.num.min(mag7, 127u64)
+    let chord = (m >> 4u64) & 7u64
+    let step = m & 15u64
+    ((2u64 * step + 33u64) << chord) - 33u64
+}
+
+/// Decodes an 8-bit sign-magnitude AM6070 byte (bit 7 = sign: 0 pos, 1 neg) to Volts.
+@inline
+pub fn am6070_decode_volts(code: u8, v_fs: f64 = NOMINAL_AUDIO_VOLTS) -> f64 {
+    let c = code.to_u64()
+    let sign: f64 = if (c & 128u64) != 0u64 { -1.0 } else { 1.0 }
+    let mag = am6070_decode_level(c & 127u64).to_f64()
+    sign * v_fs * (mag / AM6070_MAX_LEVEL)
+}
+
+/// Encodes a normalized linear sample in [-1.0, +1.0] to the nearest 8-bit AM6070 byte.
+pub fn am6070_encode(x_norm: f64) -> u8 {
+    let sign_bit: u64 = if x_norm < 0.0 { 128u64 } else { 0u64 }
+    let target = std.f64.min(x_norm.abs(), 1.0) * AM6070_MAX_LEVEL
+    let best_m: u64 = 0
+    let best_err = target
+    let lo: i64 = 0
+    let hi: i64 = 127
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let val = am6070_decode_level(mid.to_u64()).to_f64()
+        let err = (target - val).abs()
+        if err < best_err {
+            best_err = err
+            best_m = mid.to_u64()
+        }
+        if val < target {
+            lo = mid + 1
+        } else if val > target {
+            hi = mid - 1
+        } else {
+            return (sign_bit | mid.to_u64()).to_u8()
+        }
+    }
+    (sign_bit | best_m).to_u8()
+}
+
+/// Resolves 3-level DMX velocity/accent scaling (`Soft` -9.5 dB, `Med` -3.5 dB, `Loud` 0 dB).
+@inline
+pub fn dynamics_gain(dyn_mode: Dynamics, trig_gain: f64) -> f64 {
+    match dyn_mode {
+        .Soft => DYN_SOFT_GAIN,
+        .Med => DYN_MED_GAIN,
+        .Loud => DYN_LOUD_GAIN,
+        .Auto => {
+            if trig_gain < 0.45 {
+                DYN_SOFT_GAIN
+            } else if trig_gain < 0.80 {
+                DYN_MED_GAIN
+            } else {
+                DYN_LOUD_GAIN
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Voice-Card 3-Pole Analog Reconstruction LPF (Coupled 3-Node KCL)
+// ============================================================================
+
+/// Smooth C1 TL072 op-amp output rail saturation (+/-13.5 V on +/-15 V rails).
+@inline
+priv fn opamp_clip(v: f64, v_rail: f64 = OPAMP_CLIP_V) -> (f64, f64) {
+    let inv_r = 1.0 / std.f64.max(v_rail, 1.0)
+    let (th, s2) = retake.instruments.circuit.tanh_sech2(v * inv_r)
+    (v_rail * th + 1.0e-4 * v, s2 + 1.0e-4)
+}
+
+/// Coupled 3-node KCL model of DMX voice-card 3-pole analog reconstruction LPF:
+/// - Stage 1: passive RC anti-imaging pre-filter (`R1 = 1 kOhm`, `C1`)
+/// - Stage 2: unity-gain Sallen-Key 2-pole Butterworth LPF (`R2 = R3 = 10 kOhm`, `C2`, `C3`)
+///   with TL072 +/-13.5 V rail saturation.
+@derive(Copy)
+pub struct DmxVoiceCardLpf {
+    pub r1: f64 = R1_LPF_OHM,
+    pub r2: f64 = R2_LPF_OHM,
+    pub r3: f64 = R3_LPF_OHM,
+    pub cap1: retake.instruments.circuit.CapCompanion,
+    pub cap2: retake.instruments.circuit.CapCompanion,
+    pub cap3: retake.instruments.circuit.CapCompanion,
+    pub v1: f64 = 0.0,
+    pub v2: f64 = 0.0,
+    pub v3: f64 = 0.0,
+    pub v_rail: f64 = OPAMP_CLIP_V,
+    pub stats: retake.instruments.circuit.SolverStats = retake.instruments.circuit.SolverStats {},
+}
+
+pub fn DmxVoiceCardLpf.new(fc_hz: f64, q_sk: f64 = Q_SK_BUTTERWORTH) -> DmxVoiceCardLpf {
+    let fc = std.f64.clamp(fc_hz, 400.0, 18000.0)
+    let q = std.f64.clamp(q_sk, 0.5, 1.2)
+    let w0 = retake.instruments.TAU * fc
+    let c1 = 1.0 / (retake.instruments.TAU * (1.5 * fc) * R1_LPF_OHM)
+    let c_base = 1.0 / (w0 * R2_LPF_OHM)
+    let c2 = 2.0 * q * c_base
+    let c3 = c_base / (2.0 * q)
+    DmxVoiceCardLpf {
+        r1: R1_LPF_OHM,
+        r2: R2_LPF_OHM,
+        r3: R3_LPF_OHM,
+        cap1: retake.instruments.circuit.CapCompanion.new(c1, 0.0),
+        cap2: retake.instruments.circuit.CapCompanion.new(c2, 0.0),
+        cap3: retake.instruments.circuit.CapCompanion.new(c3, 0.0),
+    }
+}
+
+priv fn DmxVoiceCardLpf.step_once(mut flt: DmxVoiceCardLpf, v_in: f64, h: f64) -> (bool, u64, u64, f64) {
+    let g1 = 1.0 / flt.r1
+    let g2 = 1.0 / flt.r2
+    let g3 = 1.0 / flt.r3
+    let gc1 = flt.cap1.conductance(h)
+    let ih1 = flt.cap1.history_current(h)
+    let gc2 = flt.cap2.conductance(h)
+    let ih2 = flt.cap2.history_current(h)
+    let gc3 = flt.cap3.conductance(h)
+    let ih3 = flt.cap3.history_current(h)
+
+    let x1 = flt.v1
+    let x2 = flt.v2
+    let x3 = flt.v3
+    let i_tol = 1.0e-10
+    let damped: u64 = 0
+
+    for iter in 0..8u64 {
+        let (vo, dvo) = opamp_clip(x3, flt.v_rail)
+        let ic1 = gc1 * x1 + ih1
+        let ic2 = gc2 * (x2 - vo) + ih2
+        let ic3 = gc3 * x3 + ih3
+
+        let r0 = g1 * (x1 - v_in) + ic1 + g2 * (x1 - x2)
+        let r1 = g2 * (x2 - x1) + g3 * (x2 - x3) + ic2
+        let r2 = g3 * (x3 - x2) + ic3
+        let norm = std.f64.max(r0.abs(), std.f64.max(r1.abs(), r2.abs()))
+        if !norm.is_finite() {
+            return (false, iter + 1, damped, norm)
+        }
+        if norm <= i_tol {
+            flt.v1 = retake.instruments.flush_denormal(x1)
+            flt.v2 = retake.instruments.flush_denormal(x2)
+            flt.v3 = retake.instruments.flush_denormal(x3)
+            flt.cap1.commit(x1, h)
+            flt.cap2.commit(x2 - vo, h)
+            flt.cap3.commit(x3, h)
+            return (true, iter, damped, norm)
+        }
+
+        let jm = retake.instruments.circuit.Jacobian.zero(3)
+        jm.set(0, 0, g1 + gc1 + g2)
+        jm.set(0, 1, -g2)
+        jm.set(0, 2, 0.0)
+        jm.set(1, 0, -g2)
+        jm.set(1, 1, g2 + g3 + gc2)
+        jm.set(1, 2, -g3 - gc2 * dvo)
+        jm.set(2, 0, 0.0)
+        jm.set(2, 1, -g3)
+        jm.set(2, 2, g3 + gc3)
+
+        let rhs = retake.instruments.circuit.NodeVec {
+            n: 3,
+            v: [-r0, -r1, -r2, 0.0, 0.0, 0.0, 0.0, 0.0],
+        }
+        let dx_opt = retake.instruments.circuit.solve_linear(jm, rhs)
+        let dx = if dx_opt is .Some(d) { d } else {
+            return (false, iter + 1, damped, norm)
+        }
+
+        let alpha = 1.0
+        let accepted = false
+        for d_i in 0..6u64 {
+            let c1 = x1 + alpha * dx.v[0]
+            let c2 = x2 + alpha * dx.v[1]
+            let c3 = x3 + alpha * dx.v[2]
+            if c1.is_finite() && c2.is_finite() && c3.is_finite() {
+                let (cvo, _) = opamp_clip(c3, flt.v_rail)
+                let cr0 = g1 * (c1 - v_in) + (gc1 * c1 + ih1) + g2 * (c1 - c2)
+                let cr1 = g2 * (c2 - c1) + g3 * (c2 - c3) + (gc2 * (c2 - cvo) + ih2)
+                let cr2 = g3 * (c3 - c2) + (gc3 * c3 + ih3)
+                let cnorm = std.f64.max(cr0.abs(), std.f64.max(cr1.abs(), cr2.abs()))
+                if cnorm.is_finite() && (cnorm < norm || cnorm <= i_tol) {
+                    x1 = c1
+                    x2 = c2
+                    x3 = c3
+                    if d_i > 0 { damped += 1 }
+                    accepted = true
+                    break
+                }
+            }
+            alpha *= 0.5
+        }
+        if !accepted {
+            return (false, iter + 1, damped, norm)
+        }
+    }
+
+    let (vo, _) = opamp_clip(x3, flt.v_rail)
+    let r0 = g1 * (x1 - v_in) + (gc1 * x1 + ih1) + g2 * (x1 - x2)
+    let r1 = g2 * (x2 - x1) + g3 * (x2 - x3) + (gc2 * (x2 - vo) + ih2)
+    let r2 = g3 * (x3 - x2) + (gc3 * x3 + ih3)
+    let norm = std.f64.max(r0.abs(), std.f64.max(r1.abs(), r2.abs()))
+    if norm <= i_tol * 100.0 && x1.is_finite() && x2.is_finite() && x3.is_finite() {
+        flt.v1 = retake.instruments.flush_denormal(x1)
+        flt.v2 = retake.instruments.flush_denormal(x2)
+        flt.v3 = retake.instruments.flush_denormal(x3)
+        flt.cap1.commit(x1, h)
+        flt.cap2.commit(x2 - vo, h)
+        flt.cap3.commit(x3, h)
+        return (true, 8, damped, norm)
+    }
+    (false, 8, damped, norm)
+}
+
+/// Steps the 3-pole voice-card reconstruction LPF by `h` seconds with two-half-step retry.
+pub fn DmxVoiceCardLpf.step_dt(mut flt: DmxVoiceCardLpf, v_in: f64, h: f64) -> f64 {
+    flt.stats.solves += 1
+    let saved = flt
+    let (ok, iters, damped, res) = flt.step_once(v_in, h)
+    flt.stats.total_iters += iters
+    if iters > flt.stats.max_iters_used { flt.stats.max_iters_used = iters }
+    flt.stats.damped_steps += damped
+    if ok {
+        flt.stats.last_residual = res
+        if res > flt.stats.max_residual { flt.stats.max_residual = res }
+        let (vo, _) = opamp_clip(flt.v3, flt.v_rail)
+        return vo
+    }
+
+    // Two half-step retry from saved converged state
+    flt = saved
+    flt.stats.half_step_retries += 1
+    let hh = 0.5 * h
+    let (ok1, it1, dm1, r1) = flt.step_once(v_in, hh)
+    flt.stats.total_iters += it1
+    if it1 > flt.stats.max_iters_used { flt.stats.max_iters_used = it1 }
+    flt.stats.damped_steps += dm1
+    if ok1 {
+        let (ok2, it2, dm2, r2) = flt.step_once(v_in, hh)
+        flt.stats.total_iters += it2
+        if it2 > flt.stats.max_iters_used { flt.stats.max_iters_used = it2 }
+        flt.stats.damped_steps += dm2
+        if ok2 {
+            let worst = std.f64.max(r1, r2)
+            flt.stats.last_residual = r2
+            if worst > flt.stats.max_residual { flt.stats.max_residual = worst }
+            let (vo, _) = opamp_clip(flt.v3, flt.v_rail)
+            return vo
+        }
+    }
+
+    // Persistent failure: restore last finite state (zero silent resets)
+    flt = saved
+    flt.stats.failures += 1
+    let (vo, _) = opamp_clip(flt.v3, flt.v_rail)
+    vo
+}
+
+// ============================================================================
+// 3. Analog RC Decay / Choke Envelope & Discrete BJT / OTA VCA
+// ============================================================================
+
+/// Trapezoidal companion RC decay envelope with transistor choke shunt (DMX Hi-Hat card).
+@derive(Copy)
+pub struct DmxRcChokeEnv {
+    pub cap: retake.instruments.circuit.CapCompanion,
+    pub r_decay: f64,
+    pub r_choke: f64,
+    pub choked: bool = false,
+    pub v: f64 = 0.0,
+}
+
+pub fn DmxRcChokeEnv.new(
+    c_farad: f64 = C_HH_ENV_F,
+    r_decay_ohm: f64 = R_HH_OPEN_OHM,
+    r_choke_ohm: f64 = R_HH_CHOKE_OHM,
+) -> DmxRcChokeEnv {
+    DmxRcChokeEnv {
+        cap: retake.instruments.circuit.CapCompanion.new(c_farad, 0.0),
+        r_decay: std.f64.max(r_decay_ohm, 1.0),
+        r_choke: std.f64.max(r_choke_ohm, 1.0),
+        choked: false,
+        v: 0.0,
+    }
+}
+
+pub fn DmxRcChokeEnv.trigger(mut e: DmxRcChokeEnv, v_peak: f64) {
+    e.choked = false
+    e.v = v_peak
+    e.cap = retake.instruments.circuit.CapCompanion {
+        c: e.cap.c,
+        v_prev: v_peak,
+        i_prev: -v_peak / e.r_decay,
+    }
+}
+
+pub fn DmxRcChokeEnv.choke(mut e: DmxRcChokeEnv) {
+    e.choked = true
+}
+
+@inline
+pub fn DmxRcChokeEnv.step_dt(mut e: DmxRcChokeEnv, dt: f64) -> f64 {
+    let g_c = e.cap.conductance(dt)
+    let i_eq = e.cap.history_current(dt) // i_C = g_c * v + i_eq
+    let g_r = (1.0 / e.r_decay) + (if e.choked { 1.0 / e.r_choke } else { 0.0 })
+    let v_now = retake.instruments.flush_denormal(-i_eq / (g_c + g_r))
+    e.cap.commit(v_now, dt)
+    e.v = v_now
+    v_now
+}
+
+/// Discrete BJT / CEM3360 / CA3080 OTA VCA using `diff_pair_iv` with soft differential-pair limiting.
+@inline
+pub fn dmx_ota_vca(v_sig: f64, ctrl_gain: f64, v_t: f64 = retake.instruments.circuit.VT_NOMINAL) -> f64 {
+    let g = std.f64.max(ctrl_gain, 0.0)
+    if g <= 1.0e-12 { return 0.0 }
+    let v_diff = v_sig * (2.0 * v_t / VCA_V_LIN)
+    let dp = retake.instruments.circuit.diff_pair_iv(v_diff, 1.0, 1.0, v_t)
+    g * VCA_V_LIN * dp.i_diff
+}
+
+// ============================================================================
+// 4. Voice-Card Nominal Parameters & Original Synthesized 8-Bit EPROM Tables
+// ============================================================================
+
+/// Nominal voice-card EPROM sample clock (Hz) for each DMX voice.
+pub fn nominal_clock_hz(voice: VoiceKind) -> f64 {
+    match voice {
+        .Bass => 22000.0,
+        .Snare => 25000.0,
+        .HatClosed => 28000.0,
+        .HatOpen => 28000.0,
+        .HatAccent => 28000.0,
+        .TomSmall => 26000.0,
+        .TomMed => 24000.0,
+        .TomLarge => 22000.0,
+        .Rimshot => 26000.0,
+        .Clap => 25000.0,
+        .Tambourine => 28000.0,
+        .Shaker => 28000.0,
+        .Crash => 26000.0,
+        .Ride => 26000.0,
+    }
+}
+
+/// Nominal voice-card 3-pole analog reconstruction LPF cutoff (Hz) for each DMX voice.
+pub fn nominal_lpf_hz(voice: VoiceKind) -> f64 {
+    match voice {
+        .Bass => 2200.0,
+        .Snare => 6000.0,
+        .HatClosed => 9500.0,
+        .HatOpen => 9500.0,
+        .HatAccent => 9500.0,
+        .TomSmall => 4200.0,
+        .TomMed => 3800.0,
+        .TomLarge => 3200.0,
+        .Rimshot => 6800.0,
+        .Clap => 6200.0,
+        .Tambourine => 10500.0,
+        .Shaker => 10000.0,
+        .Crash => 9800.0,
+        .Ride => 9800.0,
+    }
+}
+
+priv fn voice_index(voice: VoiceKind) -> u64 {
+    match voice {
+        .Bass => 0,
+        .Snare => 1,
+        .HatClosed => 2,
+        .HatOpen => 3,
+        .HatAccent => 4,
+        .TomSmall => 5,
+        .TomMed => 6,
+        .TomLarge => 7,
+        .Rimshot => 8,
+        .Clap => 9,
+        .Tambourine => 10,
+        .Shaker => 11,
+        .Crash => 12,
+        .Ride => 13,
+    }
+}
+
+/// Generates a clean, original synthesized 8-bit AM6070 companded percussion EPROM table.
+/// Copyrighted Oberheim factory EPROMs are NOT shipped; this table is synthesized from scratch
+/// and encoded into 8-bit AM6070 bytes so it traverses the exact hardware DAC + ZOH + LPF + VCA.
+pub fn synthesize_voice_eprom(voice: VoiceKind, seed: u64 = 0x444D58524F4Du64) -> Vec<u8> {
+    let fs = nominal_clock_hz(voice)
+    let dt = 1.0 / fs
+    let rng = retake.engine.Rng.new(retake.instruments.mix_seed(seed, voice_index(voice) + 17))
+
+    // Authentic EPROM sizes (2732 = 4 KB, 2764 = 8 KB, dual-EPROM cymbals up to 16 KB)
+    let n_bytes: u64 = match voice {
+        .Bass => 4096,
+        .Snare => 4096,
+        .HatClosed => 8192,
+        .HatOpen => 8192,
+        .HatAccent => 8192,
+        .TomSmall => 4096,
+        .TomMed => 6144,
+        .TomLarge => 6144,
+        .Rimshot => 2048,
+        .Clap => 6144,
+        .Tambourine => 4096,
+        .Shaker => 4096,
+        .Crash => 16384,
+        .Ride => 16384,
+    }
+
+    let rom = Vec.filled<u8>(n_bytes, 0u8)
+    let ph1: f64 = 0.0
+    let ph2: f64 = 0.0
+    let ph3: f64 = 0.0
+    let hp_prev_x: f64 = 0.0
+    let hp_prev_y: f64 = 0.0
+    let bp_y1: f64 = 0.0
+    let bp_y2: f64 = 0.0
+
+    for i in 0..n_bytes {
+        let t = i.to_f64() * dt
+        let raw: f64 = match voice {
+            .Bass => {
+                // Punchy acoustic studio kick: fast pitch drop 140 -> 48 Hz + beater thump
+                let f = 48.0 + 92.0 * (-t / 0.016).exp()
+                ph1 += retake.instruments.TAU * f * dt
+                let body = (ph1.sin() + 0.22 * (2.0 * ph1).sin()) * (-t / 0.068).exp()
+                let beater = (retake.instruments.TAU * 1650.0 * t).sin() * (-t / 0.0022).exp() * 0.42
+                let thump = rng.noise() * (-t / 0.0035).exp() * 0.18
+                (body * 0.92 + beater + thump) * std.f64.min(1.0, t / 0.0005)
+            }
+            .Snare => {
+                // Classic 80s crisp studio snare: dual shell modes + bright snare wires
+                let f_body = 182.0 + 55.0 * (-t / 0.008).exp()
+                ph1 += retake.instruments.TAU * f_body * dt
+                ph2 += retake.instruments.TAU * 328.0 * dt
+                let shell = (0.62 * ph1.sin() + 0.28 * ph2.sin()) * (-t / 0.036).exp()
+                let n = rng.noise()
+                let hp = 0.84 * (hp_prev_y + n - hp_prev_x)
+                hp_prev_x = n
+                hp_prev_y = hp
+                let wires = hp * (-t / 0.062).exp() * 0.82
+                let crack = (retake.instruments.TAU * 2400.0 * t).sin() * (-t / 0.0018).exp() * 0.35
+                (shell + wires + crack) * 0.82
+            }
+            .HatClosed | .HatOpen | .HatAccent => {
+                // Shared metallic Hi-Hat EPROM (enveloped by analog Hi-Hat card VCA)
+                let m1 = (retake.instruments.TAU * 3120.0 * t).sin()
+                let m2 = (retake.instruments.TAU * 4685.0 * t).sin()
+                let m3 = (retake.instruments.TAU * 6290.0 * t).sin()
+                let m4 = (retake.instruments.TAU * 8430.0 * t).sin()
+                let n = rng.noise()
+                let hp = 0.90 * (hp_prev_y + n - hp_prev_x)
+                hp_prev_x = n
+                hp_prev_y = hp
+                let metal = 0.28 * (m1 + m2 + m3 + m4) * 0.25 + 0.72 * hp
+                let env = (0.35 + 0.65 * (-t / 0.14).exp()) * (-t / 0.45).exp()
+                metal * env * 0.92
+            }
+            .TomSmall | .TomMed | .TomLarge => {
+                let f_base = match voice {
+                    .TomSmall => 195.0,
+                    .TomMed => 138.0,
+                    _ => 92.0,
+                }
+                let f = f_base * (1.0 + 0.55 * (-t / 0.022).exp())
+                ph1 += retake.instruments.TAU * f * dt
+                ph2 += retake.instruments.TAU * (f * 1.58) * dt
+                let decay_t = match voice {
+                    .TomSmall => 0.075,
+                    .TomMed => 0.105,
+                    _ => 0.135,
+                }
+                let head = (0.82 * ph1.sin() + 0.24 * ph2.sin()) * (-t / decay_t).exp()
+                let stick = (rng.noise() * 0.35 + (retake.instruments.TAU * 2200.0 * t).sin() * 0.45) * (-t / 0.0025).exp()
+                (head + stick * 0.55) * 0.88
+            }
+            .Rimshot => {
+                // Sharp woody rim crack
+                let w1 = (retake.instruments.TAU * 430.0 * t).sin() * (-t / 0.012).exp()
+                let w2 = (retake.instruments.TAU * 1190.0 * t).sin() * (-t / 0.008).exp()
+                let w3 = (retake.instruments.TAU * 2680.0 * t).sin() * (-t / 0.004).exp()
+                let snap = rng.noise() * (-t / 0.0025).exp() * 0.45
+                (0.45 * w1 + 0.55 * w2 + 0.40 * w3 + snap) * 0.85
+            }
+            .Clap => {
+                // Classic 4-burst hand clap + resonant 1.1 kHz studio room tail
+                let b0 = (-t / 0.0038).exp()
+                let b1 = if t >= 0.0105 { (-(t - 0.0105) / 0.0038).exp() } else { 0.0 }
+                let b2 = if t >= 0.0210 { (-(t - 0.0210) / 0.0038).exp() } else { 0.0 }
+                let b3 = if t >= 0.0315 { (-(t - 0.0315) / 0.058).exp() * 0.92 } else { 0.0 }
+                let env = std.f64.min(1.0, b0 + b1 * 0.85 + b2 * 0.80 + b3)
+                let n = rng.noise()
+                // Simple 2-pole resonant bandpass around ~1.15 kHz at 25 kHz
+                let bp = 0.24 * n + 1.62 * bp_y1 - 0.78 * bp_y2
+                bp_y2 = bp_y1
+                bp_y1 = bp
+                (bp * 0.82 + n * 0.22) * env * 0.90
+            }
+            .Tambourine => {
+                // Bright metallic jingle shimmer
+                let j1 = (retake.instruments.TAU * 3850.0 * t).sin()
+                let j2 = (retake.instruments.TAU * 5420.0 * t).sin()
+                let j3 = (retake.instruments.TAU * 7890.0 * t).sin()
+                let j4 = (retake.instruments.TAU * 10240.0 * t).sin()
+                let n = rng.noise()
+                let hp = 0.91 * (hp_prev_y + n - hp_prev_x)
+                hp_prev_x = n
+                hp_prev_y = hp
+                let env = (1.0 - (-t / 0.003).exp()) * (-t / 0.055).exp()
+                (0.42 * (j1 + j2 + j3 + j4) * 0.25 + 0.65 * hp) * env * 0.92
+            }
+            .Shaker => {
+                // Crisp cabasa/maraca swish
+                let n = rng.noise()
+                let hp = 0.89 * (hp_prev_y + n - hp_prev_x)
+                hp_prev_x = n
+                hp_prev_y = hp
+                let env = (1.0 - (-t / 0.014).exp()) * (-t / 0.036).exp()
+                hp * env * 1.15
+            }
+            .Crash => {
+                // Long metallic crash cymbal wash
+                let c1 = (retake.instruments.TAU * 1840.0 * t).sin()
+                let c2 = (retake.instruments.TAU * 2790.0 * t).sin()
+                let c3 = (retake.instruments.TAU * 4310.0 * t).sin()
+                let c4 = (retake.instruments.TAU * 6780.0 * t).sin()
+                let n = rng.noise()
+                let hp = 0.86 * (hp_prev_y + n - hp_prev_x)
+                hp_prev_x = n
+                hp_prev_y = hp
+                let env = (1.0 - (-t / 0.002).exp()) * (-t / 0.24).exp()
+                (0.30 * (c1 + c2 + c3 + c4) * 0.25 + 0.72 * hp) * env * 0.92
+            }
+            .Ride => {
+                // Pingy bell attack + sustained metallic bow shimmer
+                ph1 += retake.instruments.TAU * 695.0 * dt
+                ph2 += retake.instruments.TAU * 1435.0 * dt
+                ph3 += retake.instruments.TAU * 2910.0 * dt
+                let bell = (0.45 * ph1.sin() + 0.40 * ph2.sin() + 0.35 * ph3.sin()) * (-t / 0.14).exp()
+                let n = rng.noise()
+                let hp = 0.88 * (hp_prev_y + n - hp_prev_x)
+                hp_prev_x = n
+                hp_prev_y = hp
+                let wash = hp * (-t / 0.26).exp() * 0.52
+                (bell * 0.55 + wash) * 0.90
+            }
+        }
+        // Smooth end-of-EPROM fade (last 32 bytes) to avoid wrap pop
+        let fade: f64 = if i + 32 >= n_bytes {
+            (n_bytes - 1 - i).to_f64() / 32.0
+        } else {
+            1.0
+        }
+        rom[i] = am6070_encode(std.f64.clamp(raw * fade, -1.0, 1.0))
+    }
+    rom
+}
+
+// ============================================================================
+// 5. Full Voice-Card Hardware Render (`play_model_with_rom`, `play_model`, `play`)
+// ============================================================================
+
+/// Renders an Oberheim DMX voice using an explicit 8-bit AM6070 EPROM byte table (`rom`),
+/// executing the full component-level signal chain:
+///   EPROM -> Variable-Clock Counter & ZOH -> AM6070 Companding DAC ->
+///   3-Pole Voice-Card LPF (3-node KCL) -> Discrete BJT/OTA VCA & RC Decay/Choke -> Host Stage.
+pub fn play_model_with_rom(
+    t: retake.engine.Trigger,
+    p: Patch,
+    rom: Vec<u8>,
+    profile: retake.instruments.circuit.ModelProfile,
+    custom_rom: bool = true,
+) -> retake.instruments.circuit.CircuitOutput {
+    let v_idx = voice_index(p.voice)
+    let sc = std.f64.clamp(profile.tolerance_scale, 0.0, 2.0)
+    let us = profile.unit_seed
+    let v_t = retake.instruments.circuit.thermal_voltage(profile.temp_kelvin)
+
+    // 1. Variable voice-card sample clock (with component tolerance spread)
+    let base_clk = if p.clock_hz > 1000.0 { p.clock_hz } else { nominal_clock_hz(p.voice) }
+    let clk_spread = retake.instruments.circuit.component_spread(us, v_idx, 1, 0.025, sc)
+    let tune_ratio = std.f64.exp2(std.f64.clamp(p.tune, -12.0, 12.0) / 12.0)
+    let f_clk = std.f64.clamp(base_clk * tune_ratio * clk_spread, 8000.0, 48000.0)
+
+    // 2. Voice-card 3-pole analog reconstruction LPF cutoff
+    let base_fc = if p.lpf_cutoff_hz > 200.0 { p.lpf_cutoff_hz } else { nominal_lpf_hz(p.voice) }
+    let fc_spread = retake.instruments.circuit.component_spread(us, v_idx, 2, 0.04, sc)
+    let fc_lpf = std.f64.clamp(base_fc * fc_spread, 400.0, 18000.0)
+    let lpf = DmxVoiceCardLpf.new(fc_lpf, Q_SK_BUTTERWORTH)
+
+    // 3. 3-level DMX velocity/accent scaling (Soft / Med / Loud)
+    let dyn_g = dynamics_gain(p.dynamics, t.gain)
+
+    // 4. Hi-Hat & Cymbal analog RC decay / choke envelope
+    let is_hihat = p.voice == .HatClosed || p.voice == .HatOpen || p.voice == .HatAccent
+    let c_env = C_HH_ENV_F * retake.instruments.circuit.component_spread(us, v_idx, 3, 0.05, sc)
+    let decay_scale = std.f64.exp2((std.f64.clamp(p.decay, 0.0, 1.0) - 0.5) * 1.6)
+    let r_env = match p.voice {
+        .HatClosed => R_HH_CLOSED_OHM * decay_scale,
+        .HatAccent => R_HH_ACCENT_OHM * decay_scale,
+        .HatOpen => R_HH_OPEN_OHM * decay_scale,
+        .Crash => 420000.0 * decay_scale,
+        .Ride => 460000.0 * decay_scale,
+        _ => 1.0e6,
+    }
+    let rc_env = DmxRcChokeEnv.new(c_env, r_env, R_HH_CHOKE_OHM)
+    rc_env.trigger(1.0)
+
+    let rom_len = rom.len()
+    let eprom_dur = if rom_len > 0 { rom_len.to_f64() / f_clk } else { 0.05 }
+    let env_dur = if is_hihat {
+        std.f64.min(eprom_dur + 0.02, c_env * r_env * 6.0 + 0.02)
+    } else {
+        eprom_dur + 0.025
+    }
+    let dur_sec = std.f64.clamp(env_dur, 0.04, 2.5)
+    let raw = retake.engine.Sound.new_capped(dur_sec, t.max_frames)
+    let n_frames = raw.frames()
+
+    let os = std.num.max(1u64, std.num.min(profile.oversample, 8u64))
+    let dt_host = retake.instruments.INV_RATE
+    let dt_sub = dt_host / os.to_f64()
+
+    let clk_phase: f64 = 0.0
+    let rom_idx: u64 = 0
+    let v_hold: f64 = if rom_len > 0 { am6070_decode_volts(rom[0], NOMINAL_AUDIO_VOLTS) } else { 0.0 }
+    let choke_sec = if p.choke_ms > 0.0 { p.choke_ms * 1.0e-3 } else { -1.0 }
+    let noise_rng = retake.engine.Rng.new(retake.instruments.circuit.noise_stream_seed(us, t.seed, v_idx))
+    let t_s: f64 = 0.0
+
+    for i in 0..n_frames {
+        let out_v: f64 = 0.0
+        let cur_env: f64 = 1.0
+
+        for _ in 0..os {
+            // Advance variable sample-clock counter & latch ZOH staircase
+            if rom_idx < rom_len {
+                clk_phase += f_clk * dt_sub
+                while clk_phase >= 1.0 {
+                    clk_phase -= 1.0
+                    rom_idx += 1
+                    if rom_idx < rom_len {
+                        v_hold = am6070_decode_volts(rom[rom_idx], NOMINAL_AUDIO_VOLTS)
+                    } else {
+                        v_hold = 0.0
+                    }
+                }
+            }
+
+            // Analog thermal / DAC floor noise when enabled (~-76 dBV)
+            let v_in = if profile.noise_enabled {
+                v_hold + noise_rng.noise() * 3.0e-4
+            } else {
+                v_hold
+            }
+
+            // 3-pole voice-card reconstruction LPF (coupled 3-node KCL)
+            let v_flt = lpf.step_dt(v_in, dt_sub)
+
+            // Choke trigger for Hi-Hat card
+            if choke_sec > 0.0 && !rc_env.choked && t_s >= choke_sec {
+                rc_env.choke()
+            }
+
+            // RC VCA envelope
+            let e_v = if is_hihat || p.voice == .Crash || p.voice == .Ride || rc_env.choked {
+                rc_env.step_dt(dt_sub)
+            } else {
+                1.0
+            }
+            cur_env = e_v
+
+            // Discrete BJT / OTA VCA with 3-level velocity scaling
+            out_v = dmx_ota_vca(v_flt, dyn_g * e_v, v_t)
+            t_s += dt_sub
+        }
+
+        let sample_raw = out_v / NOMINAL_AUDIO_VOLTS
+        raw.set(i, sample_raw, sample_raw)
+        raw.trace("clock", "Hz", i, f_clk)
+        raw.trace("cutoff", "Hz", i, fc_lpf)
+        raw.trace("level", "", i, std.f64.min(1.0, dyn_g * cur_env))
+    }
+
+    let (hosted, lim_stats) = retake.instruments.circuit.host_stage(
+        raw,
+        p.level,
+        p.pan,
+        0.54,
+        0.66,
+        profile.host_limit,
+    )
+    hosted.traces = raw.traces.clone()
+
+    retake.instruments.circuit.CircuitOutput {
+        raw,
+        hosted,
+        limiter: lim_stats,
+        solver: lpf.stats,
+        profile,
+        blocks: block_tags(p.voice, custom_rom),
+        volts_per_unit: NOMINAL_AUDIO_VOLTS,
+    }
+}
+
+/// Renders an Oberheim DMX voice using its built-in original synthesized 8-bit EPROM table.
+pub fn play_model(
+    t: retake.engine.Trigger,
+    p: Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let rom = synthesize_voice_eprom(p.voice, profile.unit_seed)
+    play_model_with_rom(t, p, rom, profile, false)
+}
+
+/// Standard Retake entry point returning hosted stereo `Sound`.
+pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    play_model(t, p, default_profile()).hosted
+}
+
+/// User-ROM entry point returning hosted stereo `Sound` for a custom 8-bit AM6070 byte table.
+pub fn play_rom(t: retake.engine.Trigger, p: Patch, rom: Vec<u8>) -> retake.engine.Sound {
+    play_model_with_rom(t, p, rom, default_profile(), true).hosted
+}
+
+// --- Per-Voice Convenience Entry Points (matching `drumx` / `sdsv` / `tr808` ergonomics) ---
+
+pub fn bass(t: retake.engine.Trigger, p: Patch = bass_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn snare(t: retake.engine.Trigger, p: Patch = snare_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn hat_closed(t: retake.engine.Trigger, p: Patch = hat_closed_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn hat_open(t: retake.engine.Trigger, p: Patch = hat_open_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn hat_accent(t: retake.engine.Trigger, p: Patch = hat_accent_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tom_small(t: retake.engine.Trigger, p: Patch = tom_small_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tom_med(t: retake.engine.Trigger, p: Patch = tom_med_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tom_large(t: retake.engine.Trigger, p: Patch = tom_large_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn rimshot(t: retake.engine.Trigger, p: Patch = rimshot_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn clap(t: retake.engine.Trigger, p: Patch = clap_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn tambourine(t: retake.engine.Trigger, p: Patch = tambourine_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn shaker(t: retake.engine.Trigger, p: Patch = shaker_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn crash(t: retake.engine.Trigger, p: Patch = crash_patch()) -> retake.engine.Sound { play(t, p) }
+pub fn ride(t: retake.engine.Trigger, p: Patch = ride_patch()) -> retake.engine.Sound { play(t, p) }
