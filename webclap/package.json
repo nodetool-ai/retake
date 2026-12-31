@@ -1,0 +1,9 @@
+{
+  "name": "retake-webclap-tools",
+  "private": true,
+  "devDependencies": {
+    "@faustwave/webclap-host": "0.8.0",
+    "esbuild": "0.28.1",
+    "playwright": "1.60.0"
+  }
+}

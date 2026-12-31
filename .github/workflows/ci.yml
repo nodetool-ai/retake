@@ -97,6 +97,27 @@ jobs:
         if: ${{ !cancelled() && steps.check.outcome == 'success' }}
         run: python3 tests/e2e.py
 
+      - uses: actions/setup-node@v4
+        if: matrix.os == 'ubuntu-24.04'
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: webclap/package-lock.json
+
+      - name: Build and test the WebCLAP instruments
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          BLOOD_CC: clang-19
+          WASM_LD: wasm-ld-19
+        run: make webclap-test webclap-demo
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-24.04'
+        with:
+          name: retake-webclap
+          path: build/webclap/
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:

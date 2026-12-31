@@ -1,1 +1,1 @@
-Workspace { members: ["song", "mixer", "engine", "physical", "instruments", "checks", "app", "cli", "tests/how-low", "songs/how-low-60s", "songs/nodetool-showcase", "songs/fablesynth-showcase"], toolchain: "0.0.25" }
+Workspace { members: ["song", "mixer", "engine", "physical", "webclap", "instruments", "checks", "app", "cli", "tests/how-low", "songs/how-low-60s", "songs/nodetool-showcase", "songs/fablesynth-showcase"], toolchain: "0.0.25" }

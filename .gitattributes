@@ -1,4 +1,5 @@
 app/vendor/* linguist-vendored
+webclap/vendor/** linguist-vendored
 *.blood text eol=lf
 *.snapshot text eol=lf
 *.json text eol=lf

@@ -1,0 +1,53 @@
+namespace retake.webclap
+
+test "WebCLAP rejects unavailable models and invalid sample rates" {
+    assert open(c"rt_kick",48000.0) == 0
+    assert open(c"rt_tuba",0.0) == 0
+    assert open(c"rt_tuba",1000000.0) == 0
+}
+
+test "all five WebCLAP models match the live player at 48 kHz" {
+    for patch in [25i32,6i32,7i32,8i32,24i32] {
+        let sound = match patch {
+            25 => c"rt_grand_piano", 6 => c"rt_trumpet", 7 => c"rt_french_horn",
+            8 => c"rt_trombone", _ => c"rt_tuba",
+        }
+        let key: i32 = if patch == 24 { 36 } else if patch == 8 { 48 } else { 60 }
+        let .Some(player) = retake.physical.Player.open(patch) else { assert false; return }
+        let handle = open(sound,48000.0)
+        assert handle != 0 && latency(handle) == 0
+        let expected = Vec.filled<f32>(8192,0.0)
+        let actual = Vec.filled<f32>(8192,0.0)
+        player.event(144,key,0.8)
+        event(handle,144,key,0.8)
+        assert player.render(mut expected.items.slice_mut(0,expected.len()))
+        render(handle,mut actual.items.slice_mut(0,actual.len()),1.0)
+        close(handle)
+        for i in 0..actual.len() { assert actual[i] == expected[i] }
+    }
+}
+
+test "WebCLAP resampling preserves timing across uneven block boundaries and reset" {
+    for rate in [44100.0f64,96000.0f64] {
+        let a = open(c"rt_grand_piano",rate)
+        let b = open(c"rt_grand_piano",rate)
+        assert latency(a) == if rate == 44100.0 { 30u32 } else { 64u32 }
+        let whole = Vec.filled<f32>(8192,0.0)
+        let split = Vec.filled<f32>(8192,0.0)
+        event(a,144,60,0.8)
+        event(b,144,60,0.8)
+        render(a,mut whole.items.slice_mut(0,whole.len()),1.0)
+        let start = 0u64
+        // At 44.1 kHz 147 output frames consume exactly 160 input frames.
+        for end in [1u64,146u64,147u64,148u64,294u64,719u64,4096u64] {
+            render(b,mut split.items.slice_mut(2*start,2*end),1.0)
+            start = end
+        }
+        for i in 0..whole.len() { assert (whole[i]-split[i]).abs() < 0.0000001 }
+        event(b,176,120,0.0)
+        render(b,mut split.items.slice_mut(0,split.len()),1.0)
+        for sample in split { assert sample == 0.0 }
+        close(a)
+        close(b)
+    }
+}

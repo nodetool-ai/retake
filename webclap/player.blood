@@ -1,0 +1,139 @@
+namespace retake.webclap
+
+// A CLAP instance owns one live player from activation until deactivation.
+// The model always runs at 48 kHz. At that rate the host gets its output directly.
+priv struct Bank {
+    player: retake.physical.Player
+    rate: f64
+    gain: f64 = -1.0
+    latency: u32 = 0
+    phase: f64 = 0.0
+    table: Vec<f64>
+    buffer: Vec<f32>
+}
+
+priv const TAPS: u64 = 64
+priv const PHASES: u64 = 256
+priv const HISTORY: u64 = 128
+priv const CAPACITY: u64 = 256
+
+// A Blackman-windowed sinc. Normalize each phase for unity DC gain, including
+// the extra row used to interpolate the last phase. Only runs at activation.
+priv fn kernels(rate: f64) -> Vec<f64> {
+    let table = Vec.filled<f64>((PHASES + 1) * TAPS, 0.0)
+    let cutoff = 0.91 * std.f64.min(rate / retake.engine.RATE, 1.0)
+    for i in 0..(PHASES + 1) {
+        let total = 0.0
+        for k in 0..TAPS {
+            let dt = k.to_f64() - 31.0 - i.to_f64() / PHASES.to_f64()
+            let a = std.f64.PI * dt
+            let value = if dt == 0.0 { cutoff } else { (a * cutoff).sin() / a }
+            let window = 0.42 + 0.5 * (a / 32.0).cos() + 0.08 * (a / 16.0).cos()
+            table[i * TAPS + k] = value * window
+            total += value * window
+        }
+        for k in 0..TAPS { table[i * TAPS + k] /= total }
+    }
+    move table
+}
+
+@export("retake_wc_open")
+pub fn open(name: std.ffi.CStr, rate: f64) -> u64 {
+    // At 1 kHz even a rounded-up filter delay fits inside the history buffer.
+    if !std.f64.is_finite(rate) || rate < 1000.0 || rate > 768000.0 { return 0 }
+    let sound = try { name.to_str()? } catch { _ => return 0 }
+    let patch = retake.engine.concert_patch(sound)
+    let .Some(player) = retake.physical.Player.open(patch.to_i32()) else { return 0 }
+    let bank = Bank { player:move player, rate, table:[], buffer:[] }
+    if rate != retake.engine.RATE {
+        bank.latency = (32.0 * rate / retake.engine.RATE).ceil().to_u32()
+        bank.table = kernels(rate)
+        bank.buffer = Vec.filled<f32>(2 * (HISTORY + CAPACITY), 0.0)
+    }
+    std.hot.box_new(move bank)
+}
+
+@export("retake_wc_latency")
+pub fn latency(handle: u64) -> u32 {
+    std.hot.with_box<Bank, u32>(handle) { s => s.latency }
+}
+
+@export("retake_wc_event")
+pub fn event(handle: u64, status: i32, key: i32, value: f64) {
+    std.hot.with_box_mut<Bank, ()>(handle) { mut s =>
+        s.player.event(status, key, value)
+        if (status & 240) == 176 && (key == 120 || key == 123) {
+            for i in 0..s.buffer.len() { s.buffer[i] = 0.0 }
+            s.phase = 0.0
+            s.gain = -1.0
+        }
+    }
+}
+
+@export("retake_wc_choke")
+pub fn choke(handle: u64, key: i32) {
+    std.hot.with_box_mut<Bank, ()>(handle) { mut s => s.player.choke(key) }
+}
+
+// Only consume input strictly before the next host event. Keeping phase in
+// units of 1/rate input frames avoids rounding a whole frame across a block
+// boundary at integer sample rates (e.g. every 147 frames at 44.1 kHz).
+priv fn convert(mut s: Bank, mut out: [f32]) {
+    let limit = ((CAPACITY - 1).to_f64() * s.rate / retake.engine.RATE).floor().to_u64()
+    let at = 0u64
+    while at < out.len() / 2 {
+        let n = std.num.min(limit, out.len() / 2 - at)
+        let until = n.to_f64() * retake.engine.RATE - s.phase
+        let count = std.f64.max(0.0, (until / s.rate).ceil()).to_u64()
+        if count > 0 {
+            let _ = s.player.render(mut s.buffer.items.slice_mut(2 * HISTORY, 2 * (HISTORY + count)))
+        }
+        for j in 0..n {
+            let t = (j.to_f64() - s.latency.to_f64()) * retake.engine.RATE - s.phase
+            let center = HISTORY.to_f64() + t / s.rate
+            let first = 2 * (center.floor().to_u64() - 31)
+            let pos = (center - center.floor()) * PHASES.to_f64()
+            let row = std.num.min(pos.floor().to_u64(), PHASES - 1)
+            let mix = pos - row.to_f64()
+            let l = 0.0
+            let r = 0.0
+            for k in 0..TAPS {
+                let w = s.table[TAPS * row + k]
+                let h = w + mix * (s.table[TAPS * (row + 1) + k] - w)
+                l += h * s.buffer[first + 2*k].to_f64()
+                r += h * s.buffer[first + 2*k + 1].to_f64()
+            }
+            out[2*(at+j)] = l.to_f32()
+            out[2*(at+j)+1] = r.to_f32()
+        }
+        if count > 0 {
+            for i in 0..(2 * HISTORY) { s.buffer[i] = s.buffer[i + 2*count] }
+        }
+        s.phase = count.to_f64() * s.rate - until
+        at += n
+    }
+}
+
+@export("retake_wc_render")
+pub fn render(handle: u64, mut out: [f32], level: f64) {
+    let s = std.hot.box_take<Bank>(handle)
+    if s.latency == 0 { let _ = s.player.render(mut out) }
+    else { convert(mut s, mut out) }
+    // Smooth the host fader independently of MIDI volume and expression.
+    if s.gain < 0.0 { s.gain = level }
+    if level != 1.0 || s.gain != 1.0 {
+        let amount = 1.0 / (0.005 * s.rate)
+        for i in 0..(out.len() / 2) {
+            s.gain += amount * (level - s.gain)
+            if (level - s.gain).abs() < 0.0000001 { s.gain = level }
+            out[2*i] *= s.gain.to_f32()
+            out[2*i+1] *= s.gain.to_f32()
+        }
+    }
+    std.hot.box_put(handle, move s)
+}
+
+@export("retake_wc_close")
+pub fn close(handle: u64) {
+    std.hot.box_drop<Bank>(handle)
+}

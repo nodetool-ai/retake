@@ -59,6 +59,17 @@ On x86-64 CPUs without AVX2/BMI2 (pre-Haswell Intel or pre-Zen AMD), set `BLOOD_
 
 On Linux and Windows, use `Ctrl` where this page says `Cmd`. To zoom, hold `Ctrl` and turn the wheel, or pinch.
 
+### Build the WebCLAP instruments
+
+Run `make webclap` with Blood 0.0.25, Clang and LLVM's `wasm-ld` to build
+`build/webclap/Retake.wclap`. One file contains the grand piano,
+trumpet, French horn, trombone and tuba. Each uses the same [Blood player](physical/player.blood)
+as live MIDI and song rendering.
+
+With Node.js and npm installed, `make webclap-demo` also builds `build/webclap/Audition.html`.
+Open it in a browser to play the instruments offline. See the [WebCLAP build guide](webclap/README.md)
+for setup, host support and tests.
+
 ## Update Retake
 
 Open **Settings** and choose **Check for updates**. When an update is available, stop playback, finish any edits and choose **Install update**. Choose **Restart Retake** when you're ready to reopen the same song. If you started the window directly with `retake-app`, close and reopen it yourself.

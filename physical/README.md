@@ -20,3 +20,5 @@ The models derive from CHIMERAX revision `5c293aca716063d547a4a4eb0daf258ae4b52f
 | keys3-upper_envelope.npy | `f82472d6aa55e632c162d82f304ee8cf87a1ad14a58ae82d5860730efb553469` |
 
 Run `blood test physical` for model output and the overlapping-note comparison. Run `blood test app -k "concert monitor"` to exercise sustain, panic and swapping back to a prepared bank.
+
+Run [`make webclap`](../webclap/README.md) at the repository root to compile these five players into a single WebAssembly plugin.

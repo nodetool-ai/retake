@@ -150,6 +150,14 @@ pub fn Player.event(mut p: Player, status: i32, key: i32, value: f64) {
     }
 }
 
+/// Stop a single voice even under sustain, leaving other keys and the shared board ringing.
+pub fn Player.choke(mut p: Player, key: i32) {
+    if key < 0 || key > 127 { return }
+    for i in 0..p.voices.len() {
+        if p.voices[i].key == key { p.voices[i] = Voice {} }
+    }
+}
+
 priv fn smooth(x: f64, target: f64) -> f64 {
     let y = x + 0.00415799815489*(target-x)
     if (target-y).abs() < 0.0000001 { target } else { y }
