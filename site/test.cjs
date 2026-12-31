@@ -36,6 +36,7 @@ const server = createServer((request, response) => {
 async function test(browser, base) {
   const page = await browser.newPage({
     viewport: { width: 1366, height: 900 },
+    hasTouch: true,
     reducedMotion: "reduce",
   });
   page.setDefaultTimeout(6000);
@@ -124,8 +125,9 @@ async function test(browser, base) {
   await button("Terracotta Ocarina").click();
   assert.equal(new URL(page.url()).hash, "#ocarina");
   const key = page.locator("#keyboard button").first();
-  await key.click({ delay: 100 });
+  await key.tap();
   await page.waitForFunction(() => window.peak > 0.001);
+  await page.locator("#keyboard .down").first().waitFor({ state: "detached" });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   for (const [file, name] of [
     ["Retake.wclap.wasm", "Retake.wclap"],

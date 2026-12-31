@@ -97,21 +97,26 @@ jobs:
         if: ${{ !cancelled() && steps.check.outcome == 'success' }}
         run: python3 tests/e2e.py
 
+      # Desktop smoke and end-to-end failures must not hide the WebCLAP results.
       - uses: actions/setup-node@v4
-        if: matrix.os == 'ubuntu-24.04'
+        id: webclap_node
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-24.04' && steps.check.outcome == 'success' }}
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: webclap/package-lock.json
 
       - name: Build and test the WebCLAP instruments
-        if: matrix.os == 'ubuntu-24.04'
+        id: webclap
+        if: ${{ !cancelled() && steps.webclap_node.outcome == 'success' }}
         env:
           BLOOD_CC: clang-19
           WASM_LD: wasm-ld-19
         run: |
           make webclap-test webclap-export
           cmp build/webclap-assets/catalog.js docs/webclap/catalog.js
+          cmp build/webclap-assets/worklet.js docs/webclap/worklet.js
+          cmp build/webclap-assets/LICENSES.txt docs/webclap/LICENSES.txt
           unzip -tq build/Retake-WebCLAP.zip
           unzip -q build/webclap/Retake-source.zip -d "$RUNNER_TEMP"
           make -C "$RUNNER_TEMP/Retake-source" webclap
@@ -119,11 +124,18 @@ jobs:
           diff -rq build/webclap/individual "$RUNNER_TEMP/Retake-source/build/webclap/individual"
 
       - uses: actions/upload-artifact@v4
-        if: matrix.os == 'ubuntu-24.04'
+        if: ${{ !cancelled() && steps.webclap.outcome == 'success' }}
         with:
           name: retake-webclap
           path: build/webclap/
           if-no-files-found: error
+
+      - name: Test the website and offline player in Chromium
+        if: ${{ !cancelled() && steps.webclap.outcome == 'success' }}
+        run: |
+          webclap/node_modules/.bin/playwright install --with-deps --only-shell chromium
+          make webclap-site-test
+          node webclap/test/browser.cjs
 
       - uses: actions/upload-artifact@v4
         if: always()
