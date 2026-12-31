@@ -1,8 +1,8 @@
 namespace retake.instruments.handpan
 
 /// CHIMERAX Handpan (factory 21).
-pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    retake.instruments.chimerax.struck(t, retake.instruments.chimerax.Solid {
+pub fn patch() -> retake.instruments.chimerax.Solid {
+    retake.instruments.chimerax.Solid {
         ratios: [1.000, 0.500, 2.000, 2.998, 4.160, 5.580,
             7.220],
         weights: [1.00, 0.00, 0.66, 0.44, 0.145, 0.072,
@@ -10,5 +10,9 @@ pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
         splits: [0.0038, 0.0028, 0.0054, 0.0048, 0.0058, 0.0064,
             0.0070],
         decay: 2.7, mallet: 0.00045, impact: 0.56, gain: 0.17,
-    })
+    }
+}
+
+pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.chimerax.struck(t, patch())
 }

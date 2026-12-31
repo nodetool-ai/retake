@@ -16,13 +16,15 @@
 <link rel="icon" href="img/icon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/special-gothic-expanded.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="webclap/keyboard.css">
 </head>
 <body>
 <header class="bar">
   <a class="logo" href="#top" aria-label="Retake">re<span class="mark"><b class="badge">✓</b>take</span></a>
   <nav>
     <a href="#features">Features</a>
-    <a href="instruments.html">Instruments</a>
+    <a href="#instruments">Play live</a>
+    <a href="instruments.html">Listen</a>
     <a href="#hear">Before &amp; after</a>
     <a href="#install">Install</a>
     <a href="https://github.com/nodetool-ai/retake">GitHub</a>
@@ -115,9 +117,21 @@
 </section>
 
 <section id="instruments">
-  <h2>29 instruments.</h2>
-  <div><p>Try a concert grand, a bowed cello or a French horn. Hear each instrument on its own in the listening room.</p>
-    <a class="primary" href="instruments.html">Listen to all 29 →</a>
+  <div class="instrument-intro">
+    <h2>Play live.</h2>
+    <p>Try 20 physical instruments in your browser. Tap a key or play the letters shown. Press <kbd>Esc</kbd> to stop.</p>
+    <div class="actions">
+      <a class="primary" id="play-link" href="play.html">Open full player ↗</a>
+      <a id="listen-link" href="instruments.html">Listen to all 29 →</a>
+    </div>
+    <div class="instrument-files">
+      <a href="webclap/Retake-WebCLAP.zip" download>Download WebCLAP ↓</a>
+      <a href="webclap/Retake-source.zip" download>Source</a>
+      <a href="webclap/LICENSES.txt">Licenses</a>
+    </div>
+  </div>
+  <div id="live-keys" role="group" aria-label="Live instruments">
+    <noscript>Enable JavaScript to play the keyboard.</noscript>
   </div>
 </section>
 
@@ -197,5 +211,7 @@
   <p>Made by <a href="https://nodetool.ai">NodeTool</a>. Written in <a href="https://blood-lang.org">Blood</a>.</p>
 </footer>
 <script src="main.js" defer></script>
+<script src="webclap/catalog.js" defer></script>
+<script src="webclap/keyboard.js" defer></script>
 </body>
 </html>

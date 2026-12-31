@@ -1,8 +1,8 @@
 namespace retake.instruments.taiko
 
 /// CHIMERAX Taiko & Timpani (factory 15).
-pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    retake.instruments.chimerax.struck(t, retake.instruments.chimerax.Solid {
+pub fn patch() -> retake.instruments.chimerax.Solid {
+    retake.instruments.chimerax.Solid {
         ratios: [1.0000, 1.5060, 0.8550, 1.9800, 2.4400, 1.8320,
             2.2900, 2.9100, 3.2400, 3.5100, 3.8200, 4.4600,
             5.2400, 6.1800, 7.3500, 8.8500],
@@ -11,5 +11,9 @@ pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
             0.34, 0.32, 0.30, 0.28],
         drop: 1.50, drop_time: 0.075,
         decay: 2.2, mallet: 0.00092, impact: 1.12, gain: 0.15,
-    })
+    }
+}
+
+pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.chimerax.struck(t, patch())
 }

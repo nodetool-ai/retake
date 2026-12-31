@@ -3,6 +3,7 @@ namespace retake.instruments.chimerax
 @derive(Copy)
 pub enum Mouth { Jet, Vessel }
 
+@derive(Copy)
 pub struct Air {
     pub mouth: Mouth = .Jet, pub attack: f64, pub rate: f64, pub cents: f64,
     pub noise: f64, pub cutoff: f64, pub formant: f64, pub glide: f64 = 0.0,
@@ -35,61 +36,94 @@ pub fn Section.push_flow(mut m: Section, flow: f64) {
     m.y += 2.0*m.g*v
 }
 
+fn clear_delay(mut d: retake.instruments.DelayLine) {
+    for j in 0..d.buf.len() { d.buf[j] = 0.0 }
+    d.write_idx = 0
+}
+
 /// Air jet with propagation delay, or a single vessel resonance.
+/// Delay storage belongs to a voice and survives block and note boundaries.
+pub struct Pipe {
+    p: Air, rng: retake.engine.Rng, bore: retake.instruments.DelayLine,
+    jet: retake.instruments.DelayLine, tone: retake.instruments.OnePole,
+    bell: retake.instruments.Biquad, breath: retake.instruments.Biquad,
+    dc: retake.instruments.DcBlocker, x: f64 = 0.025, v: f64 = 0.0,
+}
+
+pub fn Pipe.new(p: Air) -> Pipe {
+    Pipe { p, rng: retake.engine.Rng.new(0), bore: retake.instruments.DelayLine.new(3000),
+        jet: retake.instruments.DelayLine.new(1800), tone: retake.instruments.OnePole.new(p.cutoff),
+        dc: retake.instruments.DcBlocker.new(35.0), bell: retake.instruments.Biquad {},
+        breath: retake.instruments.Biquad {} }
+}
+
+pub fn Pipe.start(mut pipe: Pipe, seed: u64) {
+    clear_delay(mut pipe.bore)
+    clear_delay(mut pipe.jet)
+    pipe.rng = retake.engine.Rng.new(seed)
+    pipe.bell = retake.instruments.Biquad {}
+    pipe.bell.set_bandpass(pipe.p.formant, 1.65)
+    pipe.breath = retake.instruments.Biquad {}
+    pipe.breath.set_bandpass(pipe.p.formant, 1.3)
+    pipe.tone = retake.instruments.OnePole.new(pipe.p.cutoff)
+    pipe.dc = retake.instruments.DcBlocker.new(35.0)
+    pipe.x = 0.025
+    pipe.v = 0.0
+}
+
+pub fn Pipe.tick(mut pipe: Pipe, target: f64, time: f64, gate: f64, bend: f64, from_hz: f64) -> Frame {
+    let p = pipe.p
+    let hz = pitch_at(target, from_hz, bend, time, p.rate, p.cents, p.glide)
+    let period = RATE / hz
+    let pressure = (1.0 - (-time / p.attack).exp()) * release(time, gate, 0.22)
+    let turbulence = pipe.rng.noise() * p.noise
+    let returning = match p.mouth {
+        .Vessel => 0.0,
+        _ => pipe.bore.read_hermite(period - 1.0),
+    }
+    // Rotate displacement and velocity exactly at the playing frequency.
+    let w = TAU / period
+    let c = w.cos()
+    let s = w.sin()
+    let x = pipe.x
+    let v = pipe.v
+    let pump = 1.0 + 0.009 * (pressure - x*x - v*v)
+    pipe.x = pump * (c*x - s*v) + 0.0007 * (returning + turbulence * pressure)
+    pipe.v = pump * (s*x + c*v)
+    let flow = match p.mouth {
+        .Jet => {
+            let edge = pipe.jet.read_hermite(p.jet * period - 1.0)
+            pipe.jet.write(pipe.x + turbulence - 0.25*returning)
+            let z = std.f64.clamp(edge, -1.3, 1.3)
+            z * (1.0 - 0.32*z*z + 0.18*z)
+        },
+        .Vessel => pipe.x + 0.07*pipe.x*pipe.v,
+    }
+    let wave = pressure * (flow + 0.23*turbulence) * (1.0 - p.reflection) + p.reflection * returning
+    pipe.bore.write(wave)
+    let direct = pipe.dc.process(pipe.tone.lp(wave))
+    let color = pipe.bell.process(direct)
+    let radiated = direct + 0.7*color
+        + pipe.breath.process(turbulence)*(pressure + 1.7*(-time/0.04).exp()*pressure.sqrt())
+    Frame { hz, level: pressure, sample: 0.185*radiated*(0.95 + 0.05*(TAU*p.rate*time).sin()),
+        width: 0.015*color }
+}
+
 pub fn blown(t: retake.engine.Trigger, p: Air) -> retake.engine.Sound {
     let out = retake.engine.Sound.new_capped(t.gate + 0.22, t.max_frames)
     let notes = retake.instruments.trigger_pitches(t, 293.66)
-    let order = retake.instruments.chimerax.voice_order(notes)
+    let order = voice_order(notes)
+    let pipe = Pipe.new(p)
     for rank in 0..order.len() {
         let k = order[rank]
-        let voice = retake.instruments.chimerax.Voice.new(t, k, notes[k], false)
-        let rng = retake.engine.Rng.new(retake.instruments.mix_seed(t.seed, rank+1))
-        let bore = retake.instruments.DelayLine.new(3000)
-        let jet = retake.instruments.DelayLine.new(1800)
-        let bell = retake.instruments.Biquad {}
-        bell.set_bandpass(p.formant, 1.65)
-        let tone = retake.instruments.OnePole.new(p.cutoff)
-        let dc = retake.instruments.DcBlocker.new(35.0)
-        let breath = retake.instruments.Biquad {}
-        breath.set_bandpass(p.formant, 1.3)
-        let x = 0.025
-        let v = 0.0
+        let voice = Voice.new(t, k, notes[k], false)
+        pipe.start(retake.instruments.mix_seed(t.seed, rank+1))
         for i in 0..out.frames() {
             let time = i.to_f64() / RATE
-            let hz = pitch(t, notes[k], time, p.rate, p.cents, p.glide)
-            let period = RATE / hz
-            let pressure = (1.0 - (-time / p.attack).exp()) * release(time, t.gate, 0.22)
-            let turbulence = rng.noise() * p.noise
-            let returning = match p.mouth {
-                .Vessel => 0.0,
-                _ => bore.read_hermite(period - 1.0),
-            }
-            // Rotate displacement and velocity exactly at the playing frequency.
-            let w = TAU / period
-            let c = w.cos()
-            let s = w.sin()
-            let pump = 1.0 + 0.009 * (pressure - x*x - v*v)
-            let next = pump * (c*x - s*v) + 0.0007 * (returning + turbulence * pressure)
-            v = pump * (s*x + c*v)
-            x = next
-            let flow = match p.mouth {
-                .Jet => {
-                    let edge = jet.read_hermite(p.jet * period - 1.0)
-                    jet.write(x + turbulence - 0.25*returning)
-                    let z = std.f64.clamp(edge, -1.3, 1.3)
-                    z * (1.0 - 0.32*z*z + 0.18*z)
-                },
-                .Vessel => x + 0.07*x*v,
-            }
-            let wave = pressure * (flow + 0.23*turbulence) * (1.0 - p.reflection) + p.reflection * returning
-            bore.write(wave)
-            let direct = dc.process(tone.lp(wave))
-            let color = bell.process(direct)
-            let radiated = direct + 0.7*color
-                + breath.process(turbulence)*(pressure + 1.7*(-time/0.04).exp()*pressure.sqrt())
-            voice.mix(mut out, i, hz, pressure, 0.185*radiated*(0.95 + 0.05*(TAU*p.rate*time).sin()), 0.015*color)
-            if k == 0 { out.trace("pressure", "", i, pressure) }
+            let frame = pipe.tick(notes[k], time, t.gate, t.pitch_bend(time), t.from_hz)
+            voice.write(mut out, i, frame)
+            if k == 0 { out.trace("pressure", "", i, frame.level) }
         }
     }
-    retake.instruments.chimerax.finish_keys(move out, false)
+    finish_keys(move out, false)
 }

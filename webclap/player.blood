@@ -3,7 +3,7 @@ namespace retake.webclap
 // A CLAP instance owns one live player from activation until deactivation.
 // The model always runs at 48 kHz. At that rate the host gets its output directly.
 priv struct Bank {
-    player: retake.physical.Player
+    player: Player
     rate: f64
     gain: f64 = -1.0
     latency: u32 = 0
@@ -42,8 +42,7 @@ pub fn open(name: std.ffi.CStr, rate: f64) -> u64 {
     // At 1 kHz even a rounded-up filter delay fits inside the history buffer.
     if !std.f64.is_finite(rate) || rate < 1000.0 || rate > 768000.0 { return 0 }
     let sound = try { name.to_str()? } catch { _ => return 0 }
-    let patch = retake.engine.concert_patch(sound)
-    let .Some(player) = retake.physical.Player.open(patch.to_i32()) else { return 0 }
+    let .Some(player) = Player.open(sound) else { return 0 }
     let bank = Bank { player:move player, rate, table:[], buffer:[] }
     if rate != retake.engine.RATE {
         bank.latency = (32.0 * rate / retake.engine.RATE).ceil().to_u32()

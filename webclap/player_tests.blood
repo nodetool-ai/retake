@@ -6,7 +6,7 @@ test "WebCLAP rejects unavailable models and invalid sample rates" {
     assert open(c"rt_tuba",1000000.0) == 0
 }
 
-test "all five WebCLAP models match the live player at 48 kHz" {
+test "WebCLAP piano and brass match the live player at 48 kHz" {
     for patch in [25i32,6i32,7i32,8i32,24i32] {
         let sound = match patch {
             25 => c"rt_grand_piano", 6 => c"rt_trumpet", 7 => c"rt_french_horn",
@@ -24,6 +24,60 @@ test "all five WebCLAP models match the live player at 48 kHz" {
         render(handle,mut actual.items.slice_mut(0,actual.len()),1.0)
         close(handle)
         for i in 0..actual.len() { assert actual[i] == expected[i] }
+    }
+}
+
+test "streamed strings, winds, voices and percussion match Blood including pedal release and retrigger" {
+    for (name,key) in [
+        (c"rt_violin",69i32), (c"rt_cello",50i32), (c"rt_double_bass",36i32),
+        (c"rt_clarinet",60i32), (c"rt_tenor_sax",55i32), (c"rt_wood_flute",72i32),
+        (c"rt_shakuhachi",62i32), (c"rt_ocarina",72i32), (c"rt_vocal_tract",60i32),
+        (c"rt_marimba",60i32), (c"rt_glockenspiel",72i32), (c"rt_taiko",36i32),
+        (c"rt_gong",43i32), (c"rt_singing_bowl",60i32), (c"rt_handpan",50i32),
+    ] {
+        let sound = try { name.to_str()? } catch { _ => { assert false; return } }
+        let t = retake.engine.Trigger {
+            sound:sound.clone(), gate:0.125, hz:[retake.song.pitch_hz(key.to_f64())],
+            gain:0.8, from_hz:0.0, vowel:"", seed:key.to_u64()+1, beat:0.5, max_frames:12000,
+        }
+        let expected = match sound {
+            "rt_violin" => retake.instruments.violin.play(t),
+            "rt_cello" => retake.instruments.cello.play(t),
+            "rt_double_bass" => retake.instruments.double_bass.play(t),
+            "rt_clarinet" => retake.instruments.clarinet.play(t),
+            "rt_tenor_sax" => retake.instruments.tenor_sax.play(t),
+            "rt_wood_flute" => retake.instruments.wood_flute.play(t),
+            "rt_shakuhachi" => retake.instruments.shakuhachi.play(t),
+            "rt_ocarina" => retake.instruments.ocarina.play(t),
+            "rt_vocal_tract" => retake.instruments.vocal_tract.play(t),
+            "rt_marimba" => retake.instruments.marimba.play(t),
+            "rt_glockenspiel" => retake.instruments.glockenspiel.play(t),
+            "rt_taiko" => retake.instruments.taiko.play(t),
+            "rt_gong" => retake.instruments.gong.play(t),
+            "rt_singing_bowl" => retake.instruments.singing_bowl.play(t),
+            "rt_handpan" => retake.instruments.handpan.play(t),
+            _ => { assert false; return },
+        }
+        let h = open(name,48000.0)
+        assert h != 0 && latency(h) == 0
+        let samples = Vec.filled<f32>(24000,0.0)
+        assert expected.samples.len() == samples.len()
+        for pass in 0..2 {
+            // Repeat on the same buffers. Key-up under sustain must sound
+            // exactly like holding the key to frame 6000.
+            event(h,144,key,0.8)
+            render(h,mut samples.items.slice_mut(0,6000),1.0)
+            if pass == 1 {
+                event(h,176,64,1.0)
+                event(h,128,key,0.0)
+            }
+            render(h,mut samples.items.slice_mut(6000,12000),1.0)
+            if pass == 1 { event(h,176,64,0.0) }
+            else { event(h,128,key,0.0) }
+            render(h,mut samples.items.slice_mut(12000,samples.len()),1.0)
+            for i in 0..samples.len() { assert samples[i] == expected.samples[i] }
+        }
+        close(h)
     }
 }
 

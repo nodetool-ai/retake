@@ -3,570 +3,63 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Retake · Concert instruments</title>
+    <title>Retake · Physical instruments</title>
     <style>
-      * {
-        box-sizing: border-box;
-      }
-      html {
-        background: #e8e5de;
-        color: #25251f;
-        font:
-          16px system-ui,
-          sans-serif;
-      }
+      * { box-sizing: border-box; }
       body {
-        margin: 0;
-        padding: clamp(20px, 5.25vw, 80px) 5vw;
+        background: #ff9f43;
+        color: #080a0f;
+        font: 500 14px/1.5 system-ui, sans-serif;
         display: grid;
-        min-height: 100svh;
         place-items: center;
+        margin: 0;
+        padding: clamp(16px, 3svh, 60px) 4vw;
+        min-height: 100svh;
       }
-      main {
-        width: min(100%, 960px);
-        min-width: 0;
-      }
-      header,
-      footer,
-      .row,
-      .monitor,
-      .controls,
-      label,
-      .data {
+      main { min-width: 0; width: min(100%, 960px); }
+      header, footer, footer div {
         display: flex;
+        flex-wrap: wrap;
+        gap: .6rem 1rem;
         align-items: center;
         justify-content: space-between;
-        gap: 14px;
       }
-      header {
-        margin-bottom: 26px;
-      }
-      .brand {
-        font-size: 27px;
-        font-weight: 800;
-        letter-spacing: -1.6px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-      }
-      .mark {
-        width: 24px;
-        height: 24px;
-        border-radius: 50%;
-        background: #df552b;
-        box-shadow:
-          inset 0 0 0 6px #25251f,
-          inset 0 0 0 9px #e8e5de;
-      }
-      .mono,
-      footer,
-      button,
-      label {
-        font:
-          500 12px/1.5 ui-monospace,
-          monospace;
-        letter-spacing: 0.025em;
-      }
-      header .mono {
-        text-transform: uppercase;
-        letter-spacing: 0.12em;
-      }
-      .panel {
-        padding: clamp(14px, 3vw, 30px);
-        color: #edece6;
-        background: #252723;
-        border-radius: 16px;
-        border: 1px solid #11130f;
-        box-shadow:
-          0 6px 0 #12130f,
-          0 20px 36px -17px #201c1566;
-      }
-      button {
-        color: inherit;
-        cursor: pointer;
-        background: #343632;
-        border: 1px solid #50514d;
-        border-radius: 6px;
-        padding: 10px 15px;
-        touch-action: manipulation;
-        user-select: none;
-      }
-      button:hover {
-        border-color: #c5c6b8;
-      }
-      button[aria-pressed="true"] {
-        color: #25251f;
-        background: #ff804d;
-        border-color: #ff804d;
-      }
-      :focus-visible {
-        outline: 3px solid #70bdf2;
-        outline-offset: 3px;
-      }
-      .monitor {
-        padding: 10px 0 28px;
-      }
-      .monitor > div {
-        flex: 1;
-      }
-      h1 {
-        font:
-          400 clamp(30px, 5.5vw, 58px)/1.07 Georgia,
-          serif;
-        letter-spacing: -0.04em;
-        margin: 10px 0 0;
-      }
-      #status {
-        color: #c6c7bb;
-      }
-      #status.error {
-        color: #ffa98a;
-      }
-      .led {
-        display: inline-block;
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background: #94968c;
-        margin-right: 8px;
-      }
-      .live .led {
-        background: #b1e49a;
-        box-shadow: 0 0 12px #9dc689;
-      }
-      canvas {
-        width: 34%;
-        height: 92px;
-        background: #1a1c19;
-        border-radius: 7px;
-        box-shadow: 0 1px #40423f;
-      }
-      nav {
-        display: grid;
-        grid-template-columns: repeat(5, 1fr);
-        gap: 7px;
-      }
-      nav button {
-        padding: 12px 3px;
-      }
-      .controls {
-        margin: 24px 0;
-        flex-wrap: wrap;
-      }
-      .controls .row {
-        gap: 7px;
-      }
-      #octave {
-        min-width: 3ch;
-        text-align: center;
-      }
-      label {
-        gap: 10px;
-      }
-      input {
-        accent-color: #ff804d;
-        min-width: 60px;
-        width: clamp(70px, 12vw, 150px);
-      }
-      #vol {
-        min-width: 4ch;
-        text-align: right;
-      }
-      #keyboard {
-        display: flex;
-        position: relative;
-        touch-action: none;
-        border-radius: 7px;
-        background: #11130f;
-        border: 3px solid #12130f;
-        gap: 2px;
-        box-shadow: 0 1px #434740;
-      }
-      #keyboard button {
-        touch-action: none;
-        padding: 0 0 11px;
-        display: flex;
-        flex-direction: column;
-        justify-content: flex-end;
-        align-items: center;
-        border: 0;
-        border-radius: 2px 2px 6px 6px;
-      }
-      .white {
-        height: clamp(140px, 20vw, 212px);
-        background: linear-gradient(#d2cfc5, #f8f6ef 15%, #f1efe6 92%);
-        color: #55554d;
-        flex: 1;
-        box-shadow: inset 0 -7px #c5bfb0;
-      }
-      .black {
-        height: 61%;
-        position: absolute;
-        top: 0;
-        width: 7.3%;
-        transform: translateX(-50%);
-        background: linear-gradient(#171914 55%, #2c2d2b 92%);
-        color: #c8caba;
-        box-shadow:
-          0 5px 5px #0005,
-          inset 0 -7px #181916,
-          inset 0 -9px #494945;
-      }
-      #keyboard .down {
-        background: #ff9263;
-        color: #25251f;
-        box-shadow: inset 0 -3px #c75c31;
-      }
-      #keyboard small {
-        font-size: 10px;
-        opacity: 0.7;
-      }
-      footer {
-        color: #625f59;
-        margin: 24px 1px 0;
-        flex-wrap: wrap;
-      }
-      a {
-        color: inherit;
-        text-underline-offset: 3px;
-      }
-      #panic {
-        color: #ffb293;
-      }
-      kbd {
-        font: inherit;
-        font-weight: bold;
-      }
-      @media (max-width: 680px) {
-        body {
-          padding: 24px 3vw;
-        }
-        header {
-          margin-bottom: 16px;
-        }
-        .controls {
-          gap: 10px;
-          margin: 17px 0;
-        }
-        label {
-          order: 1;
-          width: 100%;
-          justify-content: start;
-        }
-        input {
-          flex: 1;
-          width: auto;
-        }
-        button {
-          padding: 8px 10px;
-        }
-        .mono,
-        footer,
-        button,
-        label {
-          font-size: 11px;
-        }
-        canvas {
-          height: 62px;
-          width: 25%;
-        }
-        nav {
-          grid-template-columns: repeat(6, 1fr);
-          gap: 5px;
-        }
-        nav button {
-          grid-column: span 2;
-        }
-        nav button:nth-child(-n + 2) {
-          grid-column: span 3;
-        }
-        header .mono {
-          letter-spacing: 0.035em;
-        }
-        .monitor {
-          padding: 5px 0 19px;
-        }
-        .controls .row {
-          gap: 5px;
-        }
-        #keyboard {
-          gap: 1px;
-        }
-        footer {
-          gap: 5px;
-        }
-        .brand {
-          font-size: 23px;
-        }
-        .mark {
-          width: 22px;
-          height: 22px;
-        }
-      }
+      header { margin-bottom: 1.2rem; }
+      h1 { font-size: 1.65rem; margin: 0; letter-spacing: -.05em; }
+      footer { margin-top: 1.5rem; }
+      a { color: inherit; text-underline-offset: .2em; }
+      @media (max-width: 560px) { body { font-size: 12px; } }
     </style>
+    <style>%%KEYBOARD_CSS%%</style>
   </head>
   <body>
     <main>
-      <header>
-        <div class="brand"><span class="mark"></span>Retake</div>
-        <span class="mono">Concert instruments &nbsp;/&nbsp; WebCLAP</span>
-      </header>
-      <section class="panel" aria-label="Instrument">
-        <div class="monitor">
-          <div>
-            <div class="mono" id="status" role="status">
-              <span class="led"></span>Play a key to start
-            </div>
-            <h1>Grand Piano</h1>
-          </div>
-          <canvas width="640" height="180" aria-label="Output waveform"></canvas>
-        </div>
-        <nav aria-label="Instrument selection"></nav>
-        <div class="controls">
-          <div class="row">
-            <button id="minus" aria-label="Octave down">−</button><span class="mono">Octave</span
-            ><span class="mono" id="octave">4</span
-            ><button id="plus" aria-label="Octave up">+</button>
-          </div>
-          <label
-            >Level <input id="level" type="range" min="0" max="100" value="60" /><output id="vol"
-              >60%</output
-            ></label
-          >
-          <div class="row">
-            <button id="hold" aria-pressed="false">Sustain</button><button id="panic">Stop</button>
-          </div>
-        </div>
-        <div id="keyboard" aria-label="Piano keyboard"></div>
-      </section>
+      <header><h1>Retake</h1><span id="count"></span></header>
+      <section id="live-keys" aria-label="Live instruments"></section>
       <footer>
-        <span>Play with the keys shown or tap a note. <kbd>Esc</kbd> stops all sound.</span
-        ><a id="download" download="Retake.wclap">Save WebCLAP plugin ↓</a>
+        <span>Tap a note or use the keys shown. <kbd>Esc</kbd> stops all sound.</span>
+        <div>
+          <a id="download" download="Retake.wclap">WebCLAP ↓</a>
+          <a id="source" href="data:application/zip;base64,%%SOURCE%%" download="Retake-source.zip">Source ↓</a>
+          <a id="licenses" download="LICENSES.txt">Licenses ↓</a>
+        </div>
       </footer>
     </main>
+    <textarea id="notices" hidden>%%LICENSE%%</textarea>
     <script>
-      const data = Uint8Array.from(atob("%%WASM%%"), (c) => c.charCodeAt(0));
-      const code = "data:text/javascript;base64,%%CODE%%";
-      const get = (s) => document.querySelector(s),
-        buttons = [],
-        keys = [],
-        held = new Map();
-      const choices = "%%MODELS%%";
-      const letters = "awsedftgyhujk",
-        pitches = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B", "C"];
-      let ctx,
-        setup,
-        node,
-        meter,
-        current = 0,
-        octave = 4,
-        serial = 0,
-        pending,
-        pedal = false;
-      const canvas = get("canvas"),
-        pen = canvas.getContext("2d"),
-        samples = new Float32Array(2048);
-      get("#download").href = URL.createObjectURL(new Blob([data], { type: "application/wasm" }));
-      function draw() {
-        if (meter) meter.getFloatTimeDomainData(samples);
-        pen.clearRect(0, 0, 640, 180);
-        pen.fillStyle = "#41443d";
-        for (let x = 0; x < 640; x += 32)
-          for (let y = 10; y <= 170; y += 20) pen.fillRect(x, y, 2, 2);
-        pen.strokeStyle = "#ff8955";
-        pen.lineWidth = 3;
-        pen.beginPath();
-        for (let i = 0; i < 640; i++) pen.lineTo(i, 90 - 85 * Math.tanh(5 * samples[i * 2]));
-        pen.stroke();
-        if (meter) requestAnimationFrame(draw);
-      }
-      draw();
-      function status(text, cls = "") {
-        const box = get("#status");
-        box.className = "mono " + cls;
-        const dot = document.createElement("span");
-        dot.className = "led";
-        box.replaceChildren(dot, text);
-      }
-      function send(events) {
-        node?.port.postMessage({ type: "events", events });
-      }
-      const midi = (s, k, v) => ({ type: "midi", time: 0, data: [s, k, v] });
-      function volume() {
-        const v = +get("#level").value;
-        get("#vol").textContent = v + "%";
-        send([{ type: "param", time: 0, id: 1, value: v }]);
-      }
-      function sustain(v) {
-        pedal = v;
-        get("#hold").setAttribute("aria-pressed", String(v));
-        send([midi(176, 64, v ? 127 : 0)]);
-      }
-      function stop() {
-        held.clear();
-        keys.forEach((k) => k.classList.remove("down"));
-        sustain(false);
-        send([midi(176, 120, 0)]);
-      }
-      function fail(err) {
-        stop();
-        status("Audio error · " + (err.message || err), "error");
-        console.error(err);
-      }
-      function load() {
-        status("Loading instrument…");
-        const id = ++serial;
-        node.port.postMessage({ type: "load", id, module: data, pluginId: choices[current].id });
-        pending = id;
-      }
-      async function prepare() {
-        if (!ctx) {
-          ctx = new AudioContext({ latencyHint: "interactive" });
-          setup = ctx.audioWorklet.addModule(code).then(() => {
-            node = new AudioWorkletNode(ctx, "webclap-host", {
-              numberOfInputs: 0,
-              numberOfOutputs: 1,
-              outputChannelCount: [2],
-            });
-            meter = ctx.createAnalyser();
-            meter.fftSize = samples.length;
-            node.connect(meter).connect(ctx.destination);
-            draw();
-            node.onprocessorerror = () => fail("Worklet failed. Reload the page.");
-            node.port.onmessage = ({ data: m }) => {
-              if (m.type === "loaded" && m.id === pending) {
-                pending = 0;
-                status("Live · " + ctx.sampleRate / 1000 + " kHz · Stereo", "live");
-                volume();
-                sustain(pedal);
-                for (const item of held.values()) if (!item.sent) sound(item);
-              }
-              if (["failed", "stopped", "refused"].includes(m.type))
-                fail(m.error || "Audio stopped");
-            };
-            load();
-          });
-        }
-        if (ctx.state !== "running") await ctx.resume();
-        await setup;
-      }
-      function choose(i) {
-        stop();
-        current = i;
-        octave = choices[i].octave;
-        labelKeys();
-        get("h1").textContent = choices[i].name;
-        buttons.forEach((b, j) => b.setAttribute("aria-pressed", String(i === j)));
-        if (node) load();
-      }
-      function sound(item) {
-        if (item.sent || !node || pending) return;
-        item.sent = true;
-        item.started = performance.now();
-        send([midi(144, item.note, 100)]);
-        if (item.up) setTimeout(() => release(item), 120);
-      }
-      function release(item) {
-        if (held.get(item.i) !== item) return;
-        held.delete(item.i);
-        keys[item.i].classList.remove("down");
-        if (item.sent) send([midi(128, item.note, 0)]);
-      }
-      function on(i) {
-        if (held.has(i)) release(held.get(i));
-        const item = { i, note: 12 * (octave + 1) + i, sent: false };
-        held.set(i, item);
-        keys[i].classList.add("down");
-        prepare()
-          .then(() => {
-            if (held.get(i) === item) sound(item);
-          })
-          .catch(fail);
-      }
-      function off(i) {
-        const item = held.get(i);
-        if (!item) return;
-        if (!item.sent) {
-          item.up = true;
-          return;
-        }
-        const wait = 75 - (performance.now() - item.started);
-        if (wait > 0) setTimeout(() => release(item), wait);
-        else release(item);
-      }
-      function labelKeys() {
-        get("#octave").textContent = octave;
-        keys.forEach((key, i) => {
-          const note = pitches[i] + (octave + (i === 12 ? 1 : 0));
-          key.setAttribute("aria-label", note);
-          key.innerHTML =
-            "<span>" + letters[i].toUpperCase() + "</span><small>" + note + "</small>";
-        });
-      }
-      choices.forEach(({ name }, i) => {
-        const b = document.createElement("button");
-        b.textContent = name;
-        b.onclick = () => choose(i);
-        get("nav").append(b);
-        buttons.push(b);
-      });
-      let white = 0;
-      pitches.forEach((pitch, i) => {
-        const key = document.createElement("button");
-        const accidental = pitch.includes("♯");
-        key.className = accidental ? "black" : "white";
-        if (accidental) key.style.left = white * 12.5 + "%";
-        else white++;
-        key.onpointerdown = (e) => {
-          e.preventDefault();
-          key.setPointerCapture(e.pointerId);
-          on(i);
-        };
-        key.onlostpointercapture = () => off(i);
-        key.onpointercancel = () => off(i);
-        key.onclick = (e) => {
-          if (e.detail === 0) {
-            on(i);
-            setTimeout(() => off(i), 420);
-          }
-        };
-        get("#keyboard").append(key);
-        keys.push(key);
-      });
-      get("#level").oninput = volume;
-      get("#minus").onclick = () => {
-        stop();
-        octave = Math.max(1, octave - 1);
-        labelKeys();
+      const retakeInstruments = "%%MODELS%%";
+      window.retakeOffline = {
+        data: Uint8Array.from(atob("%%WASM%%"), (c) => c.charCodeAt(0)),
+        code: "data:text/javascript;base64,%%CODE%%",
       };
-      get("#plus").onclick = () => {
-        stop();
-        octave = Math.min(7, octave + 1);
-        labelKeys();
-      };
-      get("#hold").onclick = () => sustain(!pedal);
-      get("#panic").onclick = stop;
-      document.addEventListener("keydown", (e) => {
-        if (e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
-        if (e.key === "Escape") {
-          stop();
-          return;
-        }
-        const i = letters.indexOf(e.key.toLowerCase());
-        if (i >= 0) {
-          e.preventDefault();
-          on(i);
-        }
-      });
-      document.addEventListener("keyup", (e) => {
-        const i = letters.indexOf(e.key.toLowerCase());
-        if (i >= 0) off(i);
-      });
-      window.addEventListener("blur", stop);
-      choose(0);
+      document.getElementById("count").textContent = retakeInstruments.length + " instruments · WebCLAP";
+      document.getElementById("licenses").href = URL.createObjectURL(
+        new Blob([document.getElementById("notices").value], { type: "text/plain" }),
+      );
+      document.getElementById("download").href = URL.createObjectURL(
+        new Blob([window.retakeOffline.data], { type: "application/wasm" }),
+      );
     </script>
-    <!--
-%%LICENSE%%
--->
+    <script>%%KEYBOARD_JS%%</script>
   </body>
 </html>

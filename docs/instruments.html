@@ -10,12 +10,13 @@
 <link rel="icon" href="img/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="instruments.css">
+<script defer src="webclap/catalog.js"></script>
 <script defer src="instruments.js"></script>
 </head>
 <body>
 <header class="bar">
   <a class="logo" href="index.html" aria-label="Retake home">re<span class="mark"><b class="badge" aria-hidden="true">✓</b>take</span></a>
-  <nav><a href="index.html">Studio</a><a href="index.html#install">Install</a><a href="https://github.com/nodetool-ai/retake">GitHub</a></nav>
+  <nav><a href="index.html">Studio</a><a href="play.html">Play live</a><a href="index.html#install">Install</a><a href="https://github.com/nodetool-ai/retake">GitHub</a></nav>
 </header>
 <main>
   <div class="intro">
@@ -29,6 +30,7 @@
       <div class="selection" aria-live="polite">
         <h2 id="track"></h2>
         <p id="description"></p>
+        <a id="play-instrument" href="play.html" hidden>Play this instrument →</a>
       </div>
       <button id="previous" aria-label="Previous instrument"><svg viewBox="0 0 24 24"><path d="M4 4h3v16H4zm16 0v16L8 12z"/></svg></button>
       <button id="next" aria-label="Next instrument"><svg viewBox="0 0 24 24"><path d="M17 4h3v16h-3zM4 4v16l12-8z"/></svg></button>
@@ -89,10 +91,10 @@
       <strong>Concert Marimba</strong><span>A low ostinato under quick mallet runs</span><canvas aria-hidden="true"></canvas><small>0:08</small>
     </button>
     <button class="clip" data-key="glockenspiel" data-group="Percussion" data-wave="BMSnpJ+aisCyraGYjoSIendvZ19Zn6Sfi399tsi6r6uWkLm9p6CLkISBeWVoZFu0uaOlkomE4dzIz8O5r8jStMCplY7JxbywtpbHxbOjrZOPyba+qJqjkYyDeW9oY6elm5qIhnquvLSnnpOL0tPDt6ugq76qtaCYjNHSvLatoJzUvsKooJSO59LAu7yxuZaTho57fsm6uqumkpW5u6usqI//8Pfh18jJtqyfnIaWiIF9eG1iYFxRT0pIQ0M9OTk6Ny4vLCglJyIgIR4bGhsXFhYUFBIREBAPDw4NDQsKCgoJCAgHBwcHBgYGBgUFBQQEBAQDAwMDAwICAgIBAQAAAA==" data-src="audio/instruments/glockenspiel.mp3">
-      <strong>Glockenspiel &amp;amp; Bells</strong><span>Bright, overlapping bell tones</span><canvas aria-hidden="true"></canvas><small>0:10</small>
+      <strong>Glockenspiel &amp; Bells</strong><span>Bright, overlapping bell tones</span><canvas aria-hidden="true"></canvas><small>0:10</small>
     </button>
     <button class="clip" data-key="taiko" data-group="Percussion" data-wave="4ciyzaZylIFqZD5HTTo9NicpKrKQmmZ2Z9a8y5SOeGtrVW5ZRTQ6LTYvJCkjHxsZFBTixrHMppJ7gWpkPUdNNTwzJyomso+admdn1rzLk454a2tVbpaTYcG6jJSFY3JgVFpGP+fPqMuljHxqZ2U8R040OjcnKieyjpp1Z2fWvMuTjnhra1BvlpJhwrqMlIZyxKq/ucKm4+Ci1ZClhnpiXkZNUC0/OzE0LrWKl3ZlZte7ypOPd2xqUZZ9k3LBuoyUhXJZYFRaOT//4O7exJ6Zjm2daldhUz1CMEAcLyobIhwYFxcUEg4QCA4KCAkICAcHBgUFBAMEAwIDAgIBAAAAAA==" data-src="audio/instruments/taiko.mp3">
-      <strong>Taiko &amp;amp; Timpani</strong><span>Low drum strikes answered by a quick roll</span><canvas aria-hidden="true"></canvas><small>0:11</small>
+      <strong>Taiko &amp; Timpani</strong><span>Low drum strikes answered by a quick roll</span><canvas aria-hidden="true"></canvas><small>0:11</small>
     </button>
     <button class="clip" data-key="gong" data-group="Percussion" data-wave="AKK4obfByKGrrqyWhZV4fmVsZXVQWF9dREE+Uk1BQUM7Ni8sMTMlKyUfHhweHxkUFBgUFBITFBMRExEREQ4ODw8ODQsLCgoJCQhVdnWFg3+BdnB7aWVqUl5fRlZWQUdGOTo6OzUrJiwrHyQfHhwgHhwcGBdumo+nrJmdqJaIkol0gmBlaGtMXltZUVFKQUZGRjcuKeTe+uL3/v/1ytzTxM62pp+zio2QcnV6fGBmXWNkZExAQz9JUUo7OT85PjQtKygrKysgHyMeGRcXFRUVFRIPDw4QDg0LDQsNDQwMCg0LCwsKCgkKCgkJCAgGBwYGBQUFBAQDAwMDAgEBAQEAAA==" data-src="audio/instruments/gong.mp3">
       <strong>Tibetan Gong</strong><span>Four spaced strikes with long metallic tails</span><canvas aria-hidden="true"></canvas><small>0:08</small>

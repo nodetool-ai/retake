@@ -39,6 +39,13 @@ if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
 // Only load the movie on demand. Pick the cut that fits the screen.
 const film = $("#film");
 const pauseFilm = () => $("video", film)?.pause();
+const keyboard = $("#live-keys");
+const stopInstrument = () => keyboard.dispatchEvent(new Event("instrumentstop"));
+keyboard.addEventListener("instrumentplay", () => {
+  pauseFilm();
+  if (sounding || $("[data-hear].on")) stopVoice();
+  if (pending || player.classList.contains("playing")) pauseMix();
+});
 $("a", film).addEventListener("click", event => {
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
@@ -49,6 +56,7 @@ $("a", film).addEventListener("click", event => {
   });
   video.setAttribute("aria-label", "Retake launch video");
   video.addEventListener("play", () => {
+    stopInstrument();
     stopVoice();
     pauseMix();
   });
@@ -237,6 +245,7 @@ for (const b of all("[data-hear]")) b.addEventListener("click", async () => {
   const again = b.classList.contains("on");
   stopVoice();
   if (again) return;
+  stopInstrument();
   pauseFilm();
   const me = ++run, near = daw.classList.contains("zoom");
   end();
@@ -323,6 +332,7 @@ async function pauseMix() {
 play.addEventListener("click", async () => {
   if (play.disabled) return;
   if (player.classList.contains("playing")) return pauseMix();
+  stopInstrument();
   pauseFilm();
   pending = true;
   play.disabled = true;

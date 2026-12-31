@@ -109,7 +109,14 @@ jobs:
         env:
           BLOOD_CC: clang-19
           WASM_LD: wasm-ld-19
-        run: make webclap-test webclap-demo
+        run: |
+          make webclap-test webclap-export
+          cmp build/webclap-assets/catalog.js docs/webclap/catalog.js
+          unzip -tq build/Retake-WebCLAP.zip
+          unzip -q build/webclap/Retake-source.zip -d "$RUNNER_TEMP"
+          make -C "$RUNNER_TEMP/Retake-source" webclap
+          cmp build/webclap/Retake.wclap "$RUNNER_TEMP/Retake-source/build/webclap/Retake.wclap"
+          diff -rq build/webclap/individual "$RUNNER_TEMP/Retake-source/build/webclap/individual"
 
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'ubuntu-24.04'

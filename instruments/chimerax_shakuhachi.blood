@@ -1,9 +1,13 @@
 namespace retake.instruments.shakuhachi
 
 /// CHIMERAX Shakuhachi Bamboo (factory 12).
-pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    retake.instruments.chimerax.blown(t, retake.instruments.chimerax.Air {
+pub fn patch() -> retake.instruments.chimerax.Air {
+    retake.instruments.chimerax.Air {
         mouth: .Jet, attack: 0.085, rate: 4.6, cents: 18.0, noise: 0.27,
         cutoff: 6200.0, formant: 1650.0, jet: 0.46, reflection: 0.58, glide: 0.042,
-    })
+    }
+}
+
+pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.chimerax.blown(t, patch())
 }

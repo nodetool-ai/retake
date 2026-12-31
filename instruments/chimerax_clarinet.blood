@@ -1,9 +1,13 @@
 namespace retake.instruments.clarinet
 
 /// CHIMERAX Warm Clarinet (factory 09).
-pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    retake.instruments.chimerax.reed(t, false, retake.instruments.chimerax.Air {
+pub fn patch() -> retake.instruments.chimerax.Air {
+    retake.instruments.chimerax.Air {
         attack: 0.04, rate: 4.6, cents: 0.0, noise: 0.09,
         cutoff: 3200.0, formant: 900.0, stiffness: -0.35, aperture: 0.58,
-    })
+    }
+}
+
+pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.chimerax.reed(t, false, patch())
 }

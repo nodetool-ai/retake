@@ -2,7 +2,7 @@ namespace retake.instruments.vocal_tract
 
 /// CHIMERAX Choir Vocal Tract (factory 20). Oral section areas in cm²
 /// from pasp_vocal.hpp, ordered from glottis to lips.
-priv fn areas(vowel: str) -> Vec<f64> {
+priv fn areas(vowel: str) -> [f64; 8] {
     match vowel {
         "e" => [3.20, 4.80, 5.20, 3.20, 2.05, 2.40, 3.90, 4.70],
         "i" => [3.80, 6.40, 7.20, 4.90, 1.35, 0.72, 1.10, 2.60],
@@ -12,54 +12,65 @@ priv fn areas(vowel: str) -> Vec<f64> {
     }
 }
 
+/// Three samples per section at 48 kHz gives a 17 cm oral tract.
+pub struct Tract {
+    right: [f64; 24] = [0.0; 24], left: [f64; 24] = [0.0; 24],
+    reflection: [f64; 7], rng: retake.engine.Rng, target: f64, gain: f64, phase: f64 = 0.0,
+    radiation: retake.instruments.Biquad, dc: retake.instruments.DcBlocker,
+}
+
+pub fn Tract.new(hz: f64, seed: u64, vowel: str) -> Tract {
+    let area = areas(vowel)
+    let reflection: [f64; 7] = [0.0; 7]
+    for j in 0..7 { reflection[j] = (area[j]-area[j+1])/(area[j]+area[j+1]) }
+    // Radiated volume flow scales with the lip opening. Narrow vowels
+    // build up pressure and otherwise saturate Voice.mix.
+    let gain = 0.015 * area[7] * std.f64.clamp((300.0/hz).sqrt(), 0.72, 1.6)
+    // Dampen the high-frequency images before radiation and reflection.
+    let radiation = retake.instruments.Biquad {}
+    radiation.set_lowpass(4100.0, 0.707)
+    Tract { target: hz, gain, reflection, rng: retake.engine.Rng.new(seed),
+        radiation, dc: retake.instruments.DcBlocker.new(85.0) }
+}
+
+pub fn Tract.tick(mut v: Tract, i: u64, gate: f64, bend: f64) -> retake.instruments.chimerax.Frame {
+    let time = i.to_f64() / 48000.0
+    let hz = retake.instruments.chimerax.pitch_at(v.target, 0.0, bend, time, 5.4, 13.0, 0.0)
+    let env = (1.0 - (-time/0.048).exp()) * retake.instruments.chimerax.release(time, gate, 0.32)
+    v.phase = retake.instruments.wrap_phase(v.phase + hz / 48000.0)
+    let pulse = if v.phase < 0.43 { (std.f64.PI*v.phase/0.43).sin() }
+        else if v.phase < 0.60 { -2.53*(std.f64.PI*(v.phase-0.43)/0.17).sin() } else { 0.0 }
+    let index = i % 3
+    let lips = v.right[index+21]
+    let aspiration = 0.045 + 0.26*(-time/0.059).exp()
+    let input = env*(pulse + aspiration*v.rng.noise()) + 0.78*v.left[index]
+    let forward = v.right[index]
+    v.right[index] = input
+    for j in 0..7 {
+        let a = index + j*3
+        let backward = v.left[a+3]
+        let scatter = v.reflection[j] * (forward - backward)
+        v.left[a] = backward + scatter
+        let next = v.right[a+3]
+        v.right[a+3] = forward + scatter
+        forward = next
+    }
+    let pressure = v.radiation.process(lips)
+    v.left[index+21] = -0.78*pressure
+    retake.instruments.chimerax.Frame { hz, level: env, sample: v.gain*v.dc.process(pressure) }
+}
+
 pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    let area = areas(t.vowel)
-    let reflection: Vec<f64> = []
-    for j in 0..7 { reflection.push((area[j]-area[j+1])/(area[j]+area[j+1])) }
     let out = retake.engine.Sound.new_capped(t.gate + 0.32, t.max_frames)
     let notes = retake.instruments.trigger_pitches(t, 220.0)
     let order = retake.instruments.chimerax.voice_order(notes)
     for rank in 0..order.len() {
         let k = order[rank]
         let voice = retake.instruments.chimerax.Voice.new(t, k, notes[k], false)
-        // Three samples per section at 48 kHz gives a 17 cm oral tract.
-        let right = Vec.filled<f64>(24, 0.0)
-        let left = Vec.filled<f64>(24, 0.0)
-        let rng = retake.engine.Rng.new(retake.instruments.mix_seed(t.seed, rank+1))
-        // Radiated volume flow scales with the lip opening. Narrow vowels
-        // build up pressure and otherwise saturate Voice.mix.
-        let gain = 0.015 * area[7] * std.f64.clamp((300.0/notes[k]).sqrt(), 0.72, 1.6)
-        let phase = 0.0
-        // Each tract section spans three samples. Dampen the high-frequency
-        // images of the delayed wave before radiation and reflection.
-        let radiation = retake.instruments.Biquad {}
-        radiation.set_lowpass(4100.0, 0.707)
-        let dc = retake.instruments.DcBlocker.new(85.0)
+        let tract = Tract.new(notes[k], retake.instruments.mix_seed(t.seed, rank+1), t.vowel)
         for i in 0..out.frames() {
-            let time = i.to_f64() / 48000.0
-            let hz = retake.instruments.chimerax.pitch(t, notes[k], time, 5.4, 13.0, 0.0)
-            let env = (1.0 - (-time/0.048).exp()) * retake.instruments.chimerax.release(time, t.gate, 0.32)
-            phase = retake.instruments.wrap_phase(phase + hz / 48000.0)
-            let pulse = if phase < 0.43 { (std.f64.PI*phase/0.43).sin() }
-                else if phase < 0.60 { -2.53*(std.f64.PI*(phase-0.43)/0.17).sin() } else { 0.0 }
-            let index = i % 3
-            let lips = right[index+21]
-            let aspiration = 0.045 + 0.26*(-time/0.059).exp()
-            let input = env*(pulse + aspiration*rng.noise()) + 0.78*left[index]
-            let forward = right[index]
-            right[index] = input
-            for j in 0..7 {
-                let a = index + j*3
-                let backward = left[a+3]
-                let scatter = reflection[j] * (forward - backward)
-                left[a] = backward + scatter
-                let next = right[a+3]
-                right[a+3] = forward + scatter
-                forward = next
-            }
-            let pressure = radiation.process(lips)
-            left[index+21] = -0.78*pressure
-            voice.mix(mut out, i, hz, env, gain*dc.process(pressure), 0.0)
+            let frame = tract.tick(i, t.gate, t.pitch_bend(i.to_f64()/48000.0))
+            voice.write(mut out, i, frame)
         }
     }
     retake.instruments.chimerax.finish_keys(move out, false)

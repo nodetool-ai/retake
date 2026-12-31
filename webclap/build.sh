@@ -36,12 +36,30 @@ export BLOOD_WASM_LD="$PWD/webclap/wasm-ld.sh"
 
 # Blood verifies the entire workspace lockfile, even for this local-only package.
 blood pkg fetch
-mkdir -p build/webclap
+mkdir -p build/webclap/individual
+# An output path private to this build ensures a cached collection cannot
+# skip the link step that also produces the single-instrument factories.
+scratch=$(mktemp -d "$PWD/build/.webclap.XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+export RETAKE_SINGLES="$scratch"
 blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib \
-    retake.webclap.open -o build/webclap/Retake.wclap
+    retake.webclap.open -o "$scratch/Retake.wclap"
+set -- "$scratch"/Retake-*.wclap
+if [ ! -s "$1" ] || [ "$#" -ne "$(grep -c '^MODEL(' webclap/models.inc)" ]; then
+    echo "Missing individual WebCLAP exports" >&2
+    exit 1
+fi
+mv "$@" build/webclap/individual/
+mv "$scratch/Retake.wclap" build/webclap/
+printf 'Built build/webclap/Retake.wclap and %s individual instruments.\n' "$#"
 {
     printf 'Retake\n\n'
     cat LICENSE
+    printf '\nCremona bowed strings (AGPL-3.0-only)\n'
+    printf 'https://github.com/georgi/violin/tree/4d498b1\n'
+    printf 'Retake adapted the player, waveguides and body to stream audio in Blood.\n'
+    printf 'All modules share this engine. See Retake-source.zip for the source and build scripts.\n\n'
+    cat licenses/Cremona-AGPL-3.0.txt
     printf '\nCLAP headers\n\n'
     cat webclap/vendor/clap/LICENSE
     printf '\nBlood runtime\n\n'

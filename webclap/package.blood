@@ -1,9 +1,12 @@
 Package {
     name: "retake.webclap"
-    version: "0.1.0"
-    deps: [Dep { name: "retake.physical" }, Dep { name: "retake.engine" }]
+    version: "0.2.0"
+    deps: [
+        Dep { name: "retake.physical" }, Dep { name: "retake.engine" },
+        Dep { name: "retake.instruments" }, Dep { name: "retake.song" },
+    ]
     ffi: Ffi {
         symbols: ["retake_wc_*"]
-        common: Link { c_sources: ["adapter.c"], include_dirs: ["vendor"] }
+        common: Link { c_sources: ["adapter.c", "catalog.c"], include_dirs: ["vendor"] }
     }
 }

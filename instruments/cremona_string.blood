@@ -39,13 +39,31 @@ struct Course {
     odd: u64 = 0, aid: f64 = 0.0, help: f64 = 0.0, near: f64 = 0.0, care: f64 = 1.0,
 }
 
-fn Course.new(index: u64, hz: f64, seed: u64) -> Course {
+fn Course.new(index: u64, hz: f64) -> Course {
     Course {
         nut: Vec.filled<f64>(16384, 0.0), bridge: Vec.filled<f64>(16384, 0.0),
         tn: Vec.filled<f64>(4096, 0.0), tb: Vec.filled<f64>(4096, 0.0),
-        rng: retake.engine.Rng.new(retake.instruments.mix_seed(seed, index+1)),
+        rng: retake.engine.Rng.new(0),
         index, open_hz: hz, target: hz, hz,
     }
+}
+
+// Keep all four delay lines allocated across strikes. Reset every integrator
+// and bow contact variable as well, so a reused course sounds like a fresh one.
+fn Course.reset(mut s: Course, seed: u64) {
+    let index = s.index
+    let hz = s.open_hz
+    let nut = std.mem.take(mut s.nut)
+    let bridge = std.mem.take(mut s.bridge)
+    let tn = std.mem.take(mut s.tn)
+    let tb = std.mem.take(mut s.tb)
+    if s.dn > 0.0 {
+        for i in 0..nut.len() { nut[i] = 0.0; bridge[i] = 0.0 }
+        for i in 0..tn.len() { tn[i] = 0.0; tb[i] = 0.0 }
+    }
+    s = Course { nut: move nut, bridge: move bridge, tn: move tn, tb: move tb,
+        rng: retake.engine.Rng.new(retake.instruments.mix_seed(seed, index+1)),
+        index, open_hz: hz, target: hz, hz }
 }
 
 // Remove the phase delay of the finger, bridge and stiffness filters.

@@ -1,8 +1,8 @@
 namespace retake.instruments.gong
 
 /// CHIMERAX Tibetan Gong (factory 17).
-pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    retake.instruments.chimerax.struck(t, retake.instruments.chimerax.Solid {
+pub fn patch() -> retake.instruments.chimerax.Solid {
+    retake.instruments.chimerax.Solid {
         ratios: [1.0000, 1.0120, 1.4380, 2.1540, 2.6320, 2.7160,
             3.0930, 3.1620, 3.5810, 3.7840, 4.3180, 4.8520,
             5.6300, 6.8700, 8.1800, 10.950, 14.820, 16.750,
@@ -12,5 +12,9 @@ pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
             0.28, 0.21, 0.17, 0.13, 0.020, 0.016,
             0.012, 0.010, 0.008, 0.007, 0.006, 0.005],
         decay: 4.2, mallet: 0.00039, bloom: true, impact: 0.36, gain: 0.12,
-    })
+    }
+}
+
+pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.chimerax.struck(t, patch())
 }

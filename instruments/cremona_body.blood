@@ -18,17 +18,34 @@ struct Body {
     low: f64 = 0.0, skin: f64 = 0.0, edge: f64 = 0.0, air: f64 = 0.0,
 }
 
-fn Body.new(scale: f64) -> Body {
-    let modes: Vec<Resonance> = []
-    for (hz, q, left, right) in plate() {
+fn Body.new(count: u64) -> Body {
+    let modes: Vec<Resonance> = Vec.with_capacity(count)
+    for i in 0..count {
+        modes.push(Resonance { b: 0.0, a1: 0.0, a2: 0.0, left: 0.0, right: 0.0 })
+    }
+    Body { modes: move modes, hp_l: retake.instruments.Biquad {}, hp_r: retake.instruments.Biquad {} }
+}
+
+fn Body.reset(mut body: Body, rows: Vec<(f64, f64, f64, f64)>, scale: f64) {
+    let modes = std.mem.take(mut body.modes)
+    for j in 0..rows.len() {
+        let (hz, q, left, right) = rows[j]
         let w = TAU*hz*scale/RATE
         let a = w.sin()/(2.0*q)
-        modes.push(Resonance { b: a/(1.0+a), a1: 2.0*w.cos()/(1.0+a),
-            a2: (a-1.0)/(1.0+a), left, right })
+        modes[j] = Resonance { b: a/(1.0+a), a1: 2.0*w.cos()/(1.0+a),
+            a2: (a-1.0)/(1.0+a), left, right }
     }
     let hp_l = retake.instruments.Biquad {}
     hp_l.set_highpass(330.0*scale, 0.95)
-    Body { modes, hp_l, hp_r: hp_l }
+    body = Body { modes: move modes, hp_l, hp_r: hp_l }
+}
+
+@inline
+fn Resonance.tick(mut m: Resonance, d: f64) -> (f64, f64, f64) {
+    let y = m.b*d + m.a1*m.y1 + m.a2*m.y2
+    m.y2 = m.y1
+    m.y1 = y
+    (y, y*m.left, y*m.right)
 }
 
 fn Body.tick(mut b: Body, x: f64) -> (f64, f64) {
@@ -39,11 +56,9 @@ fn Body.tick(mut b: Body, x: f64) -> (f64, f64) {
     let r = 0.0
     b.mobility = 0.0
     for j in 0..b.modes.len() {
-        let y = b.modes[j].b*d + b.modes[j].a1*b.modes[j].y1 + b.modes[j].a2*b.modes[j].y2
-        b.modes[j].y2 = b.modes[j].y1
-        b.modes[j].y1 = y
-        l += y*b.modes[j].left
-        r += y*b.modes[j].right
+        let (y, left, right) = Resonance.tick(mut b.modes[j], d)
+        l += left
+        r += right
         if j < 4 { b.mobility += y }
     }
     // Small direct bridge path fills gaps between plate resonances.

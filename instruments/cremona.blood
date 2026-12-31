@@ -99,105 +99,152 @@ fn even(table: Vec<f64>, hz: f64) -> f64 {
     0.15 + 0.85*(table[j]+(x-j.to_f64())*(table[j+1]-table[j]))
 }
 
-fn player(mut out: retake.engine.Sound, t: retake.engine.Trigger, model: Model,
-    notes: Vec<f64>, order: Vec<u64>, start: u64, count: u64) {
-    let cello = model is .Cello
+/// The same four strings, bow and plate are used by the song renderer and a
+/// streaming voice. Allocate the waveguides and plate once per player.
+pub struct Bowed {
+    model: Model, scale: f64, table: Vec<f64>, rows: Vec<(f64, f64, f64, f64)>,
+    strings: Vec<Course>, body: Body, arm: Arm,
+    aa: retake.instruments.Biquad, bb: retake.instruments.Biquad, low_bridge: retake.instruments.Biquad,
+    first: u64 = 0, count: u64 = 0, body_scale: f64 = 1.0,
+    fast: f64 = 0.0, slow: f64 = 0.0, round: f64 = 0.0,
+    direct: f64 = 0.0, ramp: f64 = 0.0, corner: f64 = 0.0,
+    level: f64 = 0.0, gain: f64 = 0.0,
+}
+
+pub fn Bowed.new(model: Model) -> Bowed {
     let bass = model is .DoubleBass
-    let scale: f64 = if bass { 0.210224104 } else if cello { 0.33370996 } else { 1.0 }
-    // Below the lowest open string, extend the body down with the keyboard.
-    let lowest: f64 = if bass { 0.125 } else { 0.25 }
-    let body_scale = std.f64.clamp(notes[order[start]]/195.997718,lowest,scale)
-    let body = Body.new(body_scale)
-    let table = compensation()
+    let scale: f64 = if bass { 0.210224104 } else if model is .Cello { 0.33370996 } else { 1.0 }
     let strings: Vec<Course> = []
-    let seed = retake.instruments.mix_seed(t.seed, start+1)
     for j in 0..4 {
         // Bass strings ascend in fourths. The other instruments use fifths.
         let interval: f64 = if bass { 5.0 } else { 7.0 }
         let hz = 195.997718*scale*std.f64.exp2(interval*j.to_f64()/12.0)
-        let s = Course.new(j,hz,seed)
-        s.tune(2.04*std.f64.pow(440.0/hz,0.4),12400.0+4600.0*j.to_f64(),23400.0)
-        s.gain = 0.21*even(table,hz/scale)
-        strings.push(move s)
+        strings.push(Course.new(j,hz))
     }
-    let first: u64 = 0
-    while first+count < 4 && notes[order[start]] >= strings[first+1].open_hz-0.01 { first += 1 }
+    let rows = plate()
+    let body = Body.new(rows.len())
+    Bowed { model, scale, table: compensation(), rows: move rows, strings: move strings,
+        body: move body, arm: Arm { rng: retake.engine.Rng.new(0) },
+        aa: retake.instruments.Biquad {}, bb: retake.instruments.Biquad {},
+        low_bridge: retake.instruments.Biquad {} }
+}
+
+fn Bowed.prepare(mut v: Bowed, base: f64, count: u64, level: f64, seed: u64) {
+    let bass = v.model is .DoubleBass
+    // Below the lowest open string, extend the body down with the keyboard.
+    let lowest: f64 = if bass { 0.125 } else { 0.25 }
+    v.body_scale = std.f64.clamp(base/195.997718,lowest,v.scale)
+    v.body.reset(v.rows, v.body_scale)
+    for j in 0..4 {
+        let hz = v.strings[j].open_hz
+        Course.reset(mut v.strings[j],seed)
+        Course.tune(mut v.strings[j],2.04*std.f64.pow(440.0/hz,0.4),12400.0+4600.0*j.to_f64(),23400.0)
+        v.strings[j].gain = 0.21*even(v.table,hz/v.scale)
+    }
+    v.first = 0
+    v.count = count
+    v.level = level
+    while v.first+count < 4 && base >= v.strings[v.first+1].open_hz-0.01 { v.first += 1 }
+    v.arm = Arm { rng: retake.engine.Rng.new(seed) }
+    v.aa = retake.instruments.Biquad {}
+    v.bb = retake.instruments.Biquad {}
+    v.aa.set_lowpass(4680.0,0.5412)
+    v.bb.set_lowpass(4680.0,1.3066)
+    v.fast = 0.0
+    v.slow = 0.0
+    v.round = 0.0
+    // Retain the low bridge motion below the first plate resonance.
+    v.low_bridge = retake.instruments.Biquad {}
+    v.low_bridge.set_bandpass(48.0,1.4)
+    let dark: [f64; 4] = [4.5,1.5,0.0,1.0]
+    // Beyond the low strings' usual compass the scaled plate has few modes left.
+    v.direct = if bass { 0.14*std.f64.clamp((base-580.0)/450.0,0.0,1.0) }
+        else if v.model is .Cello { 0.14*std.f64.clamp((base-950.0)/700.0,0.0,1.0) } else { 0.0 }
+    v.ramp = std.f64.max(5.0,base/6.0)
+    v.corner = std.f64.pow(10.0,-dark[v.first]/20.0)
+}
+
+fn Bowed.finger(mut v: Bowed, j: u64, key: u64, target: f64, ratio: f64) {
+    let hz = std.f64.clamp(target,16.0,12550.0)
+    v.strings[v.first+j].target = hz
+    v.strings[v.first+j].level = even(v.table,hz/v.body_scale)*ratio
+    v.strings[v.first+j].key = key
+}
+
+pub fn Bowed.start(mut v: Bowed, hz: f64, gain: f64, seed: u64) {
+    v.prepare(hz,1,gain,seed)
+    v.finger(0,0,hz,1.0)
+}
+
+pub fn Bowed.tick(mut v: Bowed, i: u64, gate: f64, bend: f64) -> (f32,f32) {
+    let bass = v.model is .DoubleBass
+    let time = i.to_f64()/RATE
+    if i%16 == 0 {
+        v.arm.move_bow(time,time < gate,v.model)
+        for j in v.first..v.first+v.count {
+            Course.control(mut v.strings[j],v.arm,v.model,time,bend,v.count>1)
+        }
+    }
+    let x = 0.0
+    for sub in 0..4 {
+        let pull = 0.0
+        let sum = 0.0
+        let field = 0.0
+        for j in 0..4 {
+            let f = Course.arrive(mut v.strings[j])
+            sum += f
+            field += f*v.strings[j].gain
+            pull += v.strings[j].friction
+        }
+        v.fast += 0.15094*(pull-v.fast)
+        v.slow += 0.003919*(v.fast-v.slow)
+        let hair = 0.08*(v.fast-v.slow)
+        let bridge = 0.003*sum + 0.0022*v.body.mobility
+        for j in 0..4 { Course.advance(mut v.strings[j],bridge,hair) }
+        x = v.bb.process(v.aa.process(field))
+    }
+    v.round += 0.23033*(x-v.round)
+    let (l,r) = v.body.tick(1.2975*(v.round+(x-v.round)*v.corner))
+    let bass_air = if bass { 0.18*v.low_bridge.process(x) } else { 0.0 }
+    l += v.direct*x+bass_air
+    r += v.direct*x+bass_air
+    let env = retake.instruments.chimerax.release(time,gate+0.22,0.28)
+    // Let the low string establish a regular slip before full radiation.
+    let attack = if bass { std.f64.clamp(time*v.ramp,0.0,1.0) } else { 1.0 }
+    v.gain = 1.16*v.level*env*attack
+    ((v.gain*(l*v.arm.turn_l-r*v.arm.turn_r)).to_f32(),
+        (v.gain*(r*v.arm.turn_l+l*v.arm.turn_r)).to_f32())
+}
+
+fn player(mut out: retake.engine.Sound, t: retake.engine.Trigger, model: Model,
+    notes: Vec<f64>, order: Vec<u64>, start: u64, count: u64) {
+    let v = Bowed.new(model)
+    v.prepare(notes[order[start]],count,t.gain,retake.instruments.mix_seed(t.seed, start+1))
     let peak: u64 = 1
-    for v in t.velocities { peak = std.num.max(peak,v) }
+    for velocity in t.velocities { peak = std.num.max(peak,velocity) }
     for j in 0..count {
         let k = order[start+j]
-        let hz = std.f64.clamp(notes[k],16.0,12550.0)
         let ratio = if t.velocities.len() == notes.len() { t.velocities[k].to_f64()/peak.to_f64() } else { 1.0 }
-        strings[first+j].target = hz
-        strings[first+j].level = even(table,hz/body_scale)*ratio
-        strings[first+j].key = k
+        v.finger(j,k,notes[k],ratio)
     }
-    let arm = Arm { rng: retake.engine.Rng.new(seed) }
-    let aa = retake.instruments.Biquad {}
-    let bb = retake.instruments.Biquad {}
-    aa.set_lowpass(4680.0,0.5412)
-    bb.set_lowpass(4680.0,1.3066)
-    let fast = 0.0
-    let slow = 0.0
-    let round = 0.0
-    // Retain the low bridge motion below the first plate resonance.
-    let low_bridge = retake.instruments.Biquad {}
-    low_bridge.set_bandpass(48.0,1.4)
-    let dark = [4.5f64,1.5,0.0,1.0]
-    // Beyond the low strings' usual compass the scaled plate has few modes left.
-    let direct = if bass { 0.14*std.f64.clamp((notes[order[start]]-580.0)/450.0,0.0,1.0) }
-        else if cello { 0.14*std.f64.clamp((notes[order[start]]-950.0)/700.0,0.0,1.0) } else { 0.0 }
-    let ramp = std.f64.max(5.0,notes[order[start]]/6.0)
-    let corner = std.f64.pow(10.0,-dark[first]/20.0)
     for i in 0..out.frames() {
-        let time = i.to_f64()/RATE
-        if i%16 == 0 {
-            arm.move_bow(time,time < t.gate,model)
-            let bend = t.pitch_bend(time)
-            for j in first..first+count { Course.control(mut strings[j],arm,model,time,bend,count>1) }
-        }
-        let x = 0.0
-        for sub in 0..4 {
-            let pull = 0.0
-            let sum = 0.0
-            let field = 0.0
-            for j in 0..4 {
-                let f = Course.arrive(mut strings[j])
-                sum += f
-                field += f*strings[j].gain
-                pull += strings[j].friction
-            }
-            fast += 0.15094*(pull-fast)
-            slow += 0.003919*(fast-slow)
-            let hair = 0.08*(fast-slow)
-            let bridge = 0.003*sum + 0.0022*body.mobility
-            for j in 0..4 { Course.advance(mut strings[j],bridge,hair) }
-            x = bb.process(aa.process(field))
-        }
-        round += 0.23033*(x-round)
-        let (l,r) = body.tick(1.2975*(round+(x-round)*corner))
-        let bass_air = if bass { 0.18*low_bridge.process(x) } else { 0.0 }
-        l += direct*x+bass_air
-        r += direct*x+bass_air
-        let env = retake.instruments.chimerax.release(time,t.gate+0.22,0.28)
-        // Let the low string establish a regular slip before full radiation.
-        let attack = if bass { std.f64.clamp(time*ramp,0.0,1.0) } else { 1.0 }
-        let gain = 1.16*t.gain*env*attack
-        out.samples[2*i] += (gain*(l*arm.turn_l-r*arm.turn_r)).to_f32()
-        out.samples[2*i+1] += (gain*(r*arm.turn_l+l*arm.turn_r)).to_f32()
+        let bend = if i%16 == 0 { t.pitch_bend(i.to_f64()/RATE) } else { 0.0 }
+        let (left,right) = v.tick(i,t.gate,bend)
+        out.samples[2*i] += left
+        out.samples[2*i+1] += right
         if i%48 == 0 || i+1 == out.frames() {
             if start == 0 {
-                out.trace("bow_velocity","m/s",i,arm.speed)
-                out.trace("bow_force","",i,strings[first].force)
-                out.trace("contact","",i,strings[first].beta)
+                out.trace("bow_velocity","m/s",i,v.arm.speed)
+                out.trace("bow_force","",i,v.strings[v.first].force)
+                out.trace("contact","",i,v.strings[v.first].beta)
             }
-            for j in first..first+count {
-                let level = gain*arm.speed*strings[j].level
+            for j in v.first..v.first+count {
+                let level = v.gain*v.arm.speed*v.strings[j].level
                 if notes.len() > 1 {
-                    out.trace_note(strings[j].key,"pitch","Hz",i,strings[j].hz)
-                    out.trace_note(strings[j].key,"level","",i,level)
+                    out.trace_note(v.strings[j].key,"pitch","Hz",i,v.strings[j].hz)
+                    out.trace_note(v.strings[j].key,"level","",i,level)
                 } else {
-                    out.trace("pitch","Hz",i,strings[j].hz)
+                    out.trace("pitch","Hz",i,v.strings[j].hz)
                     out.trace("level","",i,level)
                 }
             }

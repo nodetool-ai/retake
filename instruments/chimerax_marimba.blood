@@ -1,11 +1,15 @@
 namespace retake.instruments.marimba
 
 /// CHIMERAX Concert Marimba (factory 13).
-pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    retake.instruments.chimerax.struck(t, retake.instruments.chimerax.Solid {
+pub fn patch() -> retake.instruments.chimerax.Solid {
+    retake.instruments.chimerax.Solid {
         ratios: [1.0000, 1.0012, 3.9980, 9.9600, 16.050, 23.400],
         weights: [1.00, 0.14, 0.85, 2.45, 0.65, 0.18],
         scales: [1.00, 0.96, 0.49, 0.105, 0.050, 0.030],
         decay: 1.8, mallet: 0.00054, impact: 0.48, gain: 0.25,
-    })
+    }
+}
+
+pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.chimerax.struck(t, patch())
 }

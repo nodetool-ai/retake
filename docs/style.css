@@ -219,9 +219,9 @@ summary { cursor: pointer; font-weight: 600; }
 .tour [open] summary, .tour summary:hover { color: var(--orange); }
 .tour p { max-width: 45ch; padding: 0 1rem 1.65rem 0; color: #c5cbdb; font-size: clamp(1.1rem,1.45vw,1.4rem); }
 .tour img { position: absolute; top: 0; right: 0; width: 51%; height: auto; border: 1px solid var(--line); border-radius: .7rem; }
-#instruments { padding: 5vw var(--pad); background: #b7a3ff; }
-#instruments h2 { font-size: 4.7vw; }
-#instruments p { margin-top: 0; }
+#instruments { padding: 5vw var(--pad); background: #b7a3ff; grid-template-columns: minmax(0, .74fr) minmax(0, 1.26fr); }
+#instruments .instrument-intro h2 { font-size: 4.7vw; }
+.instrument-files { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin-top: 1.6rem; font-size: .95rem; }
 .install > .line { max-width: 48rem; }
 .install > p { max-width: 58ch; }
 .install details { margin-top: 2rem; }
@@ -233,14 +233,17 @@ summary { cursor: pointer; font-weight: 600; }
   .tour { margin-top: 2rem; }
   .tour details { width: 100%; scroll-margin-top: 1rem; }
   .tour img { position: static; width: 100%; max-width: 36rem; margin-bottom: 1.2rem; }
-  #instruments { padding-block: 3rem; gap: 1.25rem; }
-  #instruments h2 { font-size: 8vw; }
+  #instruments { padding-block: 3rem; gap: 1.75rem; grid-template-columns: 1fr; }
+  #instruments .instrument-intro h2 { font-size: 8vw; }
+  #instruments p { margin-block: 1rem; max-width: 48ch; }
+  .instrument-files { margin-top: 1rem; }
   nav a[href="#hear"], nav a[href*="github.com"] { display: none; }
 }
 @media (max-width: 520px) {
   .actions { font-size: 1rem; gap: 1rem; }
   .primary { padding: .85em 1em; }
   .bar nav { font-size: .95rem; }
+  .bar nav a[href="#features"] { display: none; }
   .mix-controls { gap: .6rem; }
   .mix-controls small, .mix-controls span { font-size: .8rem; }
   .play { width: 3rem; height: 3rem; }

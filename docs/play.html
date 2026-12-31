@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Play live · Retake</title>
+<meta name="description" content="Play 20 physical instruments on a touch or computer keyboard. Retake synthesizes each note in your browser with Blood and WebCLAP.">
+<meta name="theme-color" content="#ff9f43">
+<link rel="canonical" href="https://nodetool.ai/retake/play.html">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/special-gothic-expanded.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="webclap/keyboard.css">
+<style>
+  main { width:min(64rem, 100% - 2*var(--pad)); margin:clamp(1rem, 4vh, 3rem) auto 3rem }
+  .play-title, .downloads { display:flex; flex-wrap:wrap; align-items:end; justify-content:space-between; gap:1rem }
+  .play-title { margin-bottom:clamp(1.25rem, 3vh, 2rem) }
+  h1 { font-size:clamp(2.4rem, 5vw, 4.5rem) }
+  .play-title p { font-size:clamp(1rem, 1.65vw, 1.2rem); line-height:1.4; max-width:42ch; text-wrap:pretty }
+  .downloads { align-items:center; margin-top:1.7rem; font-size:1rem }
+  .downloads div { display:flex; align-items:center; gap:.75rem 1.3rem; flex-wrap:wrap }
+  @media (max-width: 700px) {
+    main { width:calc(100% - 1.5rem); margin-block:.6rem 2rem }
+    .play-title, .downloads { padding-inline:.5rem }
+    .play-title { gap:.6rem }
+    .downloads { font-size:.94rem }
+  }
+</style>
+<script defer src="webclap/catalog.js"></script>
+<script defer src="webclap/keyboard.js"></script>
+</head>
+<body>
+<header class="bar">
+  <a class="logo" href="index.html" aria-label="Retake home">re<span class="mark"><b class="badge" aria-hidden="true">✓</b>take</span></a>
+  <nav><a href="index.html">Studio</a><a id="listen-link" href="instruments.html">Listen</a><a href="index.html#install">Install</a><a href="https://github.com/nodetool-ai/retake">GitHub</a></nav>
+</header>
+<main>
+  <div class="play-title">
+    <h1>Play live.</h1>
+    <p>Choose from 20 physical instruments. Tap a key or type the letters shown. Press <kbd>Esc</kbd> to stop.</p>
+  </div>
+  <section id="live-keys" aria-label="Live instruments" data-permalink>
+    <noscript>Enable JavaScript to play the keyboard, or <a href="instruments.html">visit the listening room</a>.</noscript>
+  </section>
+  <div class="downloads">
+    <div>
+      <a class="primary" href="webclap/Retake.wclap.wasm" download="Retake.wclap">Download WebCLAP ↓</a>
+      <a href="webclap/Retake-WebCLAP.zip" download>All 20 files &amp; offline player ↓</a>
+    </div>
+    <div><a href="webclap/Retake-source.zip" download>Blood source ↓</a><a href="webclap/LICENSES.txt">Licenses</a></div>
+  </div>
+</main>
+</body>
+</html>

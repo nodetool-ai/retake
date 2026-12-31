@@ -1,0 +1,177 @@
+/* Shared instrument panel. Size it to its column as well as the viewport. */
+#live-keys {
+  --key-orange: #ff9f43;
+  --key-ink: #080a0f;
+  --key-light: #ecf0f7;
+  --key-muted: #aab5c8;
+  width: 100%;
+  min-width: 0;
+  container-type: inline-size;
+  color: var(--key-light);
+  font: 400 1rem/1.35 "Special Gothic", "Helvetica Neue", sans-serif;
+  text-align: left;
+}
+#live-keys * { box-sizing: border-box; }
+#live-keys .key-panel {
+  background: var(--key-ink);
+  padding: clamp(14px, 3.2cqi, 32px);
+  border-radius: 1.15rem;
+  box-shadow: 0 1.4rem 2.6rem -1.3rem rgb(26 11 67 / .45);
+}
+#live-keys .key-monitor, #live-keys .key-controls, #live-keys .key-controls > div, #live-keys label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .55rem;
+}
+#live-keys .key-monitor { gap: 1rem; padding-bottom: clamp(10px, 2cqi, 20px); }
+#live-keys .key-monitor > div { min-width: 0; }
+#live-keys #instrument-name {
+  font: 400 clamp(1.35rem, 4.1cqi, 2.65rem)/1.12 "Special Gothic Expanded", "Arial Black", sans-serif;
+  letter-spacing: -.025em;
+  margin: .45rem 0 0;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+#live-keys #instrument-status {
+  color: var(--key-muted);
+  font: 500 clamp(.7rem, 1.55cqi, .84rem)/1.4 ui-monospace, monospace;
+}
+#live-keys #instrument-status.error, #live-keys #panic { color: #ffb476; }
+#live-keys .led {
+  display: inline-block;
+  width: .55em;
+  height: .55em;
+  border-radius: 50%;
+  background: currentColor;
+  margin-right: .55em;
+  vertical-align: .08em;
+}
+#live-keys .live .led { background: #71d6a5; box-shadow: 0 0 8px #00a888; }
+#live-keys canvas {
+  width: 29%;
+  height: clamp(56px, 10cqi, 94px);
+  border-radius: .6rem;
+  background: #11151d;
+  flex: none;
+}
+#live-keys button {
+  font: 600 clamp(.85rem, 1.75cqi, 1rem)/1.18 "Special Gothic", "Helvetica Neue", sans-serif;
+  color: inherit;
+  background: #1b2230;
+  border: 1px solid #333e51;
+  border-radius: .45rem;
+  padding: .6rem .8rem;
+  min-height: 40px;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+  text-wrap: balance;
+}
+#live-keys button:hover { border-color: var(--key-light); }
+#live-keys button:disabled { opacity: .5; cursor: default; }
+#live-keys button[aria-pressed=true] {
+  background: var(--key-orange);
+  border-color: var(--key-orange);
+  color: var(--key-ink);
+}
+#live-keys :focus-visible { outline: 3px solid #72baff; outline-offset: 2px; }
+#live-keys #families, #live-keys #models {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: .4rem;
+}
+#live-keys #families { border-bottom: 1px solid #333e51; margin-bottom: .85rem; }
+#live-keys #families button {
+  border-radius: 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  padding: .65rem 0;
+  color: var(--key-muted);
+}
+#live-keys #families button:is([aria-pressed=true], :hover) {
+  color: var(--key-orange);
+  border-color: currentColor;
+}
+#live-keys #models button { min-height: 3.6rem; padding: .45rem .22rem; }
+#live-keys .key-controls {
+  margin-block: clamp(14px, 2.7cqi, 26px);
+  flex-wrap: wrap;
+  font-size: clamp(.85rem, 1.8cqi, 1rem);
+}
+#live-keys #octave { min-width: 1ch; text-align: center; }
+#live-keys #vol { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
+#live-keys input { width: clamp(70px, 15cqi, 150px); accent-color: var(--key-orange); cursor: pointer; }
+#live-keys #keyboard {
+  display: flex;
+  gap: 2px;
+  position: relative;
+  touch-action: none;
+}
+#live-keys #keyboard button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: end;
+  touch-action: none;
+  border: none;
+  border-radius: 2px 2px 6px 6px;
+  padding: 0 0 .85rem;
+  font: 600 .85rem/1.4 ui-monospace, monospace;
+}
+#live-keys #keyboard button:focus-visible { outline-offset: -4px; }
+#live-keys #keyboard small { font-size: .73rem; font-weight: 400; opacity: .8; }
+#live-keys .white {
+  flex: 1;
+  min-width: 0;
+  height: clamp(138px, 26cqi, 217px);
+  color: #333c4b;
+  background: linear-gradient(#c0c5d0, #f8f9fb 14%, #e8ebf2 92%);
+  box-shadow: inset 0 -7px #b1b8c5;
+}
+#live-keys .black {
+  position: absolute;
+  transform: translateX(-50%);
+  top: 0;
+  width: 7.3%;
+  height: 60%;
+  background: linear-gradient(#080a0f 54%, #242b37 88%);
+  color: #d3d9e3;
+  box-shadow: 0 5px 5px #0005, inset 0 -7px #080a0f, inset 0 -9px #333e51;
+}
+#live-keys #keyboard .down, #live-keys #keyboard button:active {
+  background: var(--key-orange);
+  color: var(--key-ink);
+  box-shadow: inset 0 -3px #bc5b0d;
+}
+@container (max-width: 640px) {
+  #live-keys #models { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #live-keys #models button { min-height: 2.9rem; }
+  #live-keys .key-controls > div { gap: .4rem; }
+  #live-keys .key-controls button { padding: .5rem .7rem; }
+}
+@container (max-width: 530px) {
+  #live-keys #models { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #live-keys #models button:last-child:nth-child(odd) { grid-column: span 2; }
+  #live-keys #models button { min-height: 2.6rem; padding: .38rem .12rem; }
+  #live-keys #families { gap: 2px; margin-bottom: .6rem; }
+  #live-keys #families button { font-size: .8rem; }
+  #live-keys .key-controls { gap: .6rem; }
+  #live-keys label { order: 1; width: 100%; }
+  #live-keys input { flex: 1; }
+  #live-keys #keyboard { gap: 1px; }
+  #live-keys #keyboard button { font-size: .75rem; }
+  #live-keys #keyboard small { font-size: .6rem; }
+  #live-keys .key-monitor { gap: .5rem; }
+  #live-keys canvas { width: 24%; }
+}
+@container (max-width: 335px) {
+  #live-keys canvas { display: none; }
+  #live-keys #families { grid-template-columns: 1fr .85fr 1fr 1.25fr; }
+  #live-keys #families button { font-size: .75rem; }
+  #live-keys .key-controls button { padding-inline: .5rem; }
+  #live-keys .key-controls > div { gap: .3rem; }
+  #live-keys #keyboard .black small { display: none; }
+}

@@ -1,6 +1,7 @@
 // WebCLAP ABI and planar audio I/O. Blood owns the DSP and each voice bank.
 // Native workspace tests exercise the Blood functions directly.
 #if defined(__wasm32__)
+#include <float.h>
 #include <clap/entry.h>
 #include <clap/factory/plugin-factory.h>
 #include <clap/ext/audio-ports.h>
@@ -8,6 +9,7 @@
 #include <clap/ext/latency.h>
 #include <clap/ext/params.h>
 #include <clap/ext/state.h>
+#include "catalog.h"
 
 extern uint64_t retake_wc_open(const char *, double);
 extern uint32_t retake_wc_latency(uint64_t);
@@ -30,30 +32,6 @@ static bool eq(const char *a, const char *b) {
     return *a == *b;
 }
 
-static const char *const features[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT,
-                                       CLAP_PLUGIN_FEATURE_SYNTHESIZER, CLAP_PLUGIN_FEATURE_STEREO,
-                                       NULL};
-typedef struct {
-    clap_plugin_descriptor_t desc;
-    const char *sound;
-} model_t;
-#define MODEL(ID, NAME, SOUND)                                                                     \
-    {{.clap_version = CLAP_VERSION_INIT,                                                           \
-      .id = "ai.nodetool.retake." ID,                                                              \
-      .name = "Retake " NAME,                                                                      \
-      .vendor = "Retake",                                                                          \
-      .version = "0.1.0",                                                                          \
-      .description = "Retake physical model",                                                      \
-      .features = features},                                                                       \
-     SOUND}
-static const model_t models[] = {
-    MODEL("grand-piano", "Grand Piano", "rt_grand_piano"),
-    MODEL("trumpet", "Trumpet", "rt_trumpet"),
-    MODEL("french-horn", "French Horn", "rt_french_horn"),
-    MODEL("trombone", "Trombone", "rt_trombone"),
-    MODEL("tuba", "Tuba", "rt_tuba"),
-};
-#define COUNT (sizeof models / sizeof models[0])
 typedef struct {
     clap_plugin_t plugin;
     const clap_host_t *host;
@@ -288,14 +266,20 @@ static void event(instance_t *s, const clap_event_header_t *e) {
     }
 }
 
+// WebAssembly retains subnormals even when the host CPU flushes them.
+// Clear them after applying the fader and the sample-rate conversion.
+static float output_sample(float x) {
+    return __builtin_fabsf(x) < FLT_MIN ? 0.0f : x;
+}
+
 // Render up to the next event, preserving sample offsets. No allocation of output buffers here.
 static void render(instance_t *s, float **channels, uint32_t at, uint32_t end) {
     while (at < end) {
         uint32_t n = end - at > 128 ? 128 : end - at;
         retake_wc_render(s->player, s->scratch, n * 2, s->level * 0.01);
         for (uint32_t j = 0; j < n; ++j) {
-            channels[0][at + j] = s->scratch[j * 2];
-            channels[1][at + j] = s->scratch[j * 2 + 1];
+            channels[0][at + j] = output_sample(s->scratch[j * 2]);
+            channels[1][at + j] = output_sample(s->scratch[j * 2 + 1]);
         }
         at += n;
     }
@@ -376,17 +360,17 @@ static const void *extension(const clap_plugin_t *p, const char *id) {
     return NULL;
 }
 static uint32_t count(const clap_plugin_factory_t *f) {
-    return COUNT;
+    return retake_model_count;
 }
 static const clap_plugin_descriptor_t *descriptor(const clap_plugin_factory_t *f, uint32_t i) {
-    return i < COUNT ? &models[i].desc : NULL;
+    return i < retake_model_count ? &retake_models[i].desc : NULL;
 }
 static const clap_plugin_t *create(const clap_plugin_factory_t *f, const clap_host_t *h,
                                    const char *id) {
     if (!h || !clap_version_is_compatible(h->clap_version))
         return NULL;
-    for (uint32_t i = 0; i < COUNT; i++) {
-        if (!eq(id, models[i].desc.id))
+    for (uint32_t i = 0; i < retake_model_count; i++) {
+        if (!eq(id, retake_models[i].desc.id))
             continue;
         instance_t *s = malloc(sizeof *s);
         if (!s)
@@ -394,8 +378,8 @@ static const clap_plugin_t *create(const clap_plugin_factory_t *f, const clap_ho
         s->player = 0;
         s->host = h;
         s->level = 100.0;
-        s->sound = models[i].sound;
-        s->plugin = (clap_plugin_t){&models[i].desc, s,    init,  destroy, activate,  deactivate,
+        s->sound = retake_models[i].sound;
+        s->plugin = (clap_plugin_t){&retake_models[i].desc, s,    init,  destroy, activate,  deactivate,
                                     start,           noop, reset, process, extension, noop};
         return &s->plugin;
     }

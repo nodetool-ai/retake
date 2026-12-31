@@ -78,18 +78,6 @@ pub struct Pattern {
     pub controllers: Vec<Controller> = [],
 }
 
-/// Project WAV reference and half-open source interval in seconds.
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-pub struct AudioSource {
-    pub file: str,
-    pub start: f64,
-    pub end: f64,
-    /// Fit this region to the note length in beats, independently of pitch.
-    @std.Json(omit_empty)
-    pub stretch: Option<bool> = .None,
-}
-
 pub fn audio_copy(n: Note) -> Option<AudioSource> {
     match n.audio {
         .Some(a) => .Some(AudioSource { file: a.file.clone(), start: a.start, end: a.end, stretch: a.stretch }),
@@ -192,9 +180,6 @@ pub fn parse_pitch(text: str) -> Option<f64> {
     let octave = (b[i] - '0').to_u64().to_i64()
     .Some((base + (octave + 1) * 12).to_f64())
 }
-
-/// Frequency in Hz of a MIDI number (69 = 440 Hz).
-pub fn pitch_hz(midi: f64) -> f64 { 440.0 * std.f64.pow(2.0, (midi - 69.0) / 12.0) }
 
 /// Pitch text for a MIDI note number, clamped to C0..B8 (12..119) so `parse_pitch` accepts it.
 pub fn format_pitch(midi: u64, flats: bool) -> str {

@@ -1,9 +1,13 @@
 namespace retake.instruments.tenor_sax
 
 /// CHIMERAX Tenor Saxophone (factory 10).
-pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    retake.instruments.chimerax.reed(t, true, retake.instruments.chimerax.Air {
+pub fn patch() -> retake.instruments.chimerax.Air {
+    retake.instruments.chimerax.Air {
         attack: 0.008, rate: 5.1, cents: 0.0, noise: 0.21,
         cutoff: 4800.0, formant: 1250.0, stiffness: -0.36, aperture: 0.56,
-    })
+    }
+}
+
+pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.chimerax.reed(t, true, patch())
 }

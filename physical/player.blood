@@ -30,13 +30,36 @@ priv fn lowpass(mut f: Filter, input: f64, a1: f64, a2: f64, a3: f64) -> f64 {
     v2
 }
 
-priv struct Controls {
+/// Shared output controls for both concert and individually voiced models.
+pub struct Output {
     primed: bool = false
     target: Mix = Mix {}
     current: Mix = Mix {}
     left: Filter = Filter {}
     right: Filter = Filter {}
     filtering: bool = false
+}
+
+pub fn Output.controller(mut c: Output, key: i32, v: f64) {
+    match key {
+        7 => c.target.volume = v,
+        10 => c.target.pan = v,
+        11 => c.target.expression = v,
+        71 => { c.target.resonance = v; c.filtering = true },
+        74 => { c.target.cutoff = v; c.filtering = true },
+        _ => {},
+    }
+}
+
+/// Keep MIDI settings between phrases, but clear any resonant filter history.
+pub fn Output.idle(mut c: Output) {
+    c.primed = false
+    c.left = Filter {}
+    c.right = Filter {}
+}
+
+priv struct Controls {
+    output: Output = Output {}
     sustain: f64 = 0.0
     sostenuto: bool = false
     soft: bool = false
@@ -90,7 +113,6 @@ pub fn Player.event(mut p: Player, status: i32, key: i32, value: f64) {
     let kind = status & 240
     let v = std.f64.clamp(value,0.0,1.0)
     if kind == 144 && v > 0.0 {
-        if p.serial == 0 { p.cc.primed = false }
         p.board_quiet = 0
         let hz = retake.song.pitch_hz(key.to_f64())
         // Only overlapping, distinct notes can share an open air column.
@@ -122,9 +144,6 @@ pub fn Player.event(mut p: Player, status: i32, key: i32, value: f64) {
         match key {
             1 => p.cc.modulation = v,
             2 => p.cc.breath = v,
-            7 => p.cc.target.volume = v,
-            10 => p.cc.target.pan = v,
-            11 => p.cc.target.expression = v,
             64 => p.cc.sustain = v,
             66 => {
                 if p.cc.sostenuto != (v >= 0.5) {
@@ -135,8 +154,6 @@ pub fn Player.event(mut p: Player, status: i32, key: i32, value: f64) {
                 }
             },
             67 => p.cc.soft = v >= 0.5,
-            71 => { p.cc.target.resonance = v; p.cc.filtering = true },
-            74 => { p.cc.target.cutoff = v; p.cc.filtering = true },
             120 | 121 | 123 => {
                 p.cc = Controls {}
                 for i in 0..p.voices.len() {
@@ -145,7 +162,7 @@ pub fn Player.event(mut p: Player, status: i32, key: i32, value: f64) {
                 }
                 if key != 121 { p.serial = 0; p.board_quiet = 0; p.board.reset() }
             },
-            _ => {},
+            _ => p.cc.output.controller(key,v),
         }
     }
 }
@@ -163,7 +180,7 @@ priv fn smooth(x: f64, target: f64) -> f64 {
     if (target-y).abs() < 0.0000001 { target } else { y }
 }
 
-priv fn mix(mut c: Controls, left: f64, right: f64) -> (f32,f32) {
+pub fn Output.mix(mut c: Output, left: f64, right: f64) -> (f32,f32) {
     // Include all messages received at the first sample, even after note-on.
     if !c.primed { c.current = c.target; c.primed = true }
     c.current.volume = smooth(c.current.volume,c.target.volume)
@@ -224,7 +241,7 @@ pub fn Player.render(mut p: Player, mut samples: [f32]) -> bool {
                 p.board_quiet = 0
             }
         }
-        let (a,b) = mix(mut p.cc,l,r)
+        let (a,b) = p.cc.output.mix(l,r)
         samples[2*j] = a
         samples[2*j+1] = b
     }
@@ -236,8 +253,7 @@ pub fn Player.render(mut p: Player, mut samples: [f32]) -> bool {
     if !still_active && (p.patch != 25 || p.board_quiet >= 2400) {
         p.serial = 0
         p.board_quiet = 0
-        p.cc.left = Filter {}
-        p.cc.right = Filter {}
+        p.cc.output.idle()
         if p.patch == 25 { p.board.reset() }
     }
     true
@@ -247,9 +263,9 @@ test "physical expression starts muted and smooths steps over five milliseconds"
     let .Some(p) = Player.open(25) else { assert false; return }
     p.event(176,11,0.0)
     p.event(144,60,0.7)
-    let _ = mix(mut p.cc,1.0,1.0)
-    assert p.cc.current.expression == 0.0
+    let _ = p.cc.output.mix(1.0,1.0)
+    assert p.cc.output.current.expression == 0.0
     p.event(176,11,1.0)
-    for i in 0..240u64 { let _ = mix(mut p.cc,1.0,1.0) }
-    assert (p.cc.current.expression - 0.63212056).abs() < 0.00001
+    for i in 0..240u64 { let _ = p.cc.output.mix(1.0,1.0) }
+    assert (p.cc.output.current.expression - 0.63212056).abs() < 0.00001
 }

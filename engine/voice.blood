@@ -249,6 +249,14 @@ fn Sound.record(mut s: Sound, name: str, unit: str, chord_note: Option<u64>, i: 
     s.traces[at].values.push(value.to_f32())
 }
 
+/// Factory patch numbers shared by the renderer, monitor and WebCLAP.
+pub fn concert_patch(sound: str) -> u64 {
+    match sound {
+        "rt_grand_piano" => 25, "rt_trumpet" => 6, "rt_french_horn" => 7,
+        "rt_trombone" => 8, "rt_tuba" => 24, _ => 0,
+    }
+}
+
 /// Which instrument makes a sound, and where its code is.
 pub struct SoundInfo {
     /// Nonzero for built-ins whose live and lane players share a physical model.

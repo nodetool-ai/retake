@@ -8,7 +8,7 @@ curl -fsSL https://nodetool-ai.github.io/retake/install.sh | sh
 
 Code-first music studio written in [Blood](https://blood-lang.org), for macOS and Linux (Windows is experimental). Your agent writes every song as a program. The notes, the instruments and even the singing voice are code, with no samples. You listen and mark a moment, your coding agent changes the code behind it, and you hear the change while the song plays. `B` plays the version from before, `X` takes the change back.
 
-[Listen to all 29 instruments](https://nodetool.ai/retake/instruments.html) · [Watch the launch video (35 s)](https://nodetool.ai/retake/#film) · [Hear a real mark, before and after](https://nodetool.ai/retake/#hear)
+[Play 20 instruments live](https://nodetool-ai.github.io/retake/play.html) · [Listen to all 29 instruments](https://nodetool.ai/retake/instruments.html) · [Watch the launch video (35 s)](https://nodetool.ai/retake/#film) · [Hear a real mark, before and after](https://nodetool.ai/retake/#hear)
 
 ## Install
 
@@ -61,14 +61,13 @@ On Linux and Windows, use `Ctrl` where this page says `Cmd`. To zoom, hold `Ctrl
 
 ### Build the WebCLAP instruments
 
-Run `make webclap` with Blood 0.0.25, Clang and LLVM's `wasm-ld` to build
-`build/webclap/Retake.wclap`. One file contains the grand piano,
-trumpet, French horn, trombone and tuba. Each uses the same [Blood player](physical/player.blood)
-as live MIDI and song rendering.
+Run `make webclap` with Blood 0.0.25, Clang, LLVM's `wasm-ld` and Python 3.
+It exports all 20 physical instruments as one collection in `build/webclap/Retake.wclap`
+and as separate plugins in `build/webclap/individual/`.
 
-With Node.js and npm installed, `make webclap-demo` also builds `build/webclap/Audition.html`.
-Open it in a browser to play the instruments offline. See the [WebCLAP build guide](webclap/README.md)
-for setup, host support and tests.
+With Node.js and npm installed, `make webclap-export` creates `build/Retake-WebCLAP.zip`
+with both formats, the source, licenses and an offline keyboard. Open `Audition.html`
+to play. See the [WebCLAP build guide](webclap/README.md) for setup, host support and tests.
 
 ## Update Retake
 

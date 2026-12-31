@@ -1,0 +1,280 @@
+namespace retake.webclap
+
+// The concert bank already owns its voice allocation and controller logic.
+// The other models use the same per-note state as their headless renderers.
+priv enum Model {
+    Concert,
+    Bow { model: retake.instruments.cremona.Model },
+    Reed { tenor: bool, patch: retake.instruments.chimerax.Air },
+    Pipe { patch: retake.instruments.chimerax.Air },
+    Tract,
+    Solid { patch: retake.instruments.chimerax.Solid },
+}
+
+@derive(Copy)
+priv struct Note {
+    key: i32 = -1
+    down: bool = false
+    caught: bool = false
+    hz: f64 = 0.0
+    age: u64 = 0
+    gate: f64 = 1.0e20
+    end: u64 = std.u64.MAX
+    fade: bool = false
+}
+
+struct Player {
+    model: Model
+    concert: Option<retake.physical.Player> = .None
+    notes: Vec<Note> = []
+    voices: Vec<retake.instruments.chimerax.Voice> = []
+    bows: Vec<retake.instruments.cremona.Bowed> = []
+    reeds: Vec<retake.instruments.chimerax.ReedVoice> = []
+    pipes: Vec<retake.instruments.chimerax.Pipe> = []
+    tracts: Vec<retake.instruments.vocal_tract.Tract> = []
+    solids: Vec<retake.instruments.chimerax.SolidVoice> = []
+    output: retake.physical.Output = retake.physical.Output {}
+    solo: bool = false
+    struck: bool = false
+    tail: u64 = 0
+    bend: f64 = 0.0
+    sustain: bool = false
+    sostenuto: bool = false
+    vowel: u64 = 0
+}
+
+fn Player.open(sound: str) -> Option<Player> {
+    let patch = retake.engine.concert_patch(sound)
+    if patch != 0 {
+        let .Some(player) = retake.physical.Player.open(patch.to_i32()) else { return .None }
+        return .Some(Player { model: .Concert, concert: .Some(move player) })
+    }
+    let model: Model = match sound {
+        "rt_violin" => .Bow { model: .Violin },
+        "rt_cello" => .Bow { model: .Cello },
+        "rt_double_bass" => .Bow { model: .DoubleBass },
+        "rt_clarinet" => .Reed { tenor: false, patch: retake.instruments.clarinet.patch() },
+        "rt_tenor_sax" => .Reed { tenor: true, patch: retake.instruments.tenor_sax.patch() },
+        "rt_wood_flute" => .Pipe { patch: retake.instruments.wood_flute.patch() },
+        "rt_shakuhachi" => .Pipe { patch: retake.instruments.shakuhachi.patch() },
+        "rt_ocarina" => .Pipe { patch: retake.instruments.ocarina.patch() },
+        "rt_vocal_tract" => .Tract,
+        "rt_marimba" => .Solid { patch: retake.instruments.marimba.patch() },
+        "rt_glockenspiel" => .Solid { patch: retake.instruments.glockenspiel.patch() },
+        "rt_taiko" => .Solid { patch: retake.instruments.taiko.patch() },
+        "rt_gong" => .Solid { patch: retake.instruments.gong.patch() },
+        "rt_singing_bowl" => .Solid { patch: retake.instruments.singing_bowl.patch() },
+        "rt_handpan" => .Solid { patch: retake.instruments.handpan.patch() },
+        _ => return .None,
+    }
+    let s = Player { model: move model }
+    // A second solo slot lets the prior voice release during a new attack.
+    // Allocate delays, waveguides and modal buffers before processing starts.
+    let count = match s.model {
+        .Bow { .. } => { s.solo = true; s.tail = 24000; 2u64 },
+        .Reed { .. } => { s.solo = true; s.tail = 12000; 2u64 },
+        .Pipe { .. } => { s.solo = true; s.tail = 10560; 2u64 },
+        .Tract => { s.tail = 15360; 12u64 },
+        .Solid { patch } => {
+            s.struck = !patch.rim
+            s.tail = (patch.decay * retake.engine.RATE).round().to_u64()
+            16u64
+        },
+        .Concert => return .None,
+    }
+    s.notes = Vec.with_capacity(count)
+    s.voices = Vec.with_capacity(count)
+    match s.model {
+        .Bow { .. } => s.bows = Vec.with_capacity(count),
+        .Reed { .. } => s.reeds = Vec.with_capacity(count),
+        .Pipe { .. } => s.pipes = Vec.with_capacity(count),
+        .Tract => s.tracts = Vec.with_capacity(count),
+        .Solid { .. } => s.solids = Vec.with_capacity(count),
+        .Concert => {},
+    }
+    for i in 0..count {
+        s.notes.push(Note {})
+        s.voices.push(retake.instruments.chimerax.Voice.live(440.0,1.0,false))
+        match s.model {
+            .Bow { model } => s.bows.push(retake.instruments.cremona.Bowed.new(model)),
+            .Reed { tenor, patch } => s.reeds.push(retake.instruments.chimerax.ReedVoice.new(tenor,patch)),
+            .Pipe { patch } => s.pipes.push(retake.instruments.chimerax.Pipe.new(patch)),
+            .Tract => s.tracts.push(retake.instruments.vocal_tract.Tract.new(440.0,0,"a")),
+            .Solid { patch } => s.solids.push(retake.instruments.chimerax.SolidVoice.new(patch)),
+            .Concert => {},
+        }
+    }
+    .Some(move s)
+}
+
+priv fn Note.release(mut n: Note, tail: u64) {
+    if n.key < 0 || n.end != std.u64.MAX { return }
+    n.gate = n.age.to_f64()/retake.engine.RATE
+    n.end = n.age + tail
+}
+
+// Prefer the latest strike on this key, then an idle slot, then the oldest
+// released note. Never allocate in the event path.
+priv fn Player.slot(s: Player, key: i32) -> u64 {
+    let best = 0u64
+    for i in 0..s.notes.len() {
+        let n = s.notes[i]
+        if n.key == key { return i }
+        let old = s.notes[best]
+        if old.key < 0 { continue }
+        let busy = old.down || old.caught
+        let held = n.down || n.caught
+        if n.key < 0 || (busy && !held) || (busy == held && n.age > old.age) { best = i }
+    }
+    best
+}
+
+priv fn Player.strike(mut s: Player, key: i32, velocity: f64) {
+    let i = s.slot(key)
+    if s.solo {
+        for j in 0..s.notes.len() {
+            if s.notes[j].key < 0 || i == j { continue }
+            s.notes[j].down = false
+            s.notes[j].caught = false
+            Note.release(mut s.notes[j],s.tail)
+            // Bound the old solo voice to a 10 ms overlap.
+            s.notes[j].end = std.num.min(s.notes[j].end,s.notes[j].age+480)
+            s.notes[j].fade = true
+        }
+    }
+    let hz = retake.song.pitch_hz(key.to_f64())
+    let seed = retake.instruments.mix_seed(key.to_u64()+1,1)
+    s.notes[i] = Note { key, down: true, hz }
+    if s.struck { s.notes[i].end = s.tail }
+    s.voices[i] = retake.instruments.chimerax.Voice.live(hz,velocity,s.struck)
+    match s.model {
+        .Bow { .. } => retake.instruments.cremona.Bowed.start(mut s.bows[i],hz,velocity,seed),
+        .Reed { .. } => retake.instruments.chimerax.ReedVoice.start(mut s.reeds[i],hz,seed),
+        .Pipe { .. } => retake.instruments.chimerax.Pipe.start(mut s.pipes[i],seed),
+        .Tract => {
+            let vowel = match s.vowel { 1 => "e", 2 => "i", 3 => "o", 4 => "u", _ => "a" }
+            s.tracts[i] = retake.instruments.vocal_tract.Tract.new(hz,seed,vowel)
+        },
+        .Solid { patch } => retake.instruments.chimerax.SolidVoice.start(mut s.solids[i],patch,hz,seed),
+        .Concert => {},
+    }
+}
+
+fn Player.event(mut s: Player, status: i32, key: i32, value: f64) {
+    if s.concert.take() is .Some(p) {
+        p.event(status,key,value)
+        s.concert = .Some(move p)
+        return
+    }
+    if key < 0 || key > 127 || !std.f64.is_finite(value) { return }
+    let kind = status & 240
+    let v = std.f64.clamp(value,0.0,1.0)
+    if kind == 144 && v > 0.0 {
+        s.strike(key,v)
+        return
+    }
+    if kind == 128 || kind == 144 {
+        for j in 0..s.notes.len() {
+            if s.notes[j].key == key { s.notes[j].down = false }
+        }
+    } else if kind == 224 {
+        s.bend = std.f64.clamp(value,-1.0,1.0)
+        return
+    } else if kind == 176 {
+        match key {
+            1 => s.vowel = (v*4.0).round().to_u64(),
+            64 => s.sustain = v >= 0.5,
+            66 => {
+                if s.sostenuto != (v >= 0.5) {
+                    s.sostenuto = v >= 0.5
+                    for j in 0..s.notes.len() {
+                        s.notes[j].caught = s.sostenuto && s.notes[j].down
+                    }
+                }
+            },
+            120 | 121 | 123 => {
+                s.output = retake.physical.Output {}
+                s.bend = 0.0
+                s.sustain = false
+                s.sostenuto = false
+                s.vowel = 0
+                for j in 0..s.notes.len() {
+                    if key == 121 { s.notes[j].caught = false }
+                    else { s.notes[j] = Note {} }
+                }
+            },
+            _ => s.output.controller(key,v),
+        }
+    } else { return }
+    if !s.sustain {
+        for j in 0..s.notes.len() {
+            if !s.notes[j].down && !s.notes[j].caught { Note.release(mut s.notes[j],s.tail) }
+        }
+    }
+}
+
+fn Player.choke(mut s: Player, key: i32) {
+    if s.concert.take() is .Some(p) {
+        p.choke(key)
+        s.concert = .Some(move p)
+        return
+    }
+    let active = false
+    for j in 0..s.notes.len() {
+        if s.notes[j].key == key { s.notes[j] = Note {} }
+        if s.notes[j].key >= 0 { active = true }
+    }
+    if !active { s.output.idle() }
+}
+
+priv fn Player.tick(mut s: Player, j: u64, n: Note) -> (f32,f32) {
+    if s.model is .Bow { .. } {
+        return retake.instruments.cremona.Bowed.tick(mut s.bows[j],n.age,n.gate,s.bend)
+    }
+    let time = n.age.to_f64()/retake.engine.RATE
+    let frame = match s.model {
+        .Reed { .. } => retake.instruments.chimerax.ReedVoice.tick(mut s.reeds[j],time,n.gate,s.bend,0.0),
+        .Pipe { .. } => retake.instruments.chimerax.Pipe.tick(mut s.pipes[j],n.hz,time,n.gate,s.bend,0.0),
+        .Tract => retake.instruments.vocal_tract.Tract.tick(mut s.tracts[j],n.age,n.gate,s.bend),
+        .Solid { patch } => retake.instruments.chimerax.SolidVoice.tick(mut s.solids[j],patch,n.age,n.gate,s.bend),
+        _ => return (0.0,0.0),
+    }
+    retake.instruments.chimerax.Voice.stereo(mut s.voices[j],frame)
+}
+
+fn Player.render(mut s: Player, mut out: [f32]) -> bool {
+    if s.concert.take() is .Some(p) {
+        let active = p.render(mut out)
+        s.concert = .Some(move p)
+        return active
+    }
+    for i in 0..out.len() { out[i] = 0.0 }
+    let frames = 0u64
+    let active = false
+    for j in 0..s.notes.len() {
+        let n = s.notes[j]
+        if n.key < 0 { continue }
+        let count = std.num.min(out.len()/2,n.end-n.age)
+        frames = std.num.max(frames,count)
+        for i in 0..count {
+            let (left,right) = s.tick(j,n)
+            let fade = if n.fade { ((n.end-n.age).to_f64()/480.0).to_f32() } else { 1.0f32 }
+            out[2*i] += left*fade
+            out[2*i+1] += right*fade
+            n.age += 1
+        }
+        s.notes[j] = if n.age == n.end { Note {} } else { n }
+        if n.age < n.end { active = true }
+    }
+    // Apply each family's original final limiter to the full voice sum.
+    let knee = if s.model is .Bow { .. } { 0.45 } else { 0.62 }
+    for i in 0..frames {
+        let left = retake.instruments.soft_knee_limit(out[2*i].to_f64(),knee,0.68)
+        let right = retake.instruments.soft_knee_limit(out[2*i+1].to_f64(),knee,0.68)
+        let (l,r) = s.output.mix(left,right)
+        out[2*i] = l
+        out[2*i+1] = r
+    }
+    if !active { s.output.idle() }
+    frames > 0
+}

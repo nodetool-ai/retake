@@ -11,6 +11,15 @@ const output = resolve(__dirname, "../../build/webclap");
   });
   try {
     const page = await browser.newPage({ offline: true, viewport: { width: 1180, height: 760 } });
+    // Observe the signal at the browser's analyser without exposing player state.
+    await page.addInitScript(() => {
+      const read = AnalyserNode.prototype.getFloatTimeDomainData;
+      AnalyserNode.prototype.getFloatTimeDomainData = function (data) {
+        read.call(this, data);
+        window.samples = data;
+        window.ctx = this.context;
+      };
+    });
     const errors = [];
     page.on("pageerror", (e) => {
       errors.push(e.message);
@@ -24,23 +33,24 @@ const output = resolve(__dirname, "../../build/webclap");
     });
     await page.goto(pathToFileURL(resolve(output, "Audition.html")).href);
 
-    for (const [j, label] of [
-      "Grand Piano",
-      "Trumpet",
-      "French Horn",
-      "Trombone",
-      "Tuba",
-    ].entries()) {
-      if (j) await page.getByRole("button", { name: label, exact: true }).click();
+    const models = await page.evaluate(() =>
+      retakeInstruments.map(({ name, family }) => [name, family]),
+    );
+    assert.equal(new Set(models.map(([name]) => name)).size, 20);
+    const button = (name) => page.getByRole("button", { name, exact: true });
+    for (const [j, [label, family]] of models.entries()) {
+      if (j && family !== models[j - 1][1]) await button(family).click();
+      await button(label).click();
+      assert.equal(await button(label).getAttribute("aria-pressed"), "true");
       await page.keyboard.down("a");
-      await page.locator("#status.live").waitFor({ timeout: 5000 });
+      await page.locator("#instrument-status.live").waitFor({ timeout: 5000 });
       await page.waitForFunction(() => samples.some((x) => Math.abs(x) > 0.003), null, {
         timeout: 3500,
       });
       const note = await page.evaluate(() => ({
         peak: Math.max(...samples.map(Math.abs)),
         sampleRate: ctx.sampleRate,
-        title: document.querySelector("h1").textContent,
+        title: document.querySelector("#instrument-name").textContent,
         audio: ctx.state,
       }));
       console.log(`${label} at ${note.sampleRate} Hz, peak ${note.peak.toFixed(5)}`);
@@ -60,23 +70,34 @@ const output = resolve(__dirname, "../../build/webclap");
       await page.waitForFunction(() => samples.every((x) => x === 0), null, { timeout: 3000 });
     }
     await page.setViewportSize({ width: 390, height: 720 });
-    await page.getByRole("button", { name: "Grand Piano", exact: true }).click();
-    await page.locator("#status.live").waitFor({ timeout: 3000 });
+    for (const [name, family] of [...models].reverse()) {
+      await button(family).click();
+      await button(name).click();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name);
+    }
+    await page.locator("#instrument-status.live").waitFor({ timeout: 3000 });
     const note = page.locator("#keyboard button").first();
     await note.click({ delay: 80 });
     await page.waitForFunction(() => samples.some((x) => Math.abs(x) > 0.001), null, {
       timeout: 3000,
     });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await page.waitForFunction(() => held.size === 0, null, { timeout: 1500 });
-    const [download] = await Promise.all([
-      page.waitForEvent("download"),
-      page.locator("#download").click(),
-    ]);
-    assert.equal(download.suggestedFilename(), "Retake.wclap");
-    assert(
-      readFileSync(await download.path()).equals(readFileSync(resolve(output, "Retake.wclap"))),
-    );
+    await page.locator("#keyboard .down").first().waitFor({ state: "detached", timeout: 1500 });
+    for (const [id, file] of [
+      ["download", "Retake.wclap"],
+      ["source", "Retake-source.zip"],
+      ["licenses", "LICENSES.txt"],
+    ]) {
+      const [download] = await Promise.all([
+        page.waitForEvent("download"),
+        page.locator("#" + id).click(),
+      ]);
+      assert.equal(download.suggestedFilename(), file);
+      const data = readFileSync(await download.path());
+      const expected = readFileSync(resolve(output, file));
+      assert(data.subarray(0, expected.length).equals(expected));
+      if (id !== "licenses") assert.equal(data.length, expected.length);
+    }
     assert.deepEqual(errors, []);
     console.log("Offline Chromium playback and plugin download passed.");
   } finally {

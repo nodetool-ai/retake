@@ -34,72 +34,104 @@ pub struct Solid {
     pub rim: bool = false, pub pickup: bool = false, pub gain: f64,
 }
 
+/// A reusable bank of the normal modes of one bar, shell or membrane.
+/// Reserve the maximum number of split modes up front, before an audio callback.
+pub struct SolidVoice {
+    modes: Vec<Mode>, count: u64 = 0, strike: Contact, rng: retake.engine.Rng,
+    dc: retake.instruments.DcBlocker, side_dc: retake.instruments.DcBlocker,
+    contact: f64, hz: f64 = 0.0, last_bend: f64 = 1.0, rim_velocity: f64 = 0.0,
+}
+
+pub fn SolidVoice.new(p: Solid) -> SolidVoice {
+    let count = if p.splits.is_empty() { p.ratios.len() } else { 2*p.ratios.len() }
+    let modes: Vec<Mode> = Vec.with_capacity(count)
+    for j in 0..count { modes.push(Mode.new(0.0,1.0,0.0)) }
+    SolidVoice { modes: move modes, strike: Contact.new(440.0,1150.0,0.045),
+        rng: retake.engine.Rng.new(0), contact: std.f64.max(2.0, p.mallet * RATE / 1.5),
+        dc: retake.instruments.DcBlocker.new(18.0), side_dc: retake.instruments.DcBlocker.new(18.0) }
+}
+
+pub fn SolidVoice.start(mut v: SolidVoice, p: Solid, target: f64, seed: u64) {
+    let hz = std.f64.clamp(target, 16.0, 12550.0)
+    v.hz = hz
+    v.strike = Contact.new(hz, std.f64.clamp(1.9/p.mallet, 1150.0, 6200.0),
+        if p.drop > 0.0 { 0.095 } else { 0.045 })
+    v.count = 0
+    for j in 0..p.ratios.len() {
+        let ratio = p.ratios[j]
+        let f = hz * ratio
+        if f > 20500.0 || p.weights[j] == 0.0 { continue }
+        let scale = if p.scales.is_empty() { 1.0 / ratio.sqrt() } else { p.scales[j] }
+        let weight = p.weights[j] / (1.0 + f * p.mallet / 1.5)
+        v.modes[v.count] = Mode.new(f, p.decay * scale, weight)
+        v.count += 1
+        if !p.splits.is_empty() {
+            v.modes[v.count] = Mode.new(f * (1.0 + p.splits[j]), p.decay * scale * 0.93, 0.53*weight)
+            v.count += 1
+        }
+    }
+    v.rng = retake.engine.Rng.new(seed)
+    // Rim friction and asymmetric pickup response both rectify the signal.
+    v.dc = retake.instruments.DcBlocker.new(18.0)
+    v.side_dc = retake.instruments.DcBlocker.new(18.0)
+    v.last_bend = 1.0
+    v.rim_velocity = 0.0
+}
+
+pub fn SolidVoice.tick(mut v: SolidVoice, p: Solid, i: u64, gate: f64, pitch_bend: f64) -> Frame {
+    let hz = v.hz
+    let time = i.to_f64() / RATE
+    let drop = if p.drop > 0.0 { std.f64.exp2(p.drop * (-time/p.drop_time).exp() / 12.0) } else { 1.0 }
+    let bend = if p.rim || p.pickup { std.f64.exp2(pitch_bend/6.0) } else { drop }
+    if i % 8 == 0 && bend != v.last_bend {
+        for j in 0..v.count { v.modes[j].retune(bend) }
+        v.last_bend = bend
+    }
+    let phase = i.to_f64() / v.contact
+    let force = if p.rim {
+        let slip = 0.18 - v.rim_velocity
+        // Bound friction per cycle so low notes do not pull flat.
+        if time < gate { 0.00015 * std.f64.min(1.0, hz*bend/440.0) * (slip / (0.004 + slip*slip) + 0.06*v.rng.noise()) } else { 0.0 }
+    } else if phase < 1.0 { (1.0 - (TAU * phase).cos()) / v.contact } else { 0.0 }
+    let sum = 0.0
+    // The higher modes of a gong build as energy leaves the low pair.
+    let bloom = if p.bloom { 1.65 - 1.42*(-time/0.115).exp() } else { 1.0 }
+    let side = 0.0
+    for j in 0..v.count {
+        // Initial rim contact excites the upper modes before friction sustains the fundamental.
+        let tap = if p.rim && j >= 2 && phase < 1.0 {
+            0.095*(1.0 - (TAU*phase).cos())/v.contact
+        } else { 0.0 }
+        let y = v.modes[j].tick(force + tap) * if j >= 2 { bloom } else { 1.0 }
+        sum += y
+        if j % 2 == 1 { side += y }
+    }
+    if p.rim { v.rim_velocity = v.modes[0].x }
+    let damp = if p.pickup { release(time, gate, 0.29) } else { 1.0 }
+    let signal = if p.pickup { retake.instruments.fast_tanh(sum * (1.65 + 0.83*sum)) } else { sum }
+    let level = damp * release(time, if p.rim { gate } else { 0.0 }, p.decay)
+    if p.rim || p.pickup { signal = v.dc.process(signal) }
+    if p.rim { side = v.side_dc.process(side) }
+    Frame { hz: hz*bend, level, sample: p.gain*damp*(signal + p.impact*v.strike.tick()),
+        width: 0.1*p.gain*damp*side }
+}
+
 pub fn struck(t: retake.engine.Trigger, p: Solid) -> retake.engine.Sound {
     let duration = if p.rim { t.gate + p.decay } else { p.decay }
     let out = retake.engine.Sound.new_capped(duration, t.max_frames)
     out.decays = p.pickup
     let notes = retake.instruments.trigger_pitches(t, 196.0)
-    let order = retake.instruments.chimerax.voice_order(notes)
+    let order = voice_order(notes)
+    let resonator = SolidVoice.new(p)
     for rank in 0..order.len() {
         let k = order[rank]
-        let voice = retake.instruments.chimerax.Voice.new(t, k, notes[k], !p.rim)
-        let hz = std.f64.clamp(notes[k], 16.0, 12550.0)
-        let strike = Contact.new(hz, std.f64.clamp(1.9/p.mallet, 1150.0, 6200.0),
-            if p.drop > 0.0 { 0.095 } else { 0.045 })
-        let modes: Vec<Mode> = []
-        for j in 0..p.ratios.len() {
-            let ratio = p.ratios[j]
-            let f = hz * ratio
-            if f > 20500.0 || p.weights[j] == 0.0 { continue }
-            let scale = if p.scales.is_empty() { 1.0 / ratio.sqrt() } else { p.scales[j] }
-            let weight = p.weights[j] / (1.0 + f * p.mallet / 1.5)
-            modes.push(Mode.new(f, p.decay * scale, weight))
-            if !p.splits.is_empty() {
-                modes.push(Mode.new(f * (1.0 + p.splits[j]), p.decay * scale * 0.93, 0.53*weight))
-            }
-        }
-        let rng = retake.engine.Rng.new(retake.instruments.mix_seed(t.seed, rank+1))
-        let contact = std.f64.max(2.0, p.mallet * RATE / 1.5)
-        // Rim friction and asymmetric pickup response both rectify the signal.
-        let dc = retake.instruments.DcBlocker.new(18.0)
-        let side_dc = retake.instruments.DcBlocker.new(18.0)
-        let last_bend = 1.0
-        let rim_velocity = 0.0
+        let voice = Voice.new(t, k, notes[k], !p.rim)
+        resonator.start(p, notes[k], retake.instruments.mix_seed(t.seed, rank+1))
         for i in 0..out.frames() {
-            let time = i.to_f64() / RATE
-            let drop = if p.drop > 0.0 { std.f64.exp2(p.drop * (-time/p.drop_time).exp() / 12.0) } else { 1.0 }
-            let bend = if p.rim || p.pickup { std.f64.exp2(t.pitch_bend(time)/6.0) } else { drop }
-            if i % 8 == 0 && bend != last_bend {
-                for j in 0..modes.len() { modes[j].retune(bend) }
-                last_bend = bend
-            }
-            let phase = i.to_f64() / contact
-            let force = if p.rim {
-                let slip = 0.18 - rim_velocity
-                // Bound friction per cycle so low notes do not pull flat.
-                if time < t.gate { 0.00015 * std.f64.min(1.0, hz*bend/440.0) * (slip / (0.004 + slip*slip) + 0.06*rng.noise()) } else { 0.0 }
-            } else if phase < 1.0 { (1.0 - (TAU * phase).cos()) / contact } else { 0.0 }
-            let sum = 0.0
-            // The higher modes of a gong build as energy leaves the low pair.
-            let bloom = if p.bloom { 1.65 - 1.42*(-time/0.115).exp() } else { 1.0 }
-            let side = 0.0
-            for j in 0..modes.len() {
-                // Initial rim contact excites the upper modes before friction sustains the fundamental.
-                let tap = if p.rim && j >= 2 && phase < 1.0 {
-                    0.095*(1.0 - (TAU*phase).cos())/contact
-                } else { 0.0 }
-                let y = modes[j].tick(force + tap) * if j >= 2 { bloom } else { 1.0 }
-                sum += y
-                if j % 2 == 1 { side += y }
-            }
-            if p.rim { rim_velocity = modes[0].x }
-            let damp = if p.pickup { release(time, t.gate, 0.29) } else { 1.0 }
-            let signal = if p.pickup { retake.instruments.fast_tanh(sum * (1.65 + 0.83*sum)) } else { sum }
-            let level = damp * release(time, if p.rim { t.gate } else { 0.0 }, p.decay)
-            if p.rim || p.pickup { signal = dc.process(signal) }
-            if p.rim { side = side_dc.process(side) }
-            voice.mix(mut out, i, hz*bend, level, p.gain*damp*(signal + p.impact*strike.tick()), 0.1*p.gain*damp*side)
+            let bend = if p.rim || p.pickup { t.pitch_bend(i.to_f64()/RATE) } else { 0.0 }
+            let frame = resonator.tick(p, i, t.gate, bend)
+            voice.write(mut out, i, frame)
         }
     }
-    retake.instruments.chimerax.finish_keys(move out, !p.rim)
+    finish_keys(move out, !p.rim)
 }

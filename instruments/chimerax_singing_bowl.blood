@@ -1,8 +1,8 @@
 namespace retake.instruments.singing_bowl
 
 /// CHIMERAX Bowed Tibetan Bowl (factory 19).
-pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    retake.instruments.chimerax.struck(t, retake.instruments.chimerax.Solid {
+pub fn patch() -> retake.instruments.chimerax.Solid {
+    retake.instruments.chimerax.Solid {
         ratios: [1.000, 0.500, 2.756, 5.245, 8.380, 12.10,
             16.40],
         weights: [1.00, 0.00, 0.42, 0.16, 0.065, 0.028,
@@ -10,5 +10,9 @@ pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
         rim: true, splits: [0.0029, 0.0024, 0.0073, 0.0041, 0.0089, 0.0053,
             0.0097],
         decay: 3.5, mallet: 0.0001, gain: 0.39,
-    })
+    }
+}
+
+pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.chimerax.struck(t, patch())
 }

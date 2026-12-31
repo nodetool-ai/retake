@@ -1,5 +1,9 @@
 app/vendor/* linguist-vendored
 webclap/vendor/** linguist-vendored
+docs/webclap/worklet.js linguist-generated
+docs/webclap/catalog.js linguist-generated
+docs/webclap/*.wasm binary linguist-generated
+docs/webclap/*.zip binary linguist-generated
 *.blood text eol=lf
 *.snapshot text eol=lf
 *.json text eol=lf

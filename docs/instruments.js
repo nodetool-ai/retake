@@ -74,6 +74,10 @@ function select(clip, start = false) {
   audio.src = clip.dataset.src;
   $('#track').textContent = clip.querySelector('strong').textContent;
   $('#description').textContent = clip.querySelector('span').textContent;
+  const live = $('#play-instrument');
+  live.hidden = typeof retakeInstruments === 'undefined' || !retakeInstruments.some(model =>
+    model.id.endsWith('.' + clip.dataset.key.replaceAll('_', '-')));
+  live.href = 'play.html#' + clip.dataset.key;
   $('#duration').textContent = clip.querySelector('small').textContent;
   if (old) draw(old.querySelector('canvas'), old);
   draw(clip.querySelector('canvas'), clip);

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { ClapHost, validate } from "@faustwave/webclap-host";
 
-const bytes = readFileSync(new URL("../../build/webclap/Retake.wclap", import.meta.url));
+const outputDir = new URL("../../build/webclap/", import.meta.url);
+const bytes = readFileSync(new URL("Retake.wclap", outputDir));
 const mod = new WebAssembly.Module(bytes);
 assert.deepEqual(WebAssembly.Module.imports(mod), []);
 const exports = WebAssembly.Module.exports(mod);
@@ -15,7 +16,28 @@ for (const name of ["memory", "clap_entry", "malloc", "free"]) {
 }
 
 const host = ClapHost.of(mod);
-const keys = { "grand-piano": 60, trumpet: 60, "french-horn": 60, trombone: 48, tuba: 36 };
+const keys = {
+  "grand-piano": 60,
+  trumpet: 60,
+  "french-horn": 60,
+  trombone: 48,
+  tuba: 36,
+  violin: 69,
+  cello: 50,
+  "double-bass": 36,
+  clarinet: 60,
+  "tenor-sax": 55,
+  "wood-flute": 72,
+  shakuhachi: 62,
+  ocarina: 72,
+  "vocal-tract": 60,
+  marimba: 60,
+  glockenspiel: 72,
+  taiko: 36,
+  gong: 43,
+  "singing-bowl": 60,
+  handpan: 50,
+};
 assert.deepEqual(
   host.plugins,
   Object.keys(keys).map((suffix) => "ai.nodetool.retake." + suffix),
@@ -24,6 +46,18 @@ const peak = (samples) => samples.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
 const on = (key, time = 0) => ({ type: "on", key, time, velocity: 0.8 });
 const off = (key, time = 0) => ({ type: "off", key, time, velocity: 0 });
 const midi = (time, ...data) => ({ type: "midi", time, data });
+
+// The validator inspects the first entry in a factory. Also run it on
+// each single file so the same checks cover every physical model.
+async function checkModule(module, label) {
+  const results = await validate(module);
+  const failures = results.filter((r) => r.status === "failed" || r.status === "warning");
+  const passed = results.filter((r) => r.status === "passed").length;
+  const skipped = results.filter((r) => r.status === "skipped").length;
+  console.log(`${label} validator passed ${passed}, skipped ${skipped}`);
+  assert.deepEqual(failures, []);
+  assert(passed > 0);
+}
 
 function checkAudio(plugin, key, rate) {
   // Include a partial final block, an offset within the first block, and
@@ -58,18 +92,31 @@ function checkAudio(plugin, key, rate) {
   for (const channel of killed) assert.equal(peak(channel.subarray(19)), 0);
   plugin.stopProcessing();
   plugin.deactivate();
+  return output;
 }
 
 for (const id of host.plugins) {
+  const slug = id.split(".").at(-1);
+  const key = keys[slug];
   const plugin = host.another(id);
   assert.equal(plugin.instanceDescriptorId(), id);
   assert.equal(plugin.audioIn, 0);
   assert.equal(plugin.audioOut, 2);
   assert.equal(plugin.notePorts.length, 1);
   assert.equal(plugin.params[0].name, "Level");
-  for (const rate of [44100, 48000, 96000]) {
-    checkAudio(plugin, keys[id.split(".").at(-1)], rate);
-  }
+  const reference = checkAudio(plugin, key, 48000);
+  for (const rate of [44100, 96000]) checkAudio(plugin, key, rate);
+
+  const single = new WebAssembly.Module(
+    readFileSync(new URL(`individual/Retake-${slug}.wclap`, outputDir)),
+  );
+  assert.deepEqual(WebAssembly.Module.imports(single), []);
+  const standalone = ClapHost.of(single);
+  assert.deepEqual(standalone.plugins, [id]);
+  assert.equal(standalone.descriptor.name, plugin.descriptor.name);
+  assert.deepEqual(checkAudio(standalone, key, 48000), reference, `audio mismatch for ${slug}`);
+  standalone.destroy();
+  await checkModule(single, slug);
 
   // Force short writes and reads, then try restoring a truncated stream.
   plugin.flush([{ type: "param", id: 1, value: 35, time: 0 }]);
@@ -83,7 +130,9 @@ for (const id of host.plugins) {
   assert(other.loadState(saved));
   assert.equal(other.value(1), 35);
   other.destroy();
-  console.log(`${plugin.descriptor.name} passed at 44.1, 48 and 96 kHz`);
+  console.log(
+    `${plugin.descriptor.name} passed at 44.1, 48 and 96 kHz and matched its single file`,
+  );
   plugin.destroy();
 }
 
@@ -142,12 +191,24 @@ const [cut] = horn.process([{ type: "choke", time: 48, key: 60, noteId: 12 }]);
 assert(peak(cut.subarray(0, 48)) > 0.001);
 assert.equal(peak(cut.subarray(48)), 0);
 horn.destroy();
+
+// After the solo player's short overlap, choking the new note leaves
+// silence. Polyphonic players must keep the original note sounding.
+for (const slug of ["cello", "clarinet", "shakuhachi", "vocal-tract", "marimba", "singing-bowl"]) {
+  const instrument = host.another("ai.nodetool.retake." + slug);
+  instrument.activate(48000, 128);
+  assert(instrument.startProcessing());
+  instrument.process([on(60)]);
+  for (let i = 0; i < 80; i++) instrument.process();
+  instrument.process([on(67)]);
+  for (let i = 0; i < 5; i++) instrument.process();
+  const [remaining] = instrument.process([{ type: "choke", time: 0, key: 67 }]);
+  const polyphonic = ["vocal-tract", "marimba", "singing-bowl"].includes(slug);
+  assert.equal(peak(remaining) > 0.0001, polyphonic, `wrong voice allocation for ${slug}`);
+  const [stopped] = instrument.process([{ type: "choke", time: 0, key: 60 }]);
+  assert.equal(peak(stopped), 0);
+  instrument.destroy();
+}
 host.destroy();
 
-const results = await validate(bytes);
-const failures = results.filter((r) => r.status === "failed" || r.status === "warning");
-const passed = results.filter((r) => r.status === "passed").length;
-const skipped = results.filter((r) => r.status === "skipped").length;
-console.log(`WebCLAP validator passed ${passed}, skipped ${skipped}`);
-assert.deepEqual(failures, []);
-assert(passed > 0);
+await checkModule(bytes, "WebCLAP collection");

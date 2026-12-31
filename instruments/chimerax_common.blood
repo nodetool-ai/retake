@@ -22,8 +22,19 @@ pub fn voice_order(notes: Vec<f64>) -> Vec<u64> {
 /// Each key has its own dynamics, just as in the prepared MIDI monitor.
 /// Velocity ratios are relative to the loudest key, so edits to the chord
 /// level still scale the entire performance.
+@derive(Copy)
 pub struct Voice {
     gain: f64, strike: retake.engine.Strike, index: u64, chord: bool,
+}
+
+/// One dry frame from the physical model, before velocity, pan and strike filtering.
+pub struct Frame {
+    pub hz: f64, pub level: f64, pub sample: f64, pub width: f64 = 0.0,
+}
+
+pub fn Voice.live(hz: f64, gain: f64, soft: bool) -> Voice {
+    let strike = if soft { retake.engine.Strike.new(hz, gain) } else { retake.engine.Strike {} }
+    Voice { gain, strike, index: 0, chord: false }
 }
 
 pub fn Voice.new(t: retake.engine.Trigger, k: u64, hz: f64, soft: bool) -> Voice {
@@ -34,20 +45,36 @@ pub fn Voice.new(t: retake.engine.Trigger, k: u64, hz: f64, soft: bool) -> Voice
         let velocity = std.f64.max(0.03, t.velocities[k].to_f64()/127.0)
         gain *= velocity/std.f64.max(0.03, peak.to_f64()/127.0)
     }
-    let strike = if soft { retake.engine.Strike.new(hz, gain) } else { retake.engine.Strike {} }
-    Voice { gain, strike, index: k, chord: t.hz.len() > 1 }
+    let voice = Voice.live(hz, gain, soft)
+    voice.index = k
+    voice.chord = t.hz.len() > 1
+    voice
 }
 
-pub fn Voice.mix(mut v: Voice, mut out: retake.engine.Sound,
-    i: u64, hz: f64, level: f64, sample: f64, width: f64) {
+pub fn Voice.stereo(mut v: Voice, frame: Frame) -> (f32, f32) {
+    let hz = frame.hz
+    let sample = frame.sample
+    let width = frame.width
     let pan = std.f64.clamp(0.09 * std.f64.log2(hz / 330.0), -0.3, 0.3)
     // Condition each dry key independently before summing. Never limit
     // the running partial sum, which would favor later chord members.
     let l = retake.instruments.soft_knee_limit((1.0-pan)*sample + width, 0.45, 0.62)
     let r = retake.instruments.soft_knee_limit((1.0+pan)*sample - width, 0.45, 0.62)
     let (left, right) = v.strike.tick(l.to_f32().to_f64(), r.to_f32().to_f64())
-    out.samples[2*i] += (v.gain*left).to_f32()
-    out.samples[2*i+1] += (v.gain*right).to_f32()
+    ((v.gain*left).to_f32(), (v.gain*right).to_f32())
+}
+
+pub fn Voice.mix(mut v: Voice, mut out: retake.engine.Sound,
+    i: u64, hz: f64, level: f64, sample: f64, width: f64) {
+    v.write(mut out, i, Frame { hz, level, sample, width })
+}
+
+pub fn Voice.write(mut v: Voice, mut out: retake.engine.Sound, i: u64, frame: Frame) {
+    let (left, right) = v.stereo(frame)
+    out.samples[2*i] += left
+    out.samples[2*i+1] += right
+    let hz = frame.hz
+    let level = frame.level
     if v.chord {
         out.trace_note(v.index, "pitch", "Hz", i, hz)
         out.trace_note(v.index, "level", "", i, level*v.gain)
@@ -91,9 +118,13 @@ pub fn release(time: f64, gate: f64, tail: f64) -> f64 {
 }
 
 pub fn pitch(t: retake.engine.Trigger, hz: f64, time: f64, rate: f64, cents: f64, glide: f64) -> f64 {
+    pitch_at(hz, t.from_hz, t.pitch_bend(time), time, rate, cents, glide)
+}
+
+pub fn pitch_at(hz: f64, from_hz: f64, bend: f64, time: f64, rate: f64, cents: f64, glide: f64) -> f64 {
     let vib = cents * (TAU * rate * time).sin() * std.f64.clamp((time - 0.08) * 4.0, 0.0, 1.0)
-    let slide = if glide > 0.0 && t.from_hz > 0.0 {
-        std.f64.log2(t.from_hz / hz) * (-time / glide).exp()
+    let slide = if glide > 0.0 && from_hz > 0.0 {
+        std.f64.log2(from_hz / hz) * (-time / glide).exp()
     } else { 0.0 }
-    std.f64.clamp(hz * std.f64.exp2(slide + vib / 1200.0 + t.pitch_bend(time) / 6.0), 16.0, 12550.0)
+    std.f64.clamp(hz * std.f64.exp2(slide + vib / 1200.0 + bend / 6.0), 16.0, 12550.0)
 }

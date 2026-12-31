@@ -1,11 +1,15 @@
 namespace retake.instruments.glockenspiel
 
 /// CHIMERAX Glockenspiel & Bells (factory 14).
-pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    retake.instruments.chimerax.struck(t, retake.instruments.chimerax.Solid {
+pub fn patch() -> retake.instruments.chimerax.Solid {
+    retake.instruments.chimerax.Solid {
         ratios: [1.0000, 2.7560, 5.4040, 8.9330, 13.345, 18.640],
         weights: [1.00, 0.78, 0.48, 0.24, 0.11, 0.05],
         scales: [1.00, 0.78, 0.55, 0.32, 0.11, 0.06],
         decay: 3.6, mallet: 0.00011, impact: 0.23, gain: 0.19,
-    })
+    }
+}
+
+pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.chimerax.struck(t, patch())
 }

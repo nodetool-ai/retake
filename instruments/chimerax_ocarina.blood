@@ -1,9 +1,13 @@
 namespace retake.instruments.ocarina
 
 /// CHIMERAX Terracotta Ocarina (factory 22).
-pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
-    retake.instruments.chimerax.blown(t, retake.instruments.chimerax.Air {
+pub fn patch() -> retake.instruments.chimerax.Air {
+    retake.instruments.chimerax.Air {
         mouth: .Vessel, attack: 0.03, rate: 5.2, cents: 8.0, noise: 0.22,
         cutoff: 2100.0, formant: 2400.0, reflection: 0.0,
-    })
+    }
+}
+
+pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
+    retake.instruments.chimerax.blown(t, patch())
 }
