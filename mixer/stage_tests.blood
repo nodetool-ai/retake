@@ -1,0 +1,77 @@
+namespace retake.mixer
+
+test "Stage seats follow track IDs through JSON, bypass is exact, pan and depth reach the room" {
+    let ids = lane_ids()
+    let set = one_lane(sine(4000,440.0,0.25))
+    let state = default_state(ids.view_of())
+    let dry = render_mix(set,state,ids.view_of(),96.0,24000)
+    let plan = StagePlan { room:0 }
+    plan.seats.insert("a",Seat { x:-0.8,depth:0.8 })
+    state.stage = .Some(plan.clone())
+    let saved = parse_state(std.json.encode(state))?
+    assert saved.seat("a",5).x == -0.8
+    let off = render_mix(set,saved,ids.view_of(),96.0,24000)
+    for i in 0..dry.len() { assert dry[i] == off[i] }
+    for i in 1..4 {
+        plan.room = i
+        state.stage = .Some(plan.clone())
+        let out = render_mix(set,state,ids.view_of(),96.0,24000)
+        assert peak(out.view_of(),0,0,200) > 2.0*peak(out.view_of(),1,0,200)
+        assert peak(out.view_of(),0,5000,18000) > 0.0001
+        for v in out { assert std.f32.is_finite(v) && v.abs() < 1.0 }
+    }
+}
+
+test "Stage mirror positions exchange the two wall paths and depth changes delay" {
+    let left = Walls.at(17.5,13.0,-0.6,0.2)
+    let right = Walls.at(17.5,13.0,0.6,0.2)
+    let far = Walls.at(17.5,13.0,-0.6,0.9)
+    assert left.left < left.right && left.gain_l > left.gain_r
+    assert left.left == right.right && left.right == right.left
+    assert far.left < left.left
+    let e = Reflections {}
+    e.target(left,true)
+    for i in 0..left.left+1 {
+        let (a,b) = e.step(if i == 0 { 1.0 } else { 0.0 })
+        if i < left.left { assert a==0.0 && b==0.0 } else { assert a>b && b>0.0 }
+    }
+}
+
+test "Stage moves and room changes stay continuous on live blocks" {
+    let ids = lane_ids()
+    let state = default_state(ids.view_of())
+    let c = Controls.new()
+    let m = Mixer.new(one_lane(sine(48000,200.0,0.12)))
+    let out: Vec<f32> = Vec.filled(96000,0.0f32)
+    let plan = StagePlan {}
+    c.apply(state,ids.view_of())
+    c.play()
+    m.start_at(c,0)
+    for i in 0..200 {
+        if i%20 == 0 {
+            plan.room = (i/20)%4
+            plan.seats.insert("a",Seat { x:if i%40 == 0 { -1.0 } else { 1.0 },depth:0.65 })
+            state.stage = .Some(plan.clone())
+            c.apply(state,ids.view_of())
+        }
+        process(mut m,c,mut out.items.slice_mut(i*480,i*480+480))
+    }
+    for x in out { assert std.f32.is_finite(x) }
+    assert max_step(out.view_of(),0) < 0.02 && max_step(out.view_of(),1) < 0.02
+}
+
+test "Stage applies once to a grouped track and respects the bus mute" {
+    let ids: Vec<str> = ["lead","bus"]
+    let set = LaneSet { frames:4800,lanes:[sine(4800,330.0,0.1),Vec.filled(9600,0.0f32)],
+        kicks:[],trim_db:0.0,routes:[2,0],buses:[false,true] }
+    let mix = default_state(ids.view_of())
+    let plan = StagePlan { room:2 }
+    plan.seats.insert("bus",Seat { x:0.9,depth:0.4 })
+    plan.seats.insert("lead",Seat { x:-1.0,depth:0.9 })
+    mix.stage = .Some(move plan)
+    let out = render_mix(set,mix,ids.view_of(),96.0,4800)
+    assert peak(out.view_of(),1,0,200)>2.0*peak(out.view_of(),0,0,200)
+    mix.set_by_hand("bus",.Mute,1.0)
+    let quiet = render_mix(set,mix,ids.view_of(),96.0,4800)
+    for x in quiet { assert x.abs() < 0.000001 }
+}

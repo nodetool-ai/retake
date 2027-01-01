@@ -1,0 +1,231 @@
+/// One room for all master-bound strips. Track coordinates are normalized so
+/// changing rooms keeps the layout. Existing projects are dry by default.
+namespace retake.mixer
+
+@derive(Copy, std.Json)
+pub struct Seat { pub x: f32, pub depth: f32 }
+
+@derive(std.Json)
+pub struct StagePlan {
+    pub room: u64 = 0
+    pub seats: Map<str,Seat> = Map.new()
+}
+
+/// Spread new sources across four rows. Stored positions follow stable IDs.
+pub fn MixerState.seat(s: MixerState, id: str, index: u64) -> Seat {
+    if s.stage is .Some(plan) && plan.seats.lookup(id) is .Some(a) {
+        return Seat { x: std.f32.clamp(a.x,-1.0,1.0), depth: std.f32.clamp(a.depth,0.0,1.0) }
+    }
+    // The second sixteen stand between the first, so no two start on one spot.
+    let x = if index%32 < 16 { [-0.28f32,0.28,-0.79,0.79] } else { [-0.54f32,0.54,-1.0,1.0] }
+    Seat { x: x[index%4], depth: 0.14 + 0.24*((index/4)%4).to_f32() }
+}
+
+pub fn MixerState.stage_room(s: MixerState) -> u64 {
+    if s.stage is .Some(p) && p.room <= 3 { p.room } else { 0 }
+}
+
+struct StageTargets {
+    room: std.sync.Atomic<u64>
+    seats: Vec<std.sync.Atomic<u64>>
+}
+
+fn StageTargets.new() -> StageTargets {
+    let seats: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..MAX_LANES { seats.push(std.sync.Atomic.new(0u64)) }
+    StageTargets { room: std.sync.Atomic.new(0u64), seats }
+}
+
+fn StageTargets.publish(t: StageTargets, s: MixerState, ids: [str]) {
+    for i in 0..std.num.min(ids.len(),MAX_LANES) {
+        let a = s.seat(ids[i],i)
+        t.seats[i].store((a.x.to_bits().to_u64()<<32) | a.depth.to_bits().to_u64(),.Relaxed)
+    }
+    t.room.store(s.stage_room(),.Release)
+}
+
+/// First lateral echoes, measured in samples relative to the direct path.
+/// Crossfade between fixed taps rather than pitch-shifting a moving delay.
+@derive(Copy)
+struct Walls {
+    left: u64 = 0
+    right: u64 = 0
+    gain_l: f32 = 0.0
+    gain_r: f32 = 0.0
+}
+
+fn wall_path(dx: f32, y: f32, direct: f32) -> (u64,f32) {
+    let path = (dx*dx + y*y).sqrt()
+    let delay = (path-direct)*48000.0/343.0
+    (std.f32.clamp(delay,1.0,4095.0).to_u64(),0.20*direct/path)
+}
+
+fn Walls.at(width: f32, length: f32, pan: f32, depth: f32) -> Walls {
+    let x = width*0.39*pan
+    let y = length*(0.16+0.68*depth)
+    let direct = (x*x+y*y).sqrt()
+    let (left,gain_l) = wall_path(width+x,y,direct)
+    let (right,gain_r) = wall_path(width-x,y,direct)
+    Walls { left,right,gain_l,gain_r }
+}
+
+fn Walls.pick(w: Walls, buf: [f32], i: u64, valid: u64) -> (f32,f32) {
+    let l = if w.left <= valid { buf[(i+4096-w.left)&4095]*w.gain_l } else { 0.0 }
+    let r = if w.right <= valid { buf[(i+4096-w.right)&4095]*w.gain_r } else { 0.0 }
+    (l+0.28*r,r+0.28*l)
+}
+
+struct Reflections {
+    buf: Vec<f32> = Vec.filled(4096,0.0f32)
+    head: u64 = 0
+    valid: u64 = 0
+    from: Walls = Walls {}
+    to: Walls = Walls {}
+    mix: Ramp = Ramp.at(1.0)
+}
+
+fn Reflections.target(mut e: Reflections, w: Walls, first: bool) {
+    if e.mix.cur < 1.0 || (w.left == e.to.left && w.right == e.to.right) { return }
+    e.from = e.to
+    e.to = w
+    if !first {
+        e.mix = Ramp.at(0.0)
+        e.mix.aim(1.0,480)
+    }
+}
+
+fn Reflections.step(mut e: Reflections, v: f32) -> (f32,f32) {
+    let i = e.head
+    e.buf[i] = v
+    e.head = (i+1)&4095
+    let valid = e.valid
+    e.valid = std.num.min(valid+1,4096u64)
+    let (l,r) = e.to.pick(e.buf.view_of(),i,valid)
+    if e.mix.cur >= 1.0 { return (l,r) }
+    let (a,b) = e.from.pick(e.buf.view_of(),i,valid)
+    let f = e.mix.next()
+    (a+f*(l-a),b+f*(r-b))
+}
+
+struct StageVoice {
+    reflections: Reflections = Reflections {}
+    active: bool = false
+    l: Ramp = Ramp.at(1.0)
+    r: Ramp = Ramp.at(1.0)
+    depth: Ramp = Ramp.at(0.0)
+    send: Ramp = Ramp.at(0.0)
+    low_l: f32 = 0.0
+    low_r: f32 = 0.0
+}
+
+fn StageVoice.aim(mut v: StageVoice, targets: StageTargets, lane: u64, room: StageBus, on: bool, first: bool) {
+    v.active = on || v.send.cur > 0.0
+    if !v.active {
+        v.reflections.valid = 0
+        v.low_l = 0.0
+        v.low_r = 0.0
+        return
+    }
+    let bits = targets.seats[lane].load(.Relaxed)
+    let x = if on { std.f32.from_bits((bits>>32).to_u32()) } else { 0.0 }
+    let d = if on { std.f32.from_bits((bits & 4294967295).to_u32()) } else { 0.0 }
+    if on {
+        let w = Walls.at(room.width,room.length,x,d)
+        v.reflections.target(w,first)
+    }
+    let direct = 1.0 - 0.36*d
+    v.l.aim((1.0-0.94*x).sqrt()*direct,960)
+    v.r.aim((1.0+0.94*x).sqrt()*direct,960)
+    v.depth.aim(d,960)
+    v.send.aim(if on { 0.24 + 1.16*d } else { 0.0 },960)
+    if first { v.l.snap(); v.r.snap(); v.depth.snap(); v.send.snap() }
+}
+
+/// Preserve stereo detail near the listener. Distant sources get less air
+/// and more diffuse energy. Front/back pairs drive independent room inputs.
+fn StageVoice.place(mut v: StageVoice, l: f32, r: f32, mut field: [f32], j: u64) -> (f32,f32) {
+    let d = v.depth.next()
+    v.low_l = flush(v.low_l + 0.42*(l-v.low_l))
+    v.low_r = flush(v.low_r + 0.42*(r-v.low_r))
+    let left = (l + 0.58*d*(v.low_l-l))*v.l.next()
+    let right = (r + 0.58*d*(v.low_r-r))*v.r.next()
+    let gain = v.send.next()
+    field[j] += left*gain*(1.0-d)
+    field[j+1] += right*gain*(1.0-d)
+    field[j+2] += left*gain*d
+    field[j+3] += right*gain*d
+    let (wl,wr) = v.reflections.step(0.5*(v.low_l+v.low_r))
+    let blend = std.f32.min(1.0,gain*4.2)
+    (left+wl*blend,right+wr*blend)
+}
+
+struct StageRoom {
+    width: f32
+    length: f32
+    tank: sounds.HybridRoom
+    fade: Ramp = Ramp.at(0.0)
+    drain: u64 = 0
+}
+
+struct StageBus {
+    width: f32 = 0.0
+    length: f32 = 0.0
+    rooms: Vec<StageRoom>
+    field: Vec<f32>
+    active: bool = false
+}
+
+/// Prepare outside the audio callback. Only the selected room runs in
+/// steady state. On a switch, fade the old return and let its buffers drain.
+fn StageBus.new() -> StageBus {
+    let rooms: Vec<StageRoom> = []
+    for i in 0..3 {
+        let spec = match i {
+            0 => sounds.HybridRoomSpec.intimate_wood_room(),
+            1 => sounds.HybridRoomSpec.concert_chamber(),
+            _ => sounds.HybridRoomSpec.stone_sanctuary(),
+        }
+        let width = spec.width_m
+        let length = spec.depth_m
+        let tank = sounds.HybridRoom.new(move spec)
+        tank.prepare(sounds.StreamSpec { rate: sounds.SampleRate.studio(), seed: 163 })
+        rooms.push(StageRoom { tank,width,length })
+    }
+    StageBus { rooms, field: Vec.filled(MAX_BLOCK_FRAMES*4,0.0f32) }
+}
+
+fn StageBus.tune(mut b: StageBus, t: StageTargets, first: bool) -> bool {
+    let room = t.room.load(.Acquire)
+    b.active = false
+    for i in 0..b.rooms.len() {
+        let on = i+1 == room
+        b.rooms[i].fade.aim(if on { 1.0 } else { 0.0 },2400)
+        if first { b.rooms[i].fade.snap() }
+        if on {
+            b.width = b.rooms[i].width
+            b.length = b.rooms[i].length
+            b.rooms[i].drain = SAMPLE_RATE*6
+        }
+        if b.rooms[i].drain > 0 { b.active = true }
+    }
+    room != 0
+}
+
+fn StageBus.step(mut b: StageBus, j: u64) -> (f32,f32) {
+    let l = 0.0f32
+    let r = 0.0f32
+    for room in mut b.rooms {
+        if room.drain == 0 { continue }
+        let f = room.fade.next()
+        let input: [f32;4] = if room.fade.target > 0.0 {
+            [b.field[j],b.field[j+1],b.field[j+2],b.field[j+3]]
+        } else {
+            room.drain -= 1
+            [0.0;4]
+        }
+        let (a,z) = room.tank.step4(input)
+        l += a*f
+        r += z*f
+    }
+    (l,r)
+}

@@ -11,6 +11,7 @@
 ///   --dark / --light  do not follow the system
 ///   --probe-pinch     simulate a pinch at the center of the offscreen view each second
 ///   --mixer           open on the mixer
+///   --stage           open on the stage
 ///   --trace           print each mark, mixer and transport action
 namespace retake.app
 
@@ -22,6 +23,7 @@ pub struct Options {
     pub height: f32 = 900.0
     pub dark: Option<bool> = .None
     pub mixer: bool = false
+    pub stage: bool = false
     pub trace: bool = false
     pub pinch: bool = false
     /// The lane the probe opens.
@@ -109,6 +111,8 @@ pub fn parse_options(args: Vec<str>) -> Option<Options> {
             o.pinch = true
         } else if a == "--few-triangles" {
             o.few = true
+        } else if a == "--stage" {
+            o.stage = true
         } else if a == "--mixer" {
             o.mixer = true
         } else if a == "--trace" {
@@ -150,6 +154,7 @@ pub fn live_values(s: State, p: Palette, controls: retake.mixer.Controls, mut ou
         return 1
     }
     if s.roll.is_some() { out[0] = roll_live(s, p); return 1 }
+    if s.console && s.stage_view { return 0 }
     if s.console { return console_live(s,p,controls,mut out) }
     let lay = layout_of(s)
     let span = shown_span(s)
@@ -250,7 +255,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
     s.devices = snapshot_devices(out)
     let cc_filter_cache = CcFilterCache {}
     s.join = join_of(o)
-    let show_mixer = o.mixer
+    let show_mixer = o.mixer || o.stage
     s.win_w = o.width
     s.win_h = o.height
     s.dark = o.dark ?? system_dark()
@@ -392,7 +397,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
             menu_due = s.native_menu
             if show_mixer && s.cur.is_some() {
                 show_mixer = false
-                update(mut s, Msg.Mixer)
+                if o.stage { update(mut s, Msg.Stage { action: .Open }) } else { update(mut s, Msg.Mixer) }
             }
             w.invalidate()
         }
@@ -462,7 +467,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
                 probe_started = now
                 w.input_with(mut s, ui.Input.Key { key: .Space }, draw, on)
                 if !s.playing { say("probe: Space did not start playback"); return 1u8 }
-                if !o.mixer { update(mut s, Msg.OpenLane { lane: o.open }) }
+                if !o.mixer && !o.stage { update(mut s, Msg.OpenLane { lane: o.open }) }
                 probe_at = now + 1000000000
                 w.invalidate()
             }

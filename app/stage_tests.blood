@@ -1,0 +1,56 @@
+namespace retake.app
+
+test "Stage tab, drag across other markers, undo one gesture and return to Mixer" {
+    let w = ui.Scene.open<Msg>(64,1440.0,900.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let s = loaded()
+    step(mut w,mut sh,s)
+    let tabs = ui.key("root").child("transport").child("views")
+    let .Some(tab) = w.rect_of(tabs.child("stage")) else { assert false; return }
+    w.input_with(mut s,ui.Input.Down { x:tab.x+10.0,y:tab.y+10.0 },draw,on)
+    w.input_with(mut s,ui.Input.Up { x:tab.x+10.0,y:tab.y+10.0 },draw,on)
+    step(mut w,mut sh,s)
+    assert s.console && s.stage_view && s.mix.stage_room()==0
+    let stage = ui.key("root").child("body").child("stage")
+    let .Some(hall) = w.rect_of(stage.child("rooms").child("choices").child("room2")) else { assert false; return }
+    w.input_with(mut s,ui.Input.Down { x:hall.x+8.0,y:hall.y+8.0 },draw,on)
+    w.input_with(mut s,ui.Input.Up { x:hall.x+8.0,y:hall.y+8.0 },draw,on)
+    step(mut w,mut sh,s)
+    assert s.mix.stage_room()==2
+    let .Some(map) = w.rect_of(stage.child("scene").child("map").child("floor")) else { assert false; return }
+    let g = floor_size(s)
+    let start = s.mix.seat("bass",0)
+    let (a,b) = g.point(start)
+    let (x,y) = g.point(retake.mixer.Seat { x:0.72,depth:0.84 })
+    w.input_with(mut s,ui.Input.Down { x:map.x+a,y:map.y+b },draw,on)
+    w.input_with(mut s,ui.Input.Move { x:map.x+map.w-a,y:map.y+b },draw,on)
+    step(mut w,mut sh,s)
+    w.input_with(mut s,ui.Input.Move { x:map.x+x,y:map.y+y },draw,on)
+    w.input_with(mut s,ui.Input.Up { x:map.x+x,y:map.y+y },draw,on)
+    assert s.stage_drag.is_none()
+    let moved = s.mix.seat("bass",0)
+    assert (moved.depth-0.84).abs() < 0.01 && (moved.x-0.72).abs() < 0.01
+    assert s.mix.seat("kick",1).depth==start.depth
+    undo(mut s)
+    assert s.mix.seat("bass",0).x==start.x && s.mix.stage_room()==2
+    undo(mut s)
+    assert s.mix.stage_room()==0
+    update(mut s,Msg.ShowView { mixer:true })
+    assert s.console && !s.stage_view
+}
+
+test "Stage export keeps the sanctuary tail without a legacy space send" {
+    let ids: Vec<str> = ["lead"]
+    let mix = retake.mixer.default_state(ids.view_of())
+    mix.stage = .Some(retake.mixer.StagePlan { room:3 })
+    let lane: Vec<f32> = Vec.filled(9600,0.0f32)
+    for i in 0..4800 {
+        let v = 0.45f32*std.f32.sin(i.to_f32()*0.03)
+        lane[2*i] = v
+        lane[2*i+1] = v
+    }
+    let set = retake.mixer.LaneSet { frames:4800,lanes:[lane],kicks:[],trim_db:0.0 }
+    let out = render_export(set,mix,ids.view_of(),96.0)
+    assert out.len() > 2*52800 && out.len() < 2*(4800+288000)
+}

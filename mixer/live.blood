@@ -62,6 +62,7 @@ const PARAMS: u64 = MASTER_AT + CONTROL_COUNT - LANE_CONTROL_COUNT
 /// Everything shared between the threads. f32 values travel as bits in u32 atomics.
 /// Share one instance (for example in `std.sync.Shared`).
 pub struct Controls {
+    stage: StageTargets = StageTargets.new()
     processor_taps: Vec<ProcessorTaps>
     monitors: Vec<Monitor>
     chains: Vec<std.sync.Atomic<u64>>
@@ -192,6 +193,7 @@ pub fn Controls.apply(c: Controls, state: MixerState, lane_ids: [str]) {
         }
         c.chains[lane].store(word,std.sync.Ordering.Release)
     }
+    c.stage.publish(state,lane_ids)
     c.lane_count.store(n.to_u32(), std.sync.Ordering.Release)
 }
 
@@ -235,6 +237,7 @@ pub fn Controls.integrated_lufs(c: Controls) -> f32 { take(c.integrated) }
 pub fn Controls.limiter_gain(c: Controls) -> f32 { take(c.reduction) }
 
 struct Strip {
+    seat: StageVoice = StageVoice {}
     fx: ChainDsp
     low_cut: HighPass
     tilt: Tilt
@@ -307,6 +310,7 @@ pub struct Mixer {
     last_lanes: u64 = 0
     last_live_lane: u64 = MAX_LANES
     fx: ChainDsp
+    stage: StageBus = StageBus.new()
     plate: PlateTank
     // Master.
     reverb: Reverb
@@ -502,6 +506,7 @@ fn gain_of(c: Controls, lane: u64, control: Control) -> f32 {
 
 fn read_params(mut m: Mixer, c: Controls, frames_a: u64, frames_b: u64) {
     let count = c.lane_count.load(std.sync.Ordering.Acquire).to_u64()
+    let stage_on = m.stage.tune(c.stage, !m.primed)
     let any_solo = false
     let child_solo: [bool; 32] = [false; 32]
     for i in 0..count {
@@ -517,6 +522,7 @@ fn read_params(mut m: Mixer, c: Controls, frames_a: u64, frames_b: u64) {
         if i < count { m.strips[i].fx.tune(c, i, !m.primed, count) }
         let is_b = i < count && c.is_bus(i)
         let r = if i < count { c.route_of(i) } else { 0u32 }
+        m.strips[i].seat.aim(c.stage,i,m.stage,stage_on && i < count && (is_b || r == 0),!m.primed)
         let solo_pass = if !any_solo || c.get(i, .Solo) >= 0.5 {
             true
         } else if is_b {
@@ -763,7 +769,7 @@ fn capture_live(data_a: [f32], data_b: [f32], trim_a: f32, trim_b: f32,
 }
 
 fn run_strip(mut s: Strip, c: Controls, keys: [f32], lane: u64, duck: [f32], frame: u64, n: u64,
-    mut dry: [f32], mut space: [f32], mut echo: [f32],
+    mut dry: [f32], mut space: [f32], mut echo: [f32], mut field: [f32],
 ) {
     let source = (lane + 1) * MAX_BLOCK_FRAMES * 2
     for i in 0..n {
@@ -798,6 +804,11 @@ fn run_strip(mut s: Strip, c: Controls, keys: [f32], lane: u64, duck: [f32], fra
         let level = s.gain.next() * g * (1.0 - s.pump.next() * duck[i])
         l = l * level * s.pan_l.next()
         r = r * level * s.pan_r.next()
+        if s.seat.active {
+            let (left,right) = s.seat.place(l,r,mut field,i*4)
+            l = left
+            r = right
+        }
         let peak = std.f32.max(l.abs(), r.abs())
         if peak > s.peak { s.peak = peak }
         let sp = s.space.next()
@@ -821,6 +832,7 @@ fn run_chunk_sets(mut m: Mixer, c: Controls, set_a: LaneSet, frames_a: u64, set_
         m.to_space[i] = 0.0
         m.to_echo[i] = 0.0
     }
+    if m.stage.active { for i in 0..n*4 { m.stage.field[i] = 0.0 } }
     let trim_a = db_to_gain(set_a.trim_db)
     let trim_b = db_to_gain(set_b.trim_db)
     let none: Vec<f32> = []
@@ -894,11 +906,13 @@ fn run_chunk_sets(mut m: Mixer, c: Controls, set_a: LaneSet, frames_a: u64, set_
             let bbase = (r - 1).to_u64() * MAX_BLOCK_FRAMES * 2
             run_strip(mut m.strips[lane], c, m.keys.view_of(), lane, m.duck.view_of(),
                 m.frame, n, mut m.bus_accum.items.slice_mut(bbase, bbase + n * 2),
-                mut m.to_space.items.slice_mut(0, n * 2), mut m.to_echo.items.slice_mut(0, n * 2))
+                mut m.to_space.items.slice_mut(0, n * 2), mut m.to_echo.items.slice_mut(0, n * 2),
+                mut m.stage.field.items.slice_mut(0,n*4))
         } else {
             run_strip(mut m.strips[lane], c, m.keys.view_of(), lane, m.duck.view_of(),
                 m.frame, n, mut m.dry.items.slice_mut(0, n * 2),
-                mut m.to_space.items.slice_mut(0, n * 2), mut m.to_echo.items.slice_mut(0, n * 2))
+                mut m.to_space.items.slice_mut(0, n * 2), mut m.to_echo.items.slice_mut(0, n * 2),
+                mut m.stage.field.items.slice_mut(0,n*4))
         }
     }
     if extra_live is .Some(ll) {
@@ -907,11 +921,13 @@ fn run_chunk_sets(mut m: Mixer, c: Controls, set_a: LaneSet, frames_a: u64, set_
             let bbase = (r - 1).to_u64() * MAX_BLOCK_FRAMES * 2
             run_strip(mut m.strips[ll], c, m.keys.view_of(), ll, m.duck.view_of(),
                 m.frame, n, mut m.bus_accum.items.slice_mut(bbase, bbase + n * 2),
-                mut m.to_space.items.slice_mut(0, n * 2), mut m.to_echo.items.slice_mut(0, n * 2))
+                mut m.to_space.items.slice_mut(0, n * 2), mut m.to_echo.items.slice_mut(0, n * 2),
+                mut m.stage.field.items.slice_mut(0,n*4))
         } else {
             run_strip(mut m.strips[ll], c, m.keys.view_of(), ll, m.duck.view_of(),
                 m.frame, n, mut m.dry.items.slice_mut(0, n * 2),
-                mut m.to_space.items.slice_mut(0, n * 2), mut m.to_echo.items.slice_mut(0, n * 2))
+                mut m.to_space.items.slice_mut(0, n * 2), mut m.to_echo.items.slice_mut(0, n * 2),
+                mut m.stage.field.items.slice_mut(0,n*4))
         }
     }
     // Pass 2: group/bus lanes process their summed member audio through full strip + insert chain -> Master.
@@ -926,7 +942,8 @@ fn run_chunk_sets(mut m: Mixer, c: Controls, set_a: LaneSet, frames_a: u64, set_
             if !c.is_bus(b) { continue }
             run_strip(mut m.strips[b], c, m.keys.view_of(), b, m.duck.view_of(),
                 m.frame, n, mut m.dry.items.slice_mut(0, n * 2),
-                mut m.to_space.items.slice_mut(0, n * 2), mut m.to_echo.items.slice_mut(0, n * 2))
+                mut m.to_space.items.slice_mut(0, n * 2), mut m.to_echo.items.slice_mut(0, n * 2),
+                mut m.stage.field.items.slice_mut(0,n*4))
         }
     }
     m.last_lanes = lanes
@@ -949,6 +966,11 @@ fn run_chunk_sets(mut m: Mixer, c: Controls, set_a: LaneSet, frames_a: u64, set_
         } else if blend > 0.0 {
             vl += blend * (pl - vl)
             vr += blend * (pr - vr)
+        }
+        if m.stage.active {
+            let (hl,hr) = m.stage.step(i*4)
+            vl += hl
+            vr += hr
         }
         let (el, er) = m.delay.step(m.to_echo[i * 2], m.to_echo[i * 2 + 1], m.repeats.next())
         let gain = m.master.next()

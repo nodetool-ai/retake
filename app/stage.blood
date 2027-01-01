@@ -1,0 +1,290 @@
+/// Stage is a mixer view. The floor is one pointer target so that moving a
+/// marker never invalidates its pointer capture, even across other markers.
+namespace retake.app
+
+@derive(Copy)
+pub enum StageAction {
+    Open
+    Room { room: u64 }
+    Reset
+    Pick { lane: u64 }
+    Down { x: f32, y: f32 }
+    Move { x: f32, y: f32 }
+    Up
+}
+
+pub struct StageDrag {
+    id: str
+    dx: f32
+    dy: f32
+    moved: bool = false
+}
+
+fn stage_lanes(s: State) -> Vec<u64> {
+    let lanes: Vec<u64> = []
+    if s.cur is .Some(t) {
+        let routes = retake.mixer.resolve_routes(t.lane_ids.view_of(),t.lane_buses.view_of(),t.lane_groups.view_of())
+        for i in 0..routes.len() { if routes[i] == 0 { lanes.push(i) } }
+    }
+    lanes
+}
+
+fn stage_pick(s: State, lanes: Vec<u64>) -> u64 {
+    for lane in lanes { if lane_id(s,lane) == s.stage_track { return lane } }
+    if lanes.is_empty() { MASTER } else { lanes[0] }
+}
+
+@derive(Copy)
+struct Floor {
+    w: f32
+    h: f32
+    tag: f32
+}
+
+fn floor_size(s: State) -> Floor {
+    let w = s.win_w - 222.0
+    Floor { w, h: layout_of(s).body_h-100.0, tag: std.f32.min(142.0,w*0.19) }
+}
+
+fn Floor.point(g: Floor, a: retake.mixer.Seat) -> (f32,f32) {
+    (g.w*0.5 + a.x*(g.w-g.tag-16.0)*0.5, 42.0 + (1.0-a.depth)*(g.h-94.0))
+}
+
+fn Floor.seat(g: Floor, x: f32, y: f32) -> retake.mixer.Seat {
+    retake.mixer.Seat {
+        x: std.f32.clamp((2.0*x-g.w)/(g.w-g.tag-16.0),-1.0,1.0),
+        depth: std.f32.clamp(1.0-(y-42.0)/(g.h-94.0),0.0,1.0),
+    }
+}
+
+// Materialize the initial layout on the first edit so later changes to the
+// track order cannot move any existing source.
+fn stage_plan(s: State, lanes: Vec<u64>) -> retake.mixer.StagePlan {
+    let plan = s.mix.stage.clone() ?? retake.mixer.StagePlan {}
+    for lane in lanes {
+        let id = lane_id(s,lane)
+        if !plan.seats.contains(id) { plan.seats.insert(id.clone(),s.mix.seat(id,lane)) }
+    }
+    plan
+}
+
+fn stage_select(mut s: State, lane: u64) {
+    s.stage_track = lane_id(s,lane)
+    update(mut s,Msg.PickStrip { lane,go:false })
+    s.mix_page = lane / console_geometry(s).capacity
+}
+
+fn stage_history(mut s: State) {
+    let before = s.mix.stage.clone()
+    remember_change(mut s,.Stage { before })
+}
+
+fn stage_action(mut s: State, action: StageAction) {
+    if action is .Open {
+        if !s.console { update(mut s,Msg.Mixer) }
+        insert_action(mut s,.Cancel)
+        s.typing = .None
+        s.grip = .None
+        if strip_lane(s) is .Some(i) { s.stage_track = lane_id(s,i) }
+        s.stage_view = true
+        s.stage_drag = .None
+        return
+    }
+    if !s.console || !s.stage_view { return }
+    let g = floor_size(s)
+    let lanes = stage_lanes(s)
+    let picked = stage_pick(s,lanes)
+    match action {
+        .Open => {},
+        .Pick { lane } => if lanes.contains(lane) { stage_select(mut s,lane) },
+        .Room { room } => {
+            if room > 3 || room == s.mix.stage_room() { return }
+            stage_history(mut s)
+            let plan = stage_plan(s,lanes)
+            plan.room = room
+            s.mix.stage = .Some(move plan)
+            changed(mut s)
+        },
+        .Reset => {
+            if s.mix.stage is .None { return }
+            stage_history(mut s)
+            let room = s.mix.stage_room()
+            s.mix.stage = .Some(retake.mixer.StagePlan { room })
+            let reset = stage_plan(s,lanes)
+            s.mix.stage = .Some(move reset)
+            changed(mut s)
+        },
+        .Down { x,y } => {
+            if lanes.is_empty() { return }
+            let hit = picked
+            let dx = 0.0f32
+            let dy = 0.0f32
+            let found = false
+            for lane in lanes {
+                let (u,v) = g.point(s.mix.seat(lane_id(s,lane),lane))
+                if (u-x).abs() <= g.tag*0.5 && (v-y).abs() <= 18.0 {
+                    hit = lane
+                    dx = u-x
+                    dy = v-y
+                    found = true
+                    if lane == picked { break }
+                }
+            }
+            stage_select(mut s,hit)
+            s.stage_drag = .Some(StageDrag { id: s.stage_track.clone(), dx,dy })
+            if !found { stage_action(mut s,.Move { x,y }) }
+        },
+        .Move { x,y } => {
+            let .Some(d) = s.stage_drag else { return }
+            if picked == MASTER || lane_id(s,picked) != d.id { return }
+            let a = g.seat(x+d.dx,y+d.dy)
+            let prev = s.mix.seat(d.id,picked)
+            if (a.x-prev.x).abs() < 0.0001 && (a.depth-prev.depth).abs() < 0.0001 { return }
+            let next = StageDrag { id: d.id.clone(),dx:d.dx,dy:d.dy,moved:true }
+            if !d.moved { stage_history(mut s) }
+            let plan = stage_plan(s,lanes)
+            plan.seats.insert(next.id.clone(),a)
+            s.stage_drag = .Some(move next)
+            s.mix.stage = .Some(move plan)
+            changed(mut s)
+        },
+        .Up => s.stage_drag = .None,
+    }
+}
+
+fn floor_grid(mut v: ui.View<Msg>, g: Floor, p: Palette, selected: Option<retake.mixer.Seat>) {
+    let t: Vec<ui.engine.TriInst> = []
+    let cx = g.w*0.5
+    let cy = g.h-18.0
+    let faint = ui.Color.scale_alpha(p.muted,0.14)
+    // Equal-depth guides and a centerline. The stereo pair faces the stage.
+    for i in 0..5 {
+        let y = 42.0 + (g.h-94.0)*i.to_f32()*0.25
+        quad(mut t,14.0,y,y+1.0,g.w-14.0,y,y+1.0,faint)
+    }
+    for i in 0..5 {
+        let x = cx + (g.w-g.tag-16.0)*(i.to_f32()-2.0)*0.25
+        quad(mut t,x,28.0,cy-20.0,x+1.0,28.0,cy-20.0,if i == 2 { p.line } else { faint })
+    }
+    if selected is .Some(a) {
+        let (x,y) = g.point(a)
+        let ink = ui.Color.scale_alpha(p.accent,0.42)
+        stroke(mut t,[cx,x],[cy,y],0.7,ink)
+    }
+    for i in 0..2 {
+        let sign = if i == 0 { -1.0f32 } else { 1.0f32 }
+        stroke(mut t,[cx+sign*3.0,cx+sign*11.0],[cy+5.0,cy-4.0],1.7,p.text)
+        dot(mut t,cx+sign*11.0,cy-4.0,3.2,p.text)
+    }
+    let st = v.style(ui.Style { bg: .Some(p.track_bg), radius: 12.0, focus_for:v.scope_id().child("floor") })
+    v.col("floor",ui.Box { w:.Fill,h:.Fill,style:st }) { mut v =>
+        v.rect("base",ui.Box.fill())
+        v.tris(t.view_of())
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Down { .. } => .Send(Msg.Stage { action:.Down { x:e.x,y:e.y } }),
+            .Move => .Send(Msg.Stage { action:.Move { x:e.x,y:e.y } }),
+            .Up { .. } | .Cancel => .Send(Msg.Stage { action:.Up }),
+            _ => .Pass,
+        }
+    })
+}
+
+fn stage_marker(mut v: ui.View<Msg>, s: State, p: Palette, g: Floor, lane: u64, active: bool) {
+    let (x,y) = g.point(s.mix.seat(lane_id(s,lane),lane))
+    let hue = lane_hue(lane_palette(s,p,lane),lane)
+    let pad = ui.Insets { left:x-g.tag*0.5,top:y-16.0,right:0.0,bottom:0.0 }
+    v.col_ix(lane,ui.Box { w:.Fill,h:.Fill,pad }) { mut v =>
+        v.decorative()
+        let face = v.style(ui.Style {
+            bg:.Some(ui.Color.mix_srgb(p.panel,hue,if active { 0.30 } else { 0.13 })),
+            border:.Some(if active { p.accent } else { ui.Color.mix_srgb(p.panel,hue,0.54) }),
+            border_w: if active { 1.8 } else { 1.0 }, radius:16.0,
+            shadow_blur:10.0,shadow_alpha:0.16,shadow_dy:3.0
+        })
+        v.row("source",ui.Box { w:.Fixed { pt:g.tag },h:.Fixed { pt:32.0 },style:face,align:.Center,gap:7.0 }) { mut v =>
+            v.spacer("gap",.Fixed { pt:4.0 },.Hug)
+            let marker = v.style(ui.Style { bg:.Some(hue),radius:6.0 })
+            v.rect("color",ui.Box { w:.Fixed { pt:11.0 },h:.Fixed { pt:11.0 },style:marker })
+            v.text_box("name",lane_name(s,lane),.Fixed { pt:g.tag-38.0 },.Hug,text_st(mut v,12.0,if lane_audible(s,lane) { p.text } else { p.muted }))
+        }
+    }
+}
+
+fn stage_view(mut v: ui.View<Msg>, s: State, p: Palette, body: f32) {
+    let g = floor_size(s)
+    let lanes = stage_lanes(s)
+    let picked = stage_pick(s,lanes)
+    let room = s.mix.stage_room()
+    let names = ["Off","Studio","Hall","Sanctuary"]
+    v.col("stage",ui.Box.fill()) { mut v =>
+        v.row("rooms",ui.Box { w:.Fill,h:.Fixed { pt:58.0 },align:.Center,gap:12.0 }) { mut v =>
+            v.spacer("space",.Fixed { pt:4.0 },.Hug)
+            v.text("title","Room",text_st(mut v,13.0,p.text))
+            v.row("choices",ui.Box { w:.Hug,gap:2.0,style:groove(mut v,p) }) { mut v =>
+                for i in 0..4 {
+                    segment(mut v,"room${i}",names[i],if i==3 { 92.0 } else { 64.0 },room==i,p,Msg.Stage { action:.Room { room:i } })
+                }
+            }
+            v.spacer("gap",.Fill,.Hug)
+            if s.win_w > 950.0 {
+                v.text("guide","Drag a track or select it and click the stage",text_st(mut v,12.0,p.muted))
+            }
+            text_button(mut v,"reset","Reset positions",116.0,p.text,p,Msg.Stage { action:.Reset })
+            v.spacer("end",.Fixed { pt:4.0 },.Hug)
+        }
+        v.row("scene",ui.Box { w:.Fill,h:.Fixed { pt:g.h },gap:12.0 }) { mut v =>
+            v.spacer("edge",.Fixed { pt:2.0 },.Hug)
+            v.stack("map",ui.Box { w:.Fixed { pt:g.w },h:.Fixed { pt:g.h } }) { mut v =>
+                let selected: Option<retake.mixer.Seat> = if lanes.is_empty() { .None } else { .Some(s.mix.seat(lane_id(s,picked),picked)) }
+                floor_grid(mut v,g,p,selected)
+                v.col("legend",ui.Box { w:.Fill,h:.Fill,align:.Center,pad:ui.Insets.all(6.0) }) { mut v =>
+                    v.decorative()
+                    v.text("far","BACK",text_st(mut v,10.0,p.muted))
+                    v.spacer("gap",.Fill,.Fill)
+                    v.row("pair",ui.Box { w:.Hug,gap:54.0 }) { mut v =>
+                        v.text("left","L",text_st(mut v,11.0,p.muted))
+                        v.text("right","R",text_st(mut v,11.0,p.muted))
+                    }
+                }
+                for lane in lanes {
+                    if lane != picked { stage_marker(mut v,s,p,g,lane,false) }
+                }
+                if !lanes.is_empty() { stage_marker(mut v,s,p,g,picked,true) }
+            }
+            let height = std.f32.min(36.0,(body-134.0)/std.num.max(lanes.len(),1u64).to_f32())
+            v.col("lanes",ui.Box { w:.Fixed { pt:182.0 },h:.Fill }) { mut v =>
+                v.text_box("title","Tracks",.Fill,.Fixed { pt:30.0 },text_st(mut v,13.0,p.muted))
+                for lane in lanes {
+                    let hue = lane_hue(lane_palette(s,p,lane),lane)
+                    v.row_ix(lane,ui.Box { w:.Fill,h:.Fixed { pt:height },gap:6.0,align:.Center }) { mut v =>
+                        v.rect("color",ui.Box { w:.Fixed { pt:4.0 },h:.Fixed { pt:height*0.55 },style:fill_st(mut v,hue) })
+                        let key = v.style(ui.Style { color:.Some(if lane_audible(s,lane) { p.text } else { p.muted }),
+                            bg:.Some(if lane==picked { p.track } else { ui.Color.clear() }),hover_bg:.Some(p.line),
+                            radius:6.0,text_align:.Some(ui.TextAlign.Left),font:ui.Font.sized(13.0,0u8),
+                            pad:ui.Insets { left:8.0,top:std.f32.max(0.0,(height-19.0)*0.5),right:4.0,bottom:0.0 },focus_for:v.scope_id().child("pick") })
+                        v.button_box("pick",lane_name(s,lane),.Fill,.Fixed { pt:height-2.0 },key,Msg.Stage { action:.Pick { lane } })
+                    }
+                }
+            }
+        }
+        v.row("status",ui.Box { w:.Fill,h:.Fixed { pt:42.0 },gap:16.0,align:.Center }) { mut v =>
+            v.spacer("left",.Fixed { pt:2.0 },.Hug)
+            if lanes.is_empty() {
+                v.text("none","Add a track to place it on stage",text_st(mut v,13.0,p.muted))
+            } else {
+                let a = s.mix.seat(lane_id(s,picked),picked)
+                let x = std.f32.round(a.x*100.0).to_i64()
+                let position = if x < 0 { "Left ${-x}%" } else if x > 0 { "Right ${x}%" } else { "Center" }
+                v.text_box("track",lane_name(s,picked),.Fixed { pt:152.0 },.Hug,text_st(mut v,13.0,p.text))
+                v.text("position",position,text_st(mut v,12.0,p.muted))
+                v.text("depth","Depth ${std.f32.round(a.depth*100.0).to_u64()}%",text_st(mut v,12.0,p.muted))
+                v.spacer("gap",.Fill,.Hug)
+                if room==0 { v.text("off","Choose a room to hear positions",text_st(mut v,12.0,p.muted)) }
+                else if lanes.len()<lane_count(s) { v.text("group","Grouped tracks move with their bus",text_st(mut v,12.0,p.muted)) }
+                v.spacer("right",.Fixed { pt:2.0 },.Hug)
+            }
+        }
+    }
+}

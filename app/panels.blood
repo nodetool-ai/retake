@@ -603,7 +603,8 @@ pub fn transport(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
         v.row("views", ui.Box { w: .Hug, gap: 2.0, style: groove(mut v, p) }) { mut v =>
             let w: f32 = if s.win_w < 960.0 { 50.0 } else { 58.0 }
             segment(mut v, "tracks", "Tracks", w, !s.console, p, Msg.ShowView { mixer: false })
-            segment(mut v, "mixer", "Mixer", w, s.console, p, Msg.ShowView { mixer: true })
+            segment(mut v, "mixer", "Mixer", w, s.console && !s.stage_view, p, Msg.ShowView { mixer: true })
+            segment(mut v, "stage", "Stage", w, s.console && s.stage_view, p, Msg.Stage { action: .Open })
         }
     }
     if s.scope_menu is .Some(_) { outside_press(mut v) }
@@ -621,6 +622,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 energy_editor(mut v, s, p, lay, t)
             } else if roll_view(s) is .Some(roll) {
                 roll_editor(mut v, s, p, roll)
+            } else if s.console && s.stage_view {
+                stage_view(mut v,s,p,lay.body_h)
             } else if s.console {
                 console_view(mut v,s,p)
             } else {

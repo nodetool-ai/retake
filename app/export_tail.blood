@@ -12,6 +12,8 @@ fn export_tail(mix: retake.mixer.MixerState, ids: [str], tempo: f32) -> u64 {
     }
     let seconds: f32 = 1.0
     if room { seconds = 1.0 + 2.0 * mix.value("", .Reverb) }
+    // Give the longest Stage decay (sanctuary lows, 2.95 s) two RT60s.
+    if mix.stage_room() != 0 { seconds = std.f32.max(seconds,6.0) }
     if echo {
         let delay = std.f32.min(4.0, mix.value("", .EchoTime) * 240.0 / std.f32.max(1.0, tempo))
         let feedback = mix.value("", .Repeats) / 100.0

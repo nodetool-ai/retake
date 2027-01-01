@@ -21,6 +21,7 @@ pub struct Pending { pub seq: u64, pub note: u64, pub after: retake.song.Note }
 
 /// One change that Cmd+Z can take back, oldest first.
 pub enum Change {
+    Stage { before: Option<retake.mixer.StagePlan> }
     Automation { seq: u64, edit: retake.song.AutomationEdit }
     Shuffle { seq: u64, before: u64 }
     Chain { patches: Vec<retake.mixer.StripPatch>, follow: Option<Relocate> }

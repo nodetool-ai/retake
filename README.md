@@ -264,6 +264,14 @@ Choose **Draw energy** beside Marks. Drag across the bars to show where the arra
 
 Replay works locally. New musical edits use your existing agent running `build/retake next --song SONG`.
 
+## Place tracks on Stage
+
+Select **Stage** next to **Mixer**, then choose **Studio**, **Hall** or **Sanctuary**. All tracks share that room. **Off** bypasses Stage and keeps your positions. Songs start with Stage off.
+
+Drag a track left or right to place it across the stereo field. Move it toward the back to soften the direct sound and bring out the reflections. The stereo microphones are at the bottom. For overlapping tracks, select a name on the right and click an empty spot. Grouped tracks move together on their bus.
+
+**Reset positions** restores the starting layout. Use **Cmd+Z** to undo a move, reset or room change. Retake saves the layout in the song’s mixer and uses it for both live playback and WAV export. Existing **Space** and **Echo** sends still work independently.
+
 ## Mix with effects
 
 Choose **Tracks** or **Mixer** at the right end of the transport, press `F3`, or choose **View → Mixer** on macOS. Both views share the selected track. Click a name in the mixer to select its track. Double-click a track name in either view to show that track in the other view. Page through tracks with **‹** and **›**. The master stays on the right. Hold Shift for fine changes to a fader or knob. Double-click to return to the song default and release the hold.

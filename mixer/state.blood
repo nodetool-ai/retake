@@ -11,6 +11,7 @@ pub struct Entry {
 /// `mixer.json`. Keys are `Spec.key`; lanes are keyed by lane id.
 @derive(std.Json)
 pub struct MixerState {
+    @std.Json(omit_empty) pub stage: Option<StagePlan> = .None
     @std.Json(omit_empty) pub master_chain: Option<Vec<str>> = .None
     @std.Json(omit_empty) pub lane_chains: Map<str, Vec<str>> = Map.new()
     pub master: Map<str, Entry>

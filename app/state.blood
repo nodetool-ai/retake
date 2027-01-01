@@ -150,6 +150,7 @@ pub enum Msg {
     OpenMaster
     Mixer
     ShowView { mixer: bool }
+    Stage { action: StageAction }
     MixPage { page: u64 }
     MixScroll { delta: f32, precise: bool }
     Insert { action: InsertAction }
@@ -389,6 +390,9 @@ pub struct State {
     pub open: Vec<bool> = []
     pub master_open: bool = false
     pub console: bool = false
+    pub stage_view: bool = false
+    pub stage_track: str = ""
+    pub stage_drag: Option<StageDrag> = .None
     pub mix_page: u64 = 0
     pub mix_first: Option<u64> = .None
     pub mix_wheel: f32 = 0.0
@@ -736,6 +740,12 @@ pub fn undo(mut s: State) {
         if s.undoing_curve is .Some(pending) && s.undo[last] is .Automation { seq, .. } && seq == pending.0 { return }
         let change = try { s.undo.remove(last)? } catch { _ => return }
         match move change {
+            .Stage { before } => {
+                s.stage_drag = .None
+                s.mix.stage = move before
+                changed(mut s)
+                return
+            },
             .Chain { patches, follow } => {
                 apply_chain(mut s,patches,follow,false)
                 return
@@ -1649,7 +1659,10 @@ pub fn update(mut s: State, move msg: Msg) {
             if !s.auto_open.remove(id) { let _ = s.auto_open.insert(id.clone()) }
             reveal_lane(mut s, lane)
         },
+        .Stage { action } => stage_action(mut s, action),
         .ShowView { mixer } => {
+            s.stage_drag = .None
+            s.stage_view = false
             if s.console != mixer { update(mut s, Msg.Mixer) }
         },
         .FocusLane { lane } => { reveal_lane(mut s, lane); s.focus = .Some(lane_button_id(lane)) },
@@ -1662,6 +1675,8 @@ pub fn update(mut s: State, move msg: Msg) {
         .Insert { action } => insert_action(mut s,action),
         .Mixer => {
             insert_action(mut s,.Cancel)
+            s.stage_view = false
+            s.stage_drag = .None
             s.console = !s.console
             s.grip = .None
             s.typing = .None
@@ -2227,6 +2242,7 @@ pub fn apply_event(mut s: State, move ev: IoEvent) {
             changed(mut s)
         },
         .Takes { cur, offer, viewing } => {
+            s.stage_drag = .None
             let fitted = s.cur is .None || s.span.dur >= song_seconds(s)
             // Settle an in-flight group drag in previous take coordinates before remapping.
             if s.note_drag.take() is .Some(d) && d.range is .Some(range) && !d.others.is_empty() && d.kind != .Undecided {
