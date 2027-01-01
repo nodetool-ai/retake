@@ -1,0 +1,133 @@
+// Adapted from blood-sound pkg/sounds/phys/sympathetic.blood.
+// Copyright (c) 2026 Anomaly, MIT (../licenses/blood-sound-LICENSE.txt).
+namespace retake.physical
+
+// 88 fundamentals, second and third partials below F6, and 24 short
+// duplex lengths. Each group holds four neighbouring keys in SIMD lanes.
+@derive(Copy)
+priv struct StringGroup {
+    eps: simd<f32,4> = std.simd.f32x4.splat(0.0)
+    pan: simd<f32,4> = std.simd.f32x4.splat(0.0)
+    gain: simd<f32,4> = std.simd.f32x4.splat(0.0)
+    radius: simd<f32,4> = std.simd.f32x4.splat(0.0)
+    x: simd<f32,4> = std.simd.f32x4.splat(0.0)
+    y: simd<f32,4> = std.simd.f32x4.splat(0.0)
+}
+
+// Keep coefficients used only on damper changes out of the audio loop.
+@derive(Copy)
+priv struct OpenString {
+    gain: simd<f32,4> = std.simd.f32x4.splat(0.0)
+    radius: simd<f32,4> = std.simd.f32x4.splat(0.0)
+    loss: simd<f32,4> = std.simd.f32x4.splat(0.0)
+}
+
+struct Sympathetic {
+    groups: [StringGroup;62] = [StringGroup {};62]
+    open: [OpenString;51] = [OpenString {};51]
+    send: f32 = 0.0
+}
+
+priv fn decay_radius(seconds:f64) -> f64 {
+    (-6.907755278982137/(48000.0*seconds)).exp()
+}
+
+// The first 51 groups are interleaved by partial, sharing a set of dampers.
+priv fn tune_group(mut b:Sympathetic, slot:u64, base:u64, partial:u64) {
+    let eps: [f32;4] = [0.0;4]
+    let radius: [f32;4] = [0.0;4]
+    let gain: [f32;4] = [0.0;4]
+    let pan: [f32;4] = [0.0;4]
+    let loss: [f32;4] = [0.0;4]
+    let h = partial.to_f64()
+    for j in 0..4u64 {
+        let i = base+j
+        let key = (21+i).to_f64()
+        let u = i.to_f64()/87.0
+        let bass = 1.0-u
+        let stiff = 0.00010+0.00036*u*u
+        let stretch = ((1.0+stiff*h*h)/(1.0+stiff)).sqrt()
+        let hz = piano_frequency(key,retake.song.pitch_hz(key))*h*stretch
+        let half = std.f64.PI*hz/48000.0
+        let t = 0.80+4.60*bass+1.10*bass*bass
+        let t60 = if partial == 4 { 0.32+0.48*bass } else { t/(1.0+0.36*(h-1.0)) }
+        let felt = (0.060+0.34*bass*bass)/(1.0+0.26*(h-1.0))
+        let peak:f64 = match partial { 1 => 0.160-0.094*u*u, 2 => 0.064, 3 => 0.037, _ => 0.021 }
+        eps[j] = (2.0*half.sin()).to_f32()
+        radius[j] = decay_radius(t60).to_f32()
+        loss[j] = (1.0-decay_radius(felt)).to_f32()
+        // Normalize the resonant peak independently of its decay time.
+        gain[j] = (2.0*peak*(1.0-radius[j].to_f64())*half.cos()).to_f32()
+        let spread:f64 = if (i+partial)%2 == 0 { 0.12 } else { -0.12 }
+        pan[j] = (0.66*(u-0.5)+spread).to_f32()
+    }
+    let g = std.simd.f32x4.from_array(gain)
+    let r = std.simd.f32x4.from_array(radius)
+    b.groups[slot] = StringGroup { eps:std.simd.f32x4.from_array(eps),
+        pan:std.simd.f32x4.from_array(pan), gain:g, radius:r }
+    if slot < 51 {
+        b.open[slot] = OpenString { gain:g, radius:r, loss:std.simd.f32x4.from_array(loss) }
+    }
+}
+
+fn Sympathetic.new() -> Sympathetic {
+    let b = Sympathetic {}
+    for q in 0..17u64 {
+        for h in 0..3u64 { tune_group(mut b,3*q+h,4*q,h+1) }
+    }
+    for q in 0..5u64 { tune_group(mut b,51+q,68+4*q,1) }
+    for q in 0..6u64 { tune_group(mut b,56+q,56+4*q,4) }
+    b.dampers([false;68],0.0)
+    move b
+}
+
+fn Sympathetic.clear(mut b:Sympathetic) {
+    for group in mut b.groups {
+        group.x = std.simd.f32x4.splat(0.0)
+        group.y = std.simd.f32x4.splat(0.0)
+    }
+}
+
+// Change coupling and loss, never gate existing motion. A quick repedal can
+// catch energy that remains in a string before its felt comes to rest.
+@budget(max_heap_allocs: 0)
+fn Sympathetic.dampers(mut b:Sympathetic, held:[bool;68], pedal:f32) {
+    b.send = 0.14+0.58*pedal
+    let one = std.simd.f32x4.splat(1.0)
+    for q in 0..17u64 {
+        let press: [f32;4] = [0.0;4]
+        for j in 0..4u64 {
+            let k = 4*q+j
+            if !held[k] {
+                let lag = 0.28-0.56*k.to_f32()/87.0
+                press[j] = (1.0-pedal)*(1.0+lag*pedal)
+            }
+        }
+        let contact = std.simd.f32x4.from_array(press)
+        let pressure = contact*contact*contact
+        for h in 0..3u64 {
+            let k = 3*q+h
+            b.groups[k].gain = b.open[k].gain*(one-contact)
+            b.groups[k].radius = b.open[k].radius*(one-pressure*b.open[k].loss)
+        }
+    }
+}
+
+// Feed-forward return only. Keep the two integrators running through silence.
+@budget(max_heap_allocs: 0)
+fn Sympathetic.tick(mut b:Sympathetic, input:f64) -> (f64,f64) {
+    let drive = std.simd.f32x4.splat(input.to_f32()*b.send)
+    let mid = std.simd.f32x4.splat(0.0)
+    let side = mid
+    for g in mut b.groups {
+        let v = g.gain*drive+g.y
+        let u = g.eps*v+g.x
+        g.y = (v-g.eps*u)*g.radius
+        g.x = u*g.radius
+        mid = mid+g.x
+        side = side+g.pan*g.x
+    }
+    let m = std.simd.f32x4.reduce_add(mid).to_f64()
+    let s = std.simd.f32x4.reduce_add(side).to_f64()
+    (m-s,m+s)
+}

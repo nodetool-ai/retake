@@ -210,3 +210,24 @@ test "two piano clips with a moving controller match live playback at each block
         for i in 0..128u64 { assert buf[i] == lane.audio[frame*2+i] }
     }
 }
+
+test "trumpet takes advance across voices and rests and restart on all sound off" {
+    let .Some(p) = Player.open(6) else { assert false; return }
+    let initial = p.brass_takes.state
+    p.event(144,60,0.7)
+    let first = p.brass_takes.state
+    assert first != initial
+    p.event(128,60,0.0)
+    p.event(144,67,0.7)
+    let second = p.brass_takes.state
+    assert second != first
+    p.event(128,67,0.0)
+    let buf = Vec.filled<f32>(96000,0.0)
+    let _ = p.render(mut buf.items.slice_mut(0,buf.len()))
+    assert p.brass_takes.state == second
+    p.event(144,60,0.7)
+    assert p.brass_takes.state != first
+    p.event(176,120,0.0)
+    p.event(144,60,0.7)
+    assert p.brass_takes.state == first
+}

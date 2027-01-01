@@ -1,6 +1,7 @@
 namespace retake.physical
 
 priv struct BrassBell {
+    edge: BrassEdge = BrassEdge {},
     high: retake.engine.Svf = retake.engine.Svf {},
     body: retake.engine.Svf = retake.engine.Svf {},
     middle: retake.engine.Svf = retake.engine.Svf {},
@@ -19,6 +20,7 @@ priv fn bell_for(patch: i32, hz: f64, effort: f64) -> BrassBell {
     let push = unit_brass((effort-0.40)*2.6)
     let cutoff = 0.0
     let s = BrassBell {}
+    brass_edge_tune(mut s.edge,patch,hz,effort)
     if patch == 6 {
         let upper = unit_brass((hz-480.0)/230.0)
         let lower = unit_brass((490.0-hz)/200.0)
@@ -113,6 +115,13 @@ priv fn retune_bell(mut b:BrassBell, patch:i32, hz:f64, effort:f64) {
     let next = bell_for(patch,hz,effort)
     next.line = b.line
     next.offset = b.offset
+    next.edge.first = b.edge.first
+    next.edge.second = b.edge.second
+    next.edge.previous_x = b.edge.previous_x
+    next.edge.previous_y = b.edge.previous_y
+    keep_state(mut next.edge.high,b.edge.high)
+    keep_state(mut next.edge.roll,b.edge.roll)
+    keep_state(mut next.edge.anti,b.edge.anti)
     keep_state(mut next.high,b.high)
     keep_state(mut next.body,b.body)
     keep_state(mut next.middle,b.middle)
@@ -156,5 +165,6 @@ priv fn radiate(mut s: BrassBell, mut path: Vec<(f64,f64)>, age: u64,
     out += s.rim_gain*s.rim.k*s.rim.run(out).band
     let filtered = s.skirt.run(s.ceiling.run(out).low).low
     let passing = s.jet_low.run(s.jet_high.run(jet).high).low
-    s.gain*(filtered+s.jet*passing)
+    let edge = if s.edge.level > 0.0 { brass_edge_step(mut s.edge,jet) } else { 0.0 }
+    s.gain*(filtered+s.jet*passing)+edge
 }

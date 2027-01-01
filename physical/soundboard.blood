@@ -1,82 +1,573 @@
+// Adapted from blood-sound pkg/sounds/phys/soundboard.blood and primitives.blood.
+// Copyright (c) 2026 Anomaly, MIT (../licenses/blood-sound-LICENSE.txt).
+/// One spruce plate, case and microphone pair per instrument, downstream of the voice sum.
+/// See `bridge_weights` for driving the short bass bridge and the three long-bridge regions.
 namespace retake.physical
 
-// Shared CHIMERAX board and rim, driven by the sum of the courses.
-// A damped rotation stores displacement and velocity in equal energy units.
-priv struct PlateMode {
-    c:f64, s:f64, drive:f64, x:f64 = 0.0, v:f64 = 0.0,
+priv fn smoothstep_f32(lo:f32, hi:f32, k:f32) -> f32 {
+    let u = std.f32.clamp((k-lo)/(hi-lo),0.0,1.0)
+    u*u*(3.0-2.0*u)
 }
 
-priv struct RimPath {
-    delay:u64, fraction:f64, gain:f64, filtered:f64 = 0.0,
+priv fn denorm_guard(x:f32) -> f32 { if x.abs() < 1.0e-18 { 0.0 } else { x } }
+
+@inline
+priv fn ft_mul_add4(a: simd<f32,4>, b: simd<f32,4>, c: simd<f32,4>) -> simd<f32,4> {
+    if std.os.target() is .Wasm { a*b+c } else { std.simd.f32x4.fma(a,b,c) }
 }
 
+@derive(Copy, Eq, Show)
+priv struct BoardEq {
+    b0: f32 = 1.0
+    b1: f32 = 0.0
+    b2: f32 = 0.0
+    a1: f32 = 0.0
+    a2: f32 = 0.0
+    z1: f32 = 0.0
+    z2: f32 = 0.0
+}
+
+@inline
+priv fn BoardEq.reset(mut q: BoardEq) {
+    q.z1 = 0.0
+    q.z2 = 0.0
+}
+
+@inline
+priv fn BoardEq.flush_denorm(mut q: BoardEq) {
+    q.z1 = denorm_guard(q.z1)
+    q.z2 = denorm_guard(q.z2)
+}
+
+priv fn BoardEq.set_peak(mut f: BoardEq, hz: f32, q_val: f32, gain_db: f32) {
+    let fc = std.f64.clamp(hz.to_f64(), 20.0, 20000.0)
+    let q = std.f64.clamp(q_val.to_f64(), 0.2, 20.0)
+    let a = std.f64.pow(10.0, std.f64.clamp(gain_db.to_f64(), -24.0, 24.0) / 40.0)
+    let w0 = std.f64.TAU * fc / 48000.0
+    let cw = std.f64.cos(w0)
+    let alpha = std.f64.sin(w0) / (2.0 * q)
+    let inv_a0 = 1.0 / (1.0 + alpha / a)
+    f.b0 = ((1.0 + alpha * a) * inv_a0).to_f32()
+    f.b1 = ((-2.0 * cw) * inv_a0).to_f32()
+    f.b2 = ((1.0 - alpha * a) * inv_a0).to_f32()
+    f.a1 = ((-2.0 * cw) * inv_a0).to_f32()
+    f.a2 = ((1.0 - alpha / a) * inv_a0).to_f32()
+}
+priv fn BoardEq.set_high_shelf(mut f: BoardEq, hz: f32, gain_db: f32) {
+    let fc = std.f64.clamp(hz.to_f64(), 40.0, 20000.0)
+    let a = std.f64.pow(10.0, std.f64.clamp(gain_db.to_f64(), -24.0, 24.0) / 40.0)
+    let w0 = std.f64.TAU * fc / 48000.0
+    let cw = std.f64.cos(w0)
+    let sw = std.f64.sin(w0)
+    let beta = std.f64.sqrt(a) * sw * 1.4142135623730951
+    let ap = a + 1.0
+    let am = a - 1.0
+    let inv_a0 = 1.0 / (ap - am * cw + beta)
+    f.b0 = (a * (ap + am * cw + beta) * inv_a0).to_f32()
+    f.b1 = (-2.0 * a * (am + ap * cw) * inv_a0).to_f32()
+    f.b2 = (a * (ap + am * cw - beta) * inv_a0).to_f32()
+    f.a1 = (2.0 * (am - ap * cw) * inv_a0).to_f32()
+    f.a2 = ((ap - am * cw - beta) * inv_a0).to_f32()
+}
+priv fn BoardEq.set_hp(mut f: BoardEq, hz: f32, q_val: f32) {
+    let fc = std.f64.clamp(hz.to_f64(), 10.0, 20000.0)
+    let q = std.f64.clamp(q_val.to_f64(), 0.3, 18.0)
+    let w0 = std.f64.TAU * fc / 48000.0
+    let cw = std.f64.cos(w0)
+    let alpha = std.f64.sin(w0) / (2.0 * q)
+    let inv_a0 = 1.0 / (1.0 + alpha)
+    let half = 0.5 * (1.0 + cw)
+    f.b0 = (half * inv_a0).to_f32()
+    f.b1 = (-(1.0 + cw) * inv_a0).to_f32()
+    f.b2 = f.b0
+    f.a1 = ((-2.0 * cw) * inv_a0).to_f32()
+    f.a2 = ((1.0 - alpha) * inv_a0).to_f32()
+}
+
+@inline
+priv fn BoardEq.step(mut f: BoardEq, x: f32) -> f32 {
+    let y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    y
+}
+
+/// Setup-time parameters. Distances in meters, decay times in ms, EQ in dB. `size` scales both
+/// dimensions; `ribs`, `crown`, `lid`, `body`, `early` and `diffuse` are normalized controls.
+@derive(Copy, Eq, Show)
+struct SoundboardConfig {
+    is_upright: bool = false
+    swap_mics: bool = false
+    size: f32 = 1.0
+    ribs: f32 = 0.60
+    crown: f32 = 0.55
+    low_ms: f32 = 260.0
+    high_ms: f32 = 25.0
+    body: f32 = 0.65
+    lid: f32 = 0.90
+    mic_width: f32 = 1.0
+    mic_dist: f32 = 0.62
+    early: f32 = 0.54
+    diffuse: f32 = 0.32
+    hp_hz: f32 = 38.0
+    shelf_db: f32 = -1.0
+    warmth_db: f32 = 1.8
+    presence_db: f32 = 1.1
+}
+
+fn SoundboardConfig.grand() -> SoundboardConfig { SoundboardConfig {} }
+
+fn SoundboardConfig.upright() -> SoundboardConfig {
+    SoundboardConfig {
+        is_upright: true, ribs: 0.46, crown: 0.39, low_ms: 180.0, high_ms: 21.0
+        lid: 0.35, mic_width: 0.84, mic_dist: 0.45, early: 0.67, diffuse: 0.26
+        hp_hz: 54.0, warmth_db: 2.7, presence_db: -0.5
+    }
+}
+
+/// C1, constant-sum interpolation along the bridge. Compute once per note; distribute the same
+/// bridge force to adjacent zones so crossing a boundary changes position without a gain jump.
+@inline
+fn Soundboard.bridge_weights(midi: u8) -> [f32; 4] {
+    let k = midi.to_f32()
+    let a = smoothstep_f32(30.0, 47.0, k)
+    let b = smoothstep_f32(47.0, 65.0, k)
+    let c = smoothstep_f32(65.0, 92.0, k)
+    [1.0 - a, a - b, b - c, c]
+}
+
+priv struct SbModes {
+    priv a: [simd<f32, 4>; 36] = [std.simd.f32x4.splat(0.0); 36]
+    priv b: [simd<f32, 4>; 36] = [std.simd.f32x4.splat(0.0); 36]
+    priv bass: [simd<f32, 4>; 36] = [std.simd.f32x4.splat(0.0); 36]
+    priv tenor: [simd<f32, 4>; 36] = [std.simd.f32x4.splat(0.0); 36]
+    priv mid: [simd<f32, 4>; 36] = [std.simd.f32x4.splat(0.0); 36]
+    priv treble: [simd<f32, 4>; 36] = [std.simd.f32x4.splat(0.0); 36]
+    priv left: [simd<f32, 4>; 36] = [std.simd.f32x4.splat(0.0); 36]
+    priv right: [simd<f32, 4>; 36] = [std.simd.f32x4.splat(0.0); 36]
+    priv y1: [simd<f32, 4>; 36] = [std.simd.f32x4.splat(0.0); 36]
+    priv y2: [simd<f32, 4>; 36] = [std.simd.f32x4.splat(0.0); 36]
+}
+
+@derive(Copy)
+priv struct SbPath {
+    priv dl: u64 = 0
+    priv dr: u64 = 0
+    priv gl: f32 = 0.0
+    priv gr: f32 = 0.0
+    priv pole: f32 = 0.0
+    priv l: f32 = 0.0
+    priv r: f32 = 0.0
+}
+
+priv struct SbTail {
+    priv ring: [simd<f32, 4>; 256] = [std.simd.f32x4.splat(0.0); 256]
+    priv offset: [u64; 4] = [0; 4]
+    priv feedback: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv pole: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv loss: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv ap: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv lp: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv mix: f32 = 0.0
+    priv width: f32 = 1.0
+}
+
+/// Fixed storage: one bank of 9 longitudinal x 16 transverse modes, independent of polyphony.
 struct Soundboard {
-    modes:Vec<PlateMode>, paths:Vec<RimPath>, line:Vec<f64>,
-    cursor:u64 = 0, low:f64 = 0.0,
+    priv modes: SbModes = SbModes {}
+    priv head: u64 = 0
+    priv raw: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    priv half: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    priv plate: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    priv up: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    priv itd: [u64; 4] = [0; 4]
+    priv near: [f32; 4] = [0.0; 4]
+    priv far: [f32; 4] = [0.0; 4]
+    priv history: [f32; 2048] = [0.0; 2048]
+    priv paths: [SbPath; 8] = [SbPath {}; 8]
+    priv tail: SbTail = SbTail {}
+    priv eq_l: [BoardEq; 4] = [BoardEq {}; 4]
+    priv eq_r: [BoardEq; 4] = [BoardEq {}; 4]
+    priv swap: bool = false
 }
 
-fn soundboard_new(enabled:bool) -> Soundboard {
-    let b = Soundboard { modes:[], paths:[], line:[] }
-    if enabled {
-        for hz in [93.0f64,121.0,164.0,213.0,288.0,337.0,443.0,519.0,645.0,908.0,1065.0,1473.0,2029.0,3150.0] {
-            let radius = (-(3.4+0.053*hz)/48000.0).exp()
-            let angle = 2.0*std.f64.PI*hz/48000.0
-            b.modes.push(PlateMode { c:radius*angle.cos(), s:radius*angle.sin(), drive:1.25*(1.0-radius) })
+// Effective orthotropic plate (SI). A 9 mm spruce core, E_long ~11.5 GPa, E_cross ~0.9 GPa,
+// G ~0.77 GPa. Dxy here means D12 + 2 D66. Transverse ribs carry extra mass and stiffness;
+// the rim shifts the low wavenumbers toward clamped edges. Crown adds membrane restoring force.
+priv fn sb_frequency(c: SoundboardConfig, m: f64, n: f64) -> f64 {
+    let size = std.f64.clamp(c.size.to_f64(), 0.92, 1.18)
+    let lx = size * (if c.is_upright { 1.20 } else { 1.65 })
+    let ly = size * (if c.is_upright { 0.99 } else { 1.32 })
+    let ribs = std.f64.clamp(c.ribs.to_f64(), 0.0, 1.0)
+    let rim = 0.43 + 0.055 * std.f64.sin(2.37 * m + 1.83 * n)
+    let kx = std.f64.PI * (m + rim) / lx
+    let ky = std.f64.PI * (n + rim) / ly
+    let x = kx * kx
+    let y = ky * ky
+    let dy = 55.0 + ribs * (235.0 + 22.0 * std.f64.cos(0.91 * n - 1.27 * m))
+    let bending = 700.0 * x * x + 2.0 * 112.0 * x * y + dy * y * y
+    let tension = 9000.0 + 16500.0 * std.f64.clamp(c.crown.to_f64(), 0.0, 1.0)
+    let mass = 4.09 + 0.88 * ribs
+    std.f64.sqrt((bending + tension * (x + y)) / mass) / std.f64.TAU
+}
+
+// Structural and air losses add as inverse lifetimes. The crossover approaches the rib-bay
+// regime near 1.6 kHz; transverse modes lose a little more energy in the ribs.
+priv fn sb_decay(c: SoundboardConfig, hz: f64, m: f64, n: f64) -> f64 {
+    let low = std.f64.clamp(c.low_ms.to_f64(), 80.0, 400.0)
+    let high = std.f64.clamp(c.high_ms.to_f64(), 15.0, 40.0)
+    let x = std.f64.clamp((hz - 95.0) / 1505.0, 0.0, 1.0)
+    let loss = x * (0.21 + 0.79 * x)
+    let grain = 1.0 + 0.09 * (m - n) / (m + n)
+    let ms = grain / ((1.0 - loss) / low + loss / high)
+    0.001 * std.f64.clamp(ms, 80.0 - 65.0 * x, 400.0 - 360.0 * x)
+}
+
+@inline
+priv fn sb_shape(m: f64, n: f64, x: f64, y: f64) -> f32 {
+    (std.f64.sin(std.f64.PI * m * x) * std.f64.sin(std.f64.PI * n * y)).to_f32()
+}
+
+priv fn sb_design_modes(mut modes: SbModes, c: SoundboardConfig, spread: f64, gain: f32) {
+    let body = gain * std.f32.clamp(c.body, 0.0, 1.0)
+    let bass_x: f64 = if c.is_upright { 0.81 } else { 0.73 }
+    for q in 0..36 {
+        let a: [f32; 4] = [0.0; 4]
+        let b: [f32; 4] = [0.0; 4]
+        let bass: [f32; 4] = [0.0; 4]
+        let tenor: [f32; 4] = [0.0; 4]
+        let mid: [f32; 4] = [0.0; 4]
+        let treble: [f32; 4] = [0.0; 4]
+        let l: [f32; 4] = [0.0; 4]
+        let r: [f32; 4] = [0.0; 4]
+        for i in 0..4 {
+            let m = (1 + q / 4).to_f64()
+            let n = (1 + (q & 3) * 4 + i).to_f64()
+            let f = sb_frequency(c, m, n)
+            let w = std.f64.TAU * f * 4.0 / 48000.0
+            let radius = std.f32.exp((-4.0 * 6.907755278982137 / (48000.0 * sb_decay(c, f, m, n))).to_f32())
+            a[i] = 2.0 * radius * std.f64.cos(w).to_f32()
+            b[i] = -radius * radius
+            bass[i] = sb_shape(m, n, bass_x, 0.236)
+            tenor[i] = sb_shape(m, n, 0.613, 0.401)
+            mid[i] = sb_shape(m, n, 0.414, 0.597)
+            treble[i] = sb_shape(m, n, 0.221, 0.794)
+            // Unit peak pressure per mode (approximately independent of Q). Spatial averaging
+            // at the capsule suppresses small high-order lobes as the diffuse field takes over.
+            let aperture = 1.0 / (1.0 + f * f / 6900000.0)
+            let weight = body * 2.0 * (1.0 - radius) * (std.f64.sin(w) * aperture).to_f32()
+            l[i] = weight * sb_shape(m, n, 0.512 + 0.128 * spread, 0.483 - 0.169 * spread)
+            r[i] = weight * sb_shape(m, n, 0.512 - 0.128 * spread, 0.483 + 0.169 * spread)
         }
-        // Six separate 1024-sample rings, longest transit 611 frames.
-        b.line = Vec.filled<f64>(6144,0.0)
-        for seconds in [0.00311f64,0.00457,0.00581,0.00737,0.00923,0.01271] {
-            let frames = seconds*48000.0
-            b.paths.push(RimPath { delay:frames.floor().to_u64(), fraction:frames-frames.floor(),
-                gain:(-6.90776*seconds/0.365).exp() })
+        modes.a[q] = std.simd.f32x4.from_array(a)
+        modes.b[q] = std.simd.f32x4.from_array(b)
+        modes.bass[q] = std.simd.f32x4.from_array(bass)
+        modes.tenor[q] = std.simd.f32x4.from_array(tenor)
+        modes.mid[q] = std.simd.f32x4.from_array(mid)
+        modes.treble[q] = std.simd.f32x4.from_array(treble)
+        modes.left[q] = std.simd.f32x4.from_array(l)
+        modes.right[q] = std.simd.f32x4.from_array(r)
+    }
+}
+
+// Relative arrival times for two cardioids. Strip the common flight time, keeping each zone's
+// near-side attack sample accurate. The outer zones sit ~0.5 m either side of the keyboard.
+priv fn sb_design_direct(mut b: Soundboard, width: f32, dist: f32, gain: f32) {
+    let lateral: [f32; 4] = [0.51, 0.17, 0.16, 0.49]
+    let offset = 0.115 * width
+    for z in 0..4 {
+        let x = lateral[z]
+        let close = std.f32.sqrt(dist * dist + (x - offset) * (x - offset))
+        let far = std.f32.sqrt(dist * dist + (x + offset) * (x + offset))
+        let delay = (far - close) * (48000.0 / 343.0)
+        b.itd[z] = 64 - (delay + 0.5).to_u64()
+        let pan = (far - close) / (far + close) + 0.48 * width * x / (far + close) * 2.0
+        let angle = (1.0-std.f32.clamp(pan,0.0,0.82))*0.7853981634
+        let (gn,gf) = (angle.cos(),angle.sin())
+        b.near[z] = gain * gn
+        b.far[z] = gain * gf
+    }
+}
+
+// Two lid paths, bass and treble rims, keybed, floor, rear case, floor-to-lid return.
+// Each image has its own path length, signed reflection, arrival angle and wood/air loss.
+priv fn sb_design_paths(mut paths: [SbPath; 8], c: SoundboardConfig, width: f32, dist: f32, lid: f32) {
+    let ms: [f32; 8] = [1.45, 2.63, 3.82, 5.17, 6.92, 8.81, 12.73, 18.54]
+    let az: [f32; 8] = [0.34, -0.55, -0.91, 0.85, 0.18, -0.24, 0.66, -0.63]
+    let level: [f32; 8] = [0.24, -0.16, 0.14, 0.12, -0.105, 0.13, -0.081, 0.069]
+    let mix = std.f32.clamp(c.early, 0.0, 1.0) * (0.80 + 0.35 * dist)
+    for i in 0..8 {
+        let is_lid = i < 2
+        let travel = if c.is_upright { 0.85 } else { 1.0 }
+        let t = ms[i] * travel + 0.63 * dist + (if is_lid { 0.82 * lid } else { 0.0 })
+        let half_itd = 0.29 * width * az[i]
+        let color = if is_lid { 0.50 + lid * 0.50 } else { 0.79 + 0.21 * lid }
+        let cutoff = 12400.0 * color / (1.0 + 0.105 * t + 0.18 * dist)
+        let pole = std.f32.exp(-std.f32.TAU * cutoff / 48000.0)
+        let g = level[i] * mix * (1.0 - pole) * (if is_lid { 1.16 - 0.40 * lid } else { 1.0 })
+        let pan = 0.43 * width * az[i]
+        paths[i].dl = 2048 - (std.f32.clamp(t + half_itd, 1.0, 22.0) * 48.0 + 0.5).to_u64()
+        paths[i].dr = 2048 - (std.f32.clamp(t - half_itd, 1.0, 22.0) * 48.0 + 0.5).to_u64()
+        paths[i].gl = g * (1.0 - pan)
+        paths[i].gr = g * (1.0 + pan)
+        paths[i].pole = pole
+    }
+}
+
+priv fn sb_design_tail(mut tail: SbTail, c: SoundboardConfig, width: f32) {
+    let lengths: [u64; 4] = if c.is_upright { [47, 79, 113, 157] } else { [67, 101, 149, 191] }
+    let t = 0.001 * std.f32.clamp(c.high_ms, 15.0, 40.0)
+    let g: [f32; 4] = [0.0; 4]
+    let p: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        tail.offset[i] = 256 - lengths[i]
+        let decay = -6.907755 * lengths[i].to_f32() / (48000.0 * t)
+        g[i] = std.f32.exp(decay * 0.60)
+        let ratio = std.f32.exp(decay * 0.78)
+        p[i] = (1.0 - ratio) / (1.0 + ratio)
+    }
+    tail.feedback = std.simd.f32x4.from_array(g)
+    tail.pole = std.simd.f32x4.from_array(p)
+    tail.mix = std.f32.clamp(c.diffuse, 0.0, 1.0) * 0.44
+    tail.width = width
+}
+
+@budget(max_heap_allocs: 0)
+fn Soundboard.new(c: SoundboardConfig) -> Soundboard {
+    let b = Soundboard {}
+    b.set_config(c)
+    b
+}
+
+/// Rebuilds coefficients and image paths without clearing history. Change geometry between
+/// takes: delay taps move discretely. Width 0 is mono and `swap_mics` reverses the whole field.
+@budget(max_heap_allocs: 0)
+fn Soundboard.set_config(mut b: Soundboard, c: SoundboardConfig) {
+    let dist = std.f32.clamp(c.mic_dist, 0.15, 2.5)
+    let width = std.f32.clamp(c.mic_width, 0.0, 1.5)
+    let lid = std.f32.clamp(c.lid, 0.0, 1.0)
+    let gain = 1.0 / (0.92 + 0.37 * dist)
+    let spread = width / (0.85 + 0.25 * dist)
+    b.swap = c.swap_mics
+    sb_design_modes(mut b.modes, c, spread.to_f64(), gain)
+    sb_design_direct(mut b, width, dist, gain)
+    sb_design_paths(mut b.paths, c, width, dist, lid)
+    sb_design_tail(mut b.tail, c, spread)
+    b.eq_l[0].set_hp(std.f32.clamp(c.hp_hz, 16.0, 150.0), 0.71)
+    let low: f32 = if c.is_upright { 286.0 } else { 208.0 }
+    let high: f32 = if c.is_upright { 1680.0 } else { 2340.0 }
+    b.eq_l[1].set_peak(low, 0.91, std.f32.clamp(c.warmth_db, -9.0, 9.0))
+    b.eq_l[2].set_peak(high, 0.76, std.f32.clamp(c.presence_db, -9.0, 9.0))
+    b.eq_l[3].set_high_shelf(3400.0, std.f32.clamp(c.shelf_db, -12.0, 9.0) - 7.0 * (1.0 - lid) - 0.6 * dist)
+    for i in 0..4 {
+        let z1 = b.eq_r[i].z1
+        let z2 = b.eq_r[i].z2
+        b.eq_r[i] = b.eq_l[i]
+        b.eq_r[i].z1 = z1
+        b.eq_r[i].z2 = z2
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Soundboard.reset(mut b: Soundboard) {
+    let zero = std.simd.f32x4.splat(0.0)
+    for q in 0..36 { b.modes.y1[q] = zero; b.modes.y2[q] = zero }
+    for p in mut b.paths { p.l = 0.0; p.r = 0.0 }
+    for i in 0..64 { b.raw[i] = zero; b.half[i] = zero; b.plate[i] = zero; b.up[i] = zero }
+    for v in mut b.history { v = 0.0 }
+    for v in mut b.tail.ring { v = zero }
+    b.tail.lp = zero
+    b.tail.ap = zero
+    b.tail.loss = zero
+    for i in 0..4 { b.eq_l[i].reset(); b.eq_r[i].reset() }
+    b.head = 0
+}
+
+// Matched 15-tap maximally flat halfbands, 48 -> 24 -> 12 kHz and back. The odd branch
+// is a pure delay. Combined plate flight time: 2 * (7 + 14) frames. Direct, images and the
+// high-frequency rib-bay field always run at the full rate.
+@inline
+priv fn sb_predict(ring: [simd<f32, 4>; 64], h: u64, step: u64) -> simd<f32, 4> {
+    let t = h + 64
+    let a = ring[t & 63] + ring[(t - step * 7) & 63]
+    let b = ring[(t - step) & 63] + ring[(t - step * 6) & 63]
+    let c = ring[(t - step * 2) & 63] + ring[(t - step * 5) & 63]
+    let d = ring[(t - step * 3) & 63] + ring[(t - step * 4) & 63]
+    let x = ft_mul_add4(a, std.simd.f32x4.splat(-5.0 / 2048.0), b * std.simd.f32x4.splat(49.0 / 2048.0))
+    let y = ft_mul_add4(c, std.simd.f32x4.splat(-245.0 / 2048.0), d * std.simd.f32x4.splat(1225.0 / 2048.0))
+    x + y
+}
+
+@inline
+priv fn sb_down(ring: [simd<f32, 4>; 64], h: u64) -> simd<f32, 4> {
+    (sb_predict(ring, h, 2) + ring[(h + 57) & 63]) * std.simd.f32x4.splat(0.5)
+}
+
+@inline
+priv fn sb_up(ring: [simd<f32, 4>; 64], h: u64) -> simd<f32, 4> {
+    if (h & 1) == 0 { sb_predict(ring, h >> 1, 1) } else { ring[((h >> 1) + 61) & 63] }
+}
+
+@inline
+priv fn sb_plate(mut m: SbModes, drive: simd<f32, 4>) -> simd<f32, 4> {
+    let x = std.simd.f32x4.to_array(drive)
+    let bass = std.simd.f32x4.splat(x[0])
+    let tenor = std.simd.f32x4.splat(x[1])
+    let mid = std.simd.f32x4.splat(x[2])
+    let treble = std.simd.f32x4.splat(x[3])
+    let l = std.simd.f32x4.splat(0.0)
+    let r = std.simd.f32x4.splat(0.0)
+    for q in 0..36 {
+        let low = ft_mul_add4(m.bass[q], bass, m.tenor[q] * tenor)
+        let high = ft_mul_add4(m.mid[q], mid, m.treble[q] * treble)
+        let y = ft_mul_add4(m.a[q], m.y1[q], ft_mul_add4(m.b[q], m.y2[q], low + high))
+        m.y2[q] = m.y1[q]
+        m.y1[q] = y
+        l = ft_mul_add4(y, m.left[q], l)
+        r = ft_mul_add4(y, m.right[q], r)
+    }
+    std.simd.f32x4.from_array([std.simd.f32x4.reduce_add(l), std.simd.f32x4.reduce_add(r), 0.0, 0.0])
+}
+
+@inline
+priv fn sb_direct(b: Soundboard, h: u64, x: simd<f32, 4>) -> (f32, f32) {
+    let d0 = std.simd.f32x4.lane(b.raw[(h + b.itd[0]) & 63], 0)
+    let d1 = std.simd.f32x4.lane(b.raw[(h + b.itd[1]) & 63], 1)
+    let d2 = std.simd.f32x4.lane(b.raw[(h + b.itd[2]) & 63], 2)
+    let d3 = std.simd.f32x4.lane(b.raw[(h + b.itd[3]) & 63], 3)
+    let z = std.simd.f32x4.to_array(x)
+    let l = z[0] * b.near[0] + z[1] * b.near[1] + d2 * b.far[2] + d3 * b.far[3]
+    let r = d0 * b.far[0] + d1 * b.far[1] + z[2] * b.near[2] + z[3] * b.near[3]
+    (l, r)
+}
+
+@inline
+priv fn sb_images(mut paths: [SbPath; 8], history: [f32; 2048], h: u64) -> (f32, f32) {
+    let l: f32 = 0.0
+    let r: f32 = 0.0
+    for p in mut paths {
+        p.l = p.pole * p.l + p.gl * history[(h + p.dl) & 2047]
+        p.r = p.pole * p.r + p.gr * history[(h + p.dr) & 2047]
+        l += p.l
+        r += p.r
+    }
+    (l, r)
+}
+
+// Four incommensurate lines: HP injection above 1.5 kHz, first-order dispersive allpasses,
+// unequal one-pole absorption and an orthogonal Householder scatter. Every loop is contractive.
+@inline
+priv fn sb_diffuse(mut t: SbTail, h: u64, l: f32, r: f32) -> (f32, f32) {
+    let x = std.simd.f32x4.from_array([l, r, r, -l])
+    t.lp = ft_mul_add4(x - t.lp, std.simd.f32x4.splat(0.178275), t.lp)
+    let d = std.simd.f32x4.from_array([
+        std.simd.f32x4.lane(t.ring[(h + t.offset[0]) & 255], 0),
+        std.simd.f32x4.lane(t.ring[(h + t.offset[1]) & 255], 1),
+        std.simd.f32x4.lane(t.ring[(h + t.offset[2]) & 255], 2),
+        std.simd.f32x4.lane(t.ring[(h + t.offset[3]) & 255], 3),
+    ])
+    let a = std.simd.f32x4.from_array([-0.63, 0.37, -0.48, 0.21])
+    let dispersive = ft_mul_add4(a, d, t.ap)
+    t.ap = d - a * dispersive
+    let y = ft_mul_add4(t.loss - dispersive, t.pole, dispersive)
+    t.loss = y
+    let reflected = y * t.feedback
+    let mean2 = std.simd.f32x4.splat(0.5 * std.simd.f32x4.reduce_add(reflected))
+    t.ring[h & 255] = (x - t.lp) + (reflected - mean2)
+    let v = std.simd.f32x4.to_array(y)
+    let a_l = v[0] - v[3]
+    let a_r = v[1] + v[2]
+    let center = 0.25 * t.mix * (a_l + a_r)
+    let side = 0.25 * t.mix * t.width * (a_l - a_r)
+    (center + side, center - side)
+}
+
+// One frame at a time so controllers and note events can split a render anywhere.
+@budget(max_heap_allocs: 0)
+fn Soundboard.tick(mut b: Soundboard, input: simd<f32,4>) -> (f64,f64) {
+    let h = b.head
+    let zero = std.simd.f32x4.splat(0.0)
+    // A non-finite voice must not poison the long-lived shared resonators. Leave generous
+    // headroom for unnormalized summed forces while keeping even the modal states in range.
+    let valid = std.simd.f32x4.abs(input) < std.simd.f32x4.splat(1.0e24)
+    let x = std.simd.f32x4.select(valid, input, zero)
+    b.raw[h & 63] = x
+    if (h & 1) == 0 {
+        b.half[(h >> 1) & 63] = sb_down(b.raw, h)
+        if (h & 3) == 0 {
+            let drive = sb_down(b.half, h >> 1)
+            if (h & 63) == 0 {
+                let bias = std.simd.f32x4.splat(1.0e-18)
+                drive = drive + bias
+                b.tail.loss = b.tail.loss + bias
+                b.tail.lp = b.tail.lp + bias
+                b.tail.ap = b.tail.ap + bias
+                for p in mut b.paths { p.l = denorm_guard(p.l); p.r = denorm_guard(p.r) }
+                for k in 0..4 { b.eq_l[k].flush_denorm(); b.eq_r[k].flush_denorm() }
+            }
+            b.plate[(h >> 2) & 63] = sb_plate(mut b.modes, drive)
+        }
+        b.up[(h >> 1) & 63] = sb_up(b.plate, h >> 1)
+    }
+    let wet = sb_up(b.up, h)
+    let (direct_l, direct_r) = sb_direct(b, h, x)
+    let l = direct_l + std.simd.f32x4.lane(wet, 0)
+    let r = direct_r + std.simd.f32x4.lane(wet, 1)
+    b.history[h] = 0.5 * (l + r)
+    let (el, er) = sb_images(mut b.paths, b.history, h)
+    let (dl, dr) = sb_diffuse(mut b.tail, h, l, r)
+    l += el + dl
+    r += er + dr
+    for k in 0..4 {
+        l = b.eq_l[k].step(l)
+        r = b.eq_r[k].step(r)
+    }
+    b.head = (h + 1) & 2047
+    if b.swap { (r.to_f64(),l.to_f64()) } else { (l.to_f64(),r.to_f64()) }
+}
+
+test "soundboard: continuous bridge motion, plate frequencies and wood loss" {
+    let prev = Soundboard.bridge_weights(21)
+    for k in 21..109 {
+        let v = Soundboard.bridge_weights(k.to_u8())
+        assert (v[0] + v[1] + v[2] + v[3] - 1.0).abs() < 1.0e-6
+        for j in 0..4 {
+            assert v[j] >= 0.0 && (v[j] - prev[j]).abs() < 0.09
+        }
+        prev = v
+    }
+    let anchors: [u8; 4] = [30, 47, 65, 92]
+    for i in 0..4 { assert Soundboard.bridge_weights(anchors[i])[i] == 1.0 }
+    for c in [SoundboardConfig.grand(), SoundboardConfig.upright()] {
+        let first = sb_frequency(c, 1.0, 1.0)
+        let last = sb_frequency(c, 9.0, 16.0)
+        assert first > 40.0 && first < 105.0
+        assert last > 1550.0 && last < 4800.0
+        let lo = sb_decay(c, first, 1.0, 1.0)
+        let hi = sb_decay(c, last, 9.0, 16.0)
+        assert lo >= 0.080 && lo <= 0.400
+        assert hi >= 0.015 && hi <= 0.040
+    }
+}
+
+test "grand bridge separates registers and reset clears every stereo path" {
+    let board = Soundboard.new(SoundboardConfig.grand())
+    let silence = std.simd.f32x4.splat(0.0)
+    for key in [30u8,92u8] {
+        let impulse = std.simd.f32x4.from_array(Soundboard.bridge_weights(key))
+        let (l,r) = board.tick(impulse)
+        if key == 30 { assert l.abs() > 0.25 && r.abs() < 0.001 }
+        else { assert r.abs() > 0.25 && l.abs() < 0.001 }
+        let energy = 0.0
+        for _ in 0..1500u64 {
+            let (a,b) = board.tick(silence)
+            energy += a*a+b*b
+        }
+        assert energy > 0.001 && energy < 6.0
+        board.reset()
+        for _ in 0..4096u64 {
+            let (a,b) = board.tick(silence)
+            assert a.abs()+b.abs() < 1.0e-10
         }
     }
-    move b
-}
-
-fn Soundboard.reset(mut b:Soundboard) {
-    for i in 0..b.modes.len() { b.modes[i].x = 0.0; b.modes[i].v = 0.0 }
-    for i in 0..b.paths.len() { b.paths[i].filtered = 0.0 }
-    for i in 0..b.line.len() { b.line[i] = 0.0 }
-    b.low = 0.0
-    b.cursor = 0
-}
-
-fn Soundboard.tick(mut b:Soundboard, bridge:f64) -> (f64,f64) {
-    let left = 0.0
-    let right = 0.0
-    for i in 0..b.modes.len() {
-        let c = b.modes[i].c
-        let s = b.modes[i].s
-        let x = b.modes[i].x
-        let v = b.modes[i].v+bridge*b.modes[i].drive
-        let velocity = c*v-s*x
-        b.modes[i].x = c*x+s*v
-        b.modes[i].v = velocity
-        left += velocity*if i%2 == 0 { 1.0 } else { 0.7 }
-        right += velocity*if i%2 == 0 { 0.7 } else { 1.0 }
-    }
-    b.low += (bridge-b.low)*(280.0/48000.0)
-    let sum = 0.0
-    for i in 0..6u64 {
-        let pos = b.cursor+1024-b.paths[i].delay
-        let a = b.line[i*1024+pos%1024]
-        let z = b.line[i*1024+(pos-1)%1024]
-        let tap = a+(z-a)*b.paths[i].fraction
-        let y = b.paths[i].filtered
-        let filtered = y+0.480297356*(b.paths[i].gain*tap-y)
-        b.paths[i].filtered = filtered
-        sum += filtered
-    }
-    // Lossless scattering junction. Energy loss comes from the paths.
-    for i in 0..6u64 {
-        let reflected = sum/3.0-b.paths[i].filtered
-        let sign = if i%2 == 0 { -0.56 } else { 0.56 }
-        b.line[i*1024+b.cursor] = reflected+sign*(bridge-b.low)
-        let side = if i < 3 { 0.27 } else { -0.27 }
-        left += reflected*(0.15+side)
-        right += reflected*(0.15-side)
-    }
-    b.cursor = (b.cursor+1)%1024
-    (left,right)
 }

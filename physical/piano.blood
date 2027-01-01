@@ -12,10 +12,15 @@ priv struct StringMode {
 @derive(Copy)
 priv struct Harmonic {
     a:StringMode, b:StringMode, c:StringMode, wires:i32,
-    drive:f64, sense:f64, radiation:f64, bridge:f64, relief:f64, rocking:f64,
+    previous:f64 = 1.0, onset:f64 = 1.0, body:f64 = 1.0, tail:f64 = 1.0,
+    phase:f64, projection:f64, pan:f64, bloom:f64, drive:f64, sense:f64, radiation:f64, bridge:f64, relief:f64, rocking:f64,
 }
 
 pub struct Piano {
+    side:f64 = 0.0,
+    priv hammer:Hammer = Hammer {}
+    priv bloom:f64 = 0.0,
+    priv bass_modes:Vec<StringMode>,
     priv modes:Vec<Harmonic>, priv fit:PartialGains,
     priv key:i32, priv age:f64, priv bend:f64, priv bass:f64,
     priv mass:f64, priv stiffness:f64, priv speed:f64, priv x:f64,
@@ -26,7 +31,7 @@ pub struct Piano {
 
 pub fn piano_new() -> Piano {
     Piano {
-        modes:Vec.with_capacity(88), fit:partial_gains(),
+        bass_modes:Vec.with_capacity(6), modes:Vec.with_capacity(88), fit:partial_gains(),
         key:-1, age:0.0, bend:1.0, bass:0.0, mass:0.0, stiffness:0.0, speed:0.0,
         x:0.0, compression:0.0, active:false, predicted:0.0, compliance:0.0,
         loss:0.0, felt:0.0, damper:0.0, released:0.0,
@@ -92,7 +97,15 @@ priv fn piano_modes(mut p:Piano, note:f64, key:f64, f:f64, position:f64, loading
         let l = if count > 1 { (-spread*(1.0+skew)+bend*0.01472*(0.586*note).sin()).exp() } else { 1.0 }
         let r = if count == 3 { (spread*(1.0-skew)+bend*0.01472*(1.85*note).sin()).exp() } else { 1.0 }
         let decay = (-sigma*PIANO_DT).exp()
+        // Rotate the radiated signal only. Contact and bridge feedback still
+        // use the physical wire coordinates, including on repeated strikes.
+        let angle = 2.45*(n*71.37+note*13.85).sin()
         p.modes.push(Harmonic {
+            phase:angle.sin(), projection:angle.cos(),
+            // Fixed left/right projection for each partial of each course.
+            pan:0.91*(n*14.37+note*3.85).sin(),
+            // Short-lived brightness around the wound string's upper partials.
+            bloom:1.0/(1.0+sq_p((hz-1250.0)/750.0))*p_step((hz-180.0)/420.0),
             a:wire(hz/(l*r),decay), b:wire(hz*l,decay), c:wire(hz*r,decay), wires:count,
             drive:PIANO_DT*inv_mass*phi, sense:phi/(PIANO_TAU*hz), radiation, bridge, relief, rocking:0.19*mobility,
         })
@@ -101,6 +114,7 @@ priv fn piano_modes(mut p:Piano, note:f64, key:f64, f:f64, position:f64, loading
 
 priv fn project_piano(mut p:Piano, bend:f64) {
     p.bend = bend
+    for m in mut p.bass_modes { retune(mut m,bend) }
     p.compliance = 0.0
     p.predicted = 0.0
     for i in 0..p.modes.len() {
@@ -124,7 +138,47 @@ priv fn project_piano(mut p:Piano, bend:f64) {
     }
 }
 
+fn piano_frequency(note:f64, hz:f64) -> f64 {
+    hz*std.f64.pow(2.0,0.000085*sq_p(note-69.0)*(note-69.0)/1200.0)
+}
+
+// Bass extension adapted from blood-sound's JazzGrand pn_add_longitudinal.
+// Copyright (c) 2026 Anomaly, MIT (../licenses/blood-sound-LICENSE.txt).
+// Use the actual stretched wire frequencies. These small extra resonances
+// radiate through the bridge without feeding back into the hammer solve.
+priv fn bass_strike(mut p:Piano, velocity:f64) {
+    p.bass_modes.clear()
+    if p.key < 21 || p.key > 58 || velocity <= 0.20 || p.modes.len() < 4 { return }
+    let u = (p.key.to_f64()-21.0)/37.0
+    let level = 0.010*sq_p((velocity-0.20)/0.80)*(1.0-0.65*u)*p_step((59.0-p.key.to_f64())/6.0)
+    let axial = 1150.0*std.f64.pow(2.48,u)
+    let hz = [0.0f64;4]
+    for j in 0..4u64 { hz[j] = p.modes[j].a.angle/(PIANO_TAU*PIANO_DT) }
+    // Four phantom sum tones, then the first two longitudinal modes.
+    let freq = [hz[0]+hz[1],2.0*hz[1],hz[1]+hz[2],hz[2]+hz[3],axial,2.0*axial]
+    let weight = [0.42f64,0.36,0.34,0.28,0.55,0.30]
+    let db_per_sec = [18.0f64,24.0,30.0,38.0,85.0,130.0]
+    for j in 0..6u64 {
+        let d = (freq[j]-axial)/(0.45*axial)
+        let coupling = if j < 4 { 0.45+1.1/(1.0+d*d) } else { 1.0 }
+        let m = wire(freq[j],(-0.11512925465*db_per_sec[j]*PIANO_DT).exp())
+        m.v = level*weight[j]*coupling
+        p.bass_modes.push(m)
+    }
+}
+
+priv fn bass_tick(mut p:Piano, pad:f64) -> f64 {
+    if p.bass_modes.is_empty() { return 0.0 }
+    let sum = 0.0
+    for m in mut p.bass_modes {
+        rotate_wire(mut m,0.0,1.0-1.15*pad)
+        sum += m.x
+    }
+    sum*p_step(p.age/0.003)
+}
+
 pub fn piano_strike(mut p:Piano, key:i32, hz:f64, velocity:f64) {
+    p.hammer.left = 0
     let ringing = p.key == key && p.rise > 0.02
     let note = std.num.clamp(key,21,108).to_f64()
     let k = (note-21.0)/87.0
@@ -135,10 +189,13 @@ pub fn piano_strike(mut p:Piano, key:i32, hz:f64, velocity:f64) {
     p.felt = (23.0+16.0*k)*(1.0-bass)+wound_loss*bass
     p.bass = bass
     p.key = key
+    let prior_attack = 1.0-p_step((p.age-0.040)/0.140)
+    let prior_tail = p_step((p.age-0.180)/0.460)
+    let prior_rise = p_step(p.age/0.008)
     p.age = 0.0
     p.damper = 0.0
     p.released = 0.0
-    let f = hz*std.f64.pow(2.0,0.000085*sq_p(note-69.0)*(note-69.0)/1200.0)
+    let f = piano_frequency(note,hz)
     let shift = 0.014*p_step((note-32.0)/10.0)*(1.0-p_step((note-54.0)/7.0))
     let position = (0.072+0.112*(0.46-shift))*(1.0-0.22*k*k)
     let mid = (-sq_p((k-0.525)/0.14)).exp()
@@ -153,6 +210,18 @@ pub fn piano_strike(mut p:Piano, key:i32, hz:f64, velocity:f64) {
     } else {
         for h in p.modes { p.x += h.sense*(h.a.x+h.b.x+h.c.x)/h.wires.to_f64() }
     }
+    for i in 0..p.modes.len() {
+        let (onset,body,tail) = piano_voicing(key,velocity,i)
+        // Carry the current voicing through a restrike of a ringing course.
+        let m = p.modes[i]
+        let current = m.body+prior_attack*(m.onset-m.body)+prior_tail*(m.tail-m.body)
+        p.modes[i].previous = if ringing { m.previous+prior_rise*(current-m.previous) } else { onset }
+        p.modes[i].onset = onset
+        p.modes[i].body = body
+        p.modes[i].tail = tail
+    }
+    p.bloom = 0.80*p_step((59.0-note)/28.0)*velocity*velocity
+    bass_strike(mut p,velocity)
     project_piano(mut p,1.0)
     partial_strike(mut p.fit,key,velocity,ringing)
     p.active = true
@@ -180,6 +249,20 @@ pub fn piano_strike(mut p:Piano, key:i32, hz:f64, velocity:f64) {
     let build = 0.0075+0.012/(0.85+p.speed)-0.001*fast-0.0019*short
     let travel = 0.010+0.006*winding+(1.0-position)/(2.0*f)
     p.attack = (1.0+0.10*(1.0-bass)+0.74*p_step((note-70.0)/14.0))/(build+(travel-build)*bass*(2.0-bass))
+    // Bring the wound-string attack forward and let the upper register
+    // project over it at higher velocities.
+    p.attack *= 1.0+1.35*bass+0.32*(1.0-fast)
+    let weight = 1.0-p_step((note-24.0)/27.0)
+    p.scale *= (1.0-0.29*weight)*(1.0+0.39*fast*velocity*velocity)
+}
+
+// Vary the force of the blow and the compliance of the felt, leaving the
+// speaking lengths, unison tuning and note schedule untouched.
+fn piano_touch(mut p:Piano, velocity:f64, seed:u64) {
+    let firm = p.hammer.strike(p.key,velocity,seed)
+    p.speed *= 1.0+0.030*firm
+    p.stiffness *= 1.0+0.145*firm
+    p.attack *= 1.0+0.07*firm
 }
 
 // Implicit contact with hysteretic felt. Bound the Newton solve by the
@@ -230,7 +313,7 @@ priv fn piano_partial(mut h:Harmonic, damp:f64, relief:f64, force:f64, contact:b
         h.a.x *= 1.0-h.bridge
         h.a.v *= 1.0-h.bridge
         if contact { next += h.sense*(h.a.c*h.a.x+h.a.s*h.a.v) }
-        return h.a.x*h.radiation
+        return (h.projection*h.a.x+h.phase*h.a.v)*h.radiation
     }
     rotate_wire(mut h.b,impulse,decay)
     if h.wires == 3 { rotate_wire(mut h.c,impulse,decay) }
@@ -249,12 +332,13 @@ priv fn piano_partial(mut h:Harmonic, damp:f64, relief:f64, force:f64, contact:b
         next += h.sense*(h.a.c*h.a.x+h.a.s*h.a.v+h.b.c*h.b.x+h.b.s*h.b.v+h.c.c*h.c.x+h.c.s*h.c.v)/h.wires.to_f64()
     }
     let rock = h.b.v-(if h.wires == 3 { h.c.v } else { h.a.v })
-    (0.30*h.a.x+0.70*x+h.rocking*rock)*h.radiation
+    (h.projection*(0.30*h.a.x+0.70*x+h.rocking*rock)+h.phase*(0.30*h.a.v+0.70*v))*h.radiation
 }
 
 pub fn piano_tick(mut p:Piano, bend:f64, damping:f64, soft:bool) -> f64 {
     if p.bend != bend { project_piano(mut p,bend) }
     if p.age == 0.0 && soft {
+        for m in mut p.bass_modes { m.v *= 0.5 }
         p.speed *= 0.68-0.045*p.bass
         p.stiffness *= 0.33+0.52*p.bass
     }
@@ -273,19 +357,38 @@ pub fn piano_tick(mut p:Piano, bend:f64, damping:f64, soft:bool) -> f64 {
     let force = if p.active { piano_force(mut p,damp) } else { 0.0 }
     let relief = if p.active { 0.0 } else { pad }
     let next = 0.0
+    // A fast component dies away over the longer fitted partial decay.
+    // Fade it in on restrikes too, so ringing wires keep their continuity.
+    p.bloom *= 0.99988
+    let bloom = p.bloom*p_step(p.age/0.006)
+    let restrike_mix = 1.0-p_step(p.age/0.008)
+    let attack_mix = 1.0-p_step((p.age-0.040)/0.140)
+    let tail_mix = p_step((p.age-0.180)/0.460)
     let out = 0.0
+    let side = 0.0
     for i in 0..p.modes.len() {
         let gain = if i < 64 { p.fit.gain[i] } else { 1.0 }
-        out += piano_partial(mut p.modes[i],damp,relief,force,p.active,mut next)*gain
+        let body = p.modes[i].body
+        gain *= body+attack_mix*(p.modes[i].onset-body)+tail_mix*(p.modes[i].tail-body)
+            +restrike_mix*(p.modes[i].previous-p.modes[i].onset)
+        gain *= 1.0+bloom*p.modes[i].bloom
+        let partial = piano_partial(mut p.modes[i],damp,relief,force,p.active,mut next)*gain
+        out += partial
+        side += partial*p.modes[i].pan
     }
     p.predicted = next
     p.prompt *= 1.0-PIANO_DT*(17.0-10.0*p.bass)
     p.rise = std.num.min(1.0,p.rise+PIANO_DT*p.attack)
-    out*p.scale*(1.0+p.prompt)*p.rise*p.rise*(3.0-2.0*p.rise)
+    let env = p.scale*(1.0+p.prompt)*p.rise*p.rise*(3.0-2.0*p.rise)
+    p.side = side*env
+    bass_tick(mut p,pad)+p.hammer.tick(force,soft)+out*env
 }
 
 pub fn piano_silence(mut p:Piano) {
+    p.side = 0.0
     p.modes.clear()
+    p.bass_modes.clear()
+    p.hammer.left = 0
     p.active = false
     p.rise = 0.0
     p.key = -1

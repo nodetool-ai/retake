@@ -37,3 +37,135 @@ test "grand panic clears a ringing course before a repeat strike" {
         assert piano_tick(mut p,1.0,0.0,false) == 0.0
     }
 }
+
+// A held A3 can respond to A4 through its second partial. Compare the
+// unforced tail, so direct hammer and microphone energy cannot pass this test.
+priv fn string_tail(key:u64, pedal:f32) -> f64 {
+    let b = Sympathetic.new()
+    let keys = [false;68]
+    keys[key-21] = true
+    b.dampers(keys,0.0)
+    for i in 0..9600u64 {
+        let _ = b.tick((std.f64.TAU*440.0*i.to_f64()/48000.0).sin())
+    }
+    b.dampers([false;68],pedal)
+    let energy = 0.0
+    for i in 0..9600u64 {
+        let (l,r) = b.tick(0.0)
+        if i >= 4800 { energy += l*l+r*r }
+    }
+    energy
+}
+
+test "sympathetic partials respond selectively and half pedal catches a release" {
+    let open = string_tail(57,1.0)
+    let half = string_tail(57,0.5)
+    let shut = string_tail(57,0.0)
+    assert open > 0.0001 && open > 10.0*string_tail(58,1.0)
+    assert open > half && half > 10.0*shut
+}
+
+test "piano strike changes after a rest but ignores render block boundaries" {
+    let .Some(a) = Player.open(25) else { assert false; return }
+    let .Some(b) = Player.open(25) else { assert false; return }
+    let x = Vec.filled<f32>(4096,0.0)
+    let y = Vec.filled<f32>(4096,0.0)
+    let previous = 0.0
+    for _ in 0..3u64 {
+        a.event(144,62,0.65)
+        b.event(144,62,0.65)
+        assert a.render(mut x.items.slice_mut(0,4096))
+        assert b.render(mut y.items.slice_mut(0,126))
+        assert b.render(mut y.items.slice_mut(126,4096))
+        let energy = 0.0
+        for j in 0..4096u64 {
+            assert x[j] == y[j]
+            energy += x[j].to_f64()*x[j].to_f64()
+        }
+        assert energy > 0.0 && energy != previous
+        previous = energy
+        a.event(128,62,0.0)
+        b.event(128,62,0.0)
+        for _ in 0..64u64 {
+            let _ = a.render(mut x.items.slice_mut(0,4096))
+            let _ = b.render(mut y.items.slice_mut(0,4096))
+        }
+        assert !a.render(mut x.items.slice_mut(0,4096))
+        assert !b.render(mut y.items.slice_mut(0,4096))
+    }
+}
+
+test "piano sostenuto opens only captured sympathetic strings and panic clears the return" {
+    let .Some(p) = Player.open(25) else { assert false; return }
+    p.event(144,57,0.8)
+    p.event(176,66,1.0)
+    p.event(144,58,0.8)
+    p.event(128,57,0.0)
+    p.event(128,58,0.0)
+    let b = Sympathetic.new()
+    let held = [false;68]
+    held[57-21] = true
+    b.dampers(held,0.0)
+    for i in 0..2048u64 {
+        let x = (std.f64.TAU*440.0*i.to_f64()/48000.0).sin()
+        assert p.grand[0].sympathetic.tick(x) == b.tick(x)
+    }
+    p.event(176,120,0.0)
+    assert p.grand[0].sympathetic.tick(0.0) == (0.0,0.0)
+}
+
+test "bass sum tones follow the wires and longitudinal excitation follows touch" {
+    let p = piano_new()
+    piano_strike(mut p,33,55.0,0.50)
+    assert p.bass_modes.len() == 6
+    assert (p.bass_modes[0].angle-p.modes[0].a.angle-p.modes[1].a.angle).abs() < 1.0e-12
+    let soft = p.bass_modes[4].v
+    assert soft > 0.0 && p.bass_modes[5].angle == 2.0*p.bass_modes[4].angle
+    piano_strike(mut p,33,55.0,0.80)
+    assert (p.bass_modes[4].v/soft-4.0).abs() < 1.0e-10
+    for _ in 0..12000u64 { let _ = piano_tick(mut p,1.0,0.0,false) }
+    for _ in 0..48000u64 { let _ = piano_tick(mut p,1.0,1.0,false) }
+    for m in p.bass_modes { assert m.x.abs()+m.v.abs() < 1.0e-7 }
+    piano_strike(mut p,60,retake.song.pitch_hz(60.0),1.0)
+    assert p.bass_modes.is_empty() && p.bloom == 0.0
+}
+
+test "all piano bass keys stay finite and silence clears the added modes" {
+    let p = piano_new()
+    for key in 21..59i32 {
+        piano_strike(mut p,key,retake.song.pitch_hz(key.to_f64()),1.0)
+        piano_touch(mut p,1.0,key.to_u64())
+        for _ in 0..6000u64 {
+            let x = piano_tick(mut p,1.0,0.0,false)
+            assert x.abs() < 1.0
+        }
+        piano_silence(mut p)
+        assert piano_tick(mut p,1.0,0.0,false) == 0.0
+    }
+}
+
+test "grand voicing shifts low energy toward overtones and keeps the upper register clear" {
+    let (bass,_,_) = piano_voicing(24,0.65,0)
+    let (overtone,_,_) = piano_voicing(24,0.65,10)
+    assert bass < 0.6 && overtone > bass
+    let (high,_,_) = piano_voicing(84,0.65,0)
+    let (second,_,_) = piano_voicing(84,0.65,1)
+    assert high > second
+    for key in 21..109i32 {
+        for v in [0.0f64,0.32,0.5,0.65,0.8,0.95,1.0] {
+            for i in [0u64,1,7,8,12,16,24,32,87] {
+                let (a,b,c) = piano_voicing(key,v,i)
+                for x in [a,b,c] { assert x >= 0.08 && x <= 4.0 }
+            }
+        }
+    }
+}
+
+test "grand restrike starts at the ringing partial balance" {
+    let p = piano_new()
+    piano_strike(mut p,45,110.0,0.8)
+    for _ in 0..8640u64 { let _ = piano_tick(mut p,1.0,0.0,false) }
+    let body = p.modes[1].body
+    piano_strike(mut p,45,110.0,0.4)
+    assert (p.modes[1].previous-body).abs() < 1.0e-9
+}

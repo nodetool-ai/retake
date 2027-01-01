@@ -1,0 +1,65 @@
+// Hammer and felt texture inspired by blood-sound's Studio Grand residual
+// (pkg/sounds/phys/piano/studio_piano.blood). The string solver supplies
+// the pitched attack. Six noise bands follow its contact and follow-through.
+namespace retake.physical
+
+@derive(Copy)
+priv struct FeltBand {
+    filter: retake.engine.Svf = retake.engine.Svf {}
+    fast: f64 = 0.0
+    slow: f64 = 0.0
+    decay: f64 = 0.0
+}
+
+struct Hammer {
+    bands: [FeltBand;6] = [FeltBand {};6]
+    rng: retake.engine.Rng = retake.engine.Rng.new(0)
+    left: u64 = 0
+    contact: f64 = 0.0
+}
+
+// Per-key seed is independent of audio block length, sustain and voice reuse.
+fn Hammer.strike(mut h:Hammer, key:i32, velocity:f64, seed:u64) -> f64 {
+    h.rng = retake.engine.Rng.new(seed)
+    let firm = h.rng.noise()
+    let register = std.f64.clamp((key.to_f64()-60.0)/48.0,-1.0,1.0)
+    let level = 0.068*velocity*(0.78+0.38*velocity)
+    let tilt = 0.50+0.66*velocity+0.22*register+0.12*firm
+    // Higher bands decay first. The quieter cloth component lingers.
+    // A heavier bass hammer puts more energy into the lower felt bands.
+    let bass = std.f64.clamp((58.0-key.to_f64())/25.0,0.0,1.0)*velocity
+    let centres = [155.0f64,380.0,810.0,1700.0,3700.0,7600.0]
+    let shape = [1.0f64,0.65,0.40,0.25,0.145,0.065]
+    let seconds = [0.100f64,0.075,0.052,0.037,0.026,0.018]
+    for j in 0..6u64 {
+        let amount = level*shape[j]*(1.0+0.12*h.rng.noise())
+        if j >= 3 { amount *= tilt }
+        let t60 = seconds[j]*(1.15-0.30*velocity)
+        if j < 3 {
+            amount *= 1.0+0.65*bass
+            t60 *= 1.0+0.42*bass
+        }
+        h.bands[j] = FeltBand {
+            filter:retake.engine.Svf.new(centres[j],1.2),
+            fast:amount, slow:amount*0.19, decay:(-6.907755/(48000.0*t60)).exp()
+        }
+    }
+    h.left = 10560
+    h.contact = 0.0
+    firm
+}
+
+fn Hammer.tick(mut h:Hammer, force:f64, soft:bool) -> f64 {
+    if h.left == 0 { return 0.0 }
+    h.left -= 1
+    // Accumulate contact over the roughly millisecond-long hammer impulse.
+    h.contact += force*(1.0/960.0)
+    let pressure = h.contact/(0.40+h.contact)
+    let out = 0.0
+    for b in mut h.bands {
+        out += b.filter.run(h.rng.noise()).band*(b.fast+b.slow)
+        b.fast *= b.decay
+        b.slow *= 0.99924
+    }
+    out*pressure*if soft { 0.52 } else { 1.0 }
+}

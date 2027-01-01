@@ -1,0 +1,76 @@
+namespace retake.physical
+
+// Track the fundamental of the lip flow arriving at the bell. Two tuned
+// sections reject valve chatter. Their quadrature outputs follow the actual
+// oscillation through attacks, pitch bends and valve changes.
+priv struct BrassEdge {
+    tune: retake.engine.SvfCoeff = retake.engine.SvfCoeff {},
+    first: retake.engine.SvfState = retake.engine.SvfState {},
+    second: retake.engine.SvfState = retake.engine.SvfState {},
+    high: retake.engine.Svf = retake.engine.Svf {},
+    roll: retake.engine.Svf = retake.engine.Svf {},
+    anti: retake.engine.Svf = retake.engine.Svf {},
+    previous_x: f64 = 0.0, previous_y: f64 = 0.0,
+    width: f64 = 0.0, level: f64 = 0.0,
+}
+
+priv fn brass_edge_tune(mut e: BrassEdge, patch: i32, hz: f64, effort: f64) {
+    let pitch = std.f64.clamp(hz,if patch == 6 { 140.0 } else { 28.0 },1300.0)
+    let push = std.f64.clamp((effort-0.50)/0.38,0.0,1.0)
+    e.tune = retake.engine.SvfCoeff.new(pitch*0.5,2.0)
+    // The nonlinear branch runs at 192 kHz. Svf takes 48 kHz cutoffs.
+    if patch == 6 {
+        // The fourth slot carries less jet flow. Ease the extra bite back as
+        // the upper register starts radiating more strongly on its own.
+        let middle = unit_brass((pitch-310.0)/70.0)*unit_brass((530.0-pitch)/90.0)
+        let high = unit_brass((pitch-510.0)/180.0)
+        e.width = (1050.0+990.0*push+180.0*high)/pitch
+        e.level = (3.0+28.0*push)*(360.0/pitch).sqrt()*(1.0+0.58*middle-0.20*high)
+        e.high.set((1350.0+280.0*high)/4.0,0.70)
+        e.roll.set((3500.0+1700.0*push)/4.0,0.70)
+    } else {
+        // Keep the broader horn and tuba pulses below the trombone's bite.
+        let (width,level,high,roll): (f64,f64,f64,f64) = match patch {
+            7 => (650.0,8.0,950.0,2700.0),
+            8 => (900.0,12.0,1100.0,3600.0),
+            _ => (450.0,8.0,600.0,1900.0),
+        }
+        e.width = width*(0.75+0.65*push)/pitch
+        if patch == 24 { e.width *= 1.0+0.9*unit_brass((pitch-85.0)/45.0) }
+        e.level = level*(0.18+0.82*push)
+        e.high.set(high/4.0,0.70)
+        e.roll.set(roll*(0.8+0.4*push)/4.0,0.70)
+    }
+    e.anti.set(13000.0/4.0,0.71)
+}
+
+// A narrow, smooth pulse once per closure. Weak or unvoiced flow fades
+// through the soft normalization floor without an onset detector.
+@inline
+priv fn brass_edge_sample(mut e: BrassEdge, x: f64, y: f64) -> f64 {
+    let power = x*x+y*y
+    let radius = (power+0.00005).sqrt()
+    let slope = e.width*x/radius
+    let d = 1.0+slope*slope
+    let opening = std.f64.max(0.0,y)
+    // Let the tongue release pass through the original bell alone until
+    // regular lip motion provides enough energy to steepen the wave.
+    let drive = power/(power+0.00018)
+    let pulse = drive*opening*opening/(radius*d*d)
+    let top = e.high.run(pulse).high
+    let rounded = e.roll.run(top).low
+    e.anti.run(rounded).low
+}
+
+priv fn brass_edge_step(mut e: BrassEdge, jet: f64) -> f64 {
+    let flow = e.first.run(e.tune,jet).band*0.5
+    let phase = e.second.run(e.tune,flow)
+    // Rotate toward the closing edge of the cycle.
+    let x = -0.5*(0.966*phase.band+0.259*phase.low)
+    let y = 0.5*(0.259*phase.band-0.966*phase.low)
+    let mid = brass_edge_sample(mut e,0.5*(x+e.previous_x),0.5*(y+e.previous_y))
+    let end = brass_edge_sample(mut e,x,y)
+    e.previous_x = x
+    e.previous_y = y
+    e.level*0.5*(mid+end)
+}

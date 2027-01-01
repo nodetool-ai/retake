@@ -183,6 +183,8 @@ pub struct Brass {
     direct: f64 = 0.0, last_bend: f64 = 0.0, age: u64 = 0,
     inlet: f64 = 0.0, strain: f64 = 0.0, load: f64 = 0.0,
     wind: f64 = 0.0, gate: f64 = 1.0, rng: retake.engine.Rng,
+    takes: retake.engine.Rng = retake.engine.Rng.new(12345678),
+    tongue: f64 = 1.0, accent: f64 = 1.0, colour: f64 = 0.0,
     turbulence: retake.engine.Svf = retake.engine.Svf {},
     rolloff: retake.engine.Svf = retake.engine.Svf {},
 }
@@ -222,10 +224,25 @@ pub fn brass_strike(mut b: Brass, patch: i32, key: i32, hz: f64, velocity: f64) 
     b.age = 0
     b.travel_left = 0
     b.last_bend = 0.0
-    b.rng = retake.engine.Rng.new(if patch == 6 { 12345678 } else { 0x37a5db21 })
+    // One draw per tongue release, independent of the previous tail length.
+    // The longer air columns need gentler pressure changes to hold their slot.
+    let spread = match patch { 6 => 1.0, 7 => 0.65, 8 => 0.85, _ => 0.55 }
+    b.rng = retake.engine.Rng.new(b.takes.next())
+    let firmness = b.rng.noise()*spread
+    b.tongue = 1.0-0.18*firmness+0.06*b.rng.noise()*spread
+    b.accent = 1.0+0.20*firmness+0.08*b.rng.noise()*spread
     b.turbulence = retake.engine.Svf.new(if patch == 6 { 415.0 } else { 266.0 }, 1.05)
     b.rolloff = retake.engine.Svf.new(if patch == 6 { 1100.0 } else { 785.0 }, 0.707)
     b.bell = bell_for(patch, hz, 0.55*b.force + 0.45*velocity)
+    b.colour = 0.95*(b.accent-1.0)+0.12*b.rng.noise()*spread
+    project_strike(mut b)
+}
+
+// Reapply to the freshly tuned bell during a slide without drawing a new take.
+priv fn project_strike(mut b:Brass) {
+    b.bell.gain *= 1.0+0.36*(b.accent-1.0)
+    if b.patch == 6 { b.bell.edge.level *= 1.0+b.colour }
+    else { b.bell.jet *= 1.0+b.colour }
 }
 
 // A valve or slide can move on one partial without interrupting the
@@ -255,6 +272,7 @@ priv fn move_tube(mut b:Brass) {
     b.velocity = b.start_velocity+u*(b.target_velocity-b.start_velocity)
     if b.travel_left%32 == 0 {
         retune_bell(mut b.bell,b.patch,b.hz,0.55*b.force+0.45*b.velocity)
+        project_strike(mut b)
     }
     // Recompute the modal coefficients at the next eight-sample boundary.
     b.last_bend = 0.0
@@ -293,10 +311,11 @@ priv fn brass_step(mut b: Brass, bend: f64, released: bool, breath: f64, modulat
     let t = b.age.to_f64()/BRASS_RATE
     let low = unit_brass((5.0-b.slot.to_f64())/2.0)
     let high = unit_brass((b.slot.to_f64()-4.0)/if trumpet { 2.0 } else { 3.0 })
-    let duration = if trumpet { 0.110+0.041*low-0.035*b.velocity } else if tuba { 0.165 } else { 0.125 }
+    let base_duration = if trumpet { 0.110+0.041*low-0.035*b.velocity } else if tuba { 0.165 } else { 0.125 }
+    let duration = base_duration*(1.0+0.38*(b.tongue-1.0))
     let stroke = std.f64.min(unit_brass(t/0.0035), unit_brass(1.0-t/duration))
     if released { b.gate *= 0.9994 }
-    let opening = unit_brass(t/0.004)*b.gate
+    let opening = unit_brass(t/(0.004*b.tongue))*b.gate
     let inlet = opening*opening*(3.0-2.0*opening)
     let release = stroke*(1.0-b.inlet)
     let strain_rate = if trumpet { 1.0/(0.061*BRASS_RATE) } else { 1.0/(0.077*BRASS_RATE) }
@@ -304,7 +323,7 @@ priv fn brass_step(mut b: Brass, bend: f64, released: bool, breath: f64, modulat
     b.strain += strain_rate*(stroke-b.strain)
     b.wind += 0.0015*(breath-b.wind)
     let gesture = unit_brass(b.wind*1.4)*inlet
-    let pulse = 0.25*unit_brass(1.0-t/0.015)
+    let pulse = 0.25*b.accent*unit_brass(1.0-t/(0.015*b.tongue))
     let effort = match b.slot { 2 => 1.0, 3 => 1.0, 4 => 1.0, 5 => 0.25, 6 => 0.15, 7 => 0.18, _ => 0.10 }
     if b.age%8 == 0 {
         if bend != b.last_bend { tune_bore(mut b, bend) }
@@ -332,7 +351,7 @@ priv fn brass_step(mut b: Brass, bend: f64, released: bool, breath: f64, modulat
         let emphasis = 1.0+1.25*low-0.74*high
         let lift = effort*stroke*stroke
         mouth = 0.75*(0.70+0.32*b.velocity+0.22*force)*gesture*(1.0+0.375*(force-0.5)
-            + (0.32*lift+pulse*(1.0-0.29*low))*emphasis+0.49*low*stroke*stroke)
+            + (0.32*b.accent*lift+pulse*(1.0-0.29*low))*emphasis+0.49*low*stroke*stroke)
         mouth *= (1.0-0.20*high*(1.0-b.inlet))*(1.0-0.32*stroke*low)*std.f64.max(0.50, 1.0-low*b.strain*stroke)
         bias = -0.237+0.226*(b.load-0.64*gesture)+0.087*mouth*flutter*(0.22+stroke+b.strain)
             - 0.37*b.strain-0.07*stroke*low+0.18*high*gesture
@@ -344,7 +363,7 @@ priv fn brass_step(mut b: Brass, bend: f64, released: bool, breath: f64, modulat
     } else {
         let head = 0.74*(0.78+0.19*b.velocity+0.15*force)*(1.0+0.19*(force-0.5))
         let surge = (if tuba { 1.35 } else if horn { 1.12 } else { 0.74 })*(1.0-0.82*high)
-        mouth = head*gesture*(1.0+(0.4+0.54*low)*surge*(1.0+b.attack.pressure)*stroke*stroke
+        mouth = head*gesture*(1.0+(0.4+0.54*low)*surge*b.accent*(1.0+b.attack.pressure)*stroke*stroke
             + (0.48+1.05*low)*pulse+0.48*release*surge)
         mouth *= (1.0-0.18*high*(1.0-b.inlet))*(1.0-0.13*stroke*low)
         bias = b.attack.aperture*stroke-0.237+0.22*(b.load-0.64*gesture)
