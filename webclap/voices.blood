@@ -9,10 +9,12 @@ priv enum Model {
     Pipe { patch: retake.instruments.chimerax.Air },
     Tract,
     Solid { patch: retake.instruments.chimerax.Solid },
+    Synth,
+    Keys,
 }
 
 @derive(Copy)
-priv struct Note {
+struct Note {
     key: i32 = -1
     down: bool = false
     caught: bool = false
@@ -21,6 +23,7 @@ priv struct Note {
     gate: f64 = 1.0e20
     end: u64 = std.u64.MAX
     fade: bool = false
+    playback: Playback = Playback {}
 }
 
 struct Player {
@@ -33,6 +36,8 @@ struct Player {
     pipes: Vec<retake.instruments.chimerax.Pipe> = []
     tracts: Vec<retake.instruments.vocal_tract.Tract> = []
     solids: Vec<retake.instruments.chimerax.SolidVoice> = []
+    synth: Synth = Synth {}
+    bank: KeyBank = KeyBank {}
     output: retake.physical.Output = retake.physical.Output {}
     solo: bool = false
     struck: bool = false
@@ -49,6 +54,7 @@ fn Player.open(sound: str) -> Option<Player> {
         let .Some(player) = retake.physical.Player.open(patch.to_i32()) else { return .None }
         return .Some(Player { model: .Concert, concert: .Some(move player) })
     }
+    let synth = Synth {}
     let model: Model = match sound {
         "rt_violin" => .Bow { model: .Violin },
         "rt_cello" => .Bow { model: .Cello },
@@ -65,9 +71,9 @@ fn Player.open(sound: str) -> Option<Player> {
         "rt_gong" => .Solid { patch: retake.instruments.gong.patch() },
         "rt_singing_bowl" => .Solid { patch: retake.instruments.singing_bowl.patch() },
         "rt_handpan" => .Solid { patch: retake.instruments.handpan.patch() },
-        _ => return .None,
+        _ => if synth.prepare(sound) { .Synth } else { .Keys },
     }
-    let s = Player { model: move model }
+    let s = Player { model: move model, synth: move synth }
     // A second solo slot lets the prior voice release during a new attack.
     // Allocate delays, waveguides and modal buffers before processing starts.
     let count = match s.model {
@@ -80,9 +86,26 @@ fn Player.open(sound: str) -> Option<Player> {
             s.tail = (patch.decay * retake.engine.RATE).round().to_u64()
             16u64
         },
+        .Synth => {
+            s.solo = s.synth.mono
+            s.tail = s.synth.tail
+            s.synth.count
+        },
+        .Keys => {
+            let .Some(bank) = KeyBank.prepare(sound) else { return .None }
+            s.solo = bank.mono
+            s.struck = bank.drums
+            s.tail = bank.release
+            s.bank = move bank
+            if s.solo { 2u64 } else { 16u64 }
+        },
         .Concert => return .None,
     }
     s.notes = Vec.with_capacity(count)
+    if s.model is .Keys || s.model is .Synth {
+        for i in 0..count { s.notes.push(Note {}) }
+        return .Some(move s)
+    }
     s.voices = Vec.with_capacity(count)
     match s.model {
         .Bow { .. } => s.bows = Vec.with_capacity(count),
@@ -90,7 +113,7 @@ fn Player.open(sound: str) -> Option<Player> {
         .Pipe { .. } => s.pipes = Vec.with_capacity(count),
         .Tract => s.tracts = Vec.with_capacity(count),
         .Solid { .. } => s.solids = Vec.with_capacity(count),
-        .Concert => {},
+        .Concert | .Keys | .Synth => {},
     }
     for i in 0..count {
         s.notes.push(Note {})
@@ -101,7 +124,7 @@ fn Player.open(sound: str) -> Option<Player> {
             .Pipe { patch } => s.pipes.push(retake.instruments.chimerax.Pipe.new(patch)),
             .Tract => s.tracts.push(retake.instruments.vocal_tract.Tract.new(440.0,0,"a")),
             .Solid { patch } => s.solids.push(retake.instruments.chimerax.SolidVoice.new(patch)),
-            .Concert => {},
+            .Concert | .Keys | .Synth => {},
         }
     }
     .Some(move s)
@@ -145,6 +168,26 @@ priv fn Player.strike(mut s: Player, key: i32, velocity: f64) {
     let hz = retake.song.pitch_hz(key.to_f64())
     let seed = retake.instruments.mix_seed(key.to_u64()+1,1)
     s.notes[i] = Note { key, down: true, hz }
+    if s.model is .Synth {
+        s.synth.start(i,hz,velocity,key.to_u64()+1)
+        return
+    }
+    if s.model is .Keys {
+        let playback = s.bank.start(key,velocity)
+        if s.struck {
+            s.notes[i].end = s.bank.zones[playback.zone].frames()
+            if playback.hat {
+                for j in 0..s.notes.len() {
+                    if j != i && s.notes[j].key >= 0 && s.notes[j].playback.hat {
+                        s.notes[j].end = std.num.min(s.notes[j].end, s.notes[j].age + 240)
+                        s.notes[j].fade = true
+                    }
+                }
+            }
+        }
+        s.notes[i].playback = playback
+        return
+    }
     if s.struck { s.notes[i].end = s.tail }
     s.voices[i] = retake.instruments.chimerax.Voice.live(hz,velocity,s.struck)
     match s.model {
@@ -156,7 +199,7 @@ priv fn Player.strike(mut s: Player, key: i32, velocity: f64) {
             s.tracts[i] = retake.instruments.vocal_tract.Tract.new(hz,seed,vowel)
         },
         .Solid { patch } => retake.instruments.chimerax.SolidVoice.start(mut s.solids[i],patch,hz,seed),
-        .Concert => {},
+        .Concert | .Keys | .Synth => {},
     }
 }
 
@@ -228,6 +271,7 @@ fn Player.choke(mut s: Player, key: i32) {
 }
 
 priv fn Player.tick(mut s: Player, j: u64, n: Note) -> (f32,f32) {
+    if s.model is .Synth { return s.synth.tick(j,n.age,n.gate,s.bend) }
     if s.model is .Bow { .. } {
         return retake.instruments.cremona.Bowed.tick(mut s.bows[j],n.age,n.gate,s.bend)
     }
@@ -249,6 +293,9 @@ fn Player.render(mut s: Player, mut out: [f32]) -> bool {
         return active
     }
     for i in 0..out.len() { out[i] = 0.0 }
+    if s.model is .Keys {
+        return s.bank.render(mut s.notes,mut s.output,mut out,s.bend)
+    }
     let frames = 0u64
     let active = false
     for j in 0..s.notes.len() {
@@ -267,10 +314,11 @@ fn Player.render(mut s: Player, mut out: [f32]) -> bool {
         if n.age < n.end { active = true }
     }
     // Apply each family's original final limiter to the full voice sum.
-    let knee = if s.model is .Bow { .. } { 0.45 } else { 0.62 }
+    let knee = match s.model { .Synth => 0.68, .Bow { .. } => 0.45, _ => 0.62 }
+    let ceiling = if s.model is .Synth { 0.93 } else { 0.68 }
     for i in 0..frames {
-        let left = retake.instruments.soft_knee_limit(out[2*i].to_f64(),knee,0.68)
-        let right = retake.instruments.soft_knee_limit(out[2*i+1].to_f64(),knee,0.68)
+        let left = retake.instruments.soft_knee_limit(out[2*i].to_f64(),knee,ceiling)
+        let right = retake.instruments.soft_knee_limit(out[2*i+1].to_f64(),knee,ceiling)
         let (l,r) = s.output.mix(left,right)
         out[2*i] = l
         out[2*i+1] = r

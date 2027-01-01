@@ -1,0 +1,44 @@
+namespace retake.instruments.moogx
+
+test "moogx live retrigger matches play through sustain and release" {
+    let t = retake.engine.Trigger {
+        sound: "rt_moog_bass", hz: [110.0], gate: 0.5, gain: 0.73,
+        from_hz: 0.0, vowel: "", seed: 39, beat: 0.5,
+    }
+    for p in [funky_worm_bass(), cp3_overload_growl(), lucky_man_lead()] {
+        let expected = play(t, p)
+        assert expected.frames() == 24000 + tail_frames(p)
+        let v = Live.new(p)
+        // Steal a sounding voice with different pitch, velocity and seed.
+        v.start(587.33, 1.0, 55)
+        for i in 0..513 { v.tick(i, 1.0e6, -0.5) }
+        v.start(t.hz[0], t.gain, t.seed)
+        let held = 0.0
+        let tail = 0.0
+        for i in 0..expected.frames() {
+            let gate = if i < 24000 { 1.0e6 } else { t.gate }
+            let (l, r) = v.tick(i, gate, 0.0)
+            assert l == expected.samples[i*2] && r == expected.samples[i*2+1]
+            let a = l.to_f64().abs() + r.to_f64().abs()
+            assert a.is_finite()
+            if i >= 24000 - 512 && i < 24000 { held += a }
+            if i + 512 >= expected.frames() { tail += a }
+        }
+        assert held > 0.1 && tail < held * 0.05
+    }
+}
+
+test "moogx live pitch bend spans two semitones in either direction" {
+    let bent = Live.new(funky_worm_bass())
+    let tuned = Live.new(funky_worm_bass())
+    for bend in [-1.0f64, 1.0f64] {
+        bent.start(440.0, 0.85, 7)
+        tuned.start(retake.instruments.midi_to_hz(69.0 + 2.0*bend), 0.85, 7)
+        for i in 0..2048 {
+            let (l, r) = bent.tick(i, 1.0e6, bend)
+            let (x, y) = tuned.tick(i, 1.0e6, 0.0)
+            assert (l.to_f64() - x.to_f64()).abs() < 1.0e-6
+            assert (r.to_f64() - y.to_f64()).abs() < 1.0e-6
+        }
+    }
+}

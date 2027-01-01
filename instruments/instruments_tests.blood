@@ -1297,3 +1297,202 @@ test "Breakbeat 134 builtins work without a song bank" {
     assert sustained.frames() > 57600
     assert_bit_identical(sustained, retake.engine.Kit.play(kit, chord))
 }
+
+test "Melodic Techno presets load independently and share the same audio in a kit" {
+    let ids: Vec<str> = ["rt_mt_kick", "rt_mt_clap", "rt_mt_hat", "rt_mt_hat_open", "rt_mt_perc",
+        "rt_mt_pulse", "rt_mt_shaker", "rt_mt_bass", "rt_mt_arp"]
+    let kit = WithBuiltins.for_sounds(EmptyKit {}, ids.view_of())
+    let .Some(bank) = kit.techno_bank else { assert false; return }
+    assert bank.samples.len() == 38
+    for hz in [43.65f64, 55.0, 73.42, 98.0] {
+        let held = trig("rt_mt_bass", [hz], 0.6, 12)
+        held.gain = 1.1
+        let hit = retake.engine.Kit.play(kit, held)
+        assert_healthy(hit, 0.0001)
+        assert hit.frames() > 20000
+    }
+    assert retake.engine.pitched_keys("rt_mt_bass").contains(29)
+    for id in ids {
+        let t = trig(id, if id == "rt_mt_bass" { [55.0] } else { [220.0] }, 0.12, 17)
+        t.gain = 1.1
+        let .Some(hit) = play_builtin(t) else { assert false; continue }
+        assert_healthy(hit, 0.0001)
+        assert_bit_identical(hit, retake.engine.Kit.play(kit, t))
+    }
+}
+
+test "Melodic Techno hits ring past the next sixteenth without a second attack" {
+    let ids: Vec<str> = ["rt_mt_clap", "rt_mt_hat_open", "rt_mt_kick"]
+    let kit = WithBuiltins.for_sounds(EmptyKit {}, ids.view_of())
+    for id in ids {
+        for seed in 0..2u64 {
+            let hit = retake.engine.Kit.play(kit, trig(id, [], 0.008, seed))
+            assert hit.frames() >= 150 * 48
+            // A hat at 119 ms is easy to miss under the ringing kick. Compare
+            // first differences in equal 20 ms windows on both channels.
+            let before: f64 = 0.0
+            let next_step: f64 = 0.0
+            let tail: f64 = 0.0
+            for ch in 0..2u64 {
+                for i in 0..960u64 {
+                    let a = 2 * (90 * 48 + i) + ch
+                    let b = 2 * (115 * 48 + i) + ch
+                    let da = hit.samples[a].to_f64() - hit.samples[a - 2].to_f64()
+                    let db = hit.samples[b].to_f64() - hit.samples[b - 2].to_f64()
+                    before += da * da
+                    next_step += db * db
+                }
+                for i in 0..720u64 {
+                    let v = hit.samples[2 * (135 * 48 + i) + ch].to_f64()
+                    tail += v * v
+                }
+            }
+            assert next_step < 1.5 * before
+            // Reject silence from a cut at the grid line, even on a short tap.
+            assert tail / 1440.0 > 0.0000001
+        }
+    }
+}
+
+priv fn study_channel(midi: f64, left: bool) -> sampler.Sample {
+    let v = sampler.Sample.empty()
+    let hz = midi_to_hz(midi)
+    // 0.1 s at A3/A4 is 22/44 cycles. Add the sampler's overlap to each half.
+    for i in 0..11328u64 {
+        let s = (0.12 * (2.0 * PI * hz * i.to_f64() / 48000.0).sin()).to_f32()
+        v.pcm.push(if left { s } else { 0.0 })
+        v.pcm.push(if left { 0.0 } else { s })
+    }
+    v
+}
+
+test "study chords select each key independently and keep velocities through the loop" {
+    let bank = sampler.Bank.new()
+    bank.insert("test_57", study_channel(57.0, true))
+    bank.insert("test_69", study_channel(69.0, false))
+    let t = trig("rt_sc_p05_keys", [220.0, 440.0], 1.15, 17)
+    t.velocities = [120, 60]
+    let chord = study_voice.play(t, bank, [57, 69], "test_")
+    assert_healthy(chord, 0.01)
+    let l: f64 = 0.0
+    let r: f64 = 0.0
+    for i in 24000..48000u64 {
+        let a = chord.samples[2 * i].to_f64()
+        let b = chord.samples[2 * i + 1].to_f64()
+        l += a * a
+        r += b * b
+        assert (a - chord.samples[2 * i - 2].to_f64()).abs() < 0.01
+        assert (b - chord.samples[2 * i - 1].to_f64()).abs() < 0.01
+    }
+    assert r > 1.0 && l / r > 3.9 && l / r < 4.1
+    t.max_frames = 25713
+    assert_prefix_bit_identical(chord, study_voice.play(t, bank, [57, 69], "test_"), t.max_frames)
+}
+
+test "study transposition filters a copy, never the source of the next note" {
+    let bank = sampler.Bank.new()
+    bank.insert("low", study_channel(57.0, true))
+    let t = trig("rt_brk_ep", [220.0], 0.32, 7)
+    let before = study_voice.key(t, bank, "low", 57.0, 1.0)
+    let up = trig("rt_brk_ep", [880.0], 0.42, 7)
+    let high = study_voice.key(up, bank, "low", 57.0, 1.0)
+    assert_healthy(high, 0.004)
+    up.max_frames = 9520
+    assert_prefix_bit_identical(high, study_voice.key(up, bank, "low", 57.0, 1.0), up.max_frames)
+    assert_bit_identical(before, study_voice.key(t, bank, "low", 57.0, 1.0))
+}
+
+test "study drums ignore key and preserve the entire hit after a tap" {
+    let bank = sampler.Bank.new()
+    bank.insert("rt_sc_d05_kick_0", study_channel(57.0, true))
+    let patch = retake.engine.StudyPreset { id: "sc_d05_kick", name: "Dusk Kick", source: "Synthwave", roots: [0] }
+    let lib = collection.Library { patches: [patch], samples: move bank }
+    let t = trig("rt_sc_d05_kick", [], 0.008, 1)
+    let hit = collection.play(t, lib)
+    assert_healthy(hit, 0.01)
+    assert hit.frames() >= 11328
+    let tail: f64 = 0.0
+    for i in 7000..10000u64 { tail += hit.samples[2 * i].to_f64().abs() }
+    assert tail > 10.0
+    t.hz = [987.77]
+    t.gate = 0.5
+    assert_bit_identical(hit, collection.play(t, lib))
+    t.max_frames = 3187
+    assert_prefix_bit_identical(hit, collection.play(t, lib), t.max_frames)
+}
+
+test "study design catalog is complete and synth playback needs no sample bank" {
+    let ids: Set<str> = Set.new()
+    let designs = retake.engine.study_designs()
+    assert designs.len() == 176
+    for d in designs {
+        assert ids.insert(d.id.clone())
+        let sound = "rt_sy_${d.id}"
+        assert design.patch(sound) is .Some(_)
+        assert design.patch("rt_hy_${d.id}").is_some() == (d.choice == "Hybrid")
+        assert design.patch("rt_${d.id}").is_none()
+    }
+    let kit = WithBuiltins.for_sounds(EmptyKit {}, ["rt_sy_mt_bass", "rt_sy_mt_kick", "rt_sy_sc_p07_swell"])
+    assert kit.techno_bank.is_none()
+    assert kit.study_bank.is_none()
+    assert kit.wt_bank.is_some()
+    for sound in ["rt_sy_mt_bass", "rt_sy_mt_kick", "rt_sy_sc_p07_swell", "rt_sy_sc_d08_fx", "rt_sy_mt_hat"] {
+        let t = trig(sound, [110.0], 0.225, 28)
+        let full = retake.engine.Kit.play(kit, t)
+        assert_healthy(full, 0.0001)
+        t.max_frames = 3803
+        assert_prefix_bit_identical(full, retake.engine.Kit.play(kit, t), t.max_frames)
+    }
+}
+
+test "study design hybrid adds one finite transient and leaves the body untouched" {
+    let kit = WithBuiltins.for_sounds(EmptyKit {}, ["rt_hy_mt_clap"])
+    assert kit.techno_bank.is_some()
+    let t = trig("rt_hy_mt_clap", [], 0.012, 42)
+    let wet = retake.engine.Kit.play(kit, t)
+    let .Some(raw) = design.patch(t.sound) else { assert false; return }
+    let layer_end = (design.macros(t, raw).layer_time * RATE).ceil().to_u64()
+    assert layer_end > 0 && layer_end < wet.frames()
+    t.sound = "rt_sy_mt_clap"
+    let dry = retake.engine.Kit.play(kit, t)
+    assert_healthy(wet, 0.001)
+    assert wet.frames() == dry.frames()
+    let different = false
+    for i in 0..wet.samples.len() {
+        if i >= 2 * layer_end { assert wet.samples[i] == dry.samples[i] }
+        else if wet.samples[i] != dry.samples[i] { different = true }
+    }
+    assert different
+    t.sound = "rt_hy_mt_clap"
+    t.controls = [retake.engine.ControlLane { name: "cc", cc: .Some(16), times: [0.0], values: [0.0] }]
+    assert_bit_identical(dry, retake.engine.Kit.play(kit, t))
+}
+
+test "study design short keys and per-key velocities preserve clean note boundaries" {
+    let t = trig("rt_sy_mt_arp", [220.0, 330.0, 440.0], 0.019, 22)
+    t.velocities = [120, 47, 21]
+    let chord = play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    assert_healthy(chord, 0.001)
+    assert chord.samples[0] == 0.0
+    assert chord.samples[chord.samples.len()-1].abs() < 0.0001
+    t.max_frames = 1101
+    assert_prefix_bit_identical(chord, play_builtin(t) ?? retake.engine.Sound.new(0.0), 1101)
+    t.max_frames = 0
+    t.velocities = [21, 47, 120]
+    let swapped = play_builtin(t) ?? retake.engine.Sound.new(0.0)
+    assert swapped.samples[501] != chord.samples[501]
+}
+
+test "study design recorded velocity and expression are independent" {
+    for name in ["rt_sy_mt_arp", "rt_sy_mt_kick", "rt_sy_sc_p07_swell"] {
+        let t = trig(name, [261.62], 0.16, 8)
+        t.velocities = [38]
+        let soft = play_builtin(t) ?? retake.engine.Sound.new(0.0)
+        t.velocities = [118]
+        let strong = play_builtin(t) ?? retake.engine.Sound.new(0.0)
+        assert strong.samples[501] != soft.samples[501]
+        t.controls = [retake.engine.ControlLane { name: "cc", cc: .Some(75), times: [0.0], values: [0.85] }]
+        let long = play_builtin(t) ?? retake.engine.Sound.new(0.0)
+        assert long.frames() > strong.frames()
+    }
+}

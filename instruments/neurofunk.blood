@@ -1,0 +1,58 @@
+namespace retake.instruments.neurofunk
+
+/// Keep every key, velocity and round-robin zone for each requested donor.
+/// Synths use no bank. A hybrid and its fallback share the same files.
+fn required_samples(sounds: [str]) -> Vec<str> {
+    let names: Vec<str> = []
+    for id in sounds {
+        if !id.starts_with("rt_nf_") && !id.starts_with("rt_hy_nf_") { continue }
+        if id.starts_with("rt_hy_") && retake.instruments.design.patch(id).is_none() { continue }
+        let keys = retake.engine.study_zone_keys(retake.engine.design_source(id))
+        for key in move keys {
+            if !names.contains(key) { names.push(move key) }
+        }
+    }
+    names
+}
+
+/// Render and prepare binaries both live in build/work/<song>/.
+pub fn load(sounds: [str]) -> Option<retake.instruments.sampler.Bank> needs { std.sys.Fs, std.sys.Process } fails { retake.song.SongError } {
+    let names = required_samples(sounds)
+    if names.is_empty() { return .None }
+    let path = try { std.sys.Process.self_path()? } catch {
+        _ => { fail retake.song.problem("assets/suno", "", "cannot locate the Neurofunk bank") }
+    }
+    let root = path.clone()
+    for _ in 0..4 { root = retake.song.parent_folder(root, std.path.host_flavor()) }
+    let dir = std.path.join(root, "assets/suno/presets/04_neurofunk_172")
+    let bank = retake.instruments.sampler.Bank.new()
+    for name in names {
+        let sample = retake.instruments.sampler.load(retake.engine.study_zone_path(dir, name))?
+        bank.insert(name, move sample)
+    }
+    .Some(move bank)
+}
+
+pub fn play(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> retake.engine.Sound {
+    if t.sound == "rt_nf_piston_kick" { return strike(t, bank, "kick") }
+    if t.sound == "rt_nf_rivet_snare" { return strike(t, bank, "snare") }
+    if t.sound == "rt_nf_alloy_snap" { return strike(t, bank, "rim") }
+    if t.sound == "rt_nf_arc_hat" { return strike(t, bank, "hat") }
+    if t.sound == "rt_nf_relay_tick" { return strike(t, bank, "tick") }
+    if t.sound == "rt_nf_coil_bass" { return voice(t, bank, [27, 39, 40], "coil") }
+    if t.sound == "rt_nf_vacuum_bass" { return voice(t, bank, [27, 39], "duck") }
+    if t.sound == "rt_nf_rotor_reese" { return voice(t, bank, [27, 28], "reese") }
+    if t.sound == "rt_nf_clutch_growl" { return voice(t, bank, [27, 39], "growl") }
+    if t.sound == "rt_nf_notch_bass" { return voice(t, bank, [27], "notch") }
+    if t.sound == "rt_nf_prism_stab" { return voice(t, bank, [58, 59, 65], "stab") }
+    if t.sound == "rt_nf_laser_reply" { return voice(t, bank, [67, 70], "zap") }
+    retake.engine.Sound.new(0.0)
+}
+
+priv fn strike(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, id: str) -> retake.engine.Sound {
+    retake.instruments.breakbeat.strike(t, bank, id, 1.0) ?? retake.engine.Sound.new(0.0)
+}
+
+priv fn voice(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, roots: [u64], prefix: str) -> retake.engine.Sound {
+    retake.instruments.study_voice.play(t, bank, roots, prefix)
+}

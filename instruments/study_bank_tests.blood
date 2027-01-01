@@ -1,0 +1,21 @@
+namespace retake.instruments
+
+test "study disk banks load only the sample and hybrid donor zones" {
+    let pure = ["rt_sy_th_cay_snap", "rt_sy_nf_piston_kick", "rt_sy_nf_prism_stab"]
+    assert tropical.required_samples(pure).is_empty()
+    assert neurofunk.required_samples(pure).is_empty()
+    let absent = ["rt_th_missing", "rt_nf_missing", "rt_hy_th_tide_kick", "rt_hy_nf_arc_hat"]
+    assert tropical.required_samples(absent).is_empty()
+    assert neurofunk.required_samples(absent).is_empty()
+    let both = ["rt_hy_th_cay_snap", "rt_th_cay_snap", "rt_sy_th_shell_hat", "rt_hy_nf_prism_stab", "rt_nf_relay_tick"]
+    assert tropical.required_samples(both) == ["snap_0", "snap_1"]
+    assert neurofunk.required_samples(both) == ["stab58", "stab59", "stab65", "tick_0", "tick_1"]
+    assert tropical.required_samples(["rt_th_lagoon_bass"]) == ["b36", "b38", "b40", "s36", "s38", "s40"]
+}
+
+test "study disk banks retain every registered sample and round robin" {
+    let sources: Vec<str> = []
+    for d in move retake.engine.study_designs() { sources.push("rt_${d.id}") }
+    assert tropical.required_samples(sources.view_of()).len() == 24
+    assert neurofunk.required_samples(sources.view_of()).len() == 25
+}

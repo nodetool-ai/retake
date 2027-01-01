@@ -1,0 +1,49 @@
+namespace retake.instruments.collection
+
+pub struct Library {
+    pub patches: Vec<retake.engine.StudyPreset>,
+    pub samples: retake.instruments.sampler.Bank,
+}
+
+/// Only read the requested instruments, so songs can be shared with a subset of the bank.
+pub fn load(sounds: [str]) -> Option<Library> needs { std.sys.Fs, std.sys.Process } fails { retake.song.SongError } {
+    let used = false
+    for s in sounds { if s.starts_with("rt_sc_") || s.starts_with("rt_hy_sc_") { used = true; break } }
+    if !used { return .None }
+    let path = try { std.sys.Process.self_path()? } catch {
+        _ => { fail retake.song.problem("assets/suno", "", "cannot locate the study presets") }
+    }
+    let root = path.clone()
+    for _ in 0..4 { root = retake.song.parent_folder(root, std.path.host_flavor()) }
+    let dir = std.path.join(root, "assets/suno/presets/collection")
+    let bank = retake.instruments.sampler.Bank.new()
+    let patches: Vec<retake.engine.StudyPreset> = []
+    for p in move retake.engine.study_presets() {
+        let sound = "rt_${p.id}"
+        let requested = false
+        for s in sounds { if s == sound || s == "rt_hy_${p.id}" { requested = true; break } }
+        if !requested { continue }
+        for midi in p.roots {
+            let key = "${sound}_${midi}"
+            let sample = retake.instruments.sampler.load(std.path.join(dir, "${key}.wav"))?
+            bank.insert(key, move sample)
+        }
+        patches.push(move p)
+    }
+    .Some(Library { patches, samples: move bank })
+}
+
+pub fn play(t: retake.engine.Trigger, lib: Library) -> retake.engine.Sound {
+    for p in lib.patches {
+        if t.sound != "rt_${p.id}" { continue }
+        if p.roots[0] == 0 {
+            // A tap and a held key must have the same duration for the live one-shot probe.
+            let hit = retake.engine.Trigger { gate: 0.01, hz: [], velocities: [], ..t.clone() }
+            return retake.instruments.sampler.play_bank(hit, lib.samples, "${t.sound}_0", retake.instruments.sampler.Patch {
+                track_pitch: false, one_shot_full: true, attack: 0.0005, release: 0.004, output_gain: 1.0,
+            })
+        }
+        return retake.instruments.study_voice.play(t, lib.samples, p.roots.view_of(), "${t.sound}_")
+    }
+    retake.engine.Sound.new(0.0)
+}

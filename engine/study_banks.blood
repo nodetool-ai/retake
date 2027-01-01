@@ -1,0 +1,49 @@
+namespace retake.engine
+
+/// Shared by the selective sample loaders and prepared-key cache. Preserve
+/// velocity layers, sustained articulations and alternating hits together.
+pub fn study_zone_keys(source: str) -> Vec<str> {
+    if source.starts_with("rt_sc_") {
+        for p in move study_presets() {
+            if source == "rt_${p.id}" { return ["${source}_${key}" for key in p.roots] }
+        }
+        return []
+    }
+    match source {
+        "rt_th_tide_kick" => ["kick_0", "kick_1"],
+        "rt_th_cay_snap" => ["snap_0", "snap_1"],
+        "rt_th_shell_hat" => ["hat_0", "hat_1"],
+        "rt_th_palm_shaker" => ["shaker_0", "shaker_1"],
+        "rt_th_lagoon_bass" => ["b36", "b38", "b40", "s36", "s38", "s40"],
+        "rt_th_coral_pluck" => ["p69", "p71", "p74", "p76", "p78", "p79", "p81"],
+        "rt_th_atoll_chords" => ["c48", "c50", "c52"],
+        "rt_nf_piston_kick" => ["kick_0", "kick_1"],
+        "rt_nf_rivet_snare" => ["snare_0", "snare_1"],
+        "rt_nf_alloy_snap" => ["rim_0", "rim_1"],
+        "rt_nf_arc_hat" => ["hat_0", "hat_1"],
+        "rt_nf_relay_tick" => ["tick_0", "tick_1"],
+        "rt_nf_coil_bass" => ["coil27", "coil39", "coil40"],
+        "rt_nf_vacuum_bass" => ["duck27", "duck39"],
+        "rt_nf_rotor_reese" => ["reese27", "reese28"],
+        "rt_nf_clutch_growl" => ["growl27", "growl39"],
+        "rt_nf_notch_bass" => ["notch27"],
+        "rt_nf_prism_stab" => ["stab58", "stab59", "stab65"],
+        "rt_nf_laser_reply" => ["zap67", "zap70"],
+        _ => [],
+    }
+}
+
+pub fn study_zone_path(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(dir, "${name}.wav")
+    if !retake.song.file_exists(path) {
+        let upper = std.path.join(dir, "${name}.WAV")
+        if retake.song.file_exists(upper) { return upper }
+    }
+    path
+}
+
+pub fn is_study_sound(id: str) -> bool {
+    let s = design_source(id)
+    s.starts_with("rt_mt_") || s.starts_with("rt_brk_") || s.starts_with("rt_th_")
+        || s.starts_with("rt_nf_") || s.starts_with("rt_sc_")
+}

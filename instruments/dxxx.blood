@@ -401,12 +401,7 @@ priv fn quantize_ym3012(x: f64) -> f64 {
     if x < 0.0 { -res } else { res }
 }
 
-/// Renders one note (or chord) through the 6-operator DXXX FM engine.
-pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
-    let alg = algorithm_spec(p.algorithm)
-    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
-    let n_voices = pitches.len()
-
+priv fn carrier_info(p: Patch, alg: AlgSpec) -> (u64, f64) {
     // Estimate release tail from slowest carrier R4 (capped to 2.5 s for crisp takes)
     let slowest_r4: i64 = 99
     let num_carriers: u64 = 0
@@ -417,16 +412,53 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
         }
     }
     let est_rel = std.f64.clamp(0.0006 * std.f64.exp2((99.0 - slowest_r4.to_f64()) * 0.168) * 3.0, 0.04, 2.5)
-    let out = retake.engine.Sound.new_capped(t.gate + est_rel + 0.02, t.max_frames)
-    let n_frames = out.frames()
-    let norm_scale = 0.175 / (std.num.max(num_carriers, 1u64).to_f64()).sqrt()
-    let chord_norm = 1.0 / (n_voices.to_f64()).sqrt()
+    (num_carriers, est_rel)
+}
 
+/// Post-key-up length at 48 kHz, including the desktop renderer's margin.
+pub fn tail_frames(p: Patch) -> u64 {
+    ((carrier_info(p, algorithm_spec(p.algorithm)).1 + 0.02) * retake.instruments.RATE).round().to_u64()
+}
+
+/// One reusable, six-operator voice. The patch and its routing stay fixed across notes.
+pub struct Live {
+    patch: Patch,
+    alg: AlgSpec,
+    num_carriers: u64,
+    release: f64,
+    norm_scale: f64,
+    fb_scale: f64,
+    pms: f64,
+    lfo_hz: f64,
+    lfo_delay_sec: f64,
+    lfo_pmd: f64,
+    lfo_amd: f64,
+    dac_alpha: f64,
+    phases: [f64; 6] = [0.0; 6],
+    freqs: [f64; 6] = [0.0; 6],
+    static_lvl: [f64; 6] = [0.0; 6],
+    envs: [DxEnv; 6] = [DxEnv {}; 6],
+    fb1: f64 = 0.0,
+    fb2: f64 = 0.0,
+    dac_lp: f64 = 0.0,
+    lfo_phase: f64 = 0.0,
+    base_hz: f64 = 0.0,
+    pan_l: f64 = 1.0,
+    pan_r: f64 = 1.0,
+    gain_out: f64 = 0.0,
+    tape: bool = false,
+    dc_l: retake.instruments.DcBlocker = retake.instruments.DcBlocker {},
+    dc_r: retake.instruments.DcBlocker = retake.instruments.DcBlocker {},
+}
+
+pub fn Live.new(p: Patch) -> Live {
+    let alg = algorithm_spec(p.algorithm)
+    let (num_carriers, release) = carrier_info(p, alg)
+    let norm_scale = 0.175 / (std.num.max(num_carriers, 1u64).to_f64()).sqrt()
     let fb_table: [f64; 8] = [0.0, 0.0078125, 0.015625, 0.03125, 0.0625, 0.125, 0.205, 0.265]
     let fb_scale = fb_table[std.num.clamp(p.feedback, 0, 7).to_u64()]
     let pms_tbl: [f64; 8] = [0.0, 0.10, 0.22, 0.38, 0.62, 1.05, 1.85, 3.60]
     let pms = pms_tbl[std.num.clamp(p.lfo_pms, 0, 7).to_u64()]
-    let ams_tbl: [f64; 4] = [0.0, 0.35, 0.70, 1.0]
     let lfo_hz = if p.lfo_speed <= 0 { 0.062 } else { 0.062 * std.f64.pow(790.0, p.lfo_speed.to_f64() / 99.0) }
     let lfo_delay_sec = p.lfo_delay.to_f64() * 0.03
     let lfo_pmd = p.lfo_pmd.to_f64() / 99.0
@@ -438,145 +470,183 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
     } else {
         1.0
     }
-    let transpose_semi = (p.transpose - 24).to_f64()
+    Live {
+        patch: p, alg, num_carriers, release, norm_scale, fb_scale, pms,
+        lfo_hz, lfo_delay_sec, lfo_pmd, lfo_amd, dac_alpha,
+    }
+}
 
-    for k in 0..n_voices {
-        let rng = retake.engine.Rng.new(retake.instruments.mix_seed(t.seed, k + 1))
-        let midi_f = retake.instruments.hz_to_midi(pitches[k])
-        let midi_i = std.num.clamp(midi_f.round().to_i64(), 0, 127)
-        let base_hz = retake.instruments.midi_to_hz(midi_f + transpose_semi)
+/// Tape Keys adds a DC blocker after the 12-bit converter.
+pub fn Live.new_tape() -> Live {
+    let s = Live.new(tape_keys())
+    s.tape = true
+    s
+}
 
-        let phases: [f64; 6] = [0.0; 6]
-        let freqs: [f64; 6] = [440.0; 6]
-        let static_lvl: [f64; 6] = [0.0; 6]
-        let envs: [DxEnv; 6] = [
-            DxEnv.new(p.ops[0], midi_i), DxEnv.new(p.ops[1], midi_i),
-            DxEnv.new(p.ops[2], midi_i), DxEnv.new(p.ops[3], midi_i),
-            DxEnv.new(p.ops[4], midi_i), DxEnv.new(p.ops[5], midi_i),
-        ]
-        for op in 0..6u64 {
-            phases[op] = if p.osc_key_sync { 0.0 } else { rng.unit() }
-            freqs[op] = op_frequency(base_hz, p.ops[op])
-            let base_int = level_to_internal(p.ops[op].level)
-            let kls = kls_offset(midi_i, p.ops[op])
-            let vel = velocity_offset(t.gain, p.ops[op].vel_sens)
-            static_lvl[op] = std.f64.clamp(base_int + kls + vel, 0.0, 4095.0)
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    s.strike(hz, velocity, seed, 0, 1)
+}
+
+priv fn Live.strike(mut s: Live, hz: f64, velocity: f64, seed: u64, k: u64, n_voices: u64) {
+    let rng = retake.engine.Rng.new(retake.instruments.mix_seed(seed, k + 1))
+    let midi_f = retake.instruments.hz_to_midi(hz)
+    let midi_i = std.num.clamp(midi_f.round().to_i64(), 0, 127)
+    s.base_hz = retake.instruments.midi_to_hz(midi_f + (s.patch.transpose - 24).to_f64())
+    for op in 0..6u64 {
+        let operator = s.patch.ops[op]
+        s.envs[op] = DxEnv.new(operator, midi_i)
+        s.phases[op] = if s.patch.osc_key_sync { 0.0 } else { rng.unit() }
+        s.freqs[op] = op_frequency(s.base_hz, operator)
+        let base_int = level_to_internal(operator.level)
+        let kls = kls_offset(midi_i, operator)
+        let vel = velocity_offset(velocity, operator.vel_sens)
+        s.static_lvl[op] = std.f64.clamp(base_int + kls + vel, 0.0, 4095.0)
+    }
+    s.fb1 = 0.0
+    s.fb2 = 0.0
+    s.dac_lp = 0.0
+    s.lfo_phase = 0.0
+    if s.tape {
+        s.dc_l = retake.instruments.DcBlocker.new(24.0)
+        s.dc_r = retake.instruments.DcBlocker.new(24.0)
+    }
+    let chord_norm = 1.0 / (n_voices.to_f64()).sqrt()
+    s.gain_out = chord_norm * s.patch.output_gain * velocity
+    // Slight stereo spread across voices in a chord
+    let pan = if n_voices > 1 {
+        ((k.to_f64() / (n_voices - 1).to_f64()) * 2.0 - 1.0) * 0.28
+    } else {
+        0.0
+    }
+    let ang = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
+    s.pan_l = ang.cos() * 1.41421356
+    s.pan_r = ang.sin() * 1.41421356
+}
+
+/// Advance one 48 kHz frame. Gate is in seconds, bend spans ±2 semitones.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    let frame = s.render_frame(age, gate, bend)
+    if s.tape {
+        let l = s.dc_l.process(frame.0.to_f64())
+        let r = s.dc_r.process(frame.1.to_f64())
+        return (l.to_f32(), r.to_f32())
+    }
+    (frame.0, frame.1)
+}
+
+// Keep trace data alongside the audio for the desktop renderer.
+priv fn Live.render_frame(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32, f64, f64, f64) {
+    let sec = age.to_f64() * retake.instruments.INV_RATE
+    let gate_open = sec < gate
+    let ams_tbl: [f64; 4] = [0.0, 0.35, 0.70, 1.0]
+    let op_out: [f64; 6] = [0.0; 6]
+    s.lfo_phase = retake.instruments.wrap_phase(s.lfo_phase + s.lfo_hz * retake.instruments.INV_RATE)
+    let lfo_ramp = if s.lfo_delay_sec > 0.001 { std.f64.clamp(sec / s.lfo_delay_sec, 0.0, 1.0) } else { 1.0 }
+    let lfo_val = (retake.instruments.TAU * s.lfo_phase).sin() * lfo_ramp
+    let pitch_mul = if s.lfo_pmd > 0.001 && s.pms > 0.001 {
+        std.f64.exp2((lfo_val * s.pms * s.lfo_pmd) / 12.0)
+    } else {
+        1.0
+    }
+    if bend != 0.0 { pitch_mul *= std.f64.exp2(bend / 6.0) }
+    let lfo_uni = 0.5 * (1.0 - lfo_val)
+
+    let carrier_sum: f64 = 0.0
+    let carrier_env: f64 = 0.0
+    let mod_index_trace: f64 = 0.0
+
+    // Evaluate OP6 (5) down to OP1 (0)
+    let op_idx: u64 = 6
+    while op_idx > 0 {
+        op_idx -= 1
+        let op_p = s.patch.ops[op_idx]
+        let eg_lvl = s.envs[op_idx].tick(gate_open)
+        let is_car = (s.alg.carrier_mask & (1u64 << op_idx)) != 0
+
+        if !op_p.enabled || op_p.level == 0 {
+            op_out[op_idx] = 0.0
+            continue
         }
-
-        let op_out: [f64; 6] = [0.0; 6]
-        let fb1: f64 = 0.0
-        let fb2: f64 = 0.0
-        let dac_lp: f64 = 0.0
-        let lfo_phase: f64 = 0.0
-        // Slight stereo spread across voices in a chord
-        let pan = if n_voices > 1 {
-            ((k.to_f64() / (n_voices - 1).to_f64()) * 2.0 - 1.0) * 0.28
+        let tot_int = s.static_lvl[op_idx] - (4064.0 - eg_lvl)
+        let am_att = if op_p.ams > 0 && s.lfo_amd > 0.001 {
+            lfo_uni * s.lfo_amd * ams_tbl[std.num.clamp(op_p.ams, 0, 3).to_u64()] * 1800.0
         } else {
             0.0
         }
-        let ang = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
-        let pan_l = ang.cos() * 1.41421356
-        let pan_r = ang.sin() * 1.41421356
+        let gain = internal_to_linear(tot_int - am_att)
 
+        let freq = if op_p.fixed { s.freqs[op_idx] } else { s.freqs[op_idx] * pitch_mul }
+        let dt = std.f64.clamp(freq * retake.instruments.INV_RATE, 0.0, 0.49)
+        s.phases[op_idx] = retake.instruments.wrap_phase(s.phases[op_idx] + dt)
+
+        let mod_cyc: f64 = 0.0
+        let mm = s.alg.mod_mask[op_idx]
+        if mm != 0 {
+            for src in (op_idx + 1)..6u64 {
+                if (mm & (1u64 << src)) != 0 {
+                    mod_cyc += op_out[src] * 1.55
+                }
+            }
+        }
+        if op_idx == s.alg.fb_dest && s.fb_scale > 0.0 {
+            mod_cyc += 0.5 * (s.fb1 + s.fb2) * s.fb_scale
+        }
+
+        let eff_p = s.phases[op_idx] + mod_cyc
+        let raw_sin = (retake.instruments.TAU * eff_p).sin()
+        let sin_v = if s.patch.dac_mode == 0 { (raw_sin * 8191.0).round() / 8191.0 } else { raw_sin }
+        let samp = sin_v * gain
+        op_out[op_idx] = samp
+
+        if is_car {
+            carrier_sum += samp
+            carrier_env += gain
+        } else {
+            mod_index_trace += gain
+        }
+    }
+
+    s.fb2 = s.fb1
+    s.fb1 = retake.instruments.flush_denormal(op_out[s.alg.fb_src])
+
+    let raw_out = carrier_sum * s.norm_scale
+    let shaped = if s.patch.dac_mode == 0 {
+        let q = quantize_ym3012(raw_out)
+        s.dac_lp = retake.instruments.flush_denormal(s.dac_lp + s.dac_alpha * (q - s.dac_lp))
+        s.dac_lp
+    } else if s.patch.dac_mode == 1 {
+        s.dac_lp = retake.instruments.flush_denormal(s.dac_lp + s.dac_alpha * (raw_out - s.dac_lp))
+        s.dac_lp
+    } else {
+        raw_out
+    }
+
+    let yl = retake.instruments.soft_knee_limit(shaped * s.pan_l * s.gain_out, 0.45, 0.62)
+    let yr = retake.instruments.soft_knee_limit(shaped * s.pan_r * s.gain_out, 0.45, 0.62)
+    (yl.to_f32(), yr.to_f32(), s.base_hz * pitch_mul, carrier_env, mod_index_trace)
+}
+
+/// Renders one note (or chord) through the 6-operator DXXX FM engine.
+pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    let s = Live.new(p)
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_voices = pitches.len()
+    let out = retake.engine.Sound.new_capped(t.gate + s.release + 0.02, t.max_frames)
+    let n_frames = out.frames()
+    for k in 0..n_voices {
+        s.strike(pitches[k], t.gain, t.seed, k, n_voices)
         for i in 0..n_frames {
-            let s = i.to_f64() * retake.instruments.INV_RATE
-            let gate_open = s < t.gate
-
-            lfo_phase = retake.instruments.wrap_phase(lfo_phase + lfo_hz * retake.instruments.INV_RATE)
-            let lfo_ramp = if lfo_delay_sec > 0.001 { std.f64.clamp(s / lfo_delay_sec, 0.0, 1.0) } else { 1.0 }
-            let lfo_val = (retake.instruments.TAU * lfo_phase).sin() * lfo_ramp
-            let pitch_mul = if lfo_pmd > 0.001 && pms > 0.001 {
-                std.f64.exp2((lfo_val * pms * lfo_pmd) / 12.0)
-            } else {
-                1.0
-            }
-            let lfo_uni = 0.5 * (1.0 - lfo_val)
-
-            let carrier_sum: f64 = 0.0
-            let carrier_env: f64 = 0.0
-            let mod_index_trace: f64 = 0.0
-
-            // Evaluate OP6 (5) down to OP1 (0)
-            let op_idx: u64 = 6
-            while op_idx > 0 {
-                op_idx -= 1
-                let op_p = p.ops[op_idx]
-                let eg_lvl = envs[op_idx].tick(gate_open)
-                let is_car = (alg.carrier_mask & (1u64 << op_idx)) != 0
-
-                if !op_p.enabled || op_p.level == 0 {
-                    op_out[op_idx] = 0.0
-                    continue
-                }
-                let tot_int = static_lvl[op_idx] - (4064.0 - eg_lvl)
-                let am_att = if op_p.ams > 0 && lfo_amd > 0.001 {
-                    lfo_uni * lfo_amd * ams_tbl[std.num.clamp(op_p.ams, 0, 3).to_u64()] * 1800.0
-                } else {
-                    0.0
-                }
-                let gain = internal_to_linear(tot_int - am_att)
-
-                let freq = if op_p.fixed { freqs[op_idx] } else { freqs[op_idx] * pitch_mul }
-                let dt = std.f64.clamp(freq * retake.instruments.INV_RATE, 0.0, 0.49)
-                phases[op_idx] = retake.instruments.wrap_phase(phases[op_idx] + dt)
-
-                let mod_cyc: f64 = 0.0
-                let mm = alg.mod_mask[op_idx]
-                if mm != 0 {
-                    for src in (op_idx + 1)..6u64 {
-                        if (mm & (1u64 << src)) != 0 {
-                            mod_cyc += op_out[src] * 1.55
-                        }
-                    }
-                }
-                if op_idx == alg.fb_dest && fb_scale > 0.0 {
-                    mod_cyc += 0.5 * (fb1 + fb2) * fb_scale
-                }
-
-                let eff_p = phases[op_idx] + mod_cyc
-                let raw_sin = (retake.instruments.TAU * eff_p).sin()
-                let sin_v = if p.dac_mode == 0 { (raw_sin * 8191.0).round() / 8191.0 } else { raw_sin }
-                let samp = sin_v * gain
-                op_out[op_idx] = samp
-
-                if is_car {
-                    carrier_sum += samp
-                    carrier_env += gain
-                } else {
-                    mod_index_trace += gain
-                }
-            }
-
-            fb2 = fb1
-            fb1 = retake.instruments.flush_denormal(op_out[alg.fb_src])
-
-            let raw_out = carrier_sum * norm_scale
-            let shaped = if p.dac_mode == 0 {
-                let q = quantize_ym3012(raw_out)
-                dac_lp = retake.instruments.flush_denormal(dac_lp + dac_alpha * (q - dac_lp))
-                dac_lp
-            } else if p.dac_mode == 1 {
-                dac_lp = retake.instruments.flush_denormal(dac_lp + dac_alpha * (raw_out - dac_lp))
-                dac_lp
-            } else {
-                raw_out
-            }
-
-            let gain_out = chord_norm * p.output_gain * t.gain
-            let yl = retake.instruments.soft_knee_limit(shaped * pan_l * gain_out, 0.45, 0.62)
-            let yr = retake.instruments.soft_knee_limit(shaped * pan_r * gain_out, 0.45, 0.62)
+            let (l, r, eff_hz, carrier_env, mod_index_trace) = s.render_frame(i, t.gate, 0.0)
             let idx = i * 2
-            out.samples[idx] = out.samples[idx] + yl.to_f32()
-            out.samples[idx + 1] = out.samples[idx + 1] + yr.to_f32()
-
-            let eff_hz = base_hz * pitch_mul
+            out.samples[idx] = out.samples[idx] + l
+            out.samples[idx + 1] = out.samples[idx + 1] + r
             if n_voices == 1 {
                 out.trace("pitch", "Hz", i, eff_hz)
             } else {
                 out.trace_note(k, "pitch", "Hz", i, eff_hz)
             }
             if k == 0 {
-                let lvl = std.f64.clamp(carrier_env / (std.num.max(num_carriers, 1u64).to_f64()) * t.gain, 0.0, 1.0)
+                let lvl = std.f64.clamp(carrier_env / (std.num.max(s.num_carriers, 1u64).to_f64()) * t.gain, 0.0, 1.0)
                 out.trace("level", "", i, lvl)
                 out.trace("fm_index", "", i, mod_index_trace)
             }

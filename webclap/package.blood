@@ -1,6 +1,6 @@
 Package {
     name: "retake.webclap"
-    version: "0.2.0"
+    version: "0.3.0"
     deps: [
         Dep { name: "retake.physical" }, Dep { name: "retake.engine" },
         Dep { name: "retake.instruments" }, Dep { name: "retake.song" },

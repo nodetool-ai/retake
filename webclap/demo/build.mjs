@@ -11,7 +11,7 @@ const plugin = readFileSync(new URL("Retake.wclap", output));
 const source = readFileSync(new URL("Retake-source.zip", output));
 
 // Build the selector from the actual factory, including the host-facing plugin IDs.
-const families = {
+const physical = {
   "Piano & brass": { "grand-piano": 4, trumpet: 4, "french-horn": 4, trombone: 3, tuba: 2 },
   Strings: { violin: 4, cello: 3, "double-bass": 2 },
   "Winds & voice": {
@@ -24,15 +24,62 @@ const families = {
   },
   Percussion: { marimba: 4, glockenspiel: 5, taiko: 2, gong: 2, "singing-bowl": 4, handpan: 3 },
 };
+const families = {
+  ...physical,
+  Bass: { moogx: 2, sh101: 2, tb303: 2, ms20: 2, bl1: 2, "bass-808": 2 },
+  Synths: { prophetx: 4, junox: 4, fablesynth: 4, obxa: 4, jupiter8: 4, odyssey: 4 },
+  Keys: { dxxx: 4, hammondx: 4, choirx: 4, grainy: 4, solina: 4, sampler: 4 },
+};
+// Only these instruments have a recording in the listening room.
+const recorded = new Set([
+  ...Object.values(physical).flatMap(Object.keys),
+  "moogx", "prophetx", "junox", "dxxx", "hammondx", "fablesynth", "choirx", "grainy", "drumx",
+]);
+
+// Keep the pad order in sync with the kit's C3–B3 map in Blood.
+const padNames = {
+  bd: "Kick", kick: "Kick", bass: "Kick", bd_sub: "Sub kick", bd_punchy: "Punch",
+  sd: "Snare", snare: "Snare", ghost: "Ghost", cp: "Clap", hc: "Clap", clap: "Clap",
+  ch: "Closed hat", hat: "Closed hat", oh: "Open hat", hat_open: "Open hat",
+  cy: "Cymbal", cb: "Cowbell", cr: "Crash", crash: "Crash", rd: "Ride", rs: "Rim", rim: "Rim",
+  tom: "Tom", tom_low: "Low tom", tom_mid: "Mid tom", tom_high: "High tom",
+  metal: "Metal", guiro: "Güiro", cabasa: "Cabasa", hat_tick: "Tick", hat_silk: "Silk",
+  kick_knock: "Knock kick", kick_club: "Club kick", kick_felt: "Felt kick", kick_crush: "Crush kick",
+  snare_break: "Break snare", snare_stack: "Stack snare", clap_pop: "Pop clap", clap_trap: "Trap clap",
+  hat_trap: "Closed hat", hat_trap_open: "Open hat", hat_shaker: "Shaker",
+};
+const kits = new Map();
+const kitSource = readFileSync(new URL("../kits.blood", import.meta.url), "utf8");
+for (const [, slug, row] of kitSource.matchAll(/"kit_([a-z0-9]+)"\s*=>\s*\[([^\]]+)\]/g)) {
+  const pads = Array.from(row.matchAll(/"rt_([a-z0-9_]+)"/g), ([, hit], i) => {
+    // Machine-specific voices use a prefix, e.g. 808_bd or sdsv_tom_high.
+    const name = padNames[hit] ?? padNames[hit.slice(hit.indexOf("_") + 1)];
+    if (!name) throw new Error(`Missing pad label for ${hit}`);
+    return { name, note: 48 + i };
+  });
+  if (pads.length !== 12) throw new Error(`Invalid pad count for ${slug}`);
+  // Modern has four additional voices on the General MIDI keys below C3.
+  if (slug === "modern") pads.push(
+    { name: "Trap kick", note: 41 },
+    { name: "Dust snare", note: 40 },
+    { name: "Future kick", note: 43 },
+    { name: "Future snare", note: 47 },
+  );
+  kits.set(slug, pads);
+}
 const host = ClapHost.of(new WebAssembly.Module(plugin));
 const choices = host.plugins.map((id) => {
   const instance = host.another(id);
   const name = instance.descriptor.name.replace(/^Retake /, "");
   instance.destroy();
   const slug = id.split(".").at(-1);
-  const family = Object.keys(families).find((key) => Object.hasOwn(families[key], slug));
+  const pads = kits.get(slug);
+  const family = pads
+    ? "Drums"
+    : Object.keys(families).find((key) => Object.hasOwn(families[key], slug));
   if (!family) throw new Error(`Missing demo register for ${id}`);
-  return { name, id, family, octave: families[family][slug] };
+  const clip = recorded.has(slug) ? slug.replaceAll("-", "_") : undefined;
+  return { name, id, family, octave: pads ? 3 : families[family][slug], pads, clip };
 });
 host.destroy();
 

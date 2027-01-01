@@ -1,0 +1,369 @@
+namespace retake.instruments
+
+priv fn design_key(name: str, hz: f64, gate: f64) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: name.clone(), hz: [hz], velocities: [127], gate, from_hz: 0.0,
+        beat: 0.5, gain: 0.7, seed: 42, vowel: "",
+    }
+}
+
+priv fn design_render(t: retake.engine.Trigger) -> retake.engine.Sound {
+    let .Some(out) = play_builtin(t) else { assert false; return retake.engine.Sound.new(0.0) }
+    out
+}
+
+priv fn design_value(s: retake.engine.Sound, name: str, key: Option<u64>, ms: u64) -> f64 {
+    for tr in s.traces {
+        if tr.name == name && tr.chord_note == key {
+            assert tr.frames[ms].to_u64() == ms * 48
+            return tr.values[ms].to_f64()
+        }
+    }
+    assert false
+    0.0
+}
+
+@derive(Copy, std.Eq)
+priv enum DesignChannel { Left, Mid, Side }
+
+/// Hann-windowed energy in one narrow frequency bin.
+/// Check the oscillator output independently of pitch metadata.
+priv fn design_bin(s: retake.engine.Sound, hz: f64, start: u64, n: u64, channel: DesignChannel = .Left) -> f64 {
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    for i in 0..n {
+        let phase = std.f64.TAU * i.to_f64()
+        let a = phase * hz / 48000.0
+        let j = 2 * (start + i)
+        let sample = s.samples[j].to_f64()
+        if channel == .Side { sample = 0.5 * (sample - s.samples[j + 1].to_f64()) }
+        if channel == .Mid { sample = 0.5 * (sample + s.samples[j + 1].to_f64()) }
+        let x = sample * (1.0 - (phase / n.to_f64()).cos())
+        re += x * a.cos()
+        im += x * a.sin()
+    }
+    re * re + im * im
+}
+
+test "study bass centering removes stereo sub energy and leaves the mono sum intact" {
+    let t = design_key("probe", 40.0, 0.36)
+    let p = design.Patch {
+        model: .Tone, gain: 0.25, hz: 40.0, sustain: 1.0, width: 1.0, stack: 0.7,
+    }
+    let wide = design.synth(t, p)
+    p.side_cut = 132.0
+    let centered = design.synth(t, p)
+    for i in 0..wide.frames() {
+        let a = wide.samples[2 * i] + wide.samples[2 * i + 1]
+        let b = centered.samples[2 * i] + centered.samples[2 * i + 1]
+        assert (a - b).abs() < 0.000001
+    }
+    // Measure after the filter has settled. The second harmonic should
+    // narrow while an upper harmonic retains its stereo image.
+    let low = design_bin(wide, 80.0, 4800, 12000, .Side)
+    let high = design_bin(wide, 280.0, 4800, 12000, .Side)
+    assert low > 1.0 && high > 1.0
+    assert design_bin(centered, 80.0, 4800, 12000, .Side) < 0.04 * low
+    assert design_bin(centered, 280.0, 4800, 12000, .Side) > 0.92 * high
+}
+
+test "study balanced unison retains the central fundamental throughout the beat cycle" {
+    let t = design_key("probe", 1000.0, 0.65)
+    // Prime at position zero is a pure sine. Disable filtering and extra
+    // oscillators so any loss of center energy must come from the stack.
+    let p = fablesynth.Patch {
+        osc_a: fablesynth.OscPatch {
+            table: fablesynth.TABLE_PRIME, pos: 0.0, level: 0.62, detune: 0.9, spread: 0.85,
+        },
+        filter1: fablesynth.FilterPatch { on: false },
+        env1: fablesynth.EnvPatch { a: 0.001, s: 1.0, r: 0.02 },
+    }
+    let solo = fablesynth.play(t, p)
+    let power = design_bin(solo, 1000.0, 4800, 480, .Mid)
+    assert power > 1.0
+    for voices in [3i64, 7] {
+        p.osc_a.unison = voices
+        p.osc_a.center = 1.5
+        // The pairs are in quadrature with the center, so they cannot
+        // cancel its power share after the stack is normalized.
+        let floor = power * 2.25 / (2.25 + (voices - 1).to_f64())
+        for seed in [42u64, 193] {
+            t.seed = seed
+            let stack = fablesynth.play(t, p)
+            let peak: f64 = 0.0
+            for block in 5..60u64 {
+                let mid = design_bin(stack, 1000.0, 480 * block, 480, .Mid)
+                assert mid > floor * 0.95
+                peak = std.f64.max(peak, mid)
+            }
+            assert peak > floor * 1.3
+        }
+    }
+}
+
+test "study presence shelf decays on low bass notes even at the shortest release" {
+    let t = design_key("rt_sy_nf_coil_bass", midi_to_hz(27.0), 0.007)
+    t.controls = [retake.engine.ControlLane {
+        name: "time", cc: .Some(75), times: [0.0], values: [0.0],
+    }]
+    let full = design_render(t)
+    let n = full.samples.len()
+    assert full.samples[n - 1].abs() < 0.00001
+    assert full.samples[n - 2].abs() < 0.00001
+    // Cap the buffer in the middle of the taper. Its start must remain
+    // relative to the original release, even when the host only needs part.
+    t.max_frames = full.frames() - 72
+    let clipped = design_render(t)
+    assert_prefix_bit_identical(full, clipped, t.max_frames)
+}
+
+test "study sweep time stretches the filter trajectory and ends cleanly at both extremes" {
+    for name in ["rt_sy_sc_d05_fx", "rt_sy_sc_d08_fx"] {
+        let t = design_key(name, 220.0, 0.016)
+        let neutral = design_render(t)
+        let cutoff = design_value(neutral, "cutoff", .None, 80)
+        assert (cutoff - design_value(neutral, "cutoff", .None, 0)).abs() > 100.0
+        for value in [0.0f64, 1.0] {
+            t.controls = [retake.engine.ControlLane {
+                name: "time", cc: .Some(75), times: [0.0], values: [value],
+            }]
+            let sweep = design_render(t)
+            let ratio = if value == 0.0 { 0.125f64 } else { 8.0 }
+            assert (sweep.frames().to_f64() - neutral.frames().to_f64() * ratio).abs() < 5.0
+            let ms = (80.0 * ratio).to_u64()
+            assert (design_value(sweep, "cutoff", .None, ms) - cutoff).abs() < 0.01
+            let n = sweep.samples.len()
+            assert sweep.samples[n - 1].abs() < 0.0001 && sweep.samples[n - 2].abs() < 0.0001
+        }
+    }
+}
+
+test "study sweep modulation produces pitched sidebands and filters before the final fade" {
+    let t = design_key("probe", 440.0, 0.01)
+    let p = design.Patch {
+        model: .Sweep, hz: 3000.0, gain: 0.4, drive: 0.6, index: 0.5,
+        attack: 0.01, hold: 0.15, decay: 0.025, fall: 4.0, length: 0.24,
+    }
+    let pure = design.synth(t, p)
+    p.shimmer = 1.2
+    p.spacing = 0.1
+    p.curve = 2.0
+    let modulated = design.synth(t, p)
+    assert design_value(modulated, "level", .None, 5) < design_value(pure, "level", .None, 5)
+    for hz in [2700.0f64, 3300.0] {
+        let power = design_bin(modulated, hz, 960, 4800)
+        assert power > 1.0 && power > 100.0 * design_bin(pure, hz, 960, 4800)
+    }
+    p.lowpass = 1300.0
+    let dark = design.synth(t, p)
+    assert design_bin(dark, 3000.0, 960, 4800) < 0.1 * design_bin(modulated, 3000.0, 960, 4800)
+    assert dark.samples[dark.samples.len()-1].abs() < 0.000001
+    t.max_frames = 1728
+    assert_prefix_bit_identical(dark, design.synth(t, p), t.max_frames)
+}
+
+test "study tone tines maintain fractional phase and fold out above the audio band" {
+    let p = design.Patch {
+        model: .Tone, gain: 0.4, drive: 0.3, hz: 1000.0,
+        tine: 0.8, cutoff: 16000.0, fall: 4.0, sustain: 1.0,
+    }
+    let t = design_key("probe", 1000.0, 0.3)
+    let note = design.synth(t, p)
+    // Resetting each tine when the fundamental wraps would turn both into
+    // exact harmonics at 4 and 7 kHz and add a jump on every cycle.
+    assert design_bin(note, 4009.0, 960, 12000) > 100.0 * design_bin(note, 4000.0, 960, 12000)
+    assert design_bin(note, 7021.0, 960, 12000) > 100.0 * design_bin(note, 7000.0, 960, 12000)
+    t.hz = [6000.0]
+    p.fourth = 0.5
+    let treble = design.synth(t, p)
+    p.tine = 0.0
+    p.fourth = 0.0
+    let plain = design.synth(t, p)
+    assert_bit_identical(treble, plain)
+}
+
+test "study touch changes soft spectra and preserves velocity gain and full strikes" {
+    for model in [design.Model.Noise, design.Model.Sweep, design.Model.Tone] {
+        let t = design_key("probe", 140.0, 0.1)
+        t.gain = 1.0
+        let p = design.Patch {
+            model, gain: 0.25, hz: 140.0, index: 0.35, dust: 0.8, cutoff: 3600.0, decay: 0.035,
+        }
+        let full = design.synth(t, p)
+        p.touch = 0.2
+        assert_bit_identical(full, design.synth(t, p))
+        t.gain = 0.25
+        t.velocities = [32]
+        let accented = design.synth(t, p)
+        p.touch = 1.0
+        let soft = design.synth(t, p)
+        assert design_value(accented, "cutoff", .None, 6) > design_value(soft, "cutoff", .None, 6)
+        assert design_value(accented, "level", .None, 6) == design_value(soft, "level", .None, 6)
+        p.touch = 0.0
+        let quiet = design.synth(t, p)
+        for i in 0..full.samples.len() { assert quiet.samples[i] == 0.25 * full.samples[i] }
+    }
+}
+
+test "study alternate strike polarity affects only the recorded layer" {
+    let p = design.Patch {
+        model: .Noise, gain: 0.15, layer: 0.6, layer_time: 0.02, alt_gain: -1.0, duck: 0.35,
+    }
+    let sample = retake.engine.Sound.new(0.06)
+    sample.set(48, 0.12, -0.07)
+    let t = design_key("probe", 440.0, 0.08)
+    let a = design.synth(t, p)
+    let b = design.synth(t, p)
+    let c = design.synth(t, p)
+    design.finish(mut a, p, .Some(sample.clone()), breakbeat.strike_variant(42))
+    design.finish(mut b, p, .Some(sample.clone()), breakbeat.strike_variant(43))
+    design.finish(mut c, p, .Some(retake.engine.Sound.new(0.06)))
+    assert (a.samples[96] - b.samples[96]).abs() > 0.05
+    for i in 0..a.samples.len() {
+        assert (a.samples[i] + b.samples[i] - 2.0 * c.samples[i]).abs() < 0.000001
+        if i >= 1920 { assert a.samples[i] == b.samples[i] }
+    }
+}
+
+test "study pitch sweeps settle and the first reflection preserves mono and preview timing" {
+    let t = design_key("probe", 440.0, 0.18)
+    let patch = design.Patch {
+        model: .Tone, gain: 0.14, scoop: -1.0, fall: 0.058,
+        attack: 0.006, reflection: 0.025, room: 0.42,
+    }
+    let wet = design.synth(t, patch)
+    assert design_value(wet, "pitch", .None, 1) < 420.0
+    assert (design_value(wet, "pitch", .None, 65) - 440.0).abs() < 0.01
+    t.max_frames = 2563
+    assert_prefix_bit_identical(wet, design.synth(t, patch), t.max_frames)
+    t.max_frames = 0
+    patch.room = 0.0
+    let dry = design.synth(t, patch)
+    let side = 0.0f64
+    for i in 0..wet.frames() {
+        let l = wet.samples[i*2] - dry.samples[i*2]
+        let r = wet.samples[i*2+1] - dry.samples[i*2+1]
+        if i < 1200 { assert l == 0.0 && r == 0.0 }
+        assert (l + r).abs() < 0.000001
+        side += (l - r).abs().to_f64()
+    }
+    assert side > 1.0
+    assert wet.samples[wet.samples.len() - 1].abs() < 0.00001
+}
+
+test "study mod wheel and pitch bend track recorded changes on both oscillator engines" {
+    for name in ["rt_sy_mt_bass", "rt_sy_sc_p07_swell"] {
+        let t = design_key(name, 220.0, 0.54)
+        let plain = design_render(t)
+        t.controls = [retake.engine.ControlLane {
+            name: "pitch_bend", cc: .None, times: [0.0, 0.08, 0.16], values: [0.0, 0.0, 1.0],
+        }]
+        let bent = design_render(t)
+        for i in 0..2 * 3600u64 { assert bent.samples[i] == plain.samples[i] }
+        let target = 220.0 * std.f64.exp2(2.0 / 12.0)
+        assert (design_value(bent, "pitch", .None, 230) - target).abs() < 1.0
+        assert design_bin(bent, target, 9600, 14400) > 8.0 * design_bin(bent, 220.0, 9600, 14400)
+        t.controls = [retake.engine.ControlLane {
+            name: "mod", cc: .Some(1), times: [0.0, 0.08, 0.16], values: [0.0, 0.0, 1.0],
+        }]
+        let bright = design_render(t)
+        for i in 0..2 * 3600u64 { assert bright.samples[i] == plain.samples[i] }
+        assert design_value(bright, "cutoff", .None, 240) > 1.3 * design_value(plain, "cutoff", .None, 240)
+        assert bright.samples[24001] != plain.samples[24001]
+    }
+}
+
+test "study chords glide only the root and retain per-key curves without extra silence" {
+    for name in ["rt_sy_mt_arp", "rt_sy_sc_p07_keys"] {
+        let t = design_key(name, 220.0, 0.52)
+        t.from_hz = 110.0
+        t.controls = [retake.engine.ControlLane {
+            name: "pitch_bend", cc: .None, times: [0.0, 0.3, 0.4], values: [0.0, 0.0, -1.0],
+        }]
+        let solo = design_render(t)
+        t.hz = [220.0, 330.0]
+        t.velocities = [127, 51]
+        let chord = design_render(t)
+        assert chord.frames() == solo.frames()
+        assert (design_value(chord, "pitch", .Some(0), 0) - 110.0).abs() < 4.0
+        assert (design_value(chord, "pitch", .Some(0), 290) - 220.0).abs() < 6.0
+        assert (design_value(chord, "pitch", .Some(1), 0) - 330.0).abs() < 1.0
+        assert (design_value(chord, "pitch", .Some(1), 450) - 330.0 * std.f64.exp2(-2.0 / 12.0)).abs() < 1.0
+        for k in 0..2u64 {
+            assert design_value(chord, "level", .Some(k), 20) > 0.0
+            assert design_value(chord, "cutoff", .Some(k), 20) > 0.0
+        }
+        t.max_frames = 1703
+        let prefix = design_render(t)
+        assert_prefix_bit_identical(chord, prefix, t.max_frames)
+    }
+}
+
+test "study Atoll voices single keys once and preserves explicit chords" {
+    for root in [130.8128f64, 146.8324, 164.8138] {
+        let t = design_key("rt_sy_th_atoll_chords", root, 0.12)
+        let voiced = design_render(t)
+        let minor = root > 160.0
+        let upper = if minor { 15.0 } else { 16.0 }
+        t.hz = [root, root * std.f64.exp2(7.0 / 12.0), root * std.f64.exp2(upper / 12.0)]
+        t.velocities = [110, 117, if minor { 62 } else { 97 }]
+        let explicit = design_render(t)
+        assert_bit_identical(voiced, explicit)
+        t.hz = [root, root * 2.0]
+        t.velocities = [111, 63]
+        let octave = design_render(t)
+        let count: u64 = 0
+        for tr in octave.traces { if tr.name == "pitch" { count += 1 } }
+        assert count == 2
+        assert (design_value(octave, "pitch", .Some(1), 50) - root * 2.0).abs() < 0.01
+    }
+}
+
+test "study minimum-time clavinet taps finish the transient without changing capped attacks" {
+    for gate in [0.002f64, 0.007, 0.017] {
+        let t = design_key("rt_hy_brk_clav", 261.625565, gate)
+        t.controls = [
+            retake.engine.ControlLane { name: "time", cc: .Some(75), times: [0.0], values: [0.0] },
+            retake.engine.ControlLane { name: "layer", cc: .Some(16), times: [0.0], values: [1.0] },
+        ]
+        let full = design_render(t)
+        let n = full.samples.len()
+        assert full.samples[n - 1].abs() < 0.0001
+        assert full.samples[n - 2].abs() < 0.0001
+        t.max_frames = 541
+        let short = design_render(t)
+        assert_prefix_bit_identical(full, short, t.max_frames)
+        t.sound = "rt_sy_brk_clav"
+        let dry = design_render(t)
+        assert short.samples[803] != dry.samples[803]
+    }
+}
+
+test "study mono bass resets phase across repeated sixteenths and fades the previous voice" {
+    let loaded = retake.song.parse_song("song.json", r#"{
+      "format": 1, "name": "phase", "engine_version": "0.1.0", "tempo": 120, "beats_per_bar": 4,
+      "sections": [{ "name": "one", "bars": 1 }],
+      "lanes": [{ "id": "bass", "name": "Bass", "sounds": ["rt_sy_mt_bass"] }],
+      "patterns": [{ "name": "b", "lane": "bass", "bars": 1, "notes": [
+        { "at": "1.1.1", "len": 4, "pitch": "A1" },
+        { "at": "1.1.2", "len": 4, "pitch": "A1" },
+        { "at": "1.1.3", "len": 4, "pitch": "A1" },
+        { "at": "1.1.4", "len": 4, "pitch": "A1" }
+      ] }],
+      "arrangement": [{ "pattern": "b", "bar": 1 }]
+    }"#)?
+    let kit = WithBuiltins.for_sounds(EmptyKit {}, ["rt_sy_mt_bass"])
+    let infos = retake.engine.Kit.sounds(kit)
+    let sources: Vec<str> = []
+    for _ in 0..infos.len() { sources.push("") }
+    let hits = retake.engine.plan(loaded, infos, sources)?
+    assert hits.len() == 4 && hits[0].mono
+    let lane = retake.engine.render_lane_rings(kit, hits, "bass", 48000)
+    // At 120 BPM the interval is 6000 frames. After the engine's 3 ms
+    // crossfade, each fresh strike should be identical despite new seeds.
+    for k in 1..4u64 {
+        assert lane.notes[k - 1].frames == 6144
+        let start = 2 * k * 6000
+        for i in 288..12000u64 { assert lane.audio[start + i] == lane.audio[i] }
+    }
+}

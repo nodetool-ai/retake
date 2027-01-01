@@ -1,6 +1,6 @@
 // The regular Blood build links the full catalog. Each individual export
 // overrides just these two symbols at link time with a one-entry catalog.
-#if defined(__wasm32__)
+#if defined(__wasm32__) || defined(RETAKE_CLAP_NATIVE)
 #include "catalog.h"
 
 static const char *const features[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT,
@@ -12,12 +12,12 @@ static const char *const features[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT,
       .id = "ai.nodetool.retake." ID,                                                              \
       .name = "Retake " NAME,                                                                      \
       .vendor = "Retake",                                                                          \
-      .version = "0.2.0",                                                                          \
-      .description = "Retake physical model",                                                      \
+      .version = "0.3.0",                                                                          \
+      .description = "Retake instrument",                                                          \
       .features = features},                                                                       \
      SOUND},
 
-#ifdef RETAKE_SINGLE
+#if defined(RETAKE_SINGLE) || defined(RETAKE_CATALOG_FILE)
 #define DEFAULT_CATALOG
 #else
 #define DEFAULT_CATALOG __attribute__((weak))
@@ -26,6 +26,8 @@ static const char *const features[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT,
 DEFAULT_CATALOG const model_t retake_models[] = {
 #ifdef RETAKE_SINGLE
     RETAKE_SINGLE
+#elif defined(RETAKE_CATALOG_FILE)
+#include RETAKE_CATALOG_FILE
 #else
 #include "models.inc"
 #endif

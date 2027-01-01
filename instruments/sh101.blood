@@ -959,25 +959,34 @@ priv fn copy_traces(src: retake.engine.Sound, mut dst: retake.engine.Sound) {
     }
 }
 
-/// Full component-model render of the Roland SH-101 returning both unprocessed `raw`
-/// hardware audio (1.0 raw unit = `NOMINAL_AUDIO_VOLTS` = 2.0 V) and Retake `hosted`
-/// audio with limiter stats, solver stats, and per-block provenance tags.
-pub fn render_model(
-    t: retake.engine.Trigger,
-    p: Sh101Patch,
-    profile: retake.instruments.circuit.ModelProfile,
-) -> retake.instruments.circuit.CircuitOutput {
-    let rel_sec = if p.vca_mode == 1 {
+priv fn release_seconds(p: Sh101Patch) -> f64 {
+    if p.vca_mode == 1 {
         0.04
     } else {
         std.f64.min(slider_to_decay_sec(p.env_r), 3.0)
     }
-    let raw = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
-    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
-    // SH-101 is a classic monophonic synthesizer (uses primary pitch if chord passed).
-    let target_hz = pitches[0]
+}
+
+/// Release length at 48 kHz including the line output settling time.
+pub fn tail_frames(p: Sh101Patch) -> u64 {
+    ((release_seconds(p) + 0.02) * retake.instruments.RATE).round().to_u64()
+}
+
+priv struct Voice {
+    target_midi: f64, cur_midi: f64, glide_coeff: f64,
+    pitch_cal_cents: f64, pw_cal: f64, cut_cal_semi: f64, vca_trim: f64,
+    range_semi: f64, base_cut_oct: f64, vco_mod_semi: f64, v_t: f64,
+    vco: Sh101Cem3340Vco, mixer: Sh101SourceMixer, vcf: Sh101Ir3109Vcf,
+    env: Sh101Adsr, vca_gate: Sh101VcaGate, lfo: Sh101Lfo,
+    out_dc: retake.instruments.DcBlocker,
+}
+
+priv fn Voice.new(
+    p: Sh101Patch, profile: retake.instruments.circuit.ModelProfile,
+    target_hz: f64, from_hz: f64, seed: u64,
+) -> Voice {
     let target_midi = retake.instruments.hz_to_midi(target_hz)
-    let cur_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { target_midi }
+    let cur_midi = if from_hz > 0.0 { retake.instruments.hz_to_midi(from_hz) } else { target_midi }
 
     let tol_eff = std.f64.clamp(
         profile.tolerance_scale * (0.30 + 0.70 * std.f64.clamp(p.analog_age, 0.0, 1.0)),
@@ -998,21 +1007,21 @@ pub fn render_model(
     let base_cut_oct = std.f64.clamp(p.vcf_freq, 0.0, 1.0) * 10.0
     let init_cut_hz = 16.3516 * std.f64.exp2(std.f64.clamp(base_cut_oct + ((cur_midi - 60.0) * p.vcf_kybd + cut_cal_semi) / 12.0, -0.5, 10.5))
 
-    let vco = Sh101Cem3340Vco.new(eff_prof, t.seed, tol_eff)
+    let vco = Sh101Cem3340Vco.new(eff_prof, seed, tol_eff)
     let mixer = Sh101SourceMixer.new(eff_prof, tol_eff)
-    let vcf = Sh101Ir3109Vcf.new(eff_prof, t.seed, p.vcf_res, init_cut_hz)
+    let vcf = Sh101Ir3109Vcf.new(eff_prof, seed, p.vcf_res, init_cut_hz)
     let env = Sh101Adsr.new(p.env_a, p.env_d, p.env_s, p.env_r, env_scale)
     let vca_gate = Sh101VcaGate.new()
     let lfo = Sh101Lfo.new(
         p.lfo_rate,
         p.lfo_wave,
-        retake.instruments.circuit.noise_stream_seed(u, t.seed, STREAM_LFO_RAND),
+        retake.instruments.circuit.noise_stream_seed(u, seed, STREAM_LFO_RAND),
     )
     let out_dc = retake.instruments.DcBlocker.new(10.0)
 
     let glide_sec = if p.portamento > 0.002 {
         0.004 * std.f64.pow(240.0, std.f64.clamp(p.portamento, 0.0, 1.0))
-    } else if t.from_hz > 0.0 {
+    } else if from_hz > 0.0 {
         0.075
     } else {
         0.0
@@ -1026,54 +1035,110 @@ pub fn render_model(
     let vco_mod_semi = 7.0 * p.vco_mod * p.vco_mod
     let v_t = retake.instruments.circuit.thermal_voltage(profile.temp_kelvin)
 
+    Voice {
+        target_midi, cur_midi, glide_coeff, pitch_cal_cents, pw_cal, cut_cal_semi,
+        vca_trim, range_semi, base_cut_oct, vco_mod_semi, v_t,
+        vco, mixer, vcf, env, vca_gate, lfo, out_dc,
+    }
+}
+
+priv struct Frame {
+    raw: f64, pitch: f64, level: f64, cutoff: f64, pwm: f64,
+}
+
+priv fn Voice.step(mut v: Voice, p: Sh101Patch, i: u64, gate: f64, bend: f64) -> Frame {
+    let s = i.to_f64() * retake.instruments.INV_RATE
+    let gate_open = s < gate
+
+    v.cur_midi += v.glide_coeff * (v.target_midi - v.cur_midi)
+    let (lfo_val, lfo_edge) = v.lfo.tick()
+    let ext_retrig = (p.env_trig_mode == 1) && lfo_edge
+
+    let env_v = v.env.tick(gate_open, ext_retrig)
+    let gate_v = v.vca_gate.tick(gate_open)
+    let vca_ctrl = if p.vca_mode == 1 { gate_v } else { env_v }
+
+    // VCO pitch & PWM
+    let midi = v.cur_midi + 2.0 * std.f64.clamp(bend, -1.0, 1.0)
+    let eff_midi = midi + v.range_semi + lfo_val * v.vco_mod_semi + v.pitch_cal_cents / 100.0
+    let vco_hz = retake.instruments.midi_to_hz(std.f64.clamp(eff_midi, -12.0, 140.0))
+
+    let pwm_src = if p.vco_pw_mode == 0 {
+        0.5 * (lfo_val + 1.0) * p.vco_pw
+    } else if p.vco_pw_mode == 2 {
+        env_v * p.vco_pw
+    } else {
+        p.vco_pw
+    }
+    let pw = std.f64.clamp(0.50 - 0.445 * std.f64.clamp(pwm_src, 0.0, 1.0) + v.pw_cal, 0.05, 0.50)
+
+    // CEM3340 VCO + CD4013BE sub-oscillator + noise -> IC17 source mixer
+    let vco_out = v.vco.tick(vco_hz, pw, p.sub_mode)
+    let mix_v = v.mixer.process(vco_out, p.mix_pulse, p.mix_saw, p.mix_sub, p.mix_noise)
+
+    // IR3109 4-pole OTA VCF (exact 1 V/oct tracking when vcf_kybd == 1.0)
+    let kybd_oct = ((midi - 60.0) * std.f64.clamp(p.vcf_kybd, 0.0, 1.0) + v.cut_cal_semi) / 12.0
+    let env_oct = env_v * std.f64.clamp(p.vcf_env, 0.0, 1.0) * 8.0
+    let lfo_oct = lfo_val * std.f64.clamp(p.vcf_mod, 0.0, 1.0) * 4.0
+    let cutoff_hz = 16.3516 * std.f64.exp2(std.f64.clamp(v.base_cut_oct + kybd_oct + env_oct + lfo_oct, -0.5, 10.6))
+    let vcf_v = v.vcf.tick(mix_v, cutoff_hz)
+
+    // BA662A OTA VCA -> AC-coupled mono line out -> single Volts-to-sample boundary
+    let vca_v = ba662_vca_volts(vcf_v, vca_ctrl, v.v_t, v.vca_trim)
+    let line_v = v.out_dc.process(vca_v)
+    let raw_sample = line_v / NOMINAL_AUDIO_VOLTS
+    Frame { raw: raw_sample, pitch: vco_hz, level: vca_ctrl, cutoff: cutoff_hz, pwm: pw }
+}
+
+/// One retriggerable 48 kHz voice. The circuit and host stage own only fixed-size state.
+pub struct Live {
+    patch: Sh101Patch,
+    voice: Voice,
+    host: retake.instruments.circuit.HostStage,
+}
+
+pub fn Live.new(p: Sh101Patch) -> Live {
+    Live {
+        patch: p,
+        voice: Voice.new(p, sh101_default_profile(), 261.625565, 0.0, 0),
+        host: retake.instruments.circuit.HostStage.new(0.0),
+    }
+}
+
+/// Velocity maps to Trigger.gain. Supply the previous frequency to engage glide.
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64, from_hz: f64 = 0.0) {
+    s.voice = Voice.new(s.patch, sh101_default_profile(), hz, from_hz, seed)
+    s.host.gain = s.patch.output_gain * velocity
+}
+
+/// Age counts frames from onset. Gate is the key-up time in seconds (large
+/// while held). Normalized pitch bend spans two semitones in each direction.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    let frame = s.voice.step(s.patch, age, gate, bend)
+    s.host.tick(frame.raw, frame.raw)
+}
+
+/// Full component-model render of the Roland SH-101 returning both unprocessed `raw`
+/// hardware audio (1.0 raw unit = `NOMINAL_AUDIO_VOLTS` = 2.0 V) and Retake `hosted`
+/// audio with limiter stats, solver stats, and per-block provenance tags.
+pub fn render_model(
+    t: retake.engine.Trigger,
+    p: Sh101Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let raw = retake.engine.Sound.new_capped(t.gate + release_seconds(p) + 0.02, t.max_frames)
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    // SH-101 is a classic monophonic synthesizer (uses primary pitch if chord passed).
+    let voice = Voice.new(p, profile, pitches[0], t.from_hz, t.seed)
     let n_frames = raw.frames()
     for i in 0..n_frames {
-        let s = i.to_f64() * retake.instruments.INV_RATE
-        let gate_open = s < t.gate
-
-        cur_midi += glide_coeff * (target_midi - cur_midi)
-        let (lfo_val, lfo_edge) = lfo.tick()
-        let ext_retrig = (p.env_trig_mode == 1) && lfo_edge
-
-        let env_v = env.tick(gate_open, ext_retrig)
-        let gate_v = vca_gate.tick(gate_open)
-        let vca_ctrl = if p.vca_mode == 1 { gate_v } else { env_v }
-
-        // VCO pitch & PWM
-        let eff_midi = cur_midi + range_semi + lfo_val * vco_mod_semi + pitch_cal_cents / 100.0
-        let vco_hz = retake.instruments.midi_to_hz(std.f64.clamp(eff_midi, -12.0, 140.0))
-
-        let pwm_src = if p.vco_pw_mode == 0 {
-            0.5 * (lfo_val + 1.0) * p.vco_pw
-        } else if p.vco_pw_mode == 2 {
-            env_v * p.vco_pw
-        } else {
-            p.vco_pw
-        }
-        let pw = std.f64.clamp(0.50 - 0.445 * std.f64.clamp(pwm_src, 0.0, 1.0) + pw_cal, 0.05, 0.50)
-
-        // CEM3340 VCO + CD4013BE sub-oscillator + noise -> IC17 source mixer
-        let vco_out = vco.tick(vco_hz, pw, p.sub_mode)
-        let mix_v = mixer.process(vco_out, p.mix_pulse, p.mix_saw, p.mix_sub, p.mix_noise)
-
-        // IR3109 4-pole OTA VCF (exact 1 V/oct tracking when vcf_kybd == 1.0)
-        let kybd_oct = ((cur_midi - 60.0) * std.f64.clamp(p.vcf_kybd, 0.0, 1.0) + cut_cal_semi) / 12.0
-        let env_oct = env_v * std.f64.clamp(p.vcf_env, 0.0, 1.0) * 8.0
-        let lfo_oct = lfo_val * std.f64.clamp(p.vcf_mod, 0.0, 1.0) * 4.0
-        let cutoff_hz = 16.3516 * std.f64.exp2(std.f64.clamp(base_cut_oct + kybd_oct + env_oct + lfo_oct, -0.5, 10.6))
-        let vcf_v = vcf.tick(mix_v, cutoff_hz)
-
-        // BA662A OTA VCA -> AC-coupled mono line out -> single Volts-to-sample boundary
-        let vca_v = ba662_vca_volts(vcf_v, vca_ctrl, v_t, vca_trim)
-        let line_v = out_dc.process(vca_v)
-        let raw_sample = line_v / NOMINAL_AUDIO_VOLTS
-        raw.set(i, raw_sample, raw_sample)
-
-        raw.trace("pitch", "Hz", i, vco_hz)
-        raw.trace("level", "", i, vca_ctrl * t.gain)
-        raw.trace("cutoff", "Hz", i, cutoff_hz)
+        let frame = voice.step(p, i, t.gate, 0.0)
+        raw.set(i, frame.raw, frame.raw)
+        raw.trace("pitch", "Hz", i, frame.pitch)
+        raw.trace("level", "", i, frame.level * t.gain)
+        raw.trace("cutoff", "Hz", i, frame.cutoff)
         if p.mix_pulse > 0.01 {
-            raw.trace("pwm", "", i, pw)
+            raw.trace("pwm", "", i, frame.pwm)
         }
     }
 
@@ -1087,7 +1152,7 @@ pub fn render_model(
         raw,
         hosted,
         limiter: lim_stats,
-        solver: vcf.stats,
+        solver: voice.vcf.stats,
         profile,
         blocks: sh101_block_tags(),
         volts_per_unit: NOMINAL_AUDIO_VOLTS,

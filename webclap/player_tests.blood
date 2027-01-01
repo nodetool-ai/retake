@@ -1,7 +1,7 @@
 namespace retake.webclap
 
 test "WebCLAP rejects unavailable models and invalid sample rates" {
-    assert open(c"rt_kick",48000.0) == 0
+    assert open(c"rt_missing",48000.0) == 0
     assert open(c"rt_tuba",0.0) == 0
     assert open(c"rt_tuba",1000000.0) == 0
 }
@@ -103,5 +103,419 @@ test "WebCLAP resampling preserves timing across uneven block boundaries and res
         for sample in split { assert sample == 0.0 }
         close(a)
         close(b)
+    }
+}
+
+priv fn check_finite_peak(samples: [f32]) -> f64 {
+    let peak = 0.0
+    for sample in samples {
+        let v = sample.to_f64()
+        assert v.is_finite() && v.abs() <= 1.5
+        peak = std.f64.max(peak, v.abs())
+    }
+    peak
+}
+
+priv fn max_diff(a: [f32], b: [f32]) -> f64 {
+    assert a.len() == b.len()
+    let diff = 0.0
+    for i in 0..a.len() {
+        diff = std.f64.max(diff, (a[i].to_f64() - b[i].to_f64()).abs())
+    }
+    diff
+}
+
+priv fn assert_all_zero(samples: [f32]) {
+    for sample in samples { assert sample == 0.0 }
+}
+
+test "all 17 streaming synth families render audible stereo audio and release to silence" {
+    let attack = Vec.filled<f32>(8192, 0.0)
+    let tail = Vec.filled<f32>(1024, 0.0)
+    let quiet = Vec.filled<f32>(1024, 0.0)
+    for (name, key) in [
+        (c"rt_moog_bass", 36i32),
+        (c"rt_prophet_brass", 60i32),
+        (c"rt_juno_strings", 60i32),
+        (c"rt_epiano", 60i32),
+        (c"rt_keys_tape", 60i32),
+        (c"rt_organ_jazz", 60i32),
+        (c"rt_wt_crystal", 60i32),
+        (c"rt_choir_aah", 60i32),
+        (c"rt_strata_glass", 60i32),
+        (c"rt_bl1_acid_line", 36i32),
+        (c"rt_sh101_acid_bass", 36i32),
+        (c"rt_tb303_acid_squelch", 36i32),
+        (c"rt_ms20_korg35_scream_bass", 36i32),
+        (c"rt_obxa_jump_brass", 60i32),
+        (c"rt_jupiter8_lush_strings", 60i32),
+        (c"rt_solina_classic_ensemble_strings", 60i32),
+        (c"rt_odyssey_funk_4035_lead", 60i32),
+        (c"rt_bass_808", 36i32),
+    ] {
+        let h = open(name, 48000.0)
+        assert h != 0 && latency(h) == 0
+        event(h, 144, key, 0.85)
+        render(h, mut attack.items.slice_mut(0, attack.len()), 1.0)
+        let left_peak = 0.0
+        let right_peak = 0.0
+        for i in 0..(attack.len() / 2) {
+            let l = attack[2 * i].to_f64()
+            let r = attack[2 * i + 1].to_f64()
+            assert l.is_finite() && r.is_finite() && l.abs() <= 1.5 && r.abs() <= 1.5
+            left_peak = std.f64.max(left_peak, l.abs())
+            right_peak = std.f64.max(right_peak, r.abs())
+        }
+        assert left_peak > 0.001 && right_peak > 0.001
+
+        event(h, 128, key, 0.0)
+        render(h, mut tail.items.slice_mut(0, tail.len()), 1.0)
+        let _ = check_finite_peak(tail.view_of())
+        let silent = false
+        for _ in 0..128u64 {
+            render(h, mut attack.items.slice_mut(0, attack.len()), 1.0)
+            if check_finite_peak(attack.view_of()) == 0.0 { silent = true; break }
+        }
+        assert silent
+        render(h, mut quiet.items.slice_mut(0, quiet.len()), 1.0)
+        assert_all_zero(quiet.view_of())
+        close(h)
+    }
+}
+
+test "sustain and sostenuto pedals work on streaming synths and pitched KeyBank" {
+    for (name, tail_frames) in [
+        (c"rt_juno_strings", 33600u64),
+        (c"rt_epiano", 48000u64),
+        (c"rt_sampler_stretch", 7200u64),
+    ] {
+        let h = open(name, 48000.0)
+        assert h != 0 && latency(h) == 0
+
+        // Sustain (CC 64): key-up while down must match holding the key, then release on lift.
+        let held = Vec.filled<f32>(16384, 0.0)
+        let pedaled = Vec.filled<f32>(16384, 0.0)
+        let drain = Vec.filled<f32>(8192, 0.0)
+        event(h, 144, 60, 0.85)
+        render(h, mut held.items.slice_mut(0, 8192), 1.0)
+        event(h, 128, 60, 0.0)
+        render(h, mut held.items.slice_mut(8192, 16384), 1.0)
+        assert check_finite_peak(held.view_of()) > 0.001
+        let silent = false
+        for _ in 0..128u64 {
+            render(h, mut drain.items.slice_mut(0, drain.len()), 1.0)
+            if check_finite_peak(drain.view_of()) == 0.0 { silent = true; break }
+        }
+        assert silent
+
+        event(h, 176, 120, 0.0)
+        event(h, 144, 60, 0.85)
+        render(h, mut pedaled.items.slice_mut(0, 4096), 1.0)
+        event(h, 176, 64, 1.0)
+        event(h, 128, 60, 0.0)
+        render(h, mut pedaled.items.slice_mut(4096, 8192), 1.0)
+        event(h, 176, 64, 0.0)
+        render(h, mut pedaled.items.slice_mut(8192, 16384), 1.0)
+        for i in 0..held.len() { assert pedaled[i] == held[i] }
+        silent = false
+        for _ in 0..128u64 {
+            render(h, mut drain.items.slice_mut(0, drain.len()), 1.0)
+            if check_finite_peak(drain.view_of()) == 0.0 { silent = true; break }
+        }
+        assert silent
+
+        // Sostenuto (CC 66): catches notes already held, does not catch notes played afterward.
+        let wait_blocks = (tail_frames / 4096) + 2
+        let skip = Vec.filled<f32>(8192, 0.0)
+        let after_sost = Vec.filled<f32>(2048, 0.0)
+        let only_caught = Vec.filled<f32>(2048, 0.0)
+
+        event(h, 176, 120, 0.0)
+        event(h, 144, 60, 0.85)
+        render(h, mut skip.items.slice_mut(0, 2048), 1.0)
+        event(h, 176, 66, 1.0)
+        event(h, 128, 60, 0.0)
+        event(h, 144, 72, 0.85)
+        render(h, mut skip.items.slice_mut(0, 2048), 1.0)
+        event(h, 128, 72, 0.0)
+        for _ in 0..wait_blocks {
+            render(h, mut skip.items.slice_mut(0, skip.len()), 1.0)
+            let _ = check_finite_peak(skip.view_of())
+        }
+        render(h, mut after_sost.items.slice_mut(0, after_sost.len()), 1.0)
+        assert check_finite_peak(after_sost.view_of()) > 0.001
+        event(h, 176, 66, 0.0)
+        silent = false
+        for _ in 0..128u64 {
+            render(h, mut drain.items.slice_mut(0, drain.len()), 1.0)
+            if check_finite_peak(drain.view_of()) == 0.0 { silent = true; break }
+        }
+        assert silent
+
+        // Reference: only key 60 held for the exact same total duration (key 72 never played).
+        event(h, 176, 120, 0.0)
+        event(h, 144, 60, 0.85)
+        render(h, mut skip.items.slice_mut(0, 2048), 1.0)
+        render(h, mut skip.items.slice_mut(0, 2048), 1.0)
+        for _ in 0..wait_blocks {
+            render(h, mut skip.items.slice_mut(0, skip.len()), 1.0)
+        }
+        render(h, mut only_caught.items.slice_mut(0, only_caught.len()), 1.0)
+        for i in 0..after_sost.len() { assert after_sost[i] == only_caught[i] }
+        close(h)
+    }
+}
+
+test "pitch bend modulates streaming synths and pitched KeyBank but leaves drum kits unchanged" {
+    let plain = Vec.filled<f32>(8192, 0.0)
+    let bent_up = Vec.filled<f32>(8192, 0.0)
+    let bent_down = Vec.filled<f32>(8192, 0.0)
+
+    for (name, key) in [
+        (c"rt_moog_bass", 36i32),
+        (c"rt_sh101_acid_bass", 36i32),
+        (c"rt_sampler_stretch", 60i32),
+    ] {
+        let h = open(name, 48000.0)
+        assert h != 0
+        event(h, 144, key, 0.85)
+        render(h, mut plain.items.slice_mut(0, plain.len()), 1.0)
+        assert check_finite_peak(plain.view_of()) > 0.001
+
+        event(h, 176, 120, 0.0)
+        event(h, 224, 0, 1.0)
+        event(h, 144, key, 0.85)
+        render(h, mut bent_up.items.slice_mut(0, bent_up.len()), 1.0)
+        assert check_finite_peak(bent_up.view_of()) > 0.001
+        assert max_diff(plain.view_of(), bent_up.view_of()) > 0.01
+
+        event(h, 176, 120, 0.0)
+        event(h, 224, 0, -1.0)
+        event(h, 144, key, 0.85)
+        render(h, mut bent_down.items.slice_mut(0, bent_down.len()), 1.0)
+        assert check_finite_peak(bent_down.view_of()) > 0.001
+        assert max_diff(plain.view_of(), bent_down.view_of()) > 0.01
+        assert max_diff(bent_up.view_of(), bent_down.view_of()) > 0.01
+        close(h)
+    }
+
+    let kit = open(c"kit_tr808", 48000.0)
+    assert kit != 0
+    event(kit, 144, 36, 0.9)
+    render(kit, mut plain.items.slice_mut(0, plain.len()), 1.0)
+    assert check_finite_peak(plain.view_of()) > 0.001
+
+    event(kit, 176, 120, 0.0)
+    event(kit, 224, 0, 1.0)
+    event(kit, 144, 36, 0.9)
+    render(kit, mut bent_up.items.slice_mut(0, bent_up.len()), 1.0)
+    for i in 0..plain.len() { assert plain[i] == bent_up[i] }
+    close(kit)
+}
+
+test "retrigger and mono vs polyphonic voice allocation behave cleanly" {
+    let first = Vec.filled<f32>(4096, 0.0)
+    let retriggered = Vec.filled<f32>(4096, 0.0)
+
+    // Same-key retrigger on streaming synths and pitched KeyBank.
+    for (name, key) in [
+        (c"rt_moog_bass", 36i32),
+        (c"rt_epiano", 60i32),
+        (c"rt_sampler_stretch", 60i32),
+    ] {
+        let h = open(name, 48000.0)
+        assert h != 0
+        event(h, 144, key, 0.85)
+        render(h, mut first.items.slice_mut(0, first.len()), 1.0)
+        assert check_finite_peak(first.view_of()) > 0.001
+        event(h, 144, key, 0.85)
+        render(h, mut retriggered.items.slice_mut(0, retriggered.len()), 1.0)
+        assert check_finite_peak(retriggered.view_of()) > 0.001
+        event(h, 128, key, 0.0)
+        let drain = Vec.filled<f32>(8192, 0.0)
+        let silent = false
+        for _ in 0..128u64 {
+            render(h, mut drain.items.slice_mut(0, drain.len()), 1.0)
+            if check_finite_peak(drain.view_of()) == 0.0 { silent = true; break }
+        }
+        assert silent
+        close(h)
+    }
+
+    // Mono streaming synths fade out the prior note over 10 ms (480 frames).
+    let pre = Vec.filled<f32>(2048, 0.0)
+    let overlap = Vec.filled<f32>(1200, 0.0)
+    let post = Vec.filled<f32>(2048, 0.0)
+    for name in [c"rt_moog_bass", c"rt_sh101_acid_bass"] {
+        let h = open(name, 48000.0)
+        assert h != 0
+        event(h, 144, 36, 0.85)
+        render(h, mut pre.items.slice_mut(0, pre.len()), 1.0)
+        assert check_finite_peak(pre.view_of()) > 0.001
+        event(h, 144, 48, 0.85)
+        render(h, mut overlap.items.slice_mut(0, overlap.len()), 1.0)
+        assert check_finite_peak(overlap.view_of()) > 0.001
+        choke(h, 48)
+        render(h, mut post.items.slice_mut(0, post.len()), 1.0)
+        assert_all_zero(post.view_of())
+        close(h)
+    }
+
+    // Polyphonic streaming synths keep the first note sounding when the second is choked.
+    for name in [c"rt_epiano", c"rt_juno_strings"] {
+        let h = open(name, 48000.0)
+        assert h != 0
+        event(h, 144, 60, 0.85)
+        render(h, mut pre.items.slice_mut(0, pre.len()), 1.0)
+        assert check_finite_peak(pre.view_of()) > 0.001
+        event(h, 144, 67, 0.85)
+        render(h, mut overlap.items.slice_mut(0, overlap.len()), 1.0)
+        assert check_finite_peak(overlap.view_of()) > 0.001
+        choke(h, 67)
+        render(h, mut post.items.slice_mut(0, post.len()), 1.0)
+        assert check_finite_peak(post.view_of()) > 0.001
+        close(h)
+    }
+}
+
+test "one-shots ignore note-off and closed hat chokes open hat within 5 ms" {
+    let held = Vec.filled<f32>(16640, 0.0)
+    let released = Vec.filled<f32>(16640, 0.0)
+
+    for (name, key) in [
+        (c"kit_tr808", 36i32),
+        (c"kit_modern", 36i32),
+        (c"kit_sdsv", 48i32),
+        (c"rt_sampler_break", 60i32),
+    ] {
+        let h = open(name, 48000.0)
+        assert h != 0
+        event(h, 144, key, 0.9)
+        render(h, mut held.items.slice_mut(0, held.len()), 1.0)
+        assert check_finite_peak(held.view_of()) > 0.001
+
+        event(h, 176, 120, 0.0)
+        event(h, 144, key, 0.9)
+        render(h, mut released.items.slice_mut(0, 256), 1.0)
+        event(h, 128, key, 0.0)
+        render(h, mut released.items.slice_mut(256, released.len()), 1.0)
+        for i in 0..held.len() { assert held[i] == released[i] }
+        close(h)
+    }
+
+    // Open hat (46) rings on its own, but closed hat (42) fades it out over 5 ms (240 frames).
+    let kit = open(c"kit_tr808", 48000.0)
+    assert kit != 0
+    let intro = Vec.filled<f32>(1024, 0.0)
+    let fade = Vec.filled<f32>(600, 0.0)
+    let after = Vec.filled<f32>(2048, 0.0)
+
+    // Control: open hat alone is still ringing after 512 + 300 frames.
+    event(kit, 144, 46, 0.9)
+    render(kit, mut intro.items.slice_mut(0, intro.len()), 1.0)
+    render(kit, mut fade.items.slice_mut(0, fade.len()), 1.0)
+    render(kit, mut after.items.slice_mut(0, after.len()), 1.0)
+    assert check_finite_peak(after.view_of()) > 0.001
+
+    // Choke test: strike open hat, then closed hat, render past 240 frames, choke closed hat.
+    event(kit, 176, 120, 0.0)
+    event(kit, 144, 46, 0.9)
+    render(kit, mut intro.items.slice_mut(0, intro.len()), 1.0)
+    assert check_finite_peak(intro.view_of()) > 0.001
+    event(kit, 144, 42, 0.9)
+    render(kit, mut fade.items.slice_mut(0, fade.len()), 1.0)
+    assert check_finite_peak(fade.view_of()) > 0.001
+    choke(kit, 42)
+    render(kit, mut after.items.slice_mut(0, after.len()), 1.0)
+    assert_all_zero(after.view_of())
+    close(kit)
+}
+
+test "pitch and KeyBank transposition produce distinct audible output across keys" {
+    let keys = [36i32, 60i32, 64i32, 72i32]
+    for name in [c"rt_epiano", c"rt_moog_bass", c"rt_sampler_stretch"] {
+        let h = open(name, 48000.0)
+        assert h != 0
+        let renders: Vec<Vec<f32>> = []
+        for key in keys {
+            event(h, 176, 120, 0.0)
+            let buf = Vec.filled<f32>(8192, 0.0)
+            event(h, 144, key, 0.85)
+            render(h, mut buf.items.slice_mut(0, buf.len()), 1.0)
+            assert check_finite_peak(buf.view_of()) > 0.001
+            for prior in renders {
+                assert max_diff(prior.view_of(), buf.view_of()) > 0.01
+            }
+            renders.push(move buf)
+        }
+        close(h)
+    }
+}
+
+test "MIDI reset controllers CC 120, CC 123 and CC 121 clear voices and controller state" {
+    let clean = Vec.filled<f32>(4096, 0.0)
+    let active = Vec.filled<f32>(4096, 0.0)
+    let after = Vec.filled<f32>(4096, 0.0)
+
+    for name in [c"rt_juno_strings", c"rt_sampler_stretch"] {
+        let h = open(name, 48000.0)
+        assert h != 0
+
+        // Baseline unbent note for controller-reset comparison.
+        event(h, 144, 60, 0.85)
+        render(h, mut clean.items.slice_mut(0, clean.len()), 1.0)
+        assert check_finite_peak(clean.view_of()) > 0.001
+
+        // CC 120 (All Sound Off) and CC 123 (All Notes Off) silence immediately and reset controllers.
+        for cc in [120i32, 123i32] {
+            event(h, 176, 120, 0.0)
+            event(h, 176, 64, 1.0)
+            event(h, 224, 0, 1.0)
+            event(h, 144, 60, 0.85)
+            render(h, mut active.items.slice_mut(0, active.len()), 1.0)
+            assert check_finite_peak(active.view_of()) > 0.001
+
+            event(h, 176, cc, 0.0)
+            render(h, mut after.items.slice_mut(0, after.len()), 1.0)
+            assert_all_zero(after.view_of())
+
+            // Re-triggering afterward must be unbent and not held by stale sustain.
+            event(h, 144, 60, 0.85)
+            render(h, mut after.items.slice_mut(0, after.len()), 1.0)
+            for i in 0..clean.len() { assert after[i] == clean[i] }
+            event(h, 128, 60, 0.0)
+            let drain = Vec.filled<f32>(8192, 0.0)
+            let silent = false
+            for _ in 0..128u64 {
+                render(h, mut drain.items.slice_mut(0, drain.len()), 1.0)
+                if check_finite_peak(drain.view_of()) == 0.0 { silent = true; break }
+            }
+            assert silent
+        }
+
+        // CC 121 (Reset All Controllers) clears sustain, sostenuto and pitch bend so released notes stop.
+        event(h, 176, 120, 0.0)
+        event(h, 144, 60, 0.85)
+        render(h, mut active.items.slice_mut(0, 2048), 1.0)
+        event(h, 176, 66, 1.0)
+        event(h, 176, 64, 1.0)
+        event(h, 224, 0, 1.0)
+        event(h, 128, 60, 0.0)
+        render(h, mut active.items.slice_mut(0, 2048), 1.0)
+        assert check_finite_peak(active.items.slice(0, 2048)) > 0.001
+
+        event(h, 176, 121, 0.0)
+        let drain = Vec.filled<f32>(8192, 0.0)
+        let silent = false
+        for _ in 0..128u64 {
+            render(h, mut drain.items.slice_mut(0, drain.len()), 1.0)
+            if check_finite_peak(drain.view_of()) == 0.0 { silent = true; break }
+        }
+        assert silent
+
+        event(h, 144, 60, 0.85)
+        render(h, mut after.items.slice_mut(0, after.len()), 1.0)
+        for i in 0..clean.len() { assert after[i] == clean[i] }
+        close(h)
     }
 }

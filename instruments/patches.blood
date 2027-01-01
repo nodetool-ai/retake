@@ -1,0 +1,217 @@
+namespace retake.instruments
+
+// The offline renderer and the WebCLAP voice pools select the same factory
+// patches. Each lookup constructs only the requested instrument's settings.
+
+pub fn moogx_patch(sound: str) -> Option<moogx.Patch> {
+    match sound {
+        "rt_moog_bass" => .Some(moogx.funky_worm_bass()),
+        "rt_moog_growl" => .Some(moogx.cp3_overload_growl()),
+        "rt_moog_lead" => .Some(moogx.lucky_man_lead()),
+        _ => .None,
+    }
+}
+
+pub fn junox_patch(sound: str) -> Option<junox.Patch> {
+    match sound {
+        "rt_juno_sub" => .Some(junox.sub_bass()),
+        "rt_juno_strings" => .Some(junox.warm_strings()),
+        "rt_juno_pad" => .Some(junox.dreamy_pad()),
+        "rt_juno_pluck" => .Some(junox.synthwave_pluck()),
+        _ => .None,
+    }
+}
+
+pub fn prophetx_patch(sound: str) -> Option<prophetx.Patch> {
+    match sound {
+        "rt_prophet_brass" => .Some(prophetx.prophet_brass_78()),
+        "rt_prophet_sync" => .Some(prophetx.sync_lead()),
+        _ => .None,
+    }
+}
+
+pub fn sh101_patch(sound: str) -> Option<sh101.Sh101Patch> {
+    match sound {
+        "rt_sh101_acid_bass" => .Some(sh101.acid_bass()),
+        "rt_sh101_sub_lead" => .Some(sh101.sub_lead()),
+        "rt_sh101_electro_pluck" => .Some(sh101.electro_pluck()),
+        "rt_sh101_pwm_arp" => .Some(sh101.pwm_arp()),
+        "rt_sh101_self_osc_perc" => .Some(sh101.self_osc_perc()),
+        "rt_sh101_retro_square" => .Some(sh101.retro_square()),
+        "rt_sh101_lfo_sh_blip" => .Some(sh101.lfo_sh_blip()),
+        "rt_sh101_warm_mono_lead" => .Some(sh101.warm_mono_lead()),
+        _ => .None,
+    }
+}
+
+pub fn tb303_patch(sound: str) -> Option<tb303.Tb303Patch> {
+    match sound {
+        "rt_tb303_acid_squelch" => .Some(tb303.acid_squelch()),
+        "rt_tb303_accent_scream" => .Some(tb303.accent_scream()),
+        "rt_tb303_square_acid" => .Some(tb303.square_acid()),
+        "rt_tb303_deep_sub" => .Some(tb303.deep_sub_303()),
+        "rt_tb303_rubber_slide" => .Some(tb303.rubber_slide()),
+        "rt_tb303_resonant_chirp" => .Some(tb303.resonant_chirp()),
+        "rt_tb303_electro_pluck" => .Some(tb303.electro_pluck()),
+        _ => .None,
+    }
+}
+
+pub fn ms20_patch(sound: str) -> Option<ms20.Ms20Patch> {
+    match sound {
+        "rt_ms20_korg35_scream_bass" => .Some(ms20.korg35_scream_bass()),
+        "rt_ms20_korg35_industrial_lead" => .Some(ms20.korg35_industrial_lead()),
+        "rt_ms20_ota_rev2_warm_bass" => .Some(ms20.ota_rev2_warm_bass()),
+        "rt_ms20_ring_mod_clang" => .Some(ms20.ring_mod_clang()),
+        "rt_ms20_hpf_sub_kick" => .Some(ms20.hpf_sub_kick()),
+        "rt_ms20_self_osc_siren" => .Some(ms20.self_osc_siren()),
+        "rt_ms20_korg35_brass_stab" => .Some(ms20.korg35_brass_stab()),
+        "rt_ms20_ota_rev2_acid_lead" => .Some(ms20.ota_rev2_acid_lead()),
+        _ => .None,
+    }
+}
+
+pub fn obxa_patch(sound: str) -> Option<obxa.ObxaPatch> {
+    match sound {
+        "rt_obxa_jump_brass" => .Some(obxa.jump_brass()),
+        "rt_obxa_wide_2pole_pad" => .Some(obxa.wide_2pole_pad()),
+        "rt_obxa_sync_lead" => .Some(obxa.sync_lead()),
+        "rt_obxa_funk_4pole_bass" => .Some(obxa.funk_4pole_bass()),
+        "rt_obxa_poly_strings" => .Some(obxa.poly_strings()),
+        "rt_obxa_punchy_stab" => .Some(obxa.punchy_stab()),
+        "rt_obxa_xmod_bell" => .Some(obxa.xmod_bell()),
+        _ => .None,
+    }
+}
+
+pub fn jupiter8_patch(sound: str) -> Option<jupiter8.Jupiter8Patch> {
+    match sound {
+        "rt_jupiter8_lush_strings" => .Some(jupiter8.lush_jp8_strings()),
+        "rt_jupiter8_bright_arp_pluck" => .Some(jupiter8.bright_arp_pluck()),
+        "rt_jupiter8_xmod_bell_pad" => .Some(jupiter8.xmod_bell_pad()),
+        "rt_jupiter8_classic_brass" => .Some(jupiter8.classic_jp_brass()),
+        "rt_jupiter8_sync_poly_lead" => .Some(jupiter8.sync_poly_lead()),
+        "rt_jupiter8_warm_2pole_keys" => .Some(jupiter8.warm_2pole_keys()),
+        "rt_jupiter8_deep_bass" => .Some(jupiter8.deep_jp_bass()),
+        _ => .None,
+    }
+}
+
+pub fn solina_patch(sound: str) -> Option<solina.SolinaPatch> {
+    match sound {
+        "rt_solina_classic_ensemble_strings" => .Some(solina.classic_ensemble_strings()),
+        "rt_solina_violin_viola_swell" => .Some(solina.violin_viola_swell()),
+        "rt_solina_cello_contrabass" => .Some(solina.cello_contrabass()),
+        "rt_solina_brass_ensemble" => .Some(solina.brass_ensemble()),
+        "rt_solina_dry_formant_strings" => .Some(solina.dry_formant_strings()),
+        "rt_solina_deep_shimmer_pad" => .Some(solina.deep_shimmer_pad()),
+        "rt_solina_chamber_quartet" => .Some(solina.chamber_quartet()),
+        "rt_solina_space_choir_ensemble" => .Some(solina.space_choir_ensemble()),
+        _ => .None,
+    }
+}
+
+pub fn odyssey_patch(sound: str) -> Option<odyssey.OdysseyPatch> {
+    match sound {
+        "rt_odyssey_funk_4035_lead" => .Some(odyssey.funk_4035_lead()),
+        "rt_odyssey_whiteface_4023_bass" => .Some(odyssey.whiteface_4023_bass()),
+        "rt_odyssey_mk3_4075_sync" => .Some(odyssey.mk3_4075_sync()),
+        "rt_odyssey_ring_mod_sci_fi" => .Some(odyssey.ring_mod_sci_fi()),
+        "rt_odyssey_sh_stepped_arp" => .Some(odyssey.sh_stepped_arp()),
+        "rt_odyssey_duophonic_fifth" => .Some(odyssey.duophonic_fifth()),
+        "rt_odyssey_mk1_4023_brass" => .Some(odyssey.mk1_4023_brass()),
+        "rt_odyssey_mk3_4075_sub_drone" => .Some(odyssey.mk3_4075_sub_drone()),
+        _ => .None,
+    }
+}
+
+pub fn dxxx_patch(sound: str) -> Option<dxxx.Patch> {
+    match sound {
+        "rt_epiano" => .Some(dxxx.epiano1()),
+        "rt_fm_bell" => .Some(dxxx.tubular_bells()),
+        "rt_clav" => .Some(dxxx.clav1()),
+        _ => .None,
+    }
+}
+
+pub fn hammondx_patch(sound: str) -> Option<hammondx.Patch> {
+    match sound {
+        "rt_organ_jazz" => .Some(hammondx.jimmy_jazz()),
+        "rt_organ_full" => .Some(hammondx.full_organ()),
+        _ => .None,
+    }
+}
+
+pub fn choirx_patch(sound: str) -> Option<choirx.Patch> {
+    match sound {
+        "rt_choir_aah" => .Some(choirx.cathedral_satb_aah()),
+        "rt_choir_ooh" => .Some(choirx.nordic_ooh()),
+        _ => .None,
+    }
+}
+
+pub fn grainy_patch(sound: str) -> Option<grainy.Patch> {
+    match sound {
+        "rt_strata_horizon" => .Some(grainy.nordic_horizon()),
+        "rt_strata_glass" => .Some(grainy.glass_cathedral()),
+        _ => .None,
+    }
+}
+
+pub fn bl1_patch(sound: str) -> Option<bl1.Patch> {
+    match sound {
+        "rt_bl1_acid_line" => .Some(bl1.acid_line()),
+        "rt_bl1_rubber_sub" => .Some(bl1.rubber_sub()),
+        "rt_bl1_neon_squelch" => .Some(bl1.neon_squelch()),
+        "rt_bl1_deep_dub" => .Some(bl1.deep_dub()),
+        "rt_bl1_warehouse" => .Some(bl1.warehouse()),
+        "rt_bl1_roundhouse" => .Some(bl1.roundhouse()),
+        "rt_bl1_metal_pulse" => .Some(bl1.metal_pulse()),
+        "rt_bl1_tape_bass" => .Some(bl1.tape_bass()),
+        "rt_bl1_reese_mono" => .Some(bl1.reese_mono()),
+        "rt_bl1_plucked_wire" => .Some(bl1.plucked_wire()),
+        "rt_bl1_dark_current" => .Some(bl1.dark_current()),
+        "rt_bl1_clean_sub" => .Some(bl1.clean_sub()),
+        "rt_bl1_soft_horizon" => .Some(bl1.soft_horizon()),
+        "rt_bl1_house_organ" => .Some(bl1.house_organ()),
+        "rt_bl1_dusty_felt" => .Some(bl1.dusty_felt()),
+        "rt_bl1_cinema_sub" => .Some(bl1.cinema_sub()),
+        "rt_bl1_sub_stab" => .Some(bl1.sub_stab()),
+        "rt_bl1_808_glide" => .Some(bl1.glide_808()),
+        "rt_bl1_growl_wide" => .Some(bl1.growl_wide()),
+        "rt_bl1_upright_felt" => .Some(bl1.upright_felt()),
+        "rt_bl1_stepper_root" => .Some(bl1.stepper_root()),
+        "rt_bl1_techno_sub" => .Some(bl1.techno_sub()),
+        _ => .None,
+    }
+}
+
+pub fn fablesynth_patch(sound: str) -> Option<fablesynth.Patch> {
+    match sound {
+        "rt_wt_velvet" => .Some(fablesynth.velvet_pad()),
+        "rt_wt_acid" => .Some(fablesynth.acid_line()),
+        "rt_wt_crystal" => .Some(fablesynth.crystal_pluck()),
+        "rt_wt_twin_sky" => .Some(fablesynth.twin_sky()),
+        "rt_wt_reese" => .Some(fablesynth.reese_bass()),
+        "rt_wt_lead" => .Some(fablesynth.sync_lead()),
+        "rt_wt_garage_organ" => .Some(fablesynth.garage_organ()),
+        "rt_wt_dnb_roller" => .Some(fablesynth.dnb_roller()),
+        "rt_wt_disco_pluck" => .Some(fablesynth.disco_pluck()),
+        "rt_wt_tropical_mallet" => .Some(fablesynth.tropical_mallet()),
+        "rt_wt_lofi_tines" => .Some(fablesynth.lofi_tines()),
+        "rt_wt_chip_lead" => .Some(fablesynth.chip_lead()),
+        "rt_wt_trance_pad" => .Some(fablesynth.trance_pad()),
+        "rt_wt_festival_saw" => .Some(fablesynth.festival_saw()),
+        "rt_wt_future" => .Some(fablesynth.drop_chord()),
+        "rt_wt_hyper" => .Some(fablesynth.pop_saw()),
+        "rt_wt_donk" => .Some(fablesynth.donk_stab()),
+        "rt_wt_neuro" => .Some(fablesynth.neuro_wobble()),
+        "rt_wt_glass" => .Some(fablesynth.glass_morph()),
+        "rt_wt_supersaw_core" => .Some(fablesynth.supersaw_core()),
+        "rt_wt_supersaw_wide" => .Some(fablesynth.supersaw_wide()),
+        "rt_wt_ice_pluck" => .Some(fablesynth.ice_pluck()),
+        "rt_wt_haze_pad" => .Some(fablesynth.haze_pad()),
+        "rt_wt_sub_reese" => .Some(fablesynth.sub_reese()),
+        _ => .None,
+    }
+}

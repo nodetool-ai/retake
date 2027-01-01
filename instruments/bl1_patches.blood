@@ -1,6 +1,6 @@
 namespace retake.instruments.bl1
 
-// Voice parameters from FableSynth BassParams.cpp and BassPatches.cpp (AGPL-3.0).
+// Voice parameters from FableSynth BassParams.cpp and BassPatches.cpp (MIT).
 // Times in seconds, tune in semitones, fine in cents, cutoff in Hz.
 // Filter types 0..4 are LP12, LP24, BP12, HP12, notch. Sub 0 sine, 1 square.
 @derive(Copy)

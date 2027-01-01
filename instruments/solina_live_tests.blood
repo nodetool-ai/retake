@@ -1,0 +1,54 @@
+namespace retake.instruments.solina
+
+priv fn compare_live(p: SolinaPatch, cap: u64) {
+    let gate_frame = 4807u64
+    let gate = gate_frame.to_f64() / retake.instruments.RATE
+    let t = retake.engine.Trigger {
+        sound: "solina_live", gate, hz: [329.63], gain: 0.79, from_hz: 0.0,
+        seed: 965, vowel: "", beat: 0.5, max_frames: cap,
+    }
+    let expected = play(t, p)
+    let live = Live.new(p)
+    // Steal a sounding slot after the three BBDs have filled.
+    live.start(196.0, 1.0, 914)
+    for i in 0..3471u64 { let _ = live.tick(i, 1.0e20, 0.75) }
+    live.start(t.hz[0], t.gain, t.seed)
+    let peak = 0.0
+    for i in 0..expected.frames() {
+        let (l, r) = live.tick(i, if i < gate_frame { 1.0e20 } else { gate }, 0.0)
+        assert l.to_f64().is_finite() && r.to_f64().is_finite()
+        assert l == expected.samples[i * 2] && r == expected.samples[i * 2 + 1]
+        peak = std.f64.max(peak, l.to_f64().abs())
+    }
+    assert peak > 0.001
+    if cap == 0 {
+        assert expected.frames() == gate_frame + tail_frames(p)
+        let (l, r) = live.tick(expected.frames(), gate, 0.0)
+        assert l == 0.0 && r == 0.0
+    }
+}
+
+test "solina live retrigger resets ensemble and matches desktop through release" {
+    compare_live(classic_ensemble_strings(), 0)
+    compare_live(dry_formant_strings(), 8192)
+}
+
+test "solina live holds the key and bends all footages by two semitones" {
+    let p = dry_formant_strings()
+    // Compare the same physical key with the master clock tuned up 200 cents.
+    let tuned = p
+    tuned.master_tune_cents += 200.0
+    let live = Live.new(p)
+    let reference = Live.new(tuned)
+    live.start(220.0, 0.86, 122)
+    reference.start(220.0, 0.86, 122)
+    let energy = 0.0
+    for i in 0..48256u64 {
+        let (l, r) = live.tick(i, 1.0e20, 1.0)
+        let (a, b) = reference.tick(i, 1.0e20, 0.0)
+        assert (l.to_f64() - a.to_f64()).abs() < 1.0e-5
+        assert (r.to_f64() - b.to_f64()).abs() < 1.0e-5
+        if i >= 48000 { energy += l.to_f64().abs() }
+    }
+    assert energy > 0.1
+}

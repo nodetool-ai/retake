@@ -8,7 +8,7 @@ curl -fsSL https://nodetool-ai.github.io/retake/install.sh | sh
 
 Code-first music studio written in [Blood](https://blood-lang.org), for macOS and Linux (Windows is experimental). Your agent writes every song as a program. The notes, the instruments and even the singing voice are code, with no samples. You listen and mark a moment, your coding agent changes the code behind it, and you hear the change while the song plays. `B` plays the version from before, `X` takes the change back.
 
-[Play 20 instruments live](https://nodetool-ai.github.io/retake/play.html) · [Listen to all 29 instruments](https://nodetool.ai/retake/instruments.html) · [Watch the launch video (35 s)](https://nodetool.ai/retake/#film) · [Hear a real mark, before and after](https://nodetool.ai/retake/#hear)
+[Play 51 instruments and drum kits live](https://nodetool-ai.github.io/retake/play.html) · [Listen to all 29 instruments](https://nodetool.ai/retake/instruments.html) · [Watch the launch video (35 s)](https://nodetool.ai/retake/#film) · [Hear a real mark, before and after](https://nodetool.ai/retake/#hear)
 
 ## Install
 
@@ -62,12 +62,17 @@ On Linux and Windows, use `Ctrl` where this page says `Cmd`. To zoom, hold `Ctrl
 ### Build the WebCLAP instruments
 
 Run `make webclap` with Blood 0.0.25, Clang, LLVM's `wasm-ld` and Python 3.
-It exports all 20 physical instruments as one collection in `build/webclap/Retake.wclap`
-and as separate plugins in `build/webclap/individual/`.
+It exports all 51 named instruments and drum kits as one collection in
+`build/webclap/Retake.wclap` and as separate plugins in `build/webclap/individual/`,
+plus the self-contained preset factory in `build/webclap/Retake-Presets.wclap`
+and `build/webclap/presets.json`, along with `LICENSES.txt` and `Retake-source.zip`.
 
 With Node.js and npm installed, `make webclap-export` creates `build/Retake-WebCLAP.zip`
-with both formats, the source, licenses and an offline keyboard. Open `Audition.html`
-to play. See the [WebCLAP build guide](webclap/README.md) for setup, host support and tests.
+with all formats, presets, source, licenses and the offline keyboard (`Audition.html`).
+For native desktop DAWs, `make clap` builds `build/clap/Retake.clap` and
+`build/clap/Retake-Presets.clap`, and `make vst3` wraps them into standalone
+`build/vst3/Retake.vst3` and `build/vst3/Retake-Presets.vst3` bundles via `clap-wrapper`.
+See the [WebCLAP & plugin build guide](webclap/README.md) for setup, host support and tests.
 
 ## Update Retake
 
@@ -275,7 +280,7 @@ Use **FINISH** anywhere on a track or the master. Its meters show input, clipper
 - **Push** adds gain before **Soft clip**. At 0% the clipper is bypassed. Increasing it rounds peaks progressively earlier, reaching a knee near −6 dBFS at 100%. Both channels share the same gain reduction.
 - **Trim** adjusts the level after clipping. Match loudness with the bypassed mix before comparing.
 
-The dynamics, four-band EQ and plate algorithms are adapted from FableSynth's `src/engine/ott-worklet.js` (AGPL-3.0). Retake uses its own control smoothing and shared reverb send.
+The dynamics, four-band EQ and plate algorithms are adapted from FableSynth's `src/engine/ott-worklet.js` (MIT). Retake uses its own control smoothing and shared reverb send.
 
 ## Set the scope of a mark
 
@@ -406,4 +411,4 @@ A song folder contains code that runs on your computer. Retake builds only the e
 
 ## License
 
-Retake’s original code uses the [MIT license](LICENSE). The Blood port of [Cremona](https://github.com/georgi/violin/tree/4d498b1) in `instruments/cremona.blood`, `cremona_body.blood`, `cremona_plate.blood` and `cremona_string.blood` uses [AGPL-3.0](licenses/Cremona-AGPL-3.0.txt). The default build includes this port. Miniaudio (`app/vendor/miniaudio-LICENSE.txt`) and the page fonts (`docs/fonts/OFL.txt`) also have their own licenses.
+Retake’s original code (including the Blood ports of FableSynth and CHIMERAX) uses the [MIT license](LICENSE). The Blood port of [Cremona](https://github.com/georgi/violin/tree/4d498b1) in `instruments/cremona.blood`, `cremona_body.blood`, `cremona_plate.blood` and `cremona_string.blood` uses [AGPL-3.0](licenses/Cremona-AGPL-3.0.txt). The default build includes this port. Miniaudio (`app/vendor/miniaudio-LICENSE.txt`) and the page fonts (`docs/fonts/OFL.txt`) also have their own licenses.

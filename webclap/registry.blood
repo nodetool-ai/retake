@@ -1,0 +1,14 @@
+namespace retake.webclap
+
+/// Supply the build with the same sound IDs as the desktop track picker.
+/// A song's imported audio clip has no standalone instrument or factory data.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        for entry in retake.instruments.builtin_sounds() {
+            if entry.sound == "rt_audio" { continue }
+            let name = entry.sound
+            try { std.sys.Stdio.write_out(std.bytes.of_str("${name}\n"))? } catch { _ => return 1 }
+        }
+        0
+    }
+}

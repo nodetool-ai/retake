@@ -10,7 +10,7 @@
   <div class="key-panel">
     <div class="key-monitor">
       <div>
-        <div id="instrument-status" role="status"><span class="led"></span>Play a key to start</div>
+        <div id="instrument-status" role="status"></div>
         <h2 id="instrument-name"></h2>
       </div>
       <canvas width="640" height="180" aria-label="Output waveform"></canvas>
@@ -18,7 +18,7 @@
     <div id="families" role="group" aria-label="Families"></div>
     <div id="models" role="group" aria-label="Instruments"></div>
     <div class="key-controls">
-      <div>
+      <div id="octave-controls">
         <button id="minus" aria-label="Octave down">−</button>
         <span>Octave</span><span id="octave">4</span>
         <button id="plus" aria-label="Octave up">+</button>
@@ -35,7 +35,7 @@
     families = new Map(),
     keys = [],
     held = new Map();
-  const letters = "awsedftgyhujk",
+  const letters = "awsedftgyhujkolp",
     pitches = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B", "C"];
   let data,
     animation,
@@ -48,6 +48,7 @@
     octave = 4,
     serial = 0,
     pending,
+    loading,
     pedal = false;
   const canvas = get("canvas"),
     pen = canvas.getContext("2d"),
@@ -105,17 +106,28 @@
     ctx = null;
     status(
       window.isSecureContext && window.AudioWorkletNode
-        ? "Audio unavailable. Play a key to retry."
+        ? "Audio unavailable. Play again to retry."
         : "Open in a browser with Web Audio over HTTPS.",
       "error",
     );
     console.error(err);
   }
   function load() {
+    // Skip intermediate selections while the worklet prepares another instrument.
+    // Suspend the AudioContext during synchronous Wasm activation so Chromium
+    // does not burst-render underrun catch-up frames over the first attack.
+    if (pending) return;
     status("Loading instrument…");
-    const id = ++serial;
-    node.port.postMessage({ type: "load", id, module: data, pluginId: choices[current].id });
-    pending = id;
+    loading = current;
+    const id = (pending = ++serial);
+    ctx
+      .suspend()
+      .catch(() => {})
+      .then(() => {
+        if (pending !== id || !node) return;
+        loading = current;
+        node.port.postMessage({ type: "load", id, module: data, pluginId: choices[current].id });
+      });
   }
   // Only load the engine on a gesture. A quick tap during the download is
   // queued in held and played once the worklet acknowledges the instrument.
@@ -148,11 +160,22 @@
         node.onprocessorerror = () => fail("Worklet failed. Reload the page.");
         node.port.onmessage = ({ data: m }) => {
           if (m.type === "loaded" && m.id === pending) {
-            pending = 0;
-            status("Live · " + ctx.sampleRate / 1000 + " kHz · Stereo", "live");
+            const id = pending;
+            if (loading !== current) {
+              pending = 0;
+              return load();
+            }
             volume();
             sustain(pedal);
-            for (const item of held.values()) if (!item.sent) sound(item);
+            const ready = () => {
+              if (pending !== id || !ctx) return;
+              pending = 0;
+              if (loading !== current) return load();
+              status("Live · " + ctx.sampleRate / 1000 + " kHz · Stereo", "live");
+              for (const item of held.values()) if (!item.sent) sound(item);
+            };
+            if (visible) ctx.resume().then(ready, fail);
+            else ready();
           }
           if (
             ["failed", "stopped", "refused"].includes(m.type) &&
@@ -163,19 +186,24 @@
         load();
       });
     }
-    await Promise.all([setup, ctx.state === "running" ? null : ctx.resume()]);
+    await Promise.all([setup, pending || ctx.state === "running" ? null : ctx.resume()]);
   }
   function choose(i, updateLink = true) {
-    const family = choices[i].family;
+    const choice = choices[i];
+    const { family, pads } = choice;
     stop();
     current = i;
-    const hash = "#" + soundKey(choices[i]);
-    if (listen) listen.hash = hash;
+    const hash = "#" + soundKey(choice);
+    if (listen) listen.hash = choice.clip || "";
     if (expand) expand.hash = hash;
     if (updateLink && root.hasAttribute("data-permalink")) history.replaceState(null, "", hash);
-    octave = choices[i].octave;
+    octave = choice.octave;
+    root.classList.toggle("drums", !!pads);
+    get("#keyboard").classList.toggle("wide", pads?.length === 16);
+    get("#keyboard").setAttribute("aria-label", pads ? "Drum pads" : "Piano keyboard");
+    if (!ctx) status(pads ? "Play a pad to start" : "Play a key to start");
     labelKeys();
-    get("#instrument-name").textContent = choices[i].name;
+    get("#instrument-name").textContent = choice.name;
     for (const [name, button] of families) {
       button.setAttribute("aria-pressed", String(name === family));
     }
@@ -184,7 +212,7 @@
       models.dataset.family = family;
       models.replaceChildren(...choices.filter((c) => c.family === family).map((c) => c.button));
     }
-    for (const c of choices) c.button.setAttribute("aria-pressed", String(c === choices[i]));
+    for (const c of choices) c.button.setAttribute("aria-pressed", String(c === choice));
     if (node) load();
   }
   function sound(item) {
@@ -203,7 +231,8 @@
   function on(i) {
     root.dispatchEvent(new Event("instrumentplay"));
     if (held.has(i)) release(held.get(i));
-    const item = { i, note: 12 * (octave + 1) + i, sent: false };
+    const note = choices[current].pads?.[i].note ?? 12 * (octave + 1) + i;
+    const item = { i, note, sent: false };
     held.set(i, item);
     keys[i].classList.add("down");
     prepare()
@@ -224,13 +253,17 @@
     else release(item);
   }
   function labelKeys() {
+    const pads = choices[current].pads;
     get("#octave").textContent = octave;
     get("#minus").disabled = octave === 1;
     get("#plus").disabled = octave === 7;
     keys.forEach((key, i) => {
-      const note = pitches[i] + (octave + (i === 12 ? 1 : 0));
+      key.hidden = i >= (pads || pitches).length;
+      if (key.hidden) return;
+      key.className = pads ? "pad" : pitches[i].includes("♯") ? "black" : "white";
+      const note = pads ? pads[i].name : pitches[i] + (octave + (i === 12 ? 1 : 0));
       key.setAttribute("aria-label", note);
-      key.innerHTML = "<span>" + letters[i].toUpperCase() + "</span><small>" + note + "</small>";
+      key.querySelector("small").textContent = note;
     });
   }
   choices.forEach((choice, i) => {
@@ -250,10 +283,11 @@
     };
   });
   let white = 0;
-  pitches.forEach((pitch, i) => {
+  [...letters].forEach((letter, i) => {
     const key = document.createElement("button");
-    const accidental = pitch.includes("♯");
-    key.className = accidental ? "black" : "white";
+    const accidental = pitches[i]?.includes("♯");
+    key.setAttribute("aria-keyshortcuts", letter);
+    key.innerHTML = "<span>" + letter.toUpperCase() + "</span><small></small>";
     if (accidental) key.style.left = white * 12.5 + "%";
     else white++;
     key.onpointerdown = (e) => {
@@ -295,7 +329,7 @@
       return;
     }
     const i = letters.indexOf(e.key.toLowerCase());
-    if (i >= 0) {
+    if (i >= 0 && !keys[i].hidden) {
       e.preventDefault();
       on(i);
     }

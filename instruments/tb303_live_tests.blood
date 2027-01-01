@@ -1,0 +1,56 @@
+namespace retake.instruments.tb303
+
+test "tb303 live factory presets match native rendering through key-up and release" {
+    let patches: [Tb303Patch; 7] = [
+        acid_squelch(), accent_scream(), square_acid(), deep_sub_303(),
+        rubber_slide(), resonant_chirp(), electro_pluck(),
+    ]
+    let t = retake.engine.Trigger {
+        sound: "tb303", hz: [110.0], gate: 0.125, from_hz: 0.0, gain: 0.73,
+        seed: 46, beat: 0.5, vowel: "",
+    }
+    let held = (t.gate * retake.instruments.RATE).round().to_u64()
+    for p in patches {
+        let rendered = play(t, p)
+        assert rendered.frames() == held + tail_frames(p)
+        let voice = Live.new(p)
+        voice.start(t.hz[0], t.gain, t.seed)
+        let peak = 0.0
+        for i in 0..rendered.frames() {
+            let gate = if i < held { 1.0e20 } else { t.gate }
+            let (l, r) = voice.tick(i, gate, 0.0)
+            assert l.to_bits() == rendered.samples[2*i].to_bits()
+            assert r.to_bits() == rendered.samples[2*i + 1].to_bits()
+            assert l.to_f64().is_finite() && r.to_f64().is_finite()
+            peak = std.f64.max(peak, l.to_f64().abs())
+        }
+        assert peak > 0.001
+    }
+}
+
+test "tb303 live bend and retrigger with RC slide" {
+    let patch = rubber_slide()
+    let t = retake.engine.Trigger {
+        sound: "tb303", hz: [164.81], gate: 0.0625, from_hz: 82.4, gain: 0.87,
+        seed: 53, beat: 0.5, vowel: "",
+    }
+    let rendered = play(t, patch)
+    let voice = Live.new(patch)
+    voice.start(t.hz[0], t.gain, t.seed, t.from_hz)
+    let diff = 0.0
+    for i in 0..2400u64 {
+        let bend = if i < 800 { 0.0 } else if i < 1600 { -1.0 } else { 1.0 }
+        let (l, r) = voice.tick(i, t.gate, bend)
+        assert l.to_f64().is_finite() && r.to_f64().is_finite()
+        if i < 800 { assert l.to_bits() == rendered.samples[2*i].to_bits() }
+        diff += (l - rendered.samples[2*i]).to_f64().abs()
+    }
+    assert diff > 0.01
+
+    voice.start(t.hz[0], t.gain, t.seed, t.from_hz)
+    for i in 0..rendered.frames() {
+        let (l, r) = voice.tick(i, t.gate, 0.0)
+        assert l.to_bits() == rendered.samples[2*i].to_bits()
+        assert r.to_bits() == rendered.samples[2*i + 1].to_bits()
+    }
+}

@@ -1,0 +1,62 @@
+namespace retake.instruments.dxxx
+
+priv fn check_live_fm(p: Patch, tape: bool) {
+    let t = retake.engine.Trigger {
+        sound: "dxxx", gate: 0.25, hz: [220.0], from_hz: 0.0,
+        gain: 0.83, vowel: "", seed: 319, beat: 0.5,
+    }
+    let reference = if tape { play_tape(t) } else { play(t, p) }
+    assert reference.frames() == 12000 + tail_frames(p)
+    let s = if tape { Live.new_tape() } else { Live.new(p) }
+
+    // Steal a releasing note to exercise feedback, DAC and oscillator resets.
+    s.start(391.0, 0.64, 790)
+    for i in 0..1357u64 {
+        let (l, r) = s.tick(i, 0.021, -1.0)
+        assert l.is_finite() && r.is_finite()
+    }
+
+    s.start(t.hz[0], t.gain, t.seed)
+    let held = 0.0
+    let tail = 0.0
+    for i in 0..reference.frames() {
+        let gate = if i < 12000 { 1.0e9 } else { t.gate }
+        let (l, r) = s.tick(i, gate, 0.0)
+        assert l.is_finite() && r.is_finite()
+        assert l == reference.samples[i * 2]
+        assert r == reference.samples[i * 2 + 1]
+        if i >= 11520 && i < 12000 { held += l.to_f64().abs() }
+        if i + 480 >= reference.frames() { tail += l.to_f64().abs() }
+    }
+    assert held > 0.01
+    assert tail < held * 0.1
+}
+
+test "live dxxx note and tape keys match desktop through key-up and retrigger" {
+    check_live_fm(epiano1(), false)
+    check_live_fm(tubular_bells(), false)
+    check_live_fm(clav1(), false)
+    check_live_fm(brass1(), false)
+    check_live_fm(tape_keys(), true)
+}
+
+test "live dxxx pitch wheel bends ratio operators and preserves fixed frequencies" {
+    let p = epiano1()
+    p.osc_key_sync = true
+    p.ops[0].fixed = true
+    let a = Live.new(p)
+    let b = Live.new(p)
+    a.start(220.0, 0.72, 1)
+    b.start(220.0, 0.72, 1)
+    let changed = false
+    for i in 0..1024u64 {
+        let (l, r) = a.tick(i, 1.0e9, 1.0)
+        let ref = b.tick(i, 1.0e9, 0.0)
+        assert l.is_finite() && r.is_finite()
+        if i == 0 { assert (a.phases[1] - b.phases[1] * std.f64.exp2(1.0 / 6.0)).abs() < 1.0e-12 }
+        if l != ref.0 { changed = true }
+    }
+    assert changed
+    assert a.phases[0] == b.phases[0]
+    assert a.phases[1] != b.phases[1]
+}

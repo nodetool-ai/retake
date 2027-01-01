@@ -82,7 +82,12 @@
   grid-auto-flow: column;
   gap: .4rem;
 }
-#live-keys #families { border-bottom: 1px solid #333e51; margin-bottom: .85rem; }
+#live-keys #families {
+  grid-auto-flow: row;
+  grid-template-columns: 1.3fr .85fr 1.4fr 1.2fr .8fr .9fr .8fr .8fr;
+  border-bottom: 1px solid #333e51;
+  margin-bottom: .85rem;
+}
 #live-keys #families button {
   border-radius: 0;
   border: 0;
@@ -96,6 +101,8 @@
   border-color: currentColor;
 }
 #live-keys #models button { min-height: 3.6rem; padding: .45rem .22rem; }
+#live-keys.drums #models { display: flex; flex-wrap: wrap; }
+#live-keys.drums #models button { flex: 1 1 12%; min-height: 2.7rem; }
 #live-keys .key-controls {
   margin-block: clamp(14px, 2.7cqi, 26px);
   flex-wrap: wrap;
@@ -141,21 +148,55 @@
   color: #d3d9e3;
   box-shadow: 0 5px 5px #0005, inset 0 -7px #080a0f, inset 0 -9px #333e51;
 }
+#live-keys.drums #octave-controls, #live-keys.drums #hold, #live-keys #keyboard [hidden] {
+  display: none;
+}
+#live-keys.drums label { flex: 1; width: auto; order: 0; justify-content: start; }
+#live-keys.drums #keyboard {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: clamp(.3rem, .9cqi, .55rem);
+}
+#live-keys.drums #keyboard.wide { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+#live-keys #keyboard .pad {
+  justify-content: center;
+  gap: .3rem;
+  min-height: clamp(4.5rem, 11cqi, 6.5rem);
+  padding: .4rem .1rem .7rem;
+  background: linear-gradient(#343f53, #242c3c);
+  box-shadow: inset 0 -5px #141a24;
+  border-radius: .55rem;
+}
+#live-keys #keyboard .pad:where(:hover) { background: #39465f; }
+#live-keys #keyboard .pad span { color: var(--key-orange); }
+#live-keys #keyboard .pad small {
+  font: 600 clamp(.85rem, 1.8cqi, 1rem)/1.1 "Special Gothic", "Helvetica Neue", sans-serif;
+  opacity: 1;
+}
 #live-keys #keyboard .down, #live-keys #keyboard button:active {
   background: var(--key-orange);
   color: var(--key-ink);
   box-shadow: inset 0 -3px #bc5b0d;
+}
+#live-keys #keyboard .pad:is(.down, :active) span { color: inherit; }
+@container (max-width: 860px) {
+  #live-keys #families { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 0; }
+  #live-keys #families button { padding-block: .4rem; }
+  #live-keys.drums #models button { flex-basis: 17%; }
+  #live-keys.drums #keyboard.wide { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @container (max-width: 640px) {
   #live-keys #models { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   #live-keys #models button { min-height: 2.9rem; }
   #live-keys .key-controls > div { gap: .4rem; }
   #live-keys .key-controls button { padding: .5rem .7rem; }
+  #live-keys.drums #keyboard { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @container (max-width: 530px) {
   #live-keys #models { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #live-keys #models button:last-child:nth-child(odd) { grid-column: span 2; }
   #live-keys #models button { min-height: 2.6rem; padding: .38rem .12rem; }
+  #live-keys.drums #models button { flex-basis: 22%; }
   #live-keys #families { gap: 2px; margin-bottom: .6rem; }
   #live-keys #families button { font-size: .8rem; }
   #live-keys .key-controls { gap: .6rem; }
@@ -168,6 +209,9 @@
   #live-keys canvas { width: 24%; }
 }
 @container (max-width: 335px) {
+  #live-keys.drums #models button { flex-basis: 29%; }
+  #live-keys.drums #keyboard { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #live-keys #keyboard .pad { min-height: 3.8rem; gap: .15rem; }
   #live-keys canvas { display: none; }
   #live-keys #families { grid-template-columns: 1fr .85fr 1fr 1.25fr; }
   #live-keys #families button { font-size: .75rem; }

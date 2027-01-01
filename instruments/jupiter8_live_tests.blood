@@ -1,0 +1,58 @@
+namespace retake.instruments.jupiter8
+
+test "live jupiter8 presets match desktop through retrigger and key-up" {
+    let t = retake.engine.Trigger {
+        sound: "jupiter8", gate: 0.075, hz: [220.0], from_hz: 0.0,
+        gain: 0.81, vowel: "", seed: 319, beat: 0.5,
+    }
+    let presets: [Jupiter8Patch; 7] = [
+        lush_jp8_strings(),
+        bright_arp_pluck(),
+        xmod_bell_pad(),
+        classic_jp_brass(),
+        sync_poly_lead(),
+        warm_2pole_keys(),
+        deep_jp_bass(),
+    ]
+    for p in presets {
+        let reference = play(t, p)
+        assert reference.frames() == 3600 + tail_frames(p)
+        let s = Live.new(p)
+
+        // Reuse a card while its oscillators, envelopes and filter are active.
+        s.start(391.0, 0.64, 790)
+        for i in 0..389u64 {
+            let (l, r) = s.tick(i, 0.006, -0.5)
+            assert l.is_finite() && r.is_finite()
+        }
+
+        s.start(t.hz[0], t.gain, t.seed)
+        let held = 0.0
+        for i in 0..reference.frames() {
+            let gate = if i < 3600 { 1.0e9 } else { t.gate }
+            let (l, r) = s.tick(i, gate, 0.0)
+            assert l.is_finite() && r.is_finite()
+            assert l == reference.samples[i * 2]
+            assert r == reference.samples[i * 2 + 1]
+            if i >= 3120 && i < 3600 { held += l.to_f64().abs() }
+        }
+        assert held > 0.01
+        assert s.card.env2.stage >= 3
+        assert s.card.env2.v_cap < 0.02
+    }
+}
+
+test "live jupiter8 pitch wheel matches a two-semitone transposition" {
+    let a = Live.new(classic_jp_brass())
+    let b = Live.new(classic_jp_brass())
+    for bend in [-1.0f64, 1.0] {
+        a.start(440.0, 0.82, 73)
+        b.start(retake.instruments.midi_to_hz(69.0 + 2.0 * bend), 0.82, 73)
+        for i in 0..512u64 {
+            let (l, r) = a.tick(i, 1.0e9, bend)
+            let ref = b.tick(i, 1.0e9, 0.0)
+            assert (l - ref.0).abs() < 1.0e-5
+            assert (r - ref.1).abs() < 1.0e-5
+        }
+    }
+}

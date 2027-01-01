@@ -415,8 +415,8 @@ priv struct JunoChorus {
     rate_hz: f64,
     sine_blend: f64,
     lfo_phase: f64 = 0.0,
-    buf_l: retake.instruments.DelayLine,
-    buf_r: retake.instruments.DelayLine,
+    // The two BBD taps read different delays of the same input.
+    delay: retake.instruments.DelayLine,
     pre_lpf: retake.instruments.Biquad,
     post_lpf_l: retake.instruments.Biquad,
     post_lpf_r: retake.instruments.Biquad,
@@ -442,8 +442,7 @@ priv fn JunoChorus.new(mode: i64) -> JunoChorus {
     post_r.set_lowpass(10200.0, 0.70710678)
     JunoChorus {
         mode: m, wet_gain: wet, min_ms, max_ms, rate_hz: rate, sine_blend: sb,
-        buf_l: retake.instruments.DelayLine.new(1500),
-        buf_r: retake.instruments.DelayLine.new(1500),
+        delay: retake.instruments.DelayLine.new(1500),
         pre_lpf: pre, post_lpf_l: post_l, post_lpf_r: post_r,
         post1_l: retake.instruments.OnePole.new(10200.0),
         post1_r: retake.instruments.OnePole.new(10200.0),
@@ -451,6 +450,19 @@ priv fn JunoChorus.new(mode: i64) -> JunoChorus {
         de_l: retake.instruments.OnePole.new(3200.0),
         de_r: retake.instruments.OnePole.new(3200.0),
     }
+}
+
+priv fn JunoChorus.reset(mut c: JunoChorus) {
+    if c.mode == 0 { return }
+    c.lfo_phase = 0.0
+    c.delay.write_idx = 0
+    for i in 0..c.delay.buf.len() { c.delay.buf[i] = 0.0 }
+    c.pre_lpf.z1 = 0.0; c.pre_lpf.z2 = 0.0
+    c.post_lpf_l.z1 = 0.0; c.post_lpf_l.z2 = 0.0
+    c.post_lpf_r.z1 = 0.0; c.post_lpf_r.z2 = 0.0
+    c.post1_l.s = 0.0; c.post1_r.s = 0.0
+    c.emph_pre.s = 0.0
+    c.de_l.s = 0.0; c.de_r.s = 0.0
 }
 
 @inline
@@ -465,16 +477,15 @@ priv fn JunoChorus.tick(mut c: JunoChorus, x: f64) -> (f64, f64) {
     let emph = x + 0.28 * (x - lp_pre)
     let bbd_in = retake.instruments.soft_knee_limit(c.pre_lpf.process(emph), 0.95, 1.45)
 
-    c.buf_l.write(bbd_in)
-    c.buf_r.write(bbd_in)
+    c.delay.write(bbd_in)
 
     let center_ms = 0.5 * (c.min_ms + c.max_ms)
     let depth_ms = 0.5 * (c.max_ms - c.min_ms)
     let d_l = (center_ms + depth_ms * lfo) * 0.001 * retake.instruments.RATE
     let d_r = (center_ms - depth_ms * lfo) * 0.001 * retake.instruments.RATE
 
-    let raw_l = c.buf_l.read_hermite(d_l)
-    let raw_r = c.buf_r.read_hermite(d_r)
+    let raw_l = c.delay.read_hermite(d_l)
+    let raw_r = c.delay.read_hermite(d_r)
 
     let filt_l = c.post1_l.lp(c.post_lpf_l.process(raw_l))
     let filt_r = c.post1_r.lp(c.post_lpf_r.process(raw_r))
@@ -501,6 +512,167 @@ priv struct VoiceState {
     env_scale: f64 = 1.0,
     pitch_cal_cents: f64 = 0.0,
     pw_cal: f64 = 0.0,
+    pitch_hz: f64 = 0.0,
+}
+
+priv fn VoiceState.new(p: Patch, hz: f64, from_hz: f64, seed: u64, k: u64) -> VoiceState {
+    let age = std.f64.clamp(p.analog_age, 0.0, 1.0)
+    let target_m = retake.instruments.hz_to_midi(hz)
+    let start_m = if k == 0 && from_hz > 0.0 { retake.instruments.hz_to_midi(from_hz) } else { target_m }
+    let cal_idx = k % 6
+    let cut_cal = if cal_idx == 0 { 0.16 } else if cal_idx == 1 { -0.19 } else if cal_idx == 2 { 0.08 } else if cal_idx == 3 { -0.11 } else if cal_idx == 4 { 0.22 } else { -0.15 }
+    let r_cal = if cal_idx == 0 { 0.010 } else if cal_idx == 1 { -0.012 } else if cal_idx == 2 { 0.006 } else if cal_idx == 3 { 0.014 } else if cal_idx == 4 { -0.008 } else { -0.009 }
+    let e_sc = if cal_idx == 0 { 0.965 } else if cal_idx == 1 { 1.042 } else if cal_idx == 2 { 0.988 } else if cal_idx == 3 { 1.028 } else if cal_idx == 4 { 0.954 } else { 1.031 }
+    let p_cal = if cal_idx == 0 { 1.1 } else if cal_idx == 1 { -1.4 } else if cal_idx == 2 { 0.6 } else if cal_idx == 3 { -0.8 } else if cal_idx == 4 { 1.6 } else { -1.0 }
+    let pw_cal = if cal_idx == 0 { 0.005 } else if cal_idx == 1 { -0.006 } else if cal_idx == 2 { 0.003 } else if cal_idx == 3 { -0.004 } else if cal_idx == 4 { 0.007 } else { -0.005 }
+    let env_sc = 1.0 + age * (e_sc - 1.0)
+    let res_eff = std.f64.clamp(p.vcf_res + age * r_cal, 0.0, 1.0)
+    VoiceState {
+        dco: JunoDco.new(retake.instruments.mix_seed(seed, k * 2 + 1)),
+        hpf: JunoHpf.new(p.hpf_mode),
+        vcf: JunoVcf.new(retake.instruments.mix_seed(seed, k * 2 + 2), res_eff),
+        env: JunoEnv.new(p.env_a, p.env_d, p.env_s, p.env_r, env_sc),
+        cur_midi: start_m,
+        target_midi: target_m,
+        cutoff_cal_semi: age * cut_cal,
+        res_cal: age * r_cal,
+        env_scale: env_sc,
+        pitch_cal_cents: age * p_cal,
+        pw_cal: age * pw_cal,
+    }
+}
+
+/// A 48 kHz streaming JUNO voice. The offline renderer uses the same sample loop
+/// with multiple voice cards sharing the LFO and stereo chorus for a chord.
+pub struct Live {
+    patch: Patch,
+    voices: Vec<VoiceState>,
+    norm: f64,
+    gain: f64,
+    chorus: JunoChorus,
+    lfo_rate_hz: f64,
+    lfo_delay_sec: f64,
+    lfo_phase: f64 = 0.0,
+    lfo_delay_env: f64,
+    range_semi: f64,
+    vca_gain: f64,
+    glide_coeff: f64,
+    gate_att: f64,
+    gate_rel: f64,
+    env_sign: f64,
+    dco_lfo_depth: f64,
+    trace_level: f64 = 0.0,
+    trace_cutoff: f64 = 0.0,
+    trace_pw: f64 = 0.5,
+}
+
+priv fn Live.prepare(p: Patch, move voices: Vec<VoiceState>, gain: f64, from_hz: f64) -> Live {
+    let norm = 1.0 / (voices.len().to_f64()).sqrt()
+    let chorus = JunoChorus.new(p.chorus_mode)
+    let lfo_rate_hz = 0.12 * std.f64.pow(208.333, std.f64.clamp(p.lfo_rate, 0.0, 1.0))
+    let lfo_delay_sec = if p.lfo_delay < 0.005 { 0.0 } else { 3.5 * p.lfo_delay * p.lfo_delay }
+    let lfo_delay_env: f64 = if lfo_delay_sec <= 0.001 { 1.0 } else { 0.0 }
+    let range_semi = (p.dco_range - 1).to_f64() * 12.0
+    let vca_db = (p.vca_level - 0.5) * 20.0
+    let vca_gain = retake.instruments.db_to_gain(vca_db)
+    let glide_sec = if p.portamento > 0.002 { 0.004 * std.f64.pow(220.0, p.portamento) } else if from_hz > 0.0 { 0.09 } else { 0.0 }
+    let glide_coeff = if glide_sec > 0.0 { 1.0 - (-1.0 / (glide_sec * retake.instruments.RATE)).exp() } else { 1.0 }
+    let gate_att = 1.0 - (-4.6 / (0.0018 * retake.instruments.RATE)).exp()
+    let gate_rel = 1.0 - (-4.6 / (0.0038 * retake.instruments.RATE)).exp()
+    let env_sign = if p.vcf_env_pol == 0 { 1.0 } else { -1.0 }
+    let dco_lfo_depth = 6.5 * p.dco_lfo * p.dco_lfo
+
+    Live {
+        patch: p, voices: move voices, norm, gain, chorus,
+        lfo_rate_hz, lfo_delay_sec, lfo_delay_env, range_semi, vca_gain,
+        glide_coeff, gate_att, gate_rel, env_sign, dco_lfo_depth,
+    }
+}
+
+pub fn Live.new(p: Patch) -> Live {
+    Live.prepare(p, [VoiceState.new(p, 440.0, 0.0, 0, 0)], 0.0, 0.0)
+}
+
+/// Reset the card and effects in place, including the noise stream and LFO.
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    s.voices[0] = VoiceState.new(s.patch, hz, 0.0, seed, 0)
+    s.gain = velocity
+    s.lfo_phase = 0.0
+    s.lfo_delay_env = if s.lfo_delay_sec <= 0.001 { 1.0 } else { 0.0 }
+    s.chorus.reset()
+}
+
+/// Age is a frame index, gate is the key-up time in seconds, bend spans ±2 semitones.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    let p = s.patch
+    let n_voices = s.voices.len()
+    let time = age.to_f64() * retake.instruments.INV_RATE
+    let gate_open = time < gate
+
+    s.lfo_phase = retake.instruments.wrap_phase(s.lfo_phase + s.lfo_rate_hz * retake.instruments.INV_RATE)
+    let tri = if s.lfo_phase < 0.5 { 4.0 * s.lfo_phase - 1.0 } else { 3.0 - 4.0 * s.lfo_phase }
+    let analog_tri = tri - 0.035 * tri * tri * tri
+    if s.lfo_delay_sec > 0.001 && gate_open {
+        let wait_t = 0.35 * s.lfo_delay_sec
+        let ramp_t = std.f64.max(0.01, 0.65 * s.lfo_delay_sec)
+        if time > wait_t {
+            s.lfo_delay_env = std.f64.clamp((time - wait_t) / ramp_t, 0.0, 1.0)
+        }
+    }
+    let lfo_val = analog_tri * s.lfo_delay_env
+
+    let mono_sum: f64 = 0.0
+
+    for k in 0..n_voices {
+        s.voices[k].cur_midi += s.glide_coeff * (s.voices[k].target_midi - s.voices[k].cur_midi)
+        let env_v = s.voices[k].env.tick(gate_open)
+        let g_target = if gate_open { 1.0 } else { 0.0 }
+        let g_coeff = if gate_open { s.gate_att } else { s.gate_rel }
+        s.voices[k].gate_val += g_coeff * (g_target - s.voices[k].gate_val)
+        let vca_env = if p.vca_mode == 1 { s.voices[k].gate_val } else { env_v }
+
+        let key_midi = s.voices[k].cur_midi + 2.0 * bend
+        let eff_midi = key_midi + s.range_semi + lfo_val * s.dco_lfo_depth + s.voices[k].pitch_cal_cents / 100.0
+        let dco_hz = retake.instruments.midi_to_hz(eff_midi)
+
+        let pwm_mod = if p.dco_pwm_mode == 1 {
+            p.dco_pwm
+        } else if p.dco_pwm_mode == 0 {
+            0.5 * (lfo_val + 1.0) * p.dco_pwm
+        } else {
+            env_v * p.dco_pwm
+        }
+        let pw = std.f64.clamp(0.50 - 0.452 * std.f64.clamp(pwm_mod, 0.0, 1.0) + s.voices[k].pw_cal, 0.045, 0.50)
+
+        let dco_out = s.voices[k].dco.tick(dco_hz, pw, p.dco_saw, p.dco_pulse, p.dco_sub, p.dco_noise)
+        let hpf_out = s.voices[k].hpf.tick(dco_out)
+
+        let base_oct = p.vcf_freq * 10.15
+        let kybd_semi = (key_midi - 60.0) * p.vcf_kybd
+        let env_oct = s.env_sign * env_v * p.vcf_env * 8.5
+        let lfo_oct = lfo_val * p.vcf_lfo * 4.0
+        let total_oct = base_oct + (kybd_semi + s.voices[k].cutoff_cal_semi) / 12.0 + env_oct + lfo_oct
+        let cutoff_hz = 16.3516 * std.f64.exp2(std.f64.clamp(total_oct, -1.2, 10.6))
+        let vcf_out = s.voices[k].vcf.tick(hpf_out, cutoff_hz)
+
+        let raw_vca = vcf_out * vca_env * s.vca_gain * 0.78
+        let voice_out = retake.instruments.soft_knee_limit(raw_vca, 1.35, 2.15)
+        mono_sum += voice_out
+
+        s.voices[k].pitch_hz = dco_hz
+        if k == 0 {
+            s.trace_level = vca_env * s.gain
+            s.trace_cutoff = cutoff_hz
+            s.trace_pw = pw
+        }
+    }
+
+    let bus = mono_sum * s.norm
+    let stereo = s.chorus.tick(bus)
+    let gain = p.output_gain * s.gain
+    let left = retake.instruments.soft_knee_limit(stereo.0 * gain, 0.45, 0.62)
+    let right = retake.instruments.soft_knee_limit(stereo.1 * gain, 0.45, 0.62)
+    (left.to_f32(), right.to_f32())
 }
 
 /// Renders one note (or chord) through the JUNO-X 60 engine.
@@ -509,141 +681,35 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
     let out = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
     let pitches = retake.instruments.trigger_pitches(t, 261.625565)
     let n_voices = pitches.len()
-    let norm = 1.0 / (n_voices.to_f64()).sqrt()
 
-    let voices: Vec<VoiceState> = []
-    let age = std.f64.clamp(p.analog_age, 0.0, 1.0)
-    let from_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { 0.0 }
-
-    for k in 0..n_voices {
-        let target_m = retake.instruments.hz_to_midi(pitches[k])
-        let start_m = if k == 0 && t.from_hz > 0.0 { from_midi } else { target_m }
-        let cal_idx = k % 6
-        let cut_cal = if cal_idx == 0 { 0.16 } else if cal_idx == 1 { -0.19 } else if cal_idx == 2 { 0.08 } else if cal_idx == 3 { -0.11 } else if cal_idx == 4 { 0.22 } else { -0.15 }
-        let r_cal = if cal_idx == 0 { 0.010 } else if cal_idx == 1 { -0.012 } else if cal_idx == 2 { 0.006 } else if cal_idx == 3 { 0.014 } else if cal_idx == 4 { -0.008 } else { -0.009 }
-        let e_sc = if cal_idx == 0 { 0.965 } else if cal_idx == 1 { 1.042 } else if cal_idx == 2 { 0.988 } else if cal_idx == 3 { 1.028 } else if cal_idx == 4 { 0.954 } else { 1.031 }
-        let p_cal = if cal_idx == 0 { 1.1 } else if cal_idx == 1 { -1.4 } else if cal_idx == 2 { 0.6 } else if cal_idx == 3 { -0.8 } else if cal_idx == 4 { 1.6 } else { -1.0 }
-        let pw_cal = if cal_idx == 0 { 0.005 } else if cal_idx == 1 { -0.006 } else if cal_idx == 2 { 0.003 } else if cal_idx == 3 { -0.004 } else if cal_idx == 4 { 0.007 } else { -0.005 }
-        let env_sc = 1.0 + age * (e_sc - 1.0)
-        let res_eff = std.f64.clamp(p.vcf_res + age * r_cal, 0.0, 1.0)
-        voices.push(VoiceState {
-            dco: JunoDco.new(retake.instruments.mix_seed(t.seed, k * 2 + 1)),
-            hpf: JunoHpf.new(p.hpf_mode),
-            vcf: JunoVcf.new(retake.instruments.mix_seed(t.seed, k * 2 + 2), res_eff),
-            env: JunoEnv.new(p.env_a, p.env_d, p.env_s, p.env_r, env_sc),
-            cur_midi: start_m,
-            target_midi: target_m,
-            cutoff_cal_semi: age * cut_cal,
-            res_cal: age * r_cal,
-            env_scale: env_sc,
-            pitch_cal_cents: age * p_cal,
-            pw_cal: age * pw_cal,
-        })
-    }
-
-    let chorus = JunoChorus.new(p.chorus_mode)
-    let lfo_rate_hz = 0.12 * std.f64.pow(208.333, std.f64.clamp(p.lfo_rate, 0.0, 1.0))
-    let lfo_delay_sec = if p.lfo_delay < 0.005 { 0.0 } else { 3.5 * p.lfo_delay * p.lfo_delay }
-    let lfo_phase: f64 = 0.0
-    let lfo_delay_env: f64 = if lfo_delay_sec <= 0.001 { 1.0 } else { 0.0 }
-    let range_semi = (p.dco_range - 1).to_f64() * 12.0
-    let vca_db = (p.vca_level - 0.5) * 20.0
-    let vca_gain = retake.instruments.db_to_gain(vca_db)
-    let glide_sec = if p.portamento > 0.002 { 0.004 * std.f64.pow(220.0, p.portamento) } else if t.from_hz > 0.0 { 0.09 } else { 0.0 }
-    let glide_coeff = if glide_sec > 0.0 { 1.0 - (-1.0 / (glide_sec * retake.instruments.RATE)).exp() } else { 1.0 }
-    let gate_att = 1.0 - (-4.6 / (0.0018 * retake.instruments.RATE)).exp()
-    let gate_rel = 1.0 - (-4.6 / (0.0038 * retake.instruments.RATE)).exp()
-    let env_sign = if p.vcf_env_pol == 0 { 1.0 } else { -1.0 }
-    let dco_lfo_depth = 6.5 * p.dco_lfo * p.dco_lfo
-
+    let voices: Vec<VoiceState> = Vec.with_capacity(n_voices)
+    for k in 0..n_voices { voices.push(VoiceState.new(p, pitches[k], t.from_hz, t.seed, k)) }
+    let v = Live.prepare(p, move voices, t.gain, t.from_hz)
     let n_frames = out.frames()
     for i in 0..n_frames {
-        let s = i.to_f64() * retake.instruments.INV_RATE
-        let gate_open = s < t.gate
-
-        lfo_phase = retake.instruments.wrap_phase(lfo_phase + lfo_rate_hz * retake.instruments.INV_RATE)
-        let tri = if lfo_phase < 0.5 { 4.0 * lfo_phase - 1.0 } else { 3.0 - 4.0 * lfo_phase }
-        let analog_tri = tri - 0.035 * tri * tri * tri
-        if lfo_delay_sec > 0.001 && gate_open {
-            let wait_t = 0.35 * lfo_delay_sec
-            let ramp_t = std.f64.max(0.01, 0.65 * lfo_delay_sec)
-            if s > wait_t {
-                lfo_delay_env = std.f64.clamp((s - wait_t) / ramp_t, 0.0, 1.0)
-            }
-        }
-        let lfo_val = analog_tri * lfo_delay_env
-
-        let mono_sum: f64 = 0.0
-        let trace_level: f64 = 0.0
-        let trace_cutoff: f64 = 0.0
-        let trace_pw: f64 = 0.5
-
+        let stereo = v.tick(i, t.gate, 0.0)
+        out.samples[2 * i] = stereo.0
+        out.samples[2 * i + 1] = stereo.1
         for k in 0..n_voices {
-            voices[k].cur_midi += glide_coeff * (voices[k].target_midi - voices[k].cur_midi)
-            let env_v = voices[k].env.tick(gate_open)
-            let g_target = if gate_open { 1.0 } else { 0.0 }
-            let g_coeff = if gate_open { gate_att } else { gate_rel }
-            voices[k].gate_val += g_coeff * (g_target - voices[k].gate_val)
-            let vca_env = if p.vca_mode == 1 { voices[k].gate_val } else { env_v }
-
-            let eff_midi = voices[k].cur_midi + range_semi + lfo_val * dco_lfo_depth + voices[k].pitch_cal_cents / 100.0
-            let dco_hz = retake.instruments.midi_to_hz(eff_midi)
-
-            let pwm_mod = if p.dco_pwm_mode == 1 {
-                p.dco_pwm
-            } else if p.dco_pwm_mode == 0 {
-                0.5 * (lfo_val + 1.0) * p.dco_pwm
-            } else {
-                env_v * p.dco_pwm
-            }
-            let pw = std.f64.clamp(0.50 - 0.452 * std.f64.clamp(pwm_mod, 0.0, 1.0) + voices[k].pw_cal, 0.045, 0.50)
-
-            let dco_out = voices[k].dco.tick(dco_hz, pw, p.dco_saw, p.dco_pulse, p.dco_sub, p.dco_noise)
-            let hpf_out = voices[k].hpf.tick(dco_out)
-
-            let base_oct = p.vcf_freq * 10.15
-            let kybd_semi = (voices[k].cur_midi - 60.0) * p.vcf_kybd
-            let env_oct = env_sign * env_v * p.vcf_env * 8.5
-            let lfo_oct = lfo_val * p.vcf_lfo * 4.0
-            let total_oct = base_oct + (kybd_semi + voices[k].cutoff_cal_semi) / 12.0 + env_oct + lfo_oct
-            let cutoff_hz = 16.3516 * std.f64.exp2(std.f64.clamp(total_oct, -1.2, 10.6))
-            let vcf_out = voices[k].vcf.tick(hpf_out, cutoff_hz)
-
-            let raw_vca = vcf_out * vca_env * vca_gain * 0.78
-            let voice_out = retake.instruments.soft_knee_limit(raw_vca, 1.35, 2.15)
-            mono_sum += voice_out
-
+            let dco_hz = v.voices[k].pitch_hz
             if n_voices == 1 {
                 out.trace("pitch", "Hz", i, dco_hz)
             } else {
                 out.trace_note(k, "pitch", "Hz", i, dco_hz)
             }
-            if k == 0 {
-                trace_level = vca_env * t.gain
-                trace_cutoff = cutoff_hz
-                trace_pw = pw
-            }
         }
-
-        out.trace("level", "", i, trace_level)
-        out.trace("cutoff", "Hz", i, trace_cutoff)
+        out.trace("level", "", i, v.trace_level)
+        out.trace("cutoff", "Hz", i, v.trace_cutoff)
         if p.dco_pulse && p.dco_pwm > 0.01 {
-            out.trace("pwm", "", i, trace_pw)
+            out.trace("pwm", "", i, v.trace_pw)
         }
-
-        let bus = mono_sum * norm
-        let stereo = chorus.tick(bus)
-        let gain = p.output_gain * t.gain
-        let left = retake.instruments.soft_knee_limit(stereo.0 * gain, 0.45, 0.62)
-        let right = retake.instruments.soft_knee_limit(stereo.1 * gain, 0.45, 0.62)
-        out.set(i, left, right)
     }
     out
 }
 
 // ============================================================================
 // Opt-In Component-Level JUNO-X 60 Model (Section 2 of component-modelling.md)
-// Legacy `play(t, patch)` above is 100% frozen and unchanged.
+// The legacy `play(t, patch)` output is frozen.
 // ============================================================================
 
 // Component & noise stream IDs for deterministic unit/voice/event seed derivation.

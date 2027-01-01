@@ -1,0 +1,197 @@
+namespace retake.webclap
+
+// Retake's offline-only renderers run at activation, never in the audio callback.
+// Each bank belongs to one instance and contains only the chosen patch or kit.
+struct KeyBank {
+    zones: Vec<Zone> = []
+    slots: Vec<u64> = []
+    drums: bool = false
+    mono: bool = false
+    release: u64 = 5760
+}
+
+struct Zone {
+    root: i32
+    pcm: Vec<f32>
+    loop_length: u64 = 0
+    hat: bool = false
+}
+
+@derive(Copy)
+struct Playback {
+    zone: u64 = 0
+    hat: bool = false
+    pos: f64 = 0.0
+    step: f64 = 1.0
+    gain: f64 = 1.0
+}
+
+fn Zone.frames(z: Zone) -> u64 { z.pcm.len()/2 }
+
+priv fn one_shot(source: str, info: retake.engine.SoundInfo) -> bool {
+    if info.symbol == "strike" || source.starts_with("rt_sc_d") { return true }
+    match info.file {
+        "instruments/drumx.blood" | "instruments/tr808.blood" | "instruments/tr606.blood" |
+        "instruments/tr909.blood" | "instruments/cr78.blood" | "instruments/dr110.blood" |
+        "instruments/kr55.blood" | "instruments/sdsv.blood" | "instruments/linndrum.blood" |
+        "instruments/dmx.blood" | "instruments/drumtraks.blood" => true,
+        "instruments/modern.blood" => source != "rt_bass_808",
+        _ => source == "rt_sampler_break" || source == "rt_sampler_drill" || source == "rt_sampler_wl_drill",
+    }
+}
+
+// Crossfade the last 50 ms into an earlier part of the sustain, an integer
+// number of cycles away. Bake the overlap once, including both stereo channels.
+priv fn Zone.seam(mut z: Zone, hz: f64) {
+    let n = z.frames()
+    if n < 24000 { return }
+    let period = retake.engine.RATE/hz
+    let length = ((n.to_f64()*0.43/period).round()*period).round().to_u64()
+    let overlap = 2400u64
+    if length <= overlap || length+overlap >= n { return }
+    z.loop_length = length
+    for frame in 0..overlap {
+        let w = (0.5-0.5*(std.f64.PI*frame.to_f64()/overlap.to_f64()).cos()).to_f32()
+        for ch in 0..2u64 {
+            let at = 2*(n-overlap+frame)+ch
+            z.pcm[at] += (z.pcm[at-2*length]-z.pcm[at])*w
+        }
+    }
+}
+
+priv fn KeyBank.add(mut b: KeyBank, sound: str, root: i32) -> bool {
+    let hz = retake.song.pitch_hz(root.to_f64())
+    let trigger = retake.engine.Trigger {
+        sound:sound.clone(), gate:if b.drums { 1.0 } else { 2.5 },
+        hz:if b.drums { [] } else { [hz] }, from_hz:0.0, gain:1.0,
+        vowel:"", seed:root.to_u64()+1, beat:0.5,
+        max_frames:if b.drums { 288000 } else { 96000 },
+    }
+    let .Some(wave) = render_source(trigger) else { return false }
+    if wave.frames() == 0 { return false }
+    let natural = wave.decays
+    let retake.engine.Sound { samples, .. } = move wave
+    let zone = Zone { root, pcm:move samples, hat:is_hat(sound) }
+    if !b.drums && !natural { zone.seam(hz) }
+    b.zones.push(move zone)
+    true
+}
+
+fn KeyBank.prepare(sound: str) -> Option<KeyBank> {
+    let b = KeyBank {}
+    if sound.starts_with("kit_") {
+        b.drums = true
+        let (hits,slots) = kit_map(sound)
+        b.slots = move slots
+        if b.slots.len() != 128 { return .None }
+        for hit in hits {
+            if !b.add(hit,60) { return .None }
+        }
+        for slot in b.slots { if slot >= b.zones.len() { return .None } }
+        return .Some(move b)
+    }
+    if !sound.starts_with("rt_") { return .None }
+    let source = sound.replace("rt_sy_", "rt_").replace("rt_hy_", "rt_")
+    let found = false
+    for info in retake.instruments.builtin_sounds() {
+        if info.sound != source { continue }
+        found = true
+        b.drums = one_shot(source,info)
+        b.mono = info.mono && !b.drums
+        break
+    }
+    if !found { return .None }
+    if b.drums {
+        if !b.add(sound,60) { return .None }
+    } else {
+        let bass = source.contains("bass") || source.starts_with("rt_sc_b") ||
+            source.starts_with("rt_bl1_") || source.starts_with("rt_tb303_") || source.ends_with("_sub")
+        b.release = if bass { 2880 } else if source.contains("pad") || source.contains("strings") { 19200 } else { 7200 }
+        let first = if bass { 24i32 } else { 36i32 }
+        for i in 0..5u64 {
+            if !b.add(sound,first+i.to_i32()*12) { return .None }
+        }
+    }
+    .Some(move b)
+}
+
+fn KeyBank.start(b: KeyBank, key: i32, velocity: f64) -> Playback {
+    let zone = 0u64
+    if !b.slots.is_empty() { zone = b.slots[key.to_u64()] }
+    if !b.drums {
+        for j in 1..b.zones.len() {
+            if (key-b.zones[j].root).abs() < (key-b.zones[zone].root).abs() { zone = j }
+        }
+    }
+    let step = if b.drums { 1.0 } else { std.f64.exp2((key-b.zones[zone].root).to_f64()/12.0) }
+    Playback { zone, step, gain:velocity, hat:b.zones[zone].hat }
+}
+
+// Four-point Hermite interpolation for transposed notes. At the root and on
+// unpitched kit hits read the original samples directly.
+@inline
+priv fn interp(a: f32, b: f32, c: f32, d: f32, f: f32) -> f32 {
+    b + 0.5f32*f*(c-a + f*(2.0f32*a-5.0f32*b+4.0f32*c-d + f*(3.0f32*(b-c)+d-a)))
+}
+
+@inline
+priv fn Zone.sample(z: Zone, pos: f64) -> (f32,f32) {
+    let i = pos.to_u64()
+    let a = 2*i
+    let f = (pos-i.to_f64()).to_f32()
+    if f == 0.0 { return (z.pcm[a],z.pcm[a+1]) }
+    let prev = if a == 0 { 0u64 } else { a-2 }
+    let next = if a+2 < z.pcm.len() { a+2 } else { a-2*z.loop_length }
+    let last = if next+2 < z.pcm.len() { next+2 } else { next-2*z.loop_length }
+    (
+        interp(z.pcm[prev],z.pcm[a],z.pcm[next],z.pcm[last],f),
+        interp(z.pcm[prev+1],z.pcm[a+1],z.pcm[next+1],z.pcm[last+1],f),
+    )
+}
+
+fn KeyBank.render(b: KeyBank, mut notes: Vec<Note>, mut output: retake.physical.Output, mut out: [f32], bend: f64) -> bool {
+    let pitch = if b.drums || bend == 0.0 { 1.0 } else { std.f64.exp2(bend/6.0) }
+    let active = false
+    let frames = 0u64
+    for j in 0..notes.len() {
+        let n = notes[j]
+        if n.key < 0 { continue }
+        let count = std.num.min(out.len()/2,n.end-n.age)
+        let zone = n.playback.zone
+        let limit = b.zones[zone].frames().to_f64()
+        let wrap = b.zones[zone].loop_length.to_f64()
+        let step = n.playback.step*pitch
+        let pos = n.playback.pos
+        for i in 0..count {
+            let (left,right) = b.zones[zone].sample(pos)
+            let gain = n.playback.gain
+            if n.fade || (!b.drums && n.end != std.u64.MAX) {
+                let fade = if n.fade { if b.drums { 240.0 } else { 480.0 } } else { b.release.to_f64() }
+                let x = std.f64.min(1.0,(n.end-n.age).to_f64()/fade)
+                gain *= x*x
+            }
+            if wrap == 0.0 { gain *= std.f64.min(1.0,(limit-pos)/144.0) }
+            out[2*i] += left*gain.to_f32()
+            out[2*i+1] += right*gain.to_f32()
+            n.age += 1
+            frames = std.num.max(frames,i+1)
+            pos += step
+            if pos >= limit {
+                if wrap == 0.0 { n.end = n.age; break }
+                pos -= wrap
+            }
+        }
+        n.playback.pos = pos
+        notes[j] = if n.age >= n.end { Note {} } else { n }
+        if n.age < n.end { active = true }
+    }
+    for i in 0..frames {
+        let l = retake.instruments.soft_knee_limit(out[2*i].to_f64(),0.68,0.93)
+        let r = retake.instruments.soft_knee_limit(out[2*i+1].to_f64(),0.68,0.93)
+        let (left,right) = output.mix(l,r)
+        out[2*i] = left
+        out[2*i+1] = right
+    }
+    if !active { output.idle() }
+    frames > 0
+}

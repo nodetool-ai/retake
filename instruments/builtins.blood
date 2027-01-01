@@ -8,6 +8,10 @@ pub struct WithBuiltins<K: retake.engine.Kit> {
     pub song: K,
     pub grainy_bank: Option<grainy.GrainyBank> = .None,
     pub wt_bank: Option<fablesynth.Bank> = .None,
+    pub study_bank: Option<collection.Library> = .None,
+    pub neurofunk_bank: Option<sampler.Bank> = .None,
+    pub tropical_bank: Option<sampler.Bank> = .None,
+    pub techno_bank: Option<sampler.Bank> = .None,
     pub breakbeat_bank: Option<sampler.Bank> = .None,
     pub audio_bank: Option<sampler.Bank> = .None,
     pub sampler_bank: Option<sampler.BuiltinBank> = .None,
@@ -70,19 +74,26 @@ pub fn WithBuiltins.for_sounds<K: retake.engine.Kit>(move song: K, sounds: [str]
     for info in retake.engine.Kit.sounds(song) { let _ = overridden.insert(info.sound.clone()) }
     let needed: Vec<str> = []
     for s in sounds {
-        if !overridden.contains(s) { needed.push(s.clone()) }
+        if overridden.contains(s) { continue }
+        needed.push(s.clone())
+        if s.starts_with("rt_hy_") { needed.push(retake.engine.design_source(s)) }
     }
     // Reuse the FFT tables across a bass line and any WT-1 notes in the same kit.
     let wt_bank: Option<fablesynth.Bank> = .None
     for s in needed {
+        if (s.starts_with("rt_sy_") || s.starts_with("rt_hy_")) && design.patch(s) is .Some(p) {
+            if p.model == .Wave { wt_bank = .Some(fablesynth.Bank.new()); break }
+        }
         if s.starts_with("rt_bl1_") {
             wt_bank = .Some(fablesynth.Bank.new())
             break
         }
     }
+    let mt = techno.load(needed.view_of())
     let breaks = breakbeat.load(needed.view_of())
     WithBuiltins {
         song,
+        techno_bank: if mt.names.is_empty() { .None } else { .Some(move mt) },
         breakbeat_bank: if breaks.names.is_empty() { .None } else { .Some(move breaks) },
         grainy_bank: grainy_bank_for_sounds(needed.view_of()),
         wt_bank,
@@ -97,7 +108,7 @@ priv fn binfo(sound: str, file: str, symbol: str, mono: bool) -> retake.engine.S
 
 /// All built-in sounds available for newly added tracks in any song.
 pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
-    [
+    let out = [
         binfo("rt_moog_bass", "instruments/moogx.blood", "play", true),
         binfo("rt_moog_growl", "instruments/moogx.blood", "play", true),
         binfo("rt_moog_lead", "instruments/moogx.blood", "play", true),
@@ -197,6 +208,34 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_wt_twin_sky", "instruments/fablesynth.blood", "play", false),
         binfo("rt_wt_reese", "instruments/fablesynth.blood", "play", true),
         binfo("rt_wt_lead", "instruments/fablesynth.blood", "play", true),
+        binfo("rt_nf_piston_kick", "instruments/neurofunk.blood", "strike", false),
+        binfo("rt_nf_rivet_snare", "instruments/neurofunk.blood", "strike", false),
+        binfo("rt_nf_alloy_snap", "instruments/neurofunk.blood", "strike", false),
+        binfo("rt_nf_arc_hat", "instruments/neurofunk.blood", "strike", false),
+        binfo("rt_nf_relay_tick", "instruments/neurofunk.blood", "strike", false),
+        binfo("rt_nf_coil_bass", "instruments/neurofunk.blood", "voice", true),
+        binfo("rt_nf_vacuum_bass", "instruments/neurofunk.blood", "voice", true),
+        binfo("rt_nf_rotor_reese", "instruments/neurofunk.blood", "voice", true),
+        binfo("rt_nf_clutch_growl", "instruments/neurofunk.blood", "voice", true),
+        binfo("rt_nf_notch_bass", "instruments/neurofunk.blood", "voice", true),
+        binfo("rt_nf_prism_stab", "instruments/neurofunk.blood", "voice", false),
+        binfo("rt_nf_laser_reply", "instruments/neurofunk.blood", "voice", false),
+        binfo("rt_th_tide_kick", "instruments/tropical.blood", "strike", false),
+        binfo("rt_th_cay_snap", "instruments/tropical.blood", "strike", false),
+        binfo("rt_th_shell_hat", "instruments/tropical.blood", "strike", false),
+        binfo("rt_th_palm_shaker", "instruments/tropical.blood", "strike", false),
+        binfo("rt_th_lagoon_bass", "instruments/tropical.blood", "voice", true),
+        binfo("rt_th_coral_pluck", "instruments/tropical.blood", "voice", false),
+        binfo("rt_th_atoll_chords", "instruments/tropical.blood", "voice", false),
+        binfo("rt_mt_kick", "instruments/techno.blood", "strike", false),
+        binfo("rt_mt_clap", "instruments/techno.blood", "strike", false),
+        binfo("rt_mt_hat", "instruments/techno.blood", "strike", false),
+        binfo("rt_mt_hat_open", "instruments/techno.blood", "strike", false),
+        binfo("rt_mt_perc", "instruments/techno.blood", "strike", false),
+        binfo("rt_mt_bass", "instruments/techno.blood", "bass_voice", true),
+        binfo("rt_mt_arp", "instruments/techno.blood", "arp_voice", false),
+        binfo("rt_mt_pulse", "instruments/techno.blood", "strike", false),
+        binfo("rt_mt_shaker", "instruments/techno.blood", "strike", false),
         binfo("rt_brk_kick", "instruments/breakbeat.blood", "strike", false),
         binfo("rt_brk_clap", "instruments/breakbeat.blood", "strike", false),
         binfo("rt_brk_ghost", "instruments/breakbeat.blood", "strike", false),
@@ -350,6 +389,14 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_singing_bowl", "instruments/chimerax_singing_bowl.blood", "play", false),
         binfo("rt_handpan", "instruments/chimerax_handpan.blood", "play", false),
     ]
+    for d in retake.engine.study_designs() {
+        out.push(binfo("rt_sy_${d.id}", "instruments/design_patches.blood", "patch", d.bass))
+        if d.choice == "Hybrid" { out.push(binfo("rt_hy_${d.id}", "instruments/design_patches.blood", "patch", d.bass)) }
+    }
+    for p in retake.engine.study_presets() {
+        out.push(binfo("rt_${p.id}", "instruments/collection.blood", "play", p.id.starts_with("sc_b")))
+    }
+    out
 }
 
 /// Renders one built-in `rt_*` sound using precomputed banks when available.
@@ -359,133 +406,63 @@ pub fn play_builtin_with_banks(
     wt_bank: Option<fablesynth.Bank>,
     sampler_bank: Option<sampler.BuiltinBank> = .None,
     breakbeat_bank: Option<sampler.Bank> = .None,
+    techno_bank: Option<sampler.Bank> = .None,
 ) -> Option<retake.engine.Sound> {
     let s = t.sound
     if !s.starts_with("rt_") { return .None }
+    if s.starts_with("rt_sy_") || s.starts_with("rt_hy_") {
+        return play_design(t, wt_bank, breakbeat_bank, techno_bank, .None, .None, .None)
+    }
+    if s.starts_with("rt_mt_") { return techno.play(t, techno_bank) }
     if s.starts_with("rt_brk_") { return breakbeat.play(t, breakbeat_bank) }
-    if s == "rt_moog_bass" { return .Some(moogx.play(t, moogx.funky_worm_bass())) }
-    if s == "rt_moog_growl" { return .Some(moogx.play(t, moogx.cp3_overload_growl())) }
-    if s == "rt_moog_lead" { return .Some(moogx.play(t, moogx.lucky_man_lead())) }
-    if s == "rt_juno_sub" { return .Some(junox.play(t, junox.sub_bass())) }
-    if s == "rt_juno_strings" { return .Some(junox.play(t, junox.warm_strings())) }
-    if s == "rt_juno_pad" { return .Some(junox.play(t, junox.dreamy_pad())) }
-    if s == "rt_juno_pluck" { return .Some(junox.play(t, junox.synthwave_pluck())) }
-    if s == "rt_prophet_brass" { return .Some(prophetx.play(t, prophetx.prophet_brass_78())) }
-    if s == "rt_prophet_sync" { return .Some(prophetx.play(t, prophetx.sync_lead())) }
-    if s == "rt_sh101_acid_bass" { return .Some(sh101.play(t, sh101.acid_bass())) }
-    if s == "rt_sh101_sub_lead" { return .Some(sh101.play(t, sh101.sub_lead())) }
-    if s == "rt_sh101_electro_pluck" { return .Some(sh101.play(t, sh101.electro_pluck())) }
-    if s == "rt_sh101_pwm_arp" { return .Some(sh101.play(t, sh101.pwm_arp())) }
-    if s == "rt_sh101_self_osc_perc" { return .Some(sh101.play(t, sh101.self_osc_perc())) }
-    if s == "rt_sh101_retro_square" { return .Some(sh101.play(t, sh101.retro_square())) }
-    if s == "rt_sh101_lfo_sh_blip" { return .Some(sh101.play(t, sh101.lfo_sh_blip())) }
-    if s == "rt_sh101_warm_mono_lead" { return .Some(sh101.play(t, sh101.warm_mono_lead())) }
-    if s == "rt_tb303_acid_squelch" { return .Some(tb303.play(t, tb303.acid_squelch())) }
-    if s == "rt_tb303_accent_scream" { return .Some(tb303.play(t, tb303.accent_scream())) }
-    if s == "rt_tb303_square_acid" { return .Some(tb303.play(t, tb303.square_acid())) }
-    if s == "rt_tb303_deep_sub" { return .Some(tb303.play(t, tb303.deep_sub_303())) }
-    if s == "rt_tb303_rubber_slide" { return .Some(tb303.play(t, tb303.rubber_slide())) }
-    if s == "rt_tb303_resonant_chirp" { return .Some(tb303.play(t, tb303.resonant_chirp())) }
-    if s == "rt_tb303_electro_pluck" { return .Some(tb303.play(t, tb303.electro_pluck())) }
-    if s == "rt_ms20_korg35_scream_bass" { return .Some(ms20.play(t, ms20.korg35_scream_bass())) }
-    if s == "rt_ms20_korg35_industrial_lead" { return .Some(ms20.play(t, ms20.korg35_industrial_lead())) }
-    if s == "rt_ms20_ota_rev2_warm_bass" { return .Some(ms20.play(t, ms20.ota_rev2_warm_bass())) }
-    if s == "rt_ms20_ring_mod_clang" { return .Some(ms20.play(t, ms20.ring_mod_clang())) }
-    if s == "rt_ms20_hpf_sub_kick" { return .Some(ms20.play(t, ms20.hpf_sub_kick())) }
-    if s == "rt_ms20_self_osc_siren" { return .Some(ms20.play(t, ms20.self_osc_siren())) }
-    if s == "rt_ms20_korg35_brass_stab" { return .Some(ms20.play(t, ms20.korg35_brass_stab())) }
-    if s == "rt_ms20_ota_rev2_acid_lead" { return .Some(ms20.play(t, ms20.ota_rev2_acid_lead())) }
-    if s == "rt_obxa_jump_brass" { return .Some(obxa.play(t, obxa.jump_brass())) }
-    if s == "rt_obxa_wide_2pole_pad" { return .Some(obxa.play(t, obxa.wide_2pole_pad())) }
-    if s == "rt_obxa_sync_lead" { return .Some(obxa.play(t, obxa.sync_lead())) }
-    if s == "rt_obxa_funk_4pole_bass" { return .Some(obxa.play(t, obxa.funk_4pole_bass())) }
-    if s == "rt_obxa_poly_strings" { return .Some(obxa.play(t, obxa.poly_strings())) }
-    if s == "rt_obxa_punchy_stab" { return .Some(obxa.play(t, obxa.punchy_stab())) }
-    if s == "rt_obxa_xmod_bell" { return .Some(obxa.play(t, obxa.xmod_bell())) }
-    if s == "rt_jupiter8_lush_strings" { return .Some(jupiter8.play(t, jupiter8.lush_jp8_strings())) }
-    if s == "rt_jupiter8_bright_arp_pluck" { return .Some(jupiter8.play(t, jupiter8.bright_arp_pluck())) }
-    if s == "rt_jupiter8_xmod_bell_pad" { return .Some(jupiter8.play(t, jupiter8.xmod_bell_pad())) }
-    if s == "rt_jupiter8_classic_brass" { return .Some(jupiter8.play(t, jupiter8.classic_jp_brass())) }
-    if s == "rt_jupiter8_sync_poly_lead" { return .Some(jupiter8.play(t, jupiter8.sync_poly_lead())) }
-    if s == "rt_jupiter8_warm_2pole_keys" { return .Some(jupiter8.play(t, jupiter8.warm_2pole_keys())) }
-    if s == "rt_jupiter8_deep_bass" { return .Some(jupiter8.play(t, jupiter8.deep_jp_bass())) }
-    if s == "rt_solina_classic_ensemble_strings" { return .Some(solina.play(t, solina.classic_ensemble_strings())) }
-    if s == "rt_solina_violin_viola_swell" { return .Some(solina.play(t, solina.violin_viola_swell())) }
-    if s == "rt_solina_cello_contrabass" { return .Some(solina.play(t, solina.cello_contrabass())) }
-    if s == "rt_solina_brass_ensemble" { return .Some(solina.play(t, solina.brass_ensemble())) }
-    if s == "rt_solina_dry_formant_strings" { return .Some(solina.play(t, solina.dry_formant_strings())) }
-    if s == "rt_solina_deep_shimmer_pad" { return .Some(solina.play(t, solina.deep_shimmer_pad())) }
-    if s == "rt_solina_chamber_quartet" { return .Some(solina.play(t, solina.chamber_quartet())) }
-    if s == "rt_solina_space_choir_ensemble" { return .Some(solina.play(t, solina.space_choir_ensemble())) }
-    if s == "rt_odyssey_funk_4035_lead" { return .Some(odyssey.play(t, odyssey.funk_4035_lead())) }
-    if s == "rt_odyssey_whiteface_4023_bass" { return .Some(odyssey.play(t, odyssey.whiteface_4023_bass())) }
-    if s == "rt_odyssey_mk3_4075_sync" { return .Some(odyssey.play(t, odyssey.mk3_4075_sync())) }
-    if s == "rt_odyssey_ring_mod_sci_fi" { return .Some(odyssey.play(t, odyssey.ring_mod_sci_fi())) }
-    if s == "rt_odyssey_sh_stepped_arp" { return .Some(odyssey.play(t, odyssey.sh_stepped_arp())) }
-    if s == "rt_odyssey_duophonic_fifth" { return .Some(odyssey.play(t, odyssey.duophonic_fifth())) }
-    if s == "rt_odyssey_mk1_4023_brass" { return .Some(odyssey.play(t, odyssey.mk1_4023_brass())) }
-    if s == "rt_odyssey_mk3_4075_sub_drone" { return .Some(odyssey.play(t, odyssey.mk3_4075_sub_drone())) }
-    if s == "rt_epiano" { return .Some(dxxx.play(t, dxxx.epiano1())) }
-    if s == "rt_fm_bell" { return .Some(dxxx.play(t, dxxx.tubular_bells())) }
-    if s == "rt_clav" { return .Some(dxxx.play(t, dxxx.clav1())) }
-    if s == "rt_organ_jazz" { return .Some(hammondx.play(t, hammondx.jimmy_jazz())) }
-    if s == "rt_organ_full" { return .Some(hammondx.play(t, hammondx.full_organ())) }
-    if s == "rt_choir_aah" { return .Some(choirx.play(t, choirx.cathedral_satb_aah())) }
-    if s == "rt_choir_ooh" { return .Some(choirx.play(t, choirx.nordic_ooh())) }
-    if s == "rt_strata_horizon" {
-        return .Some(if grainy_bank is .Some(gb) {
-            grainy.play_bank(t, grainy.nordic_horizon(), gb)
-        } else {
-            grainy.play(t, grainy.nordic_horizon())
-        })
+    if moogx_patch(s) is .Some(p) { return .Some(moogx.play(t, p)) }
+    if junox_patch(s) is .Some(p) { return .Some(junox.play(t, p)) }
+    if prophetx_patch(s) is .Some(p) { return .Some(prophetx.play(t, p)) }
+    if sh101_patch(s) is .Some(p) { return .Some(sh101.play(t, p)) }
+    if tb303_patch(s) is .Some(p) { return .Some(tb303.play(t, p)) }
+    if ms20_patch(s) is .Some(p) { return .Some(ms20.play(t, p)) }
+    if obxa_patch(s) is .Some(p) { return .Some(obxa.play(t, p)) }
+    if jupiter8_patch(s) is .Some(p) { return .Some(jupiter8.play(t, p)) }
+    if solina_patch(s) is .Some(p) { return .Some(solina.play(t, p)) }
+    if odyssey_patch(s) is .Some(p) { return .Some(odyssey.play(t, p)) }
+    if dxxx_patch(s) is .Some(p) { return .Some(dxxx.play(t, p)) }
+    if hammondx_patch(s) is .Some(p) { return .Some(hammondx.play(t, p)) }
+    if choirx_patch(s) is .Some(p) { return .Some(choirx.play(t, p)) }
+    if grainy_patch(s) is .Some(p) {
+        return .Some(if grainy_bank is .Some(gb) { grainy.play_bank(t, p, gb) } else { grainy.play(t, p) })
     }
-    if s == "rt_strata_glass" {
-        return .Some(if grainy_bank is .Some(gb) {
-            grainy.play_bank(t, grainy.glass_cathedral(), gb)
-        } else {
-            grainy.play(t, grainy.glass_cathedral())
-        })
-    }
-    if s == "rt_bl1_acid_line" { return .Some(play_bl1(t, bl1.acid_line(), wt_bank)) }
-    if s == "rt_bl1_rubber_sub" { return .Some(play_bl1(t, bl1.rubber_sub(), wt_bank)) }
-    if s == "rt_bl1_neon_squelch" { return .Some(play_bl1(t, bl1.neon_squelch(), wt_bank)) }
-    if s == "rt_bl1_deep_dub" { return .Some(play_bl1(t, bl1.deep_dub(), wt_bank)) }
-    if s == "rt_bl1_warehouse" { return .Some(play_bl1(t, bl1.warehouse(), wt_bank)) }
-    if s == "rt_bl1_roundhouse" { return .Some(play_bl1(t, bl1.roundhouse(), wt_bank)) }
-    if s == "rt_bl1_metal_pulse" { return .Some(play_bl1(t, bl1.metal_pulse(), wt_bank)) }
-    if s == "rt_bl1_tape_bass" { return .Some(play_bl1(t, bl1.tape_bass(), wt_bank)) }
-    if s == "rt_bl1_reese_mono" { return .Some(play_bl1(t, bl1.reese_mono(), wt_bank)) }
-    if s == "rt_bl1_plucked_wire" { return .Some(play_bl1(t, bl1.plucked_wire(), wt_bank)) }
-    if s == "rt_bl1_dark_current" { return .Some(play_bl1(t, bl1.dark_current(), wt_bank)) }
-    if s == "rt_bl1_clean_sub" { return .Some(play_bl1(t, bl1.clean_sub(), wt_bank)) }
-    if s == "rt_bl1_soft_horizon" { return .Some(play_bl1(t, bl1.soft_horizon(), wt_bank)) }
-    if s == "rt_bl1_house_organ" { return .Some(play_bl1(t, bl1.house_organ(), wt_bank)) }
-    if s == "rt_bl1_dusty_felt" { return .Some(play_bl1(t, bl1.dusty_felt(), wt_bank)) }
-    if s == "rt_bl1_cinema_sub" { return .Some(play_bl1(t, bl1.cinema_sub(), wt_bank)) }
-    if s == "rt_bl1_sub_stab" { return .Some(play_bl1(t, bl1.sub_stab(), wt_bank)) }
-    if s == "rt_bl1_808_glide" { return .Some(play_bl1(t, bl1.glide_808(), wt_bank)) }
-    if s == "rt_bl1_growl_wide" { return .Some(play_bl1(t, bl1.growl_wide(), wt_bank)) }
-    if s == "rt_bl1_upright_felt" { return .Some(play_bl1(t, bl1.upright_felt(), wt_bank)) }
-    if s == "rt_bl1_stepper_root" { return .Some(play_bl1(t, bl1.stepper_root(), wt_bank)) }
-    if s == "rt_bl1_techno_sub" { return .Some(play_bl1(t, bl1.techno_sub(), wt_bank)) }
-    if s == "rt_wt_velvet" {
-        return .Some(play_wt(t, fablesynth.velvet_pad(), wt_bank))
-    }
-    if s == "rt_wt_acid" {
-        return .Some(play_wt(t, fablesynth.acid_line(), wt_bank))
-    }
-    if s == "rt_wt_crystal" {
-        return .Some(play_wt(t, fablesynth.crystal_pluck(), wt_bank))
-    }
-    if s == "rt_wt_twin_sky" {
-        return .Some(play_wt(t, fablesynth.twin_sky(), wt_bank))
-    }
-    if s == "rt_wt_reese" {
-        return .Some(play_wt(t, fablesynth.reese_bass(), wt_bank))
-    }
-    if s == "rt_wt_lead" {
-        return .Some(play_wt(t, fablesynth.sync_lead(), wt_bank))
-    }
+    if bl1_patch(s) is .Some(p) { return .Some(play_bl1(t, p, wt_bank)) }
+    if fablesynth_patch(s) is .Some(p) { return .Some(play_wt(t, p, wt_bank)) }
+    if s == "rt_bass_808" { return .Some(modern.bass808(t)) }
+    if s == "rt_keys_tape" { return .Some(dxxx.play_tape(t)) }
+    if s.starts_with("rt_sampler_") { return play_sampler(t, sampler_bank) }
+    if play_drum(t) is .Some(hit) { return .Some(move hit) }
+    if s == "rt_grand_piano" { return .Some(grand_piano.play(t)) }
+    if s == "rt_violin" { return .Some(violin.play(t)) }
+    if s == "rt_double_bass" { return .Some(double_bass.play(t)) }
+    if s == "rt_cello" { return .Some(cello.play(t)) }
+    if s == "rt_trumpet" { return .Some(trumpet.play(t)) }
+    if s == "rt_french_horn" { return .Some(french_horn.play(t)) }
+    if s == "rt_trombone" { return .Some(trombone.play(t)) }
+    if s == "rt_tuba" { return .Some(tuba.play(t)) }
+    if s == "rt_clarinet" { return .Some(clarinet.play(t)) }
+    if s == "rt_tenor_sax" { return .Some(tenor_sax.play(t)) }
+    if s == "rt_wood_flute" { return .Some(wood_flute.play(t)) }
+    if s == "rt_shakuhachi" { return .Some(shakuhachi.play(t)) }
+    if s == "rt_ocarina" { return .Some(ocarina.play(t)) }
+    if s == "rt_vocal_tract" { return .Some(vocal_tract.play(t)) }
+    if s == "rt_marimba" { return .Some(marimba.play(t)) }
+    if s == "rt_glockenspiel" { return .Some(glockenspiel.play(t)) }
+    if s == "rt_taiko" { return .Some(taiko.play(t)) }
+    if s == "rt_gong" { return .Some(gong.play(t)) }
+    if s == "rt_singing_bowl" { return .Some(singing_bowl.play(t)) }
+    if s == "rt_handpan" { return .Some(handpan.play(t)) }
+    .None
+}
+
+/// Synthesized and ROM drum-machine hits without the separate recording banks.
+pub fn play_drum(t: retake.engine.Trigger) -> Option<retake.engine.Sound> {
+    let s = t.sound
     if s == "rt_kick_knock" { return .Some(modern.kick(t, modern.Kick { hz: 65.0, tail: 0.064, sweep: 102.0, bite: 0.83, drive: 1.56 })) }
     if s == "rt_kick_club" { return .Some(modern.kick(t, modern.Kick { hz: 53.0, tail: 0.096, sweep: 72.0, bite: 0.54, drive: 1.22 })) }
     if s == "rt_kick_felt" { return .Some(modern.kick(t, modern.Kick { hz: 59.0, tail: 0.074, sweep: 43.0, bite: 0.16, drive: 1.15 })) }
@@ -504,62 +481,6 @@ pub fn play_builtin_with_banks(
     if s == "rt_hat_trap" { return .Some(modern.hat(t, modern.Hat { hp_hz: 7400.0, air_hz: 12200.0, decay: 0.029, choke: 0.029, width: 0.0, metal: 0.14, level: 0.26 })) }
     if s == "rt_hat_trap_open" { return .Some(modern.hat(t, modern.Hat { hp_hz: 6200.0, air_hz: 8600.0, decay: 0.145, choke: 0.022, width: 0.56, metal: 0.13, level: 0.25 })) }
     if s == "rt_hat_shaker" { return .Some(modern.hat(t, modern.Hat { hp_hz: 3800.0, air_hz: 9600.0, decay: 0.042, choke: 0.042, width: 0.30, metal: 0.0, level: 0.25 })) }
-    if s == "rt_bass_808" { return .Some(modern.bass808(t)) }
-    if s == "rt_keys_tape" { return .Some(dxxx.play_tape(t)) }
-    if s == "rt_wt_garage_organ" {
-        return .Some(play_wt(t, fablesynth.garage_organ(), wt_bank))
-    }
-    if s == "rt_wt_dnb_roller" {
-        return .Some(play_wt(t, fablesynth.dnb_roller(), wt_bank))
-    }
-    if s == "rt_wt_disco_pluck" {
-        return .Some(play_wt(t, fablesynth.disco_pluck(), wt_bank))
-    }
-    if s == "rt_wt_tropical_mallet" {
-        return .Some(play_wt(t, fablesynth.tropical_mallet(), wt_bank))
-    }
-    if s == "rt_wt_lofi_tines" {
-        return .Some(play_wt(t, fablesynth.lofi_tines(), wt_bank))
-    }
-    if s == "rt_wt_chip_lead" {
-        return .Some(play_wt(t, fablesynth.chip_lead(), wt_bank))
-    }
-    if s == "rt_wt_trance_pad" {
-        return .Some(play_wt(t, fablesynth.trance_pad(), wt_bank))
-    }
-    if s == "rt_wt_festival_saw" {
-        return .Some(play_wt(t, fablesynth.festival_saw(), wt_bank))
-    }
-    if s == "rt_wt_future" {
-        return .Some(play_wt(t, fablesynth.drop_chord(), wt_bank))
-    }
-    if s == "rt_wt_hyper" {
-        return .Some(play_wt(t, fablesynth.pop_saw(), wt_bank))
-    }
-    if s == "rt_wt_donk" {
-        return .Some(play_wt(t, fablesynth.donk_stab(), wt_bank))
-    }
-    if s == "rt_wt_neuro" {
-        return .Some(play_wt(t, fablesynth.neuro_wobble(), wt_bank))
-    }
-    if s == "rt_wt_glass" {
-        return .Some(play_wt(t, fablesynth.glass_morph(), wt_bank))
-    }
-    if s == "rt_wt_supersaw_core" {
-        return .Some(play_wt(t, fablesynth.supersaw_core(), wt_bank))
-    }
-    if s == "rt_wt_supersaw_wide" {
-        return .Some(play_wt(t, fablesynth.supersaw_wide(), wt_bank))
-    }
-    if s == "rt_wt_ice_pluck" {
-        return .Some(play_wt(t, fablesynth.ice_pluck(), wt_bank))
-    }
-    if s == "rt_wt_haze_pad" {
-        return .Some(play_wt(t, fablesynth.haze_pad(), wt_bank))
-    }
-    if s == "rt_wt_sub_reese" {
-        return .Some(play_wt(t, fablesynth.sub_reese(), wt_bank))
-    }
     if s == "rt_kick" { return .Some(drumx.kick(t, drumx.kick_acoustic())) }
     if s == "rt_snare" { return .Some(drumx.snare(t, drumx.snare_maple())) }
     if s == "rt_clap" { return .Some(drumx.clap(t, drumx.clap_studio())) }
@@ -633,6 +554,11 @@ pub fn play_builtin_with_banks(
     if s == "rt_drumtraks_oh" { return .Some(drumtraks.hat_open(t, drumtraks.hat_open_patch())) }
     if s == "rt_drumtraks_tom" { return .Some(drumtraks.tom1(t, drumtraks.tom1_patch())) }
     if s == "rt_drumtraks_cb" { return .Some(drumtraks.cowbell(t, drumtraks.cowbell_patch())) }
+    .None
+}
+
+pub fn play_sampler(t: retake.engine.Trigger, sampler_bank: Option<sampler.BuiltinBank> = .None) -> Option<retake.engine.Sound> {
+    let s = t.sound
     if s == "rt_sampler_break" {
         return .Some(if sampler_bank is .Some(sb) { sampler.play_builtin_cached(t, sampler.SRC_BREAK, sampler.break_chop(), sb) } else { sampler.play_builtin(t, sampler.SRC_BREAK, sampler.break_chop()) })
     }
@@ -672,27 +598,31 @@ pub fn play_builtin_with_banks(
     if s == "rt_sampler_wl_outro" {
         return .Some(if sampler_bank is .Some(sb) { sampler.play_builtin_cached(t, sampler.SRC_CHOIR_WALL, sampler.wl_outro_crush(), sb) } else { sampler.play_builtin(t, sampler.SRC_CHOIR_WALL, sampler.wl_outro_crush()) })
     }
-    if s == "rt_grand_piano" { return .Some(grand_piano.play(t)) }
-    if s == "rt_violin" { return .Some(violin.play(t)) }
-    if s == "rt_double_bass" { return .Some(double_bass.play(t)) }
-    if s == "rt_cello" { return .Some(cello.play(t)) }
-    if s == "rt_trumpet" { return .Some(trumpet.play(t)) }
-    if s == "rt_french_horn" { return .Some(french_horn.play(t)) }
-    if s == "rt_trombone" { return .Some(trombone.play(t)) }
-    if s == "rt_tuba" { return .Some(tuba.play(t)) }
-    if s == "rt_clarinet" { return .Some(clarinet.play(t)) }
-    if s == "rt_tenor_sax" { return .Some(tenor_sax.play(t)) }
-    if s == "rt_wood_flute" { return .Some(wood_flute.play(t)) }
-    if s == "rt_shakuhachi" { return .Some(shakuhachi.play(t)) }
-    if s == "rt_ocarina" { return .Some(ocarina.play(t)) }
-    if s == "rt_vocal_tract" { return .Some(vocal_tract.play(t)) }
-    if s == "rt_marimba" { return .Some(marimba.play(t)) }
-    if s == "rt_glockenspiel" { return .Some(glockenspiel.play(t)) }
-    if s == "rt_taiko" { return .Some(taiko.play(t)) }
-    if s == "rt_gong" { return .Some(gong.play(t)) }
-    if s == "rt_singing_bowl" { return .Some(singing_bowl.play(t)) }
-    if s == "rt_handpan" { return .Some(handpan.play(t)) }
     .None
+}
+
+priv fn play_design(t: retake.engine.Trigger, wt: Option<fablesynth.Bank>,
+    breaks: Option<sampler.Bank>, mt: Option<sampler.Bank>, th: Option<sampler.Bank>,
+    nf: Option<sampler.Bank>, sc: Option<collection.Library>) -> Option<retake.engine.Sound> {
+    let .Some(raw) = design.patch(t.sound) else { return .None }
+    let p = design.macros(t, raw)
+    let layer: Option<retake.engine.Sound> = .None
+    if t.sound.starts_with("rt_hy_") && p.layer > 0.0 {
+        let n = (p.layer_time * RATE).ceil().to_u64()
+        let key = retake.engine.Trigger {
+            sound: retake.engine.design_source(t.sound),
+            max_frames: if t.max_frames == 0 { n } else { std.num.min(n, t.max_frames) }, ..t.clone()
+        }
+        if key.sound.starts_with("rt_brk_") { layer = breakbeat.play(key, breaks) }
+        else if key.sound.starts_with("rt_mt_") { layer = techno.play(key, mt) }
+        else if key.sound.starts_with("rt_th_") && th is .Some(bank) { layer = .Some(tropical.play(key, bank)) }
+        else if key.sound.starts_with("rt_nf_") && nf is .Some(bank) { layer = .Some(neurofunk.play(key, bank)) }
+        else if key.sound.starts_with("rt_sc_") && sc is .Some(lib) { layer = .Some(collection.play(key, lib)) }
+        if layer.is_none() { return .None }
+    }
+    let out = design.synth(t, p, wt)
+    design.finish(mut out, p, layer, breakbeat.strike_variant(t.seed))
+    .Some(move out)
 }
 
 /// Renders one built-in `rt_*` sound, or `.None` if `t.sound` is not a built-in preset.
@@ -716,8 +646,15 @@ impl<K: retake.engine.Kit> retake.engine.Kit for WithBuiltins<K> {
         for s in retake.engine.Kit.sounds(kit.song) {
             if s.sound == t.sound { return retake.engine.Kit.play(kit.song, t) }
         }
+        if t.sound.starts_with("rt_hy_") {
+            return play_design(t, kit.wt_bank, kit.breakbeat_bank, kit.techno_bank, kit.tropical_bank,
+                kit.neurofunk_bank, kit.study_bank) ?? retake.engine.Sound.new(0.0)
+        }
+        if t.sound.starts_with("rt_sc_") && kit.study_bank is .Some(lib) { return collection.play(t, lib) }
+        if t.sound.starts_with("rt_nf_") && kit.neurofunk_bank is .Some(bank) { return neurofunk.play(t, bank) }
+        if t.sound.starts_with("rt_th_") && kit.tropical_bank is .Some(bank) { return tropical.play(t, bank) }
         if t.sound == "rt_audio" && kit.audio_bank is .Some(bank) { return play_audio(t, bank) }
-        match play_builtin_with_banks(t, kit.grainy_bank, kit.wt_bank, kit.sampler_bank, kit.breakbeat_bank) {
+        match play_builtin_with_banks(t, kit.grainy_bank, kit.wt_bank, kit.sampler_bank, kit.breakbeat_bank, kit.techno_bank) {
             .Some(sound) => sound,
             .None => retake.engine.Kit.play(kit.song, t),
         }

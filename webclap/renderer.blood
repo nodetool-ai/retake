@@ -1,0 +1,6 @@
+namespace retake.webclap
+
+/// Render a factory key with Retake's own preset, at plugin activation.
+fn render_source(t: retake.engine.Trigger) -> Option<retake.engine.Sound> {
+    retake.instruments.play_builtin(t)
+}

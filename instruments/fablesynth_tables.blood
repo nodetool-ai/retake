@@ -1,6 +1,6 @@
 namespace retake.instruments.fablesynth
 
-// Pure Blood port of FableSynth WT-1 wavetable generator (Wavetables.h / Wavetables.cpp, AGPL-3.0).
+// Pure Blood port of FableSynth WT-1 wavetable generator (Wavetables.h / Wavetables.cpp, MIT).
 // - 6 procedural tables: PRIME (0), BLOOM (1), PULSE (2), VOX (3), CHIME (4), GLITCH (5)
 // - 16 morph frames x 2048 samples x 11 band-limited FFT mip levels (maxHarm = 1024 >> m)
 // - Per-frame mip-0 peak normalization to 0.92 headroom, DC & Nyquist zeroed

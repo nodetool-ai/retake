@@ -1,0 +1,233 @@
+namespace retake.webclap
+
+// A plugin owns a single instrument. Allocate only its voices at activation
+// and share immutable source material across the whole pool. No voice copies
+// or wavetable construction in the event or audio callbacks.
+priv enum Kind {
+    Empty,
+    Moogx,
+    Prophetx,
+    Junox,
+    Dxxx,
+    Hammondx,
+    Fablesynth,
+    Choirx,
+    Grainy,
+    Bl1,
+    Sh101,
+    Tb303,
+    Ms20,
+    Obxa,
+    Jupiter8,
+    Solina,
+    Odyssey,
+    Modern,
+}
+
+struct Synth {
+    kind: Kind = .Empty
+    count: u64 = 0
+    tail: u64 = 0
+    mono: bool = false
+    moogx: Vec<retake.instruments.moogx.Live> = []
+    prophetx: Vec<retake.instruments.prophetx.Live> = []
+    junox: Vec<retake.instruments.junox.Live> = []
+    dxxx: Vec<retake.instruments.dxxx.Live> = []
+    hammondx: Vec<retake.instruments.hammondx.Live> = []
+    fablesynth: Vec<retake.instruments.fablesynth.Live> = []
+    fablesynth_bank: Vec<retake.instruments.fablesynth.LiveBank> = []
+    choirx: Vec<retake.instruments.choirx.Live> = []
+    grainy: Vec<retake.instruments.grainy.Live> = []
+    grainy_bank: Vec<retake.instruments.grainy.GrainyBank> = []
+    bl1: Vec<retake.instruments.bl1.Live> = []
+    bl1_bank: Vec<retake.instruments.bl1.LiveBank> = []
+    sh101: Vec<retake.instruments.sh101.Live> = []
+    tb303: Vec<retake.instruments.tb303.Live> = []
+    ms20: Vec<retake.instruments.ms20.Live> = []
+    obxa: Vec<retake.instruments.obxa.Live> = []
+    jupiter8: Vec<retake.instruments.jupiter8.Live> = []
+    solina: Vec<retake.instruments.solina.Live> = []
+    odyssey: Vec<retake.instruments.odyssey.Live> = []
+    modern: Vec<retake.instruments.modern.Live> = []
+}
+
+priv fn mono_synth(sound: str) -> bool {
+    if sound.starts_with("rt_moog_") || sound.starts_with("rt_sh101_")
+        || sound.starts_with("rt_tb303_") || sound.starts_with("rt_ms20_")
+        || sound.starts_with("rt_bl1_") { return true }
+    if sound.starts_with("rt_odyssey_") { return sound != "rt_odyssey_duophonic_fifth" }
+    match sound {
+        "rt_juno_sub" | "rt_prophet_sync" | "rt_obxa_sync_lead" | "rt_obxa_funk_4pole_bass"
+        | "rt_jupiter8_deep_bass" | "rt_bass_808" | "rt_wt_acid" | "rt_wt_reese" | "rt_wt_lead"
+        | "rt_wt_garage_organ" | "rt_wt_dnb_roller" | "rt_wt_chip_lead" | "rt_wt_neuro"
+        | "rt_wt_sub_reese" => true,
+        _ => false,
+    }
+}
+
+priv fn Synth.pool(mut s: Synth, sound: str, capacity: u64, release: u64) {
+    s.mono = mono_synth(sound)
+    s.count = if s.mono { 2u64 } else { capacity }
+    s.tail = release
+}
+
+fn Synth.prepare(mut s: Synth, sound: str) -> bool {
+    if retake.instruments.moogx_patch(sound) is .Some(p) {
+        s.kind = .Moogx
+        s.pool(sound,8,retake.instruments.moogx.tail_frames(p))
+        for i in 0..s.count { s.moogx.push(retake.instruments.moogx.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.prophetx_patch(sound) is .Some(p) {
+        s.kind = .Prophetx
+        s.pool(sound,5,retake.instruments.prophetx.tail_frames(p))
+        for i in 0..s.count { s.prophetx.push(retake.instruments.prophetx.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.junox_patch(sound) is .Some(p) {
+        s.kind = .Junox
+        s.pool(sound,6,33600)
+        for i in 0..s.count { s.junox.push(retake.instruments.junox.Live.new(p)) }
+        return true
+    }
+    if sound == "rt_keys_tape" {
+        s.kind = .Dxxx
+        s.pool(sound,8,retake.instruments.dxxx.tail_frames(retake.instruments.dxxx.tape_keys()))
+        for i in 0..s.count { s.dxxx.push(retake.instruments.dxxx.Live.new_tape()) }
+        return true
+    }
+    if retake.instruments.dxxx_patch(sound) is .Some(p) {
+        s.kind = .Dxxx
+        s.pool(sound,8,retake.instruments.dxxx.tail_frames(p))
+        for i in 0..s.count { s.dxxx.push(retake.instruments.dxxx.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.hammondx_patch(sound) is .Some(p) {
+        s.kind = .Hammondx
+        s.pool(sound,12,2880)
+        for i in 0..s.count { s.hammondx.push(retake.instruments.hammondx.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.fablesynth_patch(sound) is .Some(p) {
+        s.kind = .Fablesynth
+        s.pool(sound,8,retake.instruments.fablesynth.release_frames(p))
+        s.fablesynth_bank.push(retake.instruments.fablesynth.LiveBank.new(p))
+        for i in 0..s.count { s.fablesynth.push(retake.instruments.fablesynth.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.choirx_patch(sound) is .Some(p) {
+        s.kind = .Choirx
+        s.pool(sound,6,retake.instruments.choirx.tail_frames(p))
+        for i in 0..s.count { s.choirx.push(retake.instruments.choirx.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.grainy_patch(sound) is .Some(p) {
+        s.kind = .Grainy
+        s.pool(sound,8,if sound == "rt_strata_glass" { 48960 } else { 41760 })
+        s.grainy_bank.push(retake.instruments.grainy.GrainyBank.for_subset([p.source_index],[p.window_type]))
+        for i in 0..s.count { s.grainy.push(retake.instruments.grainy.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.bl1_patch(sound) is .Some(p) {
+        s.kind = .Bl1
+        s.pool(sound,8,retake.instruments.bl1.tail_frames(p))
+        s.bl1_bank.push(retake.instruments.bl1.LiveBank.new(p))
+        for i in 0..s.count { s.bl1.push(retake.instruments.bl1.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.sh101_patch(sound) is .Some(p) {
+        s.kind = .Sh101
+        s.pool(sound,8,retake.instruments.sh101.tail_frames(p))
+        for i in 0..s.count { s.sh101.push(retake.instruments.sh101.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.tb303_patch(sound) is .Some(p) {
+        s.kind = .Tb303
+        s.pool(sound,8,retake.instruments.tb303.tail_frames(p))
+        for i in 0..s.count { s.tb303.push(retake.instruments.tb303.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.ms20_patch(sound) is .Some(p) {
+        s.kind = .Ms20
+        s.pool(sound,8,retake.instruments.ms20.tail_frames(p))
+        for i in 0..s.count { s.ms20.push(retake.instruments.ms20.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.obxa_patch(sound) is .Some(p) {
+        s.kind = .Obxa
+        s.pool(sound,4,retake.instruments.obxa.tail_frames(p))
+        for i in 0..s.count { s.obxa.push(retake.instruments.obxa.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.jupiter8_patch(sound) is .Some(p) {
+        s.kind = .Jupiter8
+        s.pool(sound,4,retake.instruments.jupiter8.tail_frames(p))
+        for i in 0..s.count { s.jupiter8.push(retake.instruments.jupiter8.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.solina_patch(sound) is .Some(p) {
+        s.kind = .Solina
+        s.pool(sound,4,retake.instruments.solina.tail_frames(p))
+        for i in 0..s.count { s.solina.push(retake.instruments.solina.Live.new(p)) }
+        return true
+    }
+    if retake.instruments.odyssey_patch(sound) is .Some(p) {
+        s.kind = .Odyssey
+        s.pool(sound,8,retake.instruments.odyssey.tail_frames(p))
+        for i in 0..s.count { s.odyssey.push(retake.instruments.odyssey.Live.new(p)) }
+        return true
+    }
+    if sound == "rt_bass_808" {
+        s.kind = .Modern
+        s.pool(sound,8,retake.instruments.modern.tail_frames())
+        for i in 0..s.count { s.modern.push(retake.instruments.modern.Live.new()) }
+        return true
+    }
+    false
+}
+
+fn Synth.start(mut s: Synth, i: u64, hz: f64, velocity: f64, seed: u64) {
+    match s.kind {
+        .Moogx => retake.instruments.moogx.Live.start(mut s.moogx[i],hz,velocity,seed),
+        .Prophetx => retake.instruments.prophetx.Live.start(mut s.prophetx[i],hz,velocity,seed),
+        .Junox => retake.instruments.junox.Live.start(mut s.junox[i],hz,velocity,seed),
+        .Dxxx => retake.instruments.dxxx.Live.start(mut s.dxxx[i],hz,velocity,seed),
+        .Hammondx => retake.instruments.hammondx.Live.start(mut s.hammondx[i],hz,velocity,seed),
+        .Fablesynth => retake.instruments.fablesynth.Live.start(mut s.fablesynth[i],hz,velocity,seed),
+        .Choirx => retake.instruments.choirx.Live.start(mut s.choirx[i],hz,velocity,seed),
+        .Grainy => retake.instruments.grainy.Live.start(mut s.grainy[i],hz,velocity,seed),
+        .Bl1 => retake.instruments.bl1.Live.start(mut s.bl1[i],hz,velocity,seed),
+        .Sh101 => retake.instruments.sh101.Live.start(mut s.sh101[i],hz,velocity,seed),
+        .Tb303 => retake.instruments.tb303.Live.start(mut s.tb303[i],hz,velocity,seed),
+        .Ms20 => retake.instruments.ms20.Live.start(mut s.ms20[i],hz,velocity,seed),
+        .Obxa => retake.instruments.obxa.Live.start(mut s.obxa[i],hz,velocity,seed),
+        .Jupiter8 => retake.instruments.jupiter8.Live.start(mut s.jupiter8[i],hz,velocity,seed),
+        .Solina => retake.instruments.solina.Live.start(mut s.solina[i],hz,velocity,seed),
+        .Odyssey => retake.instruments.odyssey.Live.start(mut s.odyssey[i],hz,velocity,seed),
+        .Modern => retake.instruments.modern.Live.start(mut s.modern[i],hz,velocity,seed),
+        .Empty => {},
+    }
+}
+
+fn Synth.tick(mut s: Synth, i: u64, age: u64, gate: f64, bend: f64) -> (f32,f32) {
+    match s.kind {
+        .Moogx => retake.instruments.moogx.Live.tick(mut s.moogx[i],age,gate,bend),
+        .Prophetx => retake.instruments.prophetx.Live.tick(mut s.prophetx[i],age,gate,bend),
+        .Junox => retake.instruments.junox.Live.tick(mut s.junox[i],age,gate,bend),
+        .Dxxx => retake.instruments.dxxx.Live.tick(mut s.dxxx[i],age,gate,bend),
+        .Hammondx => retake.instruments.hammondx.Live.tick(mut s.hammondx[i],age,gate,bend),
+        .Fablesynth => retake.instruments.fablesynth.Live.tick(mut s.fablesynth[i],age,gate,bend,s.fablesynth_bank[0]),
+        .Choirx => retake.instruments.choirx.Live.tick(mut s.choirx[i],age,gate,bend),
+        .Grainy => retake.instruments.grainy.Live.tick(mut s.grainy[i],age,gate,bend,s.grainy_bank[0]),
+        .Bl1 => retake.instruments.bl1.Live.tick(mut s.bl1[i],age,gate,bend,s.bl1_bank[0]),
+        .Sh101 => retake.instruments.sh101.Live.tick(mut s.sh101[i],age,gate,bend),
+        .Tb303 => retake.instruments.tb303.Live.tick(mut s.tb303[i],age,gate,bend),
+        .Ms20 => retake.instruments.ms20.Live.tick(mut s.ms20[i],age,gate,bend),
+        .Obxa => retake.instruments.obxa.Live.tick(mut s.obxa[i],age,gate,bend),
+        .Jupiter8 => retake.instruments.jupiter8.Live.tick(mut s.jupiter8[i],age,gate,bend),
+        .Solina => retake.instruments.solina.Live.tick(mut s.solina[i],age,gate,bend),
+        .Odyssey => retake.instruments.odyssey.Live.tick(mut s.odyssey[i],age,gate,bend),
+        .Modern => retake.instruments.modern.Live.tick(mut s.modern[i],age,gate,bend),
+        .Empty => (0.0,0.0),
+    }
+}

@@ -199,6 +199,73 @@ pub fn CircuitOutput.is_clean(o: CircuitOutput) -> bool {
     o.limiter.non_finite_count == 0 && o.solver.failures == 0
 }
 
+/// Reusable host gain, constant-power pan and safety limiter. Construct once
+/// per note so tick needs no trigonometry or buffer allocation.
+@derive(Copy)
+pub struct HostStage {
+    pub gain: f64,
+    pan_l: f64,
+    pan_r: f64,
+    threshold: f64,
+    ceiling: f64,
+    apply_limit: bool,
+}
+
+pub fn HostStage.new(
+    gain: f64,
+    pan: f64 = 0.0,
+    threshold: f64 = 0.56,
+    ceiling: f64 = 0.68,
+    apply_limit: bool = true,
+) -> HostStage {
+    let p_clamped = std.f64.clamp(pan, -1.0, 1.0)
+    let ang = (p_clamped * 0.5 + 0.5) * (std.f64.PI * 0.5)
+    let pan_l = ang.cos() * 1.4142135623730951
+    let pan_r = ang.sin() * 1.4142135623730951
+    HostStage { gain, pan_l, pan_r, threshold, ceiling, apply_limit }
+}
+
+// Keep both pre- and post-limiter values at full precision for offline diagnostics.
+@inline
+priv fn HostStage.channel(h: HostStage, raw: f32, pan: f64) -> (f64, f64) {
+    let x = raw.to_f64()
+    if !x.is_finite() { return (0.0, 0.0) }
+    let pre = x * h.gain * pan
+    let post = if h.apply_limit { retake.instruments.soft_knee_limit(pre, h.threshold, h.ceiling) } else { pre }
+    (pre, post)
+}
+
+/// Match the raw Sound.set conversion before applying gain and pan.
+@inline
+pub fn HostStage.tick(h: HostStage, left: f64, right: f64) -> (f32, f32) {
+    let l = h.channel(left.to_f32(), h.pan_l)
+    let r = h.channel(right.to_f32(), h.pan_r)
+    (l.1.to_f32(), r.1.to_f32())
+}
+
+@inline
+priv fn LimiterStats.measure(mut stats: LimiterStats, h: HostStage, raw: f32, pan: f64) -> f32 {
+    let x = raw.to_f64()
+    if !x.is_finite() {
+        stats.non_finite_count += 1
+        return 0.0
+    }
+    let (pre, post) = h.channel(raw, pan)
+    let ar = x.abs()
+    let ap = pre.abs()
+    let ah = post.abs()
+    if ar > stats.max_raw_peak { stats.max_raw_peak = ar }
+    if ah > stats.max_hosted_peak { stats.max_hosted_peak = ah }
+    if h.apply_limit && ap > h.threshold {
+        stats.active_samples += 1
+        if ah > 1.0e-12 {
+            let gr_db = 20.0 * std.f64.log10(ap / ah)
+            if gr_db > stats.max_gain_reduction_db { stats.max_gain_reduction_db = gr_db }
+        }
+    }
+    post.to_f32()
+}
+
 /// Applies Retake host gain, constant-power stereo panning (`pan` in `[-1, +1]`, `0` = center unity),
 /// and optional soft-knee safety limiting to a raw stereo `Sound`, leaving `raw` untouched.
 /// Records exact raw peaks, hosted peaks, limiter engagement count, max gain reduction (dB),
@@ -211,6 +278,12 @@ pub fn host_stage(
     ceiling: f64 = 0.68,
     apply_limit: bool = true,
 ) -> (retake.engine.Sound, LimiterStats) {
+    let h = HostStage.new(gain, pan, threshold, ceiling, apply_limit)
+    h.render(raw)
+}
+
+/// Render the same host settings as tick, also collecting limiter diagnostics.
+pub fn HostStage.render(h: HostStage, raw: retake.engine.Sound) -> (retake.engine.Sound, LimiterStats) {
     let n = raw.frames()
     let out = retake.engine.Sound {
         soft_strike: raw.soft_strike,
@@ -218,58 +291,10 @@ pub fn host_stage(
         samples: Vec.filled<f32>(n * 2, 0.0),
         traces: [],
     }
-    let p_clamped = std.f64.clamp(pan, -1.0, 1.0)
-    let ang = (p_clamped * 0.5 + 0.5) * (std.f64.PI * 0.5)
-    let pan_l = ang.cos() * 1.4142135623730951
-    let pan_r = ang.sin() * 1.4142135623730951
-
     let stats = LimiterStats { total_samples: n * 2 }
     for i in 0..n {
-        let rl = raw.samples[i * 2].to_f64()
-        let rr = raw.samples[i * 2 + 1].to_f64()
-        let hl: f64 = 0.0
-        let hr: f64 = 0.0
-
-        if !rl.is_finite() {
-            stats.non_finite_count += 1
-        } else {
-            let arl = rl.abs()
-            if arl > stats.max_raw_peak { stats.max_raw_peak = arl }
-            let pre_l = rl * gain * pan_l
-            hl = if apply_limit { retake.instruments.soft_knee_limit(pre_l, threshold, ceiling) } else { pre_l }
-            let ap = pre_l.abs()
-            let ah = hl.abs()
-            if apply_limit && ap > threshold {
-                stats.active_samples += 1
-                if ah > 1.0e-12 {
-                    let gr_db = 20.0 * std.f64.log10(ap / ah)
-                    if gr_db > stats.max_gain_reduction_db { stats.max_gain_reduction_db = gr_db }
-                }
-            }
-            if ah > stats.max_hosted_peak { stats.max_hosted_peak = ah }
-        }
-
-        if !rr.is_finite() {
-            stats.non_finite_count += 1
-        } else {
-            let arr = rr.abs()
-            if arr > stats.max_raw_peak { stats.max_raw_peak = arr }
-            let pre_r = rr * gain * pan_r
-            hr = if apply_limit { retake.instruments.soft_knee_limit(pre_r, threshold, ceiling) } else { pre_r }
-            let ap = pre_r.abs()
-            let ah = hr.abs()
-            if apply_limit && ap > threshold {
-                stats.active_samples += 1
-                if ah > 1.0e-12 {
-                    let gr_db = 20.0 * std.f64.log10(ap / ah)
-                    if gr_db > stats.max_gain_reduction_db { stats.max_gain_reduction_db = gr_db }
-                }
-            }
-            if ah > stats.max_hosted_peak { stats.max_hosted_peak = ah }
-        }
-
-        out.samples[i * 2] = hl.to_f32()
-        out.samples[i * 2 + 1] = hr.to_f32()
+        out.samples[i * 2] = stats.measure(h, raw.samples[i * 2], h.pan_l)
+        out.samples[i * 2 + 1] = stats.measure(h, raw.samples[i * 2 + 1], h.pan_r)
     }
     (out, stats)
 }

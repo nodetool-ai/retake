@@ -1,0 +1,84 @@
+namespace retake.instruments.fablesynth
+
+// A gate known in advance can split any block. An unannounced gate on a
+// control boundary also agrees exactly with the corresponding desktop render.
+priv fn compare_live(p: Patch, frames: u64, sweep: bool, known_gate: bool = false) {
+    let gate_frame = if known_gate { 4029u64 } else { 4096u64 }
+    let gate = gate_frame.to_f64() / retake.instruments.RATE
+    let t = retake.engine.Trigger {
+        sound: "wt_live", hz: [261.63], gate, from_hz: 0.0, gain: 0.72,
+        seed: 719, beat: 0.5, vowel: "", max_frames: frames,
+    }
+    let desktop = p
+    if sweep {
+        desktop.performance = true
+        t.controls.push(retake.engine.ControlLane {
+            name: "pitch_bend", cc: .None, times: [0.0, gate], values: [-1.0, 1.0],
+        })
+    }
+    let expected = play(t, desktop)
+    let bank = LiveBank.new(p)
+    let live = Live.new(p)
+    // Steal a slot partway through its block, after both delay lines have
+    // been exercised. No history from the previous note should survive.
+    live.start(440.0, 1.0, 904)
+    for i in 0..4751u64 { let _ = live.tick(i, 1.0e20, 0.0, bank) }
+    live.start(t.hz[0], t.gain, t.seed)
+    let peak = 0.0
+    for i in 0..expected.frames() {
+        let bend = t.pitch_bend(i.to_f64() / retake.instruments.RATE)
+        let (l, r) = live.tick(i, if !known_gate && i < gate_frame { 1.0e20 } else { gate }, bend, bank)
+        assert l.to_f64().is_finite() && r.to_f64().is_finite()
+        assert l == expected.samples[2 * i] && r == expected.samples[2 * i + 1]
+        peak = std.f64.max(peak, l.to_f64().abs())
+    }
+    assert peak > 0.0001
+    if frames == 0 {
+        assert expected.frames() == gate_frame + release_frames(p)
+        let (l, r) = live.tick(expected.frames(), gate, 0.0, bank)
+        assert l == 0.0 && r == 0.0
+    }
+}
+
+test "fablesynth live crystal pluck matches desktop through the full release" {
+    compare_live(crystal_pluck(), 0, false)
+}
+
+test "fablesynth live shared tables and square sub match desktop with a scheduled gate" {
+    compare_live(twin_sky(), 8192, false, true)
+    compare_live(talkbox_bass(), 8192, false, true)
+}
+
+test "fablesynth live retrigger clears comb and chorus history and follows pitch bend" {
+    let p = harpsi_comb()
+    p.fx_chorus_on = true
+    p.fx_drive_on = true
+    p.fx_eq_on = true
+    compare_live(p, 8192, true)
+}
+
+test "fablesynth live sustains until a mid-block note-off and fades to silence" {
+    let p = init()
+    p.env1 = EnvPatch { a: 0.002, d: 0.01, s: 0.8, r: 0.03 }
+    let bank = LiveBank.new(p)
+    let held = Live.new(p)
+    let released = Live.new(p)
+    held.start(220.0, 0.8, 41)
+    released.start(220.0, 0.8, 41)
+    let gate_frame = 48043u64
+    let gate = gate_frame.to_f64() / retake.instruments.RATE
+    let end = gate_frame + release_frames(p)
+    let sustain = 0.0
+    for i in 0..(end + 256) {
+        let (l, r) = held.tick(i, 1.0e20, 0.0, bank)
+        let (x, y) = released.tick(i, if i < gate_frame { 1.0e20 } else { gate }, 0.0, bank)
+        assert x.to_f64().is_finite() && y.to_f64().is_finite()
+        if i < gate_frame { assert l == x && r == y }
+        if i == gate_frame { assert l != x || r != y }
+        if i >= end {
+            sustain += l.to_f64().abs()
+            assert x == 0.0 && y == 0.0
+        }
+    }
+    assert sustain > 0.1
+}

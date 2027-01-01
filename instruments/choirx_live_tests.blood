@@ -1,0 +1,54 @@
+namespace retake.instruments.choirx
+
+priv fn check_live_choir(p: Patch) {
+    let t = retake.engine.Trigger {
+        sound: "choirx", gate: 0.5, hz: [329.63], from_hz: 0.0,
+        gain: 0.83, vowel: "", seed: 319, beat: 0.5,
+    }
+    let reference = play(t, p)
+    assert reference.frames() == 24000 + tail_frames(p)
+    let s = Live.new(p)
+
+    // Steal a releasing note with active glottal noise and resonator history.
+    s.start(196.0, 0.64, 790)
+    for i in 0..1357u64 {
+        let (l, r) = s.tick(i, 0.021, -1.0)
+        assert l.is_finite() && r.is_finite()
+    }
+
+    s.start(t.hz[0], t.gain, t.seed)
+    let held = 0.0
+    let tail = 0.0
+    for i in 0..reference.frames() {
+        let gate = if i < 24000 { 1.0e9 } else { t.gate }
+        let (l, r) = s.tick(i, gate, 0.0)
+        assert l.is_finite() && r.is_finite()
+        assert l == reference.samples[i * 2]
+        assert r == reference.samples[i * 2 + 1]
+        if i >= 21600 && i < 24000 { held += l.to_f64().abs() }
+        if i + 2400 >= reference.frames() { tail += l.to_f64().abs() }
+    }
+    assert held > 0.01
+    assert tail < held * 0.05
+}
+
+test "live choirx solo and ensembles match desktop through key-up and retrigger" {
+    check_live_choir(solo_soprano())
+    check_live_choir(cathedral_satb_aah())
+    check_live_choir(nordic_ooh())
+    check_live_choir(epic_fortissimo())
+}
+
+test "live choirx pitch wheel spans two semitones each way" {
+    let p = solo_soprano()
+    p.vibrato_depth = 0.0
+    p.detune_spread = 0.0
+    let s = Live.new(p)
+    s.start(440.0, 0.72, 1)
+    for i in 0..1024u64 {
+        let bend = if i < 512 { 1.0 } else { -1.0 }
+        let (l, r) = s.tick(i, 1.0e9, bend)
+        assert l.is_finite() && r.is_finite()
+        assert (s.trace_hz - 440.0 * std.f64.exp2(bend / 6.0)).abs() < 1.0e-7
+    }
+}

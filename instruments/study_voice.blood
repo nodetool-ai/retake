@@ -1,0 +1,95 @@
+namespace retake.instruments.study_voice
+
+/// Each pitched study sample has an attack and a phase-matched sustain.
+/// At 48 kHz the second half contains one cycle of the timbre plus an
+/// 864-frame overlap. The sampler advances past that overlap on each wrap.
+priv fn patch(t: retake.engine.Trigger, hz: f64, trim: f64) -> retake.instruments.sampler.Patch {
+    let s = t.sound
+    let bass = s.starts_with("rt_sc_b") || s.ends_with("_bass") || s == "rt_nf_rotor_reese" || s == "rt_nf_clutch_growl"
+    let pad = s.ends_with("_swell") || s.ends_with("_synth_body") || s.ends_with("_strings") || s.ends_with("_texture")
+    let pluck = s.ends_with("_pluck") || s.ends_with("_clav") || s.ends_with("_arp") || s.ends_with("_pulse") || s.ends_with("_spark") || s.ends_with("_stab") || s.ends_with("_guitar")
+    let quiet = std.f64.clamp(1.0 - t.gain, 0.0, 1.0)
+    let cutoff = if bass { 9500.0 } else { 14500.0 }
+    retake.instruments.sampler.Patch {
+        root_hz: hz, output_gain: trim,
+        loop_mode: .Forward, loop_start: 0.5, loop_xfade_ms: 18.0,
+        attack: if pad { 0.009 } else if bass { 0.003 } else { 0.0015 },
+        decay: if pluck { 0.72 } else { 1.2 },
+        sustain: if pluck { 0.46 } else if pad { 0.94 } else if bass { 0.91 } else { 0.79 },
+        release: if bass { 0.033 } else if pad { 0.185 } else if pluck { 0.075 } else { 0.118 },
+        filter_mode: .LowPass, filter_res: 0.04, filter_cutoff: cutoff * (1.0 - quiet * 0.56),
+        filter_env_amt: 0.33, filter_env_decay: 0.072,
+    }
+}
+
+/// Filter the source *before* playing it faster. Filtering the output cannot
+/// remove the components already folded into the audible range.
+priv fn band_limit(mut sample: retake.instruments.sampler.Sample, ratio: f64) {
+    for ch in 0..2u64 {
+        let a = retake.instruments.Biquad {}
+        let b = retake.instruments.Biquad {}
+        a.set_lowpass(14800.0 / ratio, 0.5411961)
+        b.set_lowpass(14800.0 / ratio, 1.306563)
+        for i in 0..sample.frames() {
+            let x = sample.pcm[2 * i + ch].to_f64()
+            let y = a.process(x)
+            sample.pcm[2 * i + ch] = b.process(y).to_f32()
+        }
+    }
+}
+
+pub fn key(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, id: str, root: f64, trim: f64) -> retake.engine.Sound {
+    let .Some(idx) = bank.find(id) else { return retake.engine.Sound.new(0.0) }
+    let hz = retake.instruments.midi_to_hz(root)
+    let p = patch(t, hz, trim)
+    let ratio = std.f64.max(t.from_hz, t.frequency(hz)) / hz
+    if ratio > 1.32 {
+        let sample = bank.samples[idx].clone()
+        band_limit(mut sample, ratio)
+        return retake.instruments.sampler.play(t, sample, p)
+    }
+    retake.instruments.sampler.play(t, bank.samples[idx], p)
+}
+
+priv fn single(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, roots: [u64], prefix: str, names: [str], trim: f64) -> retake.engine.Sound {
+    let base = retake.instruments.midi_to_hz(roots[0].to_f64())
+    let note = retake.instruments.hz_to_midi(t.frequency(base))
+    let best = 0u64
+    for i in 1..roots.len() {
+        if (roots[i].to_f64() - note).abs() < (roots[best].to_f64() - note).abs() { best = i }
+    }
+    let id = if best < names.len() { names[best].clone() } else { "${prefix}${roots[best]}" }
+    key(t, bank, id, roots[best].to_f64(), trim)
+}
+
+/// Pick a separate sample for each key of a chord, including its MIDI velocity.
+pub fn play(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, roots: [u64], prefix: str, names: [str] = [], trim: f64 = 1.0) -> retake.engine.Sound {
+    if roots.is_empty() { return retake.engine.Sound.new(0.0) }
+    if t.hz.len() < 2 { return single(t, bank, roots, prefix, names, trim) }
+    let out = retake.engine.Sound.new_capped(std.f64.max(0.01, t.gate) + patch(t, 440.0, trim).release + 0.01, t.max_frames)
+    let norm = 1.0 / t.hz.len().to_f64().sqrt()
+    let loudest: u64 = 1
+    for v in t.velocities { loudest = std.num.max(loudest, v) }
+    for k in 0..t.hz.len() {
+        let v = if k < t.velocities.len() { t.velocities[k].to_f64() / loudest.to_f64() } else { 1.0 }
+        let one = retake.engine.Trigger {
+            hz: [t.hz[k]], velocities: [], gain: t.gain * v,
+            from_hz: if k == 0 { t.from_hz } else { 0.0 }, ..t.clone()
+        }
+        let s = single(one, bank, roots, prefix, names, trim * norm)
+        for i in 0..std.num.min(out.frames(), s.frames()) {
+            out.samples[2 * i] += s.samples[2 * i]
+            out.samples[2 * i + 1] += s.samples[2 * i + 1]
+            out.trace_note(k, "pitch", "Hz", i, t.hz[k])
+        }
+    }
+    let peak: f64 = 0.0
+    for i in 0..out.frames() {
+        let l = retake.instruments.soft_knee_limit(out.samples[2 * i].to_f64(), 0.46, 0.64)
+        let r = retake.instruments.soft_knee_limit(out.samples[2 * i + 1].to_f64(), 0.46, 0.64)
+        out.set(i, l, r)
+        peak = std.f64.max(peak * 0.998, std.f64.max(l.abs(), r.abs()))
+        out.trace("level", "", i, peak)
+    }
+    out
+}

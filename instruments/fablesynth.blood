@@ -1,6 +1,6 @@
 namespace retake.instruments.fablesynth
 
-// Pure Blood port of FableSynth WT-1 (Engine.h / Engine.cpp / DriveOs.h / Presets.cpp, AGPL-3.0):
+// Pure Blood port of FableSynth WT-1 (Engine.h / Engine.cpp / DriveOs.h / Presets.cpp, MIT):
 // - Dual morphing wavetable oscillators (6 procedural tables x 16 frames x 11 FFT mip levels)
 // - Up to 16 unison voices per osc with detune, stereo spread, blend energy norm, pan
 // - All 10 warp modes: SYNC (4-sample cosine reset crossfade), SYNC WIN, BEND, ASYM,
@@ -116,6 +116,7 @@ pub struct OscPatch {
     pub detune: f64 = 0.2,
     pub spread: f64 = 0.6,
     pub blend: f64 = 1.0,
+    pub center: f64 = 0.0,   // > 0 pairs detuned voices in quadrature against the center of odd stacks
     pub level: f64 = 0.75,
     pub pan: f64 = 0.0,
     pub warp: i64 = 0,
@@ -165,6 +166,8 @@ pub struct ModRoute {
 /// Complete FableSynth WT-1 patch parameters.
 @derive(Copy)
 pub struct Patch {
+    /// Enable two-semitone bend and modulation-wheel filter sweeps.
+    pub performance: bool = false,
     pub osc_a: OscPatch = OscPatch {},
     pub osc_b: OscPatch = OscPatch { on: false, table: 1 },
     pub sub_on: bool = false,
@@ -571,10 +574,13 @@ priv fn setup_osc_chunk(
     let wl: [f64; 16] = [0.0; 16]
     let wr: [f64; 16] = [0.0; 16]
     let is_even = (uni & 1) == 0
+    let balanced = op.center > 0.0 && !is_even && uni > 1
     let sprd_c = if is_even && uni > 2 { 1.0 / (uni - 1).to_f64() } else { 0.0 }
     for u in 0..uni {
         let sprd = if uni > 1 { u.to_f64() / (uni - 1).to_f64() * 2.0 - 1.0 } else { 0.0 }
-        let ratio = std.f64.exp2(sprd * det * 50.0 / 1200.0)
+        let ratio = if balanced {
+            1.0 + sprd * (std.f64.exp2(det * 50.0 / 1200.0) - 1.0)
+        } else { std.f64.exp2(sprd * det * 50.0 / 1200.0) }
         c.incs[u] = cps * ratio * 2048.0
         // Preserve the central voice (odd) or central pair (even) at unity weight even at blend == 0.
         let outer = if uni <= 2 {
@@ -584,7 +590,8 @@ priv fn setup_osc_chunk(
         } else {
             sprd.abs()
         }
-        let weight = 1.0 - (1.0 - blend) * outer
+        let weight = if balanced && outer == 0.0 { op.center }
+            else { 1.0 - (1.0 - blend) * outer }
         sum_w2 += weight * weight
         let pan = std.f64.clamp(sprd * spr + base_pan, -1.0, 1.0)
         let ang = (pan + 1.0) * retake.instruments.PI * 0.25
@@ -1120,6 +1127,17 @@ pub fn StereoChorus.new() -> StereoChorus {
     }
 }
 
+/// Clear the chorus history without replacing either delay buffer.
+pub fn StereoChorus.reset(mut ch: StereoChorus) {
+    ch.phase = 0.0
+    ch.dl_l.write_idx = 0
+    ch.dl_r.write_idx = 0
+    for i in 0..ch.dl_l.buf.len() {
+        ch.dl_l.buf[i] = 0.0
+        ch.dl_r.buf[i] = 0.0
+    }
+}
+
 pub fn StereoChorus.step(mut ch: StereoChorus, l: f64, r: f64, rate: f64, depth: f64, mix: f64) -> (f64, f64) {
     ch.dl_l.write(l)
     ch.dl_r.write(r)
@@ -1244,7 +1262,35 @@ struct WtVoice {
     rng: retake.engine.Rng,
 }
 
+// Mirrored phase pairs at equal offsets in Hz keep their summed fundamental
+// perpendicular to the central voice. Consume no extra RNG values.
+priv fn balance_phases(mut o: OscState, op: OscPatch) {
+    let uni = std.num.clamp(op.unison, 1i64, MAX_UNI.to_i64()).to_u64()
+    if op.center > 0.0 && uni > 1 && (uni & 1) == 1 {
+        let middle = uni / 2
+        for i in 0..middle {
+            o.phases[uni - 1 - i] = wrap_wt_phase(2.0 * o.phases[middle] + 1024.0 - o.phases[i])
+        }
+    }
+}
+
+// Only the delay storage survives a retrigger. Reconstruct the filter so every
+// other integrator, coefficient ramp and oversampler gets its normal defaults.
+priv fn WtFilter.cleared(mut f: WtFilter) -> WtFilter {
+    for i in 0..f.comb_l.len() { f.comb_l[i] = 0.0; f.comb_r[i] = 0.0 }
+    WtFilter { comb_l: std.mem.take(mut f.comb_l), comb_r: std.mem.take(mut f.comb_r) }
+}
+
 priv fn WtVoice.new(target_midi: f64, start_midi: f64, vel: f64, note_gain: f64, seed: u64, p: Patch) -> WtVoice {
+    WtVoice.with_filters(target_midi, start_midi, vel, note_gain, seed, p,
+        WtFilter.new(p.filter1.on && p.filter1.ftype == FLT_COMB),
+        WtFilter.new(p.filter2.on && p.filter2.ftype == FLT_COMB))
+}
+
+priv fn WtVoice.with_filters(
+    target_midi: f64, start_midi: f64, vel: f64, note_gain: f64, seed: u64, p: Patch,
+    move f1: WtFilter, move f2: WtFilter,
+) -> WtVoice {
     let rng = retake.engine.Rng.new(seed)
     let oa = OscState {}
     let ob = OscState {}
@@ -1254,6 +1300,8 @@ priv fn WtVoice.new(target_midi: f64, start_midi: f64, vel: f64, note_gain: f64,
         oa.phases[i] = if rand_a { rng.unit() * 2048.0 } else { 0.0 }
         ob.phases[i] = if rand_b { rng.unit() * 2048.0 } else { 0.0 }
     }
+    balance_phases(mut oa, p.osc_a)
+    balance_phases(mut ob, p.osc_b)
     let l1 = WtLfo { phase: 0.0, hold: rng.noise(), elapsed: 0 }
     let l2 = WtLfo { phase: 0.0, hold: rng.noise(), elapsed: 0 }
     let rand_val = rng.unit()
@@ -1269,8 +1317,8 @@ priv fn WtVoice.new(target_midi: f64, start_midi: f64, vel: f64, note_gain: f64,
         lfo2: l2,
         oa,
         ob,
-        f1: WtFilter.new(p.filter1.on && p.filter1.ftype == FLT_COMB),
-        f2: WtFilter.new(p.filter2.on && p.filter2.ftype == FLT_COMB),
+        f1: move f1,
+        f2: move f2,
         rng,
     }
 }
@@ -1322,6 +1370,414 @@ priv fn osc_mip_bounds(op: OscPatch, lo_midi: f64, hi_midi: f64, pitch_extra: f6
     (lo, hi)
 }
 
+// Oscillators and filters operate in 128-frame control blocks. The desktop
+// renderer reuses this workspace across a chord, and a live voice keeps its
+// current block here until the host has consumed it.
+priv struct WtBlock {
+    tmp_l: Vec<f64>,
+    tmp_r: Vec<f64>,
+    b_l: Vec<f64>,
+    b_r: Vec<f64>,
+    mod_a: Vec<f64>,
+    mod_b: Vec<f64>,
+    f1_l: Vec<f64>,
+    f1_r: Vec<f64>,
+    f2_l: Vec<f64>,
+    f2_r: Vec<f64>,
+    slew_k: f64,
+    af0: f64 = 0.0,
+    d_af: f64 = 0.0,
+}
+
+priv fn WtBlock.new() -> WtBlock {
+    WtBlock {
+        tmp_l: Vec.filled<f64>(CHUNK, 0.0),
+        tmp_r: Vec.filled<f64>(CHUNK, 0.0),
+        b_l: Vec.filled<f64>(CHUNK, 0.0),
+        b_r: Vec.filled<f64>(CHUNK, 0.0),
+        mod_a: Vec.filled<f64>(CHUNK, 0.0),
+        mod_b: Vec.filled<f64>(CHUNK, 0.0),
+        f1_l: Vec.filled<f64>(CHUNK, 0.0),
+        f1_r: Vec.filled<f64>(CHUNK, 0.0),
+        f2_l: Vec.filled<f64>(CHUNK, 0.0),
+        f2_r: Vec.filled<f64>(CHUNK, 0.0),
+        slew_k: 1.0 - std.f64.exp(-1.0 / (0.0003 * retake.instruments.RATE)),
+    }
+}
+
+priv fn WtVoice.prepare(
+    mut v: WtVoice, mut block: WtBlock, p: Patch,
+    run: u64, bpm: f64, glide_sec: f64, bend: f64, wheel: f64,
+    wt_a: [f32],
+    layout_a: WtLayout,
+    wt_b: [f32],
+    layout_b: WtLayout,
+    sub_sq: [f32],
+    sub_mip_base: u64,
+    sub_mips: u64,
+    has_sub_sq: bool,
+) -> f64 {
+    if glide_sec > 0.0005 {
+        let gc = 1.0 - std.f64.exp(-run.to_f64() / (glide_sec * retake.instruments.RATE + 1.0))
+        v.cur_midi += (v.note_midi - v.cur_midi) * gc
+    } else {
+        v.cur_midi = v.note_midi
+    }
+
+    let l1 = v.lfo1.value(p.lfo1)
+    let l2 = v.lfo2.value(p.lfo2)
+    let e2 = v.env2.level
+    let note_n = (v.note_midi - 60.0) / 24.0
+    let rv = v.rand_val
+
+    let routes: [ModRoute; 4] = [p.mod1, p.mod2, p.mod3, p.mod4]
+    let m_a_pos: f64 = 0.0
+    let m_b_pos: f64 = 0.0
+    let m_f1_cut = wheel * 0.34
+    let m_pitch = bend / 6.0
+    let m_amp: f64 = 0.0
+    let m_pan: f64 = 0.0
+    let m_a_lvl: f64 = 0.0
+    let m_b_lvl: f64 = 0.0
+    let m_f2_cut: f64 = 0.0
+    let m_f2_res: f64 = 0.0
+    let m_a_det: f64 = 0.0
+    let m_a_spr: f64 = 0.0
+    let m_a_pan: f64 = 0.0
+    let m_b_det: f64 = 0.0
+    let m_b_spr: f64 = 0.0
+    let m_b_pan: f64 = 0.0
+    let m_f1_res: f64 = 0.0
+    let m_f1_drv: f64 = 0.0
+    let m_f1_env: f64 = 0.0
+    let m_f1_key: f64 = 0.0
+    let m_f2_drv: f64 = 0.0
+    let m_f2_env: f64 = 0.0
+    let m_f2_key: f64 = 0.0
+    let m_sub_lvl: f64 = 0.0
+    let m_noise_lvl: f64 = 0.0
+    let m_a_blend: f64 = 0.0
+    let m_b_blend: f64 = 0.0
+    let m_a_warp: f64 = 0.0
+    let m_b_warp: f64 = 0.0
+
+    for r in routes {
+        let x = route_eval(r, l1, l2, e2, v.vel, note_n, rv)
+        if x == 0.0 { continue }
+        let d = r.dst
+        if d == DST_A_POS { m_a_pos += x }
+        else if d == DST_B_POS { m_b_pos += x }
+        else if d == DST_F1_CUT { m_f1_cut += x }
+        else if d == DST_PITCH { m_pitch += x }
+        else if d == DST_AMP { m_amp += x }
+        else if d == DST_PAN { m_pan += x }
+        else if d == DST_A_LVL { m_a_lvl += x }
+        else if d == DST_B_LVL { m_b_lvl += x }
+        else if d == DST_F2_CUT { m_f2_cut += x }
+        else if d == DST_F2_RES { m_f2_res += x }
+        else if d == DST_A_DETUNE { m_a_det += x }
+        else if d == DST_A_SPREAD { m_a_spr += x }
+        else if d == DST_A_PAN { m_a_pan += x }
+        else if d == DST_B_DETUNE { m_b_det += x }
+        else if d == DST_B_SPREAD { m_b_spr += x }
+        else if d == DST_B_PAN { m_b_pan += x }
+        else if d == DST_F1_RES { m_f1_res += x }
+        else if d == DST_F1_DRIVE { m_f1_drv += x }
+        else if d == DST_F1_ENV { m_f1_env += x }
+        else if d == DST_F1_KEY { m_f1_key += x }
+        else if d == DST_F2_DRIVE { m_f2_drv += x }
+        else if d == DST_F2_ENV { m_f2_env += x }
+        else if d == DST_F2_KEY { m_f2_key += x }
+        else if d == DST_SUB_LVL { m_sub_lvl += x }
+        else if d == DST_NOISE_LVL { m_noise_lvl += x }
+        else if d == DST_A_BLEND { m_a_blend += x }
+        else if d == DST_B_BLEND { m_b_blend += x }
+        else if d == DST_A_WARP { m_a_warp += x }
+        else if d == DST_B_WARP { m_b_warp += x }
+    }
+
+    let split = p.filter_route == ROUTE_SPLIT
+    for i in 0..run {
+        block.tmp_l[i] = 0.0
+        block.tmp_r[i] = 0.0
+        if split { block.b_l[i] = 0.0; block.b_r[i] = 0.0 }
+    }
+
+    let ca = setup_osc_chunk(mut v.oa, p.osc_a, p.osc_b, v.cur_midi,
+        m_pitch, m_pan, m_a_pos, m_a_lvl, m_a_det, m_a_spr, m_a_pan, m_a_blend, m_a_warp, run, p.osc_b.warp >= WARP_FM, layout_a)
+    let cb = setup_osc_chunk(mut v.ob, p.osc_b, p.osc_a, v.cur_midi,
+        m_pitch, m_pan, m_b_pos, m_b_lvl, m_b_det, m_b_spr, m_b_pan, m_b_blend, m_b_warp, run, p.osc_a.warp >= WARP_FM, layout_b)
+
+    let has_mod_a = ca.audible && ca.warp >= WARP_FM && cb.mod_ok
+    let has_mod_b = cb.audible && cb.warp >= WARP_FM && ca.mod_ok
+    if has_mod_a { render_mod_signal(mut v.ob, cb, wt_b, mut block.mod_a.items.slice_mut(0, run), run) }
+    if has_mod_b { render_mod_signal(mut v.oa, ca, wt_a, mut block.mod_b.items.slice_mut(0, run), run) }
+
+    if ca.audible {
+        render_osc_chunk(mut v.oa, ca, wt_a, block.mod_a.view_of(), has_mod_a, mut block.tmp_l.items.slice_mut(0, run), mut block.tmp_r.items.slice_mut(0, run), run)
+    }
+    if cb.audible {
+        if split {
+            render_osc_chunk(mut v.ob, cb, wt_b, block.mod_b.view_of(), has_mod_b, mut block.b_l.items.slice_mut(0, run), mut block.b_r.items.slice_mut(0, run), run)
+        } else {
+            render_osc_chunk(mut v.ob, cb, wt_b, block.mod_b.view_of(), has_mod_b, mut block.tmp_l.items.slice_mut(0, run), mut block.tmp_r.items.slice_mut(0, run), run)
+        }
+    }
+
+    // Sub oscillator
+    if p.sub_on {
+        let sl = std.f64.clamp(p.sub_level + m_sub_lvl, 0.0, 1.2)
+        let lvl = sl * sl * 0.3
+        if lvl > 1.0e-6 {
+            let sf = 440.0 * std.f64.exp2((v.cur_midi + p.sub_oct.to_f64() * 12.0 + m_pitch * 12.0 - 69.0) / 12.0)
+            let inc1 = sf * retake.instruments.INV_RATE
+            if inc1 > 0.0 && inc1 < 0.45 {
+                let inc0 = if v.sub_inc_prev > 0.0 && v.sub_inc_prev < 0.45 { v.sub_inc_prev } else { inc1 }
+                let d_inc = (inc1 - inc0) / run.to_f64()
+                let ph = v.sub_phase
+                let (smip, sfine, sblend) = select_mip(std.f64.max(inc0, inc1), WT_MIPS)
+                let sm_idx = if !has_sub_sq || sub_mips == 0 || smip <= sub_mip_base { 0u64 } else { std.num.min(smip - sub_mip_base, sub_mips - 1) }
+                let sf_idx = if !has_sub_sq || sub_mips == 0 || sfine <= sub_mip_base { 0u64 } else { std.num.min(sfine - sub_mip_base, sub_mips - 1) }
+                let soff0 = sm_idx * SUBSQ_SIZE
+                let soff1 = sf_idx * SUBSQ_SIZE
+                for i in 0..run {
+                    let inc = inc0 + d_inc * i.to_f64()
+                    let s = if p.sub_shape == 1 {
+                        if has_sub_sq {
+                            let sc = read_hermite_subsq(sub_sq, soff0, ph)
+                            let sv = if sblend >= 0.001 {
+                                sc + sblend * (read_hermite_subsq(sub_sq, soff1, ph) - sc)
+                            } else { sc }
+                            sv * 0.7
+                        } else {
+                            let raw_sq: f64 = if ph < 0.5 { 1.0 } else { -1.0 }
+                            let blep_sq = raw_sq + retake.instruments.poly_blep(ph, inc) - retake.instruments.poly_blep(retake.instruments.wrap_phase(ph + 0.5), inc)
+                            blep_sq * 0.7
+                        }
+                    } else {
+                        std.f64.sin(retake.instruments.TAU * ph)
+                    }
+                    let o = s * lvl
+                    block.tmp_l[i] += o
+                    block.tmp_r[i] += o
+                    ph += inc
+                    if ph >= 1.0 { ph -= 1.0 }
+                }
+                v.sub_phase = ph
+                v.sub_inc_prev = inc1
+            }
+        }
+    }
+
+    // Noise layer (White or Kellet Pink)
+    if p.noise_on {
+        let nl = std.f64.clamp(p.noise_level + m_noise_lvl, 0.0, 1.2)
+        let lvl = nl * nl * 0.35
+        if lvl > 1.0e-6 {
+            if p.noise_type == 1 {
+                let b0 = v.pb[0]
+                let b1 = v.pb[1]
+                let b2 = v.pb[2]
+                let b3 = v.pb[3]
+                let b4 = v.pb[4]
+                let b5 = v.pb[5]
+                let b6 = v.pb[6]
+                for i in 0..run {
+                    let w = v.rng.noise()
+                    b0 = 0.99886 * b0 + w * 0.0555179
+                    b1 = 0.99332 * b1 + w * 0.0750759
+                    b2 = 0.96900 * b2 + w * 0.1538520
+                    b3 = 0.86650 * b3 + w * 0.3104856
+                    b4 = 0.55000 * b4 + w * 0.5329522
+                    b5 = -0.7616 * b5 - w * 0.0168980
+                    let pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.11
+                    b6 = w * 0.115926
+                    let o = pink * lvl
+                    block.tmp_l[i] += o
+                    block.tmp_r[i] += o
+                }
+                v.pb[0] = retake.instruments.flush_denormal(b0)
+                v.pb[1] = retake.instruments.flush_denormal(b1)
+                v.pb[2] = retake.instruments.flush_denormal(b2)
+                v.pb[3] = retake.instruments.flush_denormal(b3)
+                v.pb[4] = retake.instruments.flush_denormal(b4)
+                v.pb[5] = retake.instruments.flush_denormal(b5)
+                v.pb[6] = retake.instruments.flush_denormal(b6)
+            } else {
+                for i in 0..run {
+                    let o = v.rng.noise() * lvl
+                    block.tmp_l[i] += o
+                    block.tmp_r[i] += o
+                }
+            }
+        }
+    }
+
+    // Dual Filter Section (Serial / Parallel / Split)
+    let f1_on = p.filter1.on
+    let f2_on = p.filter2.on
+    if p.filter_route == ROUTE_SPLIT {
+        if f1_on {
+            v.f1.process_chunk(p.filter1, v.cur_midi, e2, m_f1_cut, m_f1_res, m_f1_drv, m_f1_env, m_f1_key, false, block.tmp_l.view_of(), block.tmp_r.view_of(), mut block.f1_l.items.slice_mut(0, run), mut block.f1_r.items.slice_mut(0, run), run)
+        } else {
+            for i in 0..run { block.f1_l[i] = block.tmp_l[i]; block.f1_r[i] = block.tmp_r[i] }
+        }
+        if f2_on {
+            v.f2.process_chunk(p.filter2, v.cur_midi, e2, m_f2_cut, m_f2_res, m_f2_drv, m_f2_env, m_f2_key, false, block.b_l.view_of(), block.b_r.view_of(), mut block.f2_l.items.slice_mut(0, run), mut block.f2_r.items.slice_mut(0, run), run)
+        } else {
+            for i in 0..run { block.f2_l[i] = block.b_l[i]; block.f2_r[i] = block.b_r[i] }
+        }
+        for i in 0..run {
+            block.tmp_l[i] = block.f1_l[i] + block.f2_l[i]
+            block.tmp_r[i] = block.f1_r[i] + block.f2_r[i]
+        }
+    } else if p.filter_route == ROUTE_PARALLEL {
+        let par_os = f1_on && f2_on && (
+            p.filter1.drive > 0.0 || m_f1_drv > 0.0 || v.f1.drive_mix > 0.0 || v.f1.drive_prev > 0.0
+            || p.filter2.drive > 0.0 || m_f2_drv > 0.0 || v.f2.drive_mix > 0.0 || v.f2.drive_prev > 0.0
+        )
+        if f1_on {
+            v.f1.process_chunk(p.filter1, v.cur_midi, e2, m_f1_cut, m_f1_res, m_f1_drv, m_f1_env, m_f1_key, par_os, block.tmp_l.view_of(), block.tmp_r.view_of(), mut block.f1_l.items.slice_mut(0, run), mut block.f1_r.items.slice_mut(0, run), run)
+        }
+        if f2_on {
+            v.f2.process_chunk(p.filter2, v.cur_midi, e2, m_f2_cut, m_f2_res, m_f2_drv, m_f2_env, m_f2_key, par_os, block.tmp_l.view_of(), block.tmp_r.view_of(), mut block.f2_l.items.slice_mut(0, run), mut block.f2_r.items.slice_mut(0, run), run)
+        }
+        if f1_on && f2_on {
+            for i in 0..run { block.tmp_l[i] = block.f1_l[i] + block.f2_l[i]; block.tmp_r[i] = block.f1_r[i] + block.f2_r[i] }
+        } else if f1_on {
+            for i in 0..run { block.tmp_l[i] = block.f1_l[i]; block.tmp_r[i] = block.f1_r[i] }
+        } else if f2_on {
+            for i in 0..run { block.tmp_l[i] = block.f2_l[i]; block.tmp_r[i] = block.f2_r[i] }
+        }
+    } else {
+        if f1_on {
+            v.f1.process_chunk(p.filter1, v.cur_midi, e2, m_f1_cut, m_f1_res, m_f1_drv, m_f1_env, m_f1_key, false, block.tmp_l.view_of(), block.tmp_r.view_of(), mut block.f1_l.items.slice_mut(0, run), mut block.f1_r.items.slice_mut(0, run), run)
+            for i in 0..run { block.tmp_l[i] = block.f1_l[i]; block.tmp_r[i] = block.f1_r[i] }
+        }
+        if f2_on {
+            v.f2.process_chunk(p.filter2, v.cur_midi, e2, m_f2_cut, m_f2_res, m_f2_drv, m_f2_env, m_f2_key, false, block.tmp_l.view_of(), block.tmp_r.view_of(), mut block.f2_l.items.slice_mut(0, run), mut block.f2_r.items.slice_mut(0, run), run)
+            for i in 0..run { block.tmp_l[i] = block.f2_l[i]; block.tmp_r[i] = block.f2_r[i] }
+        }
+    }
+
+    let amp_factor = std.f64.clamp(1.0 + m_amp, 0.0, 2.0)
+    block.af0 = if v.amp_fac_prev >= 0.0 { v.amp_fac_prev } else { amp_factor }
+    block.d_af = (amp_factor - block.af0) / run.to_f64()
+    v.amp_fac_prev = amp_factor
+    v.lfo1.advance(p.lfo1, bpm, run, mut v.rng)
+    v.lfo2.advance(p.lfo2, bpm, run, mut v.rng)
+    retake.instruments.midi_to_hz(v.cur_midi + m_pitch * 12.0)
+}
+
+// Keep the envelopes outside the prepared block. A live note-off can arrive
+// between any two samples, even when the oscillator data is already available.
+@inline
+priv fn WtVoice.sample(mut v: WtVoice, block: WtBlock, i: u64) -> (f64, f64) {
+    let sl = block.tmp_l[i]
+    let sr = block.tmp_r[i]
+    let yl = sl - v.dcx_l + DC_R * v.dcy_l
+    let yr = sr - v.dcx_r + DC_R * v.dcy_r
+    v.dcx_l = sl
+    v.dcy_l = yl
+    v.dcx_r = sr
+    v.dcy_r = yr
+    let env_v = v.env1.tick()
+    v.amp_sm += (env_v - v.amp_sm) * block.slew_k
+    let amp = v.amp_sm * v.vel_gain * (block.af0 + block.d_af * i.to_f64())
+    (yl * amp, yr * amp)
+}
+
+priv fn WtVoice.finish_block(mut v: WtVoice) {
+    v.dcy_l = retake.instruments.flush_denormal(v.dcy_l)
+    v.dcy_r = retake.instruments.flush_denormal(v.dcy_r)
+    v.amp_sm = retake.instruments.flush_denormal(v.amp_sm)
+}
+
+priv struct WtFx {
+    drive_l: DriveOs4 = DriveOs4 {},
+    drive_r: DriveOs4 = DriveOs4 {},
+    eq: StereoEq3,
+    tone_l: retake.instruments.OnePole,
+    tone_r: retake.instruments.OnePole,
+    drv_dg: f64,
+    drv_comp: f64,
+}
+
+priv fn WtFx.new(p: Patch) -> WtFx {
+    let tone_hz = if p.fx_drive_tone >= 0.0 { 1800.0 } else { 1800.0 * std.f64.exp2(p.fx_drive_tone * 2.2) }
+    let drv_amt = std.f64.max(0.0, p.fx_drive_amt)
+    let drv_dg = 1.0 + drv_amt * (if p.fx_drive_type == 2 { 14.0 } else if p.fx_drive_type == 1 { 6.0 } else { 8.0 })
+    let drv_comp = 1.0 / std.f64.pow(drv_dg, 0.55)
+    WtFx {
+        eq: StereoEq3.new(p.fx_eq_low, p.fx_eq_mid, p.fx_eq_mfreq, p.fx_eq_high),
+        tone_l: retake.instruments.OnePole.new(tone_hz),
+        tone_r: retake.instruments.OnePole.new(tone_hz),
+        drv_dg, drv_comp,
+    }
+}
+
+// Post-voice FX bus: EQ -> Drive (2x HIIR ADAA1) -> Stereo Chorus -> soft-knee safety
+@inline
+priv fn WtFx.sample(
+    mut fx: WtFx, mut chorus: StereoChorus, p: Patch, left: f64, right: f64, idx: u64, natural_frames: u64,
+) -> (f64, f64) {
+    let l = left
+    let r = right
+    if p.fx_eq_on {
+        let (el, er) = fx.eq.step(l, r)
+        l = el
+        r = er
+    }
+    if p.fx_drive_on && p.fx_drive_mix > 0.0 {
+        let dl = fx.drive_l.run(l, true, true, p.fx_drive_mix, fx.drv_dg, fx.drv_comp)
+        let dr = fx.drive_r.run(r, true, true, p.fx_drive_mix, fx.drv_dg, fx.drv_comp)
+        if p.fx_drive_tone < -0.02 {
+            let tl = fx.tone_l.lp(dl)
+            let tr = fx.tone_r.lp(dr)
+            let w = std.f64.clamp(-p.fx_drive_tone, 0.0, 1.0)
+            l = dl + w * (tl - dl)
+            r = dr + w * (tr - dr)
+        } else if p.fx_drive_tone > 0.02 {
+            let tl = fx.tone_l.lp(dl)
+            let tr = fx.tone_r.lp(dr)
+            let w = std.f64.clamp(p.fx_drive_tone, 0.0, 1.0)
+            l = dl * (1.0 - 0.15 * w) + (dl - tl) * (0.85 * w)
+            r = dr * (1.0 - 0.15 * w) + (dr - tr) * (0.85 * w)
+        } else {
+            l = dl
+            r = dr
+        }
+    }
+    if p.fx_chorus_on && p.fx_chorus_mix > 0.0 {
+        let (cl, cr) = chorus.step(l, r, p.fx_chorus_rate, p.fx_chorus_depth, p.fx_chorus_mix)
+        l = cl
+        r = cr
+    }
+    let gain = p.output_gain * 1.45
+    // Protective 5 ms cosine fade-out at natural buffer end (prevents any residual step on extreme releases
+    // while keeping capped renders bit-identical to full renders over [0..n_frames)).
+    let end_fade: f64 = if natural_frames > 240 && idx + 240 >= natural_frames {
+        let rem = (natural_frames - 1 - idx).to_f64() / 240.0
+        0.5 - 0.5 * std.f64.cos(retake.instruments.PI * rem)
+    } else {
+        1.0
+    }
+    let ol = retake.instruments.soft_knee_limit(l * gain * end_fade, 0.56, 0.68)
+    let or_s = retake.instruments.soft_knee_limit(r * gain * end_fade, 0.56, 0.68)
+    (ol, or_s)
+}
+
+priv fn release_seconds(p: Patch) -> f64 {
+    // WtEnv decays from 1.0 to 1e-4 (-80 dB) in ln(1e4)/4.5 * r ~= 2.047 * r.
+    // Allocate >= 2.15 * r + 0.12 so normal release tails reach silence cleanly.
+    std.f64.clamp(p.env1.r * 2.15 + 0.12, 0.18, 12.0)
+}
+
+/// Number of 48 kHz frames to keep a live voice after key-up.
+pub fn release_frames(p: Patch) -> u64 {
+    (release_seconds(p) * retake.instruments.RATE).round().to_u64()
+}
+
 priv fn render_core(
     t: retake.engine.Trigger,
     p: Patch,
@@ -1337,9 +1793,7 @@ priv fn render_core(
     let freqs: Vec<f64> = if t.hz.is_empty() { [261.6255653] } else { t.hz.clone() }
     let n_voices = freqs.len()
     let norm = 1.0 / std.f64.sqrt(n_voices.to_f64())
-    // WtEnv decays from 1.0 to 1e-4 (-80 dB) in ln(1e4)/4.5 * r ~= 2.047 * r.
-    // Allocate >= 2.15 * r + 0.12 so normal release tails reach silence cleanly.
-    let tail = std.f64.clamp(p.env1.r * 2.15 + 0.12, 0.18, 12.0)
+    let tail = release_seconds(p)
     let natural_frames = (std.f64.max(t.gate + tail, 0.0) * retake.instruments.RATE).round().to_u64()
     let out = retake.engine.Sound.new_capped(t.gate + tail, t.max_frames)
     let n_frames = out.frames()
@@ -1355,29 +1809,14 @@ priv fn render_core(
         voices.push(WtVoice.new(target_m, start_m, vel, note_gain, retake.instruments.mix_seed(t.seed, k + 1), p))
     }
 
-    let slew_k = 1.0 - std.f64.exp(-1.0 / (0.0003 * retake.instruments.RATE))
     let glide_sec = if p.glide > 0.001 { p.glide * 0.3 } else if t.from_hz > 0.0 { 0.08 } else { 0.0 }
 
-    let tmp_l = Vec.filled<f64>(CHUNK, 0.0)
-    let tmp_r = Vec.filled<f64>(CHUNK, 0.0)
-    let b_l = Vec.filled<f64>(CHUNK, 0.0)
-    let b_r = Vec.filled<f64>(CHUNK, 0.0)
-    let mod_a = Vec.filled<f64>(CHUNK, 0.0)
-    let mod_b = Vec.filled<f64>(CHUNK, 0.0)
-    let f1_l = Vec.filled<f64>(CHUNK, 0.0)
-    let f1_r = Vec.filled<f64>(CHUNK, 0.0)
-    let f2_l = Vec.filled<f64>(CHUNK, 0.0)
-    let f2_r = Vec.filled<f64>(CHUNK, 0.0)
+    let block = WtBlock.new()
     let mix_l = Vec.filled<f64>(CHUNK, 0.0)
     let mix_r = Vec.filled<f64>(CHUNK, 0.0)
 
-    let fx_drive_l = DriveOs4 {}
-    let fx_drive_r = DriveOs4 {}
-    let fx_chorus = StereoChorus.new()
-    let fx_eq = StereoEq3.new(p.fx_eq_low, p.fx_eq_mid, p.fx_eq_mfreq, p.fx_eq_high)
-    let tone_hz = if p.fx_drive_tone >= 0.0 { 1800.0 } else { 1800.0 * std.f64.exp2(p.fx_drive_tone * 2.2) }
-    let fx_tone_l = retake.instruments.OnePole.new(tone_hz)
-    let fx_tone_r = retake.instruments.OnePole.new(tone_hz)
+    let fx = WtFx.new(p)
+    let chorus = StereoChorus.new()
 
     let off: u64 = 0
     while off < n_frames {
@@ -1403,287 +1842,24 @@ priv fn render_core(
         let tr_cut2: f64 = p.filter2.cutoff
         let tr_pos: f64 = p.osc_a.pos
 
+        let bend: f64 = 0.0
+        let wheel: f64 = 0.0
+        if p.performance && !t.controls.is_empty() {
+            let sec = off.to_f64() / retake.instruments.RATE
+            bend = t.pitch_bend(sec)
+            wheel = t.cc(1, sec) ?? 0.0
+        }
         for k in 0..n_voices {
-            if glide_sec > 0.0005 {
-                let gc = 1.0 - std.f64.exp(-run.to_f64() / (glide_sec * retake.instruments.RATE + 1.0))
-                voices[k].cur_midi += (voices[k].note_midi - voices[k].cur_midi) * gc
-            } else {
-                voices[k].cur_midi = voices[k].note_midi
-            }
-
-            let l1 = voices[k].lfo1.value(p.lfo1)
-            let l2 = voices[k].lfo2.value(p.lfo2)
-            let e2 = voices[k].env2.level
-            let note_n = (voices[k].note_midi - 60.0) / 24.0
-            let rv = voices[k].rand_val
-
-            let routes: [ModRoute; 4] = [p.mod1, p.mod2, p.mod3, p.mod4]
-            let m_a_pos: f64 = 0.0
-            let m_b_pos: f64 = 0.0
-            let m_f1_cut: f64 = 0.0
-            let m_pitch: f64 = 0.0
-            let m_amp: f64 = 0.0
-            let m_pan: f64 = 0.0
-            let m_a_lvl: f64 = 0.0
-            let m_b_lvl: f64 = 0.0
-            let m_f2_cut: f64 = 0.0
-            let m_f2_res: f64 = 0.0
-            let m_a_det: f64 = 0.0
-            let m_a_spr: f64 = 0.0
-            let m_a_pan: f64 = 0.0
-            let m_b_det: f64 = 0.0
-            let m_b_spr: f64 = 0.0
-            let m_b_pan: f64 = 0.0
-            let m_f1_res: f64 = 0.0
-            let m_f1_drv: f64 = 0.0
-            let m_f1_env: f64 = 0.0
-            let m_f1_key: f64 = 0.0
-            let m_f2_drv: f64 = 0.0
-            let m_f2_env: f64 = 0.0
-            let m_f2_key: f64 = 0.0
-            let m_sub_lvl: f64 = 0.0
-            let m_noise_lvl: f64 = 0.0
-            let m_a_blend: f64 = 0.0
-            let m_b_blend: f64 = 0.0
-            let m_a_warp: f64 = 0.0
-            let m_b_warp: f64 = 0.0
-
-            for r in routes {
-                let x = route_eval(r, l1, l2, e2, voices[k].vel, note_n, rv)
-                if x == 0.0 { continue }
-                let d = r.dst
-                if d == DST_A_POS { m_a_pos += x }
-                else if d == DST_B_POS { m_b_pos += x }
-                else if d == DST_F1_CUT { m_f1_cut += x }
-                else if d == DST_PITCH { m_pitch += x }
-                else if d == DST_AMP { m_amp += x }
-                else if d == DST_PAN { m_pan += x }
-                else if d == DST_A_LVL { m_a_lvl += x }
-                else if d == DST_B_LVL { m_b_lvl += x }
-                else if d == DST_F2_CUT { m_f2_cut += x }
-                else if d == DST_F2_RES { m_f2_res += x }
-                else if d == DST_A_DETUNE { m_a_det += x }
-                else if d == DST_A_SPREAD { m_a_spr += x }
-                else if d == DST_A_PAN { m_a_pan += x }
-                else if d == DST_B_DETUNE { m_b_det += x }
-                else if d == DST_B_SPREAD { m_b_spr += x }
-                else if d == DST_B_PAN { m_b_pan += x }
-                else if d == DST_F1_RES { m_f1_res += x }
-                else if d == DST_F1_DRIVE { m_f1_drv += x }
-                else if d == DST_F1_ENV { m_f1_env += x }
-                else if d == DST_F1_KEY { m_f1_key += x }
-                else if d == DST_F2_DRIVE { m_f2_drv += x }
-                else if d == DST_F2_ENV { m_f2_env += x }
-                else if d == DST_F2_KEY { m_f2_key += x }
-                else if d == DST_SUB_LVL { m_sub_lvl += x }
-                else if d == DST_NOISE_LVL { m_noise_lvl += x }
-                else if d == DST_A_BLEND { m_a_blend += x }
-                else if d == DST_B_BLEND { m_b_blend += x }
-                else if d == DST_A_WARP { m_a_warp += x }
-                else if d == DST_B_WARP { m_b_warp += x }
-            }
-
-            let split = p.filter_route == ROUTE_SPLIT
+            let eff_hz = voices[k].prepare(mut block, p, run, bpm, glide_sec, bend, wheel,
+                wt_a, layout_a, wt_b, layout_b, sub_sq, sub_mip_base, sub_mips, has_sub_sq)
             for i in 0..run {
-                tmp_l[i] = 0.0
-                tmp_r[i] = 0.0
-                if split { b_l[i] = 0.0; b_r[i] = 0.0 }
+                let (l, r) = voices[k].sample(block, i)
+                mix_l[i] += l
+                mix_r[i] += r
             }
-
-            let ca = setup_osc_chunk(mut voices[k].oa, p.osc_a, p.osc_b, voices[k].cur_midi,
-                m_pitch, m_pan, m_a_pos, m_a_lvl, m_a_det, m_a_spr, m_a_pan, m_a_blend, m_a_warp, run, p.osc_b.warp >= WARP_FM, layout_a)
-            let cb = setup_osc_chunk(mut voices[k].ob, p.osc_b, p.osc_a, voices[k].cur_midi,
-                m_pitch, m_pan, m_b_pos, m_b_lvl, m_b_det, m_b_spr, m_b_pan, m_b_blend, m_b_warp, run, p.osc_a.warp >= WARP_FM, layout_b)
-
-            let has_mod_a = ca.audible && ca.warp >= WARP_FM && cb.mod_ok
-            let has_mod_b = cb.audible && cb.warp >= WARP_FM && ca.mod_ok
-            if has_mod_a { render_mod_signal(mut voices[k].ob, cb, wt_b, mut mod_a.items.slice_mut(0, run), run) }
-            if has_mod_b { render_mod_signal(mut voices[k].oa, ca, wt_a, mut mod_b.items.slice_mut(0, run), run) }
-
-            if ca.audible {
-                render_osc_chunk(mut voices[k].oa, ca, wt_a, mod_a.view_of(), has_mod_a, mut tmp_l.items.slice_mut(0, run), mut tmp_r.items.slice_mut(0, run), run)
-            }
-            if cb.audible {
-                if split {
-                    render_osc_chunk(mut voices[k].ob, cb, wt_b, mod_b.view_of(), has_mod_b, mut b_l.items.slice_mut(0, run), mut b_r.items.slice_mut(0, run), run)
-                } else {
-                    render_osc_chunk(mut voices[k].ob, cb, wt_b, mod_b.view_of(), has_mod_b, mut tmp_l.items.slice_mut(0, run), mut tmp_r.items.slice_mut(0, run), run)
-                }
-            }
-
-            // Sub oscillator
-            if p.sub_on {
-                let sl = std.f64.clamp(p.sub_level + m_sub_lvl, 0.0, 1.2)
-                let lvl = sl * sl * 0.3
-                if lvl > 1.0e-6 {
-                    let sf = 440.0 * std.f64.exp2((voices[k].cur_midi + p.sub_oct.to_f64() * 12.0 + m_pitch * 12.0 - 69.0) / 12.0)
-                    let inc1 = sf * retake.instruments.INV_RATE
-                    if inc1 > 0.0 && inc1 < 0.45 {
-                        let inc0 = if voices[k].sub_inc_prev > 0.0 && voices[k].sub_inc_prev < 0.45 { voices[k].sub_inc_prev } else { inc1 }
-                        let d_inc = (inc1 - inc0) / run.to_f64()
-                        let ph = voices[k].sub_phase
-                        let (smip, sfine, sblend) = select_mip(std.f64.max(inc0, inc1), WT_MIPS)
-                        let sm_idx = if !has_sub_sq || sub_mips == 0 || smip <= sub_mip_base { 0u64 } else { std.num.min(smip - sub_mip_base, sub_mips - 1) }
-                        let sf_idx = if !has_sub_sq || sub_mips == 0 || sfine <= sub_mip_base { 0u64 } else { std.num.min(sfine - sub_mip_base, sub_mips - 1) }
-                        let soff0 = sm_idx * SUBSQ_SIZE
-                        let soff1 = sf_idx * SUBSQ_SIZE
-                        for i in 0..run {
-                            let inc = inc0 + d_inc * i.to_f64()
-                            let s = if p.sub_shape == 1 {
-                                if has_sub_sq {
-                                    let sc = read_hermite_subsq(sub_sq, soff0, ph)
-                                    let sv = if sblend >= 0.001 {
-                                        sc + sblend * (read_hermite_subsq(sub_sq, soff1, ph) - sc)
-                                    } else { sc }
-                                    sv * 0.7
-                                } else {
-                                    let raw_sq: f64 = if ph < 0.5 { 1.0 } else { -1.0 }
-                                    let blep_sq = raw_sq + retake.instruments.poly_blep(ph, inc) - retake.instruments.poly_blep(retake.instruments.wrap_phase(ph + 0.5), inc)
-                                    blep_sq * 0.7
-                                }
-                            } else {
-                                std.f64.sin(retake.instruments.TAU * ph)
-                            }
-                            let o = s * lvl
-                            tmp_l[i] += o
-                            tmp_r[i] += o
-                            ph += inc
-                            if ph >= 1.0 { ph -= 1.0 }
-                        }
-                        voices[k].sub_phase = ph
-                        voices[k].sub_inc_prev = inc1
-                    }
-                }
-            }
-
-            // Noise layer (White or Kellet Pink)
-            if p.noise_on {
-                let nl = std.f64.clamp(p.noise_level + m_noise_lvl, 0.0, 1.2)
-                let lvl = nl * nl * 0.35
-                if lvl > 1.0e-6 {
-                    if p.noise_type == 1 {
-                        let b0 = voices[k].pb[0]
-                        let b1 = voices[k].pb[1]
-                        let b2 = voices[k].pb[2]
-                        let b3 = voices[k].pb[3]
-                        let b4 = voices[k].pb[4]
-                        let b5 = voices[k].pb[5]
-                        let b6 = voices[k].pb[6]
-                        for i in 0..run {
-                            let w = voices[k].rng.noise()
-                            b0 = 0.99886 * b0 + w * 0.0555179
-                            b1 = 0.99332 * b1 + w * 0.0750759
-                            b2 = 0.96900 * b2 + w * 0.1538520
-                            b3 = 0.86650 * b3 + w * 0.3104856
-                            b4 = 0.55000 * b4 + w * 0.5329522
-                            b5 = -0.7616 * b5 - w * 0.0168980
-                            let pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.11
-                            b6 = w * 0.115926
-                            let o = pink * lvl
-                            tmp_l[i] += o
-                            tmp_r[i] += o
-                        }
-                        voices[k].pb[0] = retake.instruments.flush_denormal(b0)
-                        voices[k].pb[1] = retake.instruments.flush_denormal(b1)
-                        voices[k].pb[2] = retake.instruments.flush_denormal(b2)
-                        voices[k].pb[3] = retake.instruments.flush_denormal(b3)
-                        voices[k].pb[4] = retake.instruments.flush_denormal(b4)
-                        voices[k].pb[5] = retake.instruments.flush_denormal(b5)
-                        voices[k].pb[6] = retake.instruments.flush_denormal(b6)
-                    } else {
-                        for i in 0..run {
-                            let o = voices[k].rng.noise() * lvl
-                            tmp_l[i] += o
-                            tmp_r[i] += o
-                        }
-                    }
-                }
-            }
-
-            // Dual Filter Section (Serial / Parallel / Split)
-            let f1_on = p.filter1.on
-            let f2_on = p.filter2.on
-            if p.filter_route == ROUTE_SPLIT {
-                if f1_on {
-                    voices[k].f1.process_chunk(p.filter1, voices[k].cur_midi, e2, m_f1_cut, m_f1_res, m_f1_drv, m_f1_env, m_f1_key, false, tmp_l.view_of(), tmp_r.view_of(), mut f1_l.items.slice_mut(0, run), mut f1_r.items.slice_mut(0, run), run)
-                } else {
-                    for i in 0..run { f1_l[i] = tmp_l[i]; f1_r[i] = tmp_r[i] }
-                }
-                if f2_on {
-                    voices[k].f2.process_chunk(p.filter2, voices[k].cur_midi, e2, m_f2_cut, m_f2_res, m_f2_drv, m_f2_env, m_f2_key, false, b_l.view_of(), b_r.view_of(), mut f2_l.items.slice_mut(0, run), mut f2_r.items.slice_mut(0, run), run)
-                } else {
-                    for i in 0..run { f2_l[i] = b_l[i]; f2_r[i] = b_r[i] }
-                }
-                for i in 0..run {
-                    tmp_l[i] = f1_l[i] + f2_l[i]
-                    tmp_r[i] = f1_r[i] + f2_r[i]
-                }
-            } else if p.filter_route == ROUTE_PARALLEL {
-                let par_os = f1_on && f2_on && (
-                    p.filter1.drive > 0.0 || m_f1_drv > 0.0 || voices[k].f1.drive_mix > 0.0 || voices[k].f1.drive_prev > 0.0
-                    || p.filter2.drive > 0.0 || m_f2_drv > 0.0 || voices[k].f2.drive_mix > 0.0 || voices[k].f2.drive_prev > 0.0
-                )
-                if f1_on {
-                    voices[k].f1.process_chunk(p.filter1, voices[k].cur_midi, e2, m_f1_cut, m_f1_res, m_f1_drv, m_f1_env, m_f1_key, par_os, tmp_l.view_of(), tmp_r.view_of(), mut f1_l.items.slice_mut(0, run), mut f1_r.items.slice_mut(0, run), run)
-                }
-                if f2_on {
-                    voices[k].f2.process_chunk(p.filter2, voices[k].cur_midi, e2, m_f2_cut, m_f2_res, m_f2_drv, m_f2_env, m_f2_key, par_os, tmp_l.view_of(), tmp_r.view_of(), mut f2_l.items.slice_mut(0, run), mut f2_r.items.slice_mut(0, run), run)
-                }
-                if f1_on && f2_on {
-                    for i in 0..run { tmp_l[i] = f1_l[i] + f2_l[i]; tmp_r[i] = f1_r[i] + f2_r[i] }
-                } else if f1_on {
-                    for i in 0..run { tmp_l[i] = f1_l[i]; tmp_r[i] = f1_r[i] }
-                } else if f2_on {
-                    for i in 0..run { tmp_l[i] = f2_l[i]; tmp_r[i] = f2_r[i] }
-                }
-            } else {
-                if f1_on {
-                    voices[k].f1.process_chunk(p.filter1, voices[k].cur_midi, e2, m_f1_cut, m_f1_res, m_f1_drv, m_f1_env, m_f1_key, false, tmp_l.view_of(), tmp_r.view_of(), mut f1_l.items.slice_mut(0, run), mut f1_r.items.slice_mut(0, run), run)
-                    for i in 0..run { tmp_l[i] = f1_l[i]; tmp_r[i] = f1_r[i] }
-                }
-                if f2_on {
-                    voices[k].f2.process_chunk(p.filter2, voices[k].cur_midi, e2, m_f2_cut, m_f2_res, m_f2_drv, m_f2_env, m_f2_key, false, tmp_l.view_of(), tmp_r.view_of(), mut f2_l.items.slice_mut(0, run), mut f2_r.items.slice_mut(0, run), run)
-                    for i in 0..run { tmp_l[i] = f2_l[i]; tmp_r[i] = f2_r[i] }
-                }
-            }
-
-            // Per-voice DC blocker + slewed amp envelope + AMP mod ramp
-            let amp_factor = std.f64.clamp(1.0 + m_amp, 0.0, 2.0)
-            let af0 = if voices[k].amp_fac_prev >= 0.0 { voices[k].amp_fac_prev } else { amp_factor }
-            let d_af = (amp_factor - af0) / run.to_f64()
-            let dcx_l = voices[k].dcx_l
-            let dcx_r = voices[k].dcx_r
-            let dcy_l = voices[k].dcy_l
-            let dcy_r = voices[k].dcy_r
             let amp_sm = voices[k].amp_sm
-            let vg = voices[k].vel_gain
-            for i in 0..run {
-                let sl = tmp_l[i]
-                let sr = tmp_r[i]
-                let yl = sl - dcx_l + DC_R * dcy_l
-                let yr = sr - dcx_r + DC_R * dcy_r
-                dcx_l = sl
-                dcy_l = yl
-                dcx_r = sr
-                dcy_r = yr
-                let env_v = voices[k].env1.tick()
-                amp_sm += (env_v - amp_sm) * slew_k
-                let amp = amp_sm * vg * (af0 + d_af * i.to_f64())
-                mix_l[i] += yl * amp
-                mix_r[i] += yr * amp
-            }
-            voices[k].dcx_l = dcx_l
-            voices[k].dcx_r = dcx_r
-            voices[k].dcy_l = retake.instruments.flush_denormal(dcy_l)
-            voices[k].dcy_r = retake.instruments.flush_denormal(dcy_r)
-            voices[k].amp_sm = retake.instruments.flush_denormal(amp_sm)
-            voices[k].amp_fac_prev = amp_factor
-
-            voices[k].lfo1.advance(p.lfo1, bpm, run, mut voices[k].rng)
-            voices[k].lfo2.advance(p.lfo2, bpm, run, mut voices[k].rng)
+            voices[k].finish_block()
             let _ = voices[k].env2.advance_block(run)
-
-            let eff_hz = retake.instruments.midi_to_hz(voices[k].cur_midi + m_pitch * 12.0)
             for i in 0..write_n {
                 let idx = off + i
                 if n_voices == 1 {
@@ -1700,55 +1876,9 @@ priv fn render_core(
             }
         }
 
-        // Post-voice FX bus: EQ -> Drive (2x HIIR ADAA1) -> Stereo Chorus -> soft-knee safety
-        let drv_amt = std.f64.max(0.0, p.fx_drive_amt)
-        let drv_dg = 1.0 + drv_amt * (if p.fx_drive_type == 2 { 14.0 } else if p.fx_drive_type == 1 { 6.0 } else { 8.0 })
-        let drv_comp = 1.0 / std.f64.pow(drv_dg, 0.55)
         for i in 0..write_n {
-            let l = mix_l[i] * norm
-            let r = mix_r[i] * norm
-            if p.fx_eq_on {
-                let (el, er) = fx_eq.step(l, r)
-                l = el
-                r = er
-            }
-            if p.fx_drive_on && p.fx_drive_mix > 0.0 {
-                let dl = fx_drive_l.run(l, true, true, p.fx_drive_mix, drv_dg, drv_comp)
-                let dr = fx_drive_r.run(r, true, true, p.fx_drive_mix, drv_dg, drv_comp)
-                if p.fx_drive_tone < -0.02 {
-                    let tl = fx_tone_l.lp(dl)
-                    let tr = fx_tone_r.lp(dr)
-                    let w = std.f64.clamp(-p.fx_drive_tone, 0.0, 1.0)
-                    l = dl + w * (tl - dl)
-                    r = dr + w * (tr - dr)
-                } else if p.fx_drive_tone > 0.02 {
-                    let tl = fx_tone_l.lp(dl)
-                    let tr = fx_tone_r.lp(dr)
-                    let w = std.f64.clamp(p.fx_drive_tone, 0.0, 1.0)
-                    l = dl * (1.0 - 0.15 * w) + (dl - tl) * (0.85 * w)
-                    r = dr * (1.0 - 0.15 * w) + (dr - tr) * (0.85 * w)
-                } else {
-                    l = dl
-                    r = dr
-                }
-            }
-            if p.fx_chorus_on && p.fx_chorus_mix > 0.0 {
-                let (cl, cr) = fx_chorus.step(l, r, p.fx_chorus_rate, p.fx_chorus_depth, p.fx_chorus_mix)
-                l = cl
-                r = cr
-            }
-            let gain = p.output_gain * 1.45
             let idx = off + i
-            // Protective 5 ms cosine fade-out at natural buffer end (prevents any residual step on extreme releases
-            // while keeping capped renders bit-identical to full renders over [0..n_frames)).
-            let end_fade: f64 = if natural_frames > 240 && idx + 240 >= natural_frames {
-                let rem = (natural_frames - 1 - idx).to_f64() / 240.0
-                0.5 - 0.5 * std.f64.cos(retake.instruments.PI * rem)
-            } else {
-                1.0
-            }
-            let ol = retake.instruments.soft_knee_limit(l * gain * end_fade, 0.56, 0.68)
-            let or_s = retake.instruments.soft_knee_limit(r * gain * end_fade, 0.56, 0.68)
+            let (ol, or_s) = fx.sample(mut chorus, p, mix_l[i] * norm, mix_r[i] * norm, idx, natural_frames)
             out.set(idx, ol, or_s)
             out.trace("level", "", idx, tr_level)
             if p.filter1.on { out.trace("cutoff", "Hz", idx, tr_cut1) }
@@ -1758,6 +1888,111 @@ priv fn render_core(
         off += run
     }
     out
+}
+
+// =========================================================================
+// Live WT-1 (one voice at 48 kHz, shared immutable tables per patch)
+// =========================================================================
+
+/// Store the patch's active morph frames at every mip level so all notes
+/// and bends can read the tables without generating data during playback.
+pub struct LiveBank {
+    tables: Vec<Wavetable>,
+    sub_sq: Vec<f32>,
+}
+
+priv fn live_table(op: OscPatch, lo: u64, hi: u64) -> Wavetable {
+    if !op.on { return Wavetable { frames: 0, mips: 0, size: 0, data: [] } }
+    build_table_subset(op.table, lo, hi, 0, WT_MIPS - 1)
+}
+
+pub fn LiveBank.new(p: Patch) -> LiveBank {
+    let (a0, a1) = osc_frame_bounds(p.osc_a, osc_needs_full_frames(p, DST_A_POS))
+    let (b0, b1) = osc_frame_bounds(p.osc_b, osc_needs_full_frames(p, DST_B_POS))
+    let tables: Vec<Wavetable> = if p.osc_a.on && p.osc_b.on && p.osc_a.table == p.osc_b.table {
+        [live_table(p.osc_a, std.num.min(a0, b0), std.num.max(a1, b1))]
+    } else {
+        [live_table(p.osc_a, a0, a1), live_table(p.osc_b, b0, b1)]
+    }
+    let sub_sq: Vec<f32> = if p.sub_on && p.sub_shape == 1 { build_sub_square_table() } else { [] }
+    LiveBank { tables, sub_sq }
+}
+
+pub struct Live {
+    patch: Patch,
+    voice: WtVoice,
+    block: WtBlock,
+    fx: WtFx,
+    chorus: StereoChorus,
+    cursor: u64 = 0,
+    run: u64 = 0,
+    end: u64 = 0,
+}
+
+/// Allocate a reusable slot before audio starts. Use a LiveBank made from
+/// the same patch for every call to tick.
+pub fn Live.new(p: Patch) -> Live {
+    let chorus = if p.fx_chorus_on {
+        StereoChorus.new()
+    } else {
+        StereoChorus { dl_l: retake.instruments.DelayLine.new(0), dl_r: retake.instruments.DelayLine.new(0) }
+    }
+    Live {
+        patch: p, voice: WtVoice.new(60.0, 60.0, 0.0, 0.0, 1, p),
+        block: WtBlock.new(), fx: WtFx.new(p), chorus,
+    }
+}
+
+/// Retrigger a slot with the same seed convention as a single-note Trigger.
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    let midi = retake.instruments.hz_to_midi(hz)
+    let vel = std.f64.clamp(velocity, 0.0, 1.0)
+    let f1 = s.voice.f1.cleared()
+    let f2 = s.voice.f2.cleared()
+    s.voice = WtVoice.with_filters(midi, midi, vel, vel, retake.instruments.mix_seed(seed, 1), s.patch, move f1, move f2)
+    s.fx = WtFx.new(s.patch)
+    if s.patch.fx_chorus_on { s.chorus.reset() }
+    s.cursor = 0
+    s.run = 0
+    s.end = 0
+}
+
+/// age starts at zero. Pass a distant gate until note-off, then its time
+/// in seconds. Envelopes release on that sample. Bend and filter modulation
+/// update at the WT-1 control rate, once per 128-frame block.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64, bank: LiveBank) -> (f32, f32) {
+    // Compare as seconds converted to floating-point frames. The held-note
+    // sentinel may be larger than any u64 frame number.
+    let gate_frame = gate * retake.instruments.RATE
+    if s.end == 0 && gate_frame < age.to_f64() + 0.5 {
+        s.voice.env1.release()
+        s.voice.env2.release()
+        s.end = age + release_frames(s.patch)
+    }
+    if s.end > 0 && age >= s.end { return (0.0, 0.0) }
+
+    if s.cursor == s.run {
+        s.cursor = 0
+        s.run = CHUNK
+        if s.end > 0 {
+            s.run = std.num.min(CHUNK, s.end - age)
+        } else if gate_frame < (age + CHUNK).to_f64() {
+            // Hosts that already know the gate can split like the desktop path.
+            s.run = std.num.max(1u64, gate_frame.round().to_u64() - age)
+        }
+        let b = bank.tables.len() - 1
+        let _ = s.voice.prepare(mut s.block, s.patch, s.run, 120.0, 0.0,
+            std.f64.clamp(bend, -1.0, 1.0), 0.0,
+            bank.tables[0].data.view_of(), bank.tables[0].layout(),
+            bank.tables[b].data.view_of(), bank.tables[b].layout(),
+            bank.sub_sq.view_of(), 0, WT_MIPS, !bank.sub_sq.is_empty())
+    }
+    let (l, r) = s.voice.sample(s.block, s.cursor)
+    let _ = s.voice.env2.tick()
+    s.cursor += 1
+    if s.cursor == s.run { s.voice.finish_block() }
+    let (ol, or_s) = s.fx.sample(mut s.chorus, s.patch, l, r, age, s.end)
+    (ol.to_f32(), or_s.to_f32())
 }
 
 /// Renders one WT-1 note or chord using a precomputed `Bank` (fastest for multi-note songs).

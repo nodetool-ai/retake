@@ -1101,38 +1101,46 @@ priv fn ms20_block_tags(rev: FilterRev) -> Vec<retake.instruments.circuit.BlockT
     ]
 }
 
-/// Full component-level MS-20 render returning separated raw hardware output, hosted output,
-/// limiter diagnostics, solver statistics, and per-block provenance tags.
-pub fn play_model_output(
-    t: retake.engine.Trigger,
-    patch: Ms20Patch,
-    profile: retake.instruments.circuit.ModelProfile,
-) -> retake.instruments.circuit.CircuitOutput {
-    let base_hz = if t.hz.len() > 0 && t.hz[0] > 1.0 { t.hz[0] } else { 110.0 }
-    let target_midi = retake.instruments.hz_to_midi(base_hz)
-    let start_midi = if t.from_hz > 1.0 { retake.instruments.hz_to_midi(t.from_hz) } else { target_midi }
-
-    let gate_s = std.f64.max(0.02, t.gate)
+priv fn duration_seconds(patch: Ms20Patch, gate: f64) -> f64 {
+    let gate_s = std.f64.max(0.02, gate)
     let hold_s = if patch.eg2_hold <= 1.0e-5 { 0.0 } else { norm_to_time(patch.eg2_hold, 0.008, 2.0) }
     let rel_s = norm_to_time(patch.eg2_release, 0.0025, 10.0)
-    let total_s = std.f64.max(gate_s, hold_s) + std.f64.min(rel_s * 1.35 + 0.04, 4.5)
-    let full_frames = std.num.max(240, (total_s * retake.instruments.RATE).round().to_u64())
-    let n_frames = if t.max_frames > 0 && t.max_frames < full_frames { t.max_frames } else { full_frames }
-    let gate_frames = (gate_s * retake.instruments.RATE).round().to_u64()
+    std.f64.max(gate_s, hold_s) + std.f64.min(rel_s * 1.35 + 0.04, 4.5)
+}
 
-    let raw = retake.engine.Sound {
-        soft_strike: false,
-        decays: true,
-        samples: Vec.filled<f32>(n_frames * 2, 0.0),
-        traces: [],
-    }
+/// Allow the minimum gate and EG2 hold to finish even for an immediate key-up.
+pub fn tail_frames(p: Ms20Patch) -> u64 {
+    (duration_seconds(p, 0.0) * retake.instruments.RATE).round().to_u64()
+}
+
+/// One 48 kHz voice. Both revisions of the oversampled filter and all
+/// oscillator, envelope and noise state live inline.
+pub struct Live {
+    patch: Ms20Patch,
+    host: retake.instruments.circuit.HostStage,
+    vcos: Ms20VcoPair, eg1: Ms20Eg1, eg2: Ms20Eg2,
+    flt: Ms20DualFilter, dc_block: retake.instruments.DcBlocker,
+    target_midi: f64, cur_midi: f64, glide_coeff: f64,
+    mg_inc: f64, mg_phase: f64 = 0.0,
+    cal_vco2: f64, vco1_oct_semi: f64, vco2_oct_semi: f64,
+    drive: f64, vel: f64,
+    // Last frame's trace values for play_model_output.
+    pitch_hz: f64 = 0.0, hpf_fc: f64 = 0.0, lpf_fc: f64 = 0.0,
+}
+
+priv fn Live.prepare(
+    patch: Ms20Patch, profile: retake.instruments.circuit.ModelProfile,
+    base_hz: f64, from_hz: f64, gain: f64, seed: u64,
+) -> Live {
+    let target_midi = retake.instruments.hz_to_midi(base_hz)
+    let start_midi = if from_hz > 1.0 { retake.instruments.hz_to_midi(from_hz) } else { target_midi }
 
     let us = profile.unit_seed
     let sc = std.f64.clamp(profile.tolerance_scale * patch.vintage, 0.0, 2.0)
     let cal_vco2 = retake.instruments.circuit.component_offset(us, 0, COMP_VCO2_DETUNE, 0.03, sc)
 
-    let audio_noise_seed = retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_NOISE_AUDIO)
-    let thermal_noise_seed = retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_NOISE_THERMAL)
+    let audio_noise_seed = retake.instruments.circuit.noise_stream_seed(us, seed, COMP_NOISE_AUDIO)
+    let thermal_noise_seed = retake.instruments.circuit.noise_stream_seed(us, seed, COMP_NOISE_THERMAL)
 
     let vcos = Ms20VcoPair.new(audio_noise_seed)
     let eg1 = Ms20Eg1.new(patch.eg1_delay, patch.eg1_attack, patch.eg1_release)
@@ -1161,87 +1169,129 @@ pub fn play_model_output(
         1.0 - (-1.0 / (g_sec * retake.instruments.RATE)).exp()
     }
     let cur_midi = start_midi
-    let mg_phase: f64 = 0.0
     let mg_inc = std.f64.clamp(patch.mg_rate_hz, 0.05, 40.0) * retake.instruments.INV_RATE
-    let vel = std.f64.clamp(t.gain, 0.05, 1.5)
+    let vel = std.f64.clamp(gain, 0.05, 1.5)
     let drive = std.f64.clamp(patch.drive, 0.1, 4.5)
     let dc_block = retake.instruments.DcBlocker.new(8.0)
 
     let vco1_oct_semi = (std.num.clamp(patch.vco1_octave, -2, 1) * 12).to_f64()
     let vco2_oct_semi = (std.num.clamp(patch.vco2_octave, -1, 2) * 12).to_f64()
+
+    Live {
+        patch, vcos, eg1, eg2, flt, dc_block, target_midi, cur_midi,
+        glide_coeff, mg_inc, cal_vco2, vco1_oct_semi, vco2_oct_semi, drive, vel,
+        host: retake.instruments.circuit.HostStage.new(patch.output_gain * vel, patch.pan, 0.54, 0.66, profile.host_limit),
+    }
+}
+
+pub fn Live.new(p: Ms20Patch) -> Live {
+    Live.prepare(p, default_profile(), 110.0, 0.0, 0.0, 0)
+}
+
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    s = Live.prepare(s.patch, default_profile(), hz, 0.0, velocity, seed)
+}
+
+/// Age is a frame index, gate is the key-up time in seconds, bend spans ±2 semitones.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    let gate_frames = (std.f64.max(0.02, gate) * retake.instruments.RATE).round()
+    let raw = s.raw_sample(age, age.to_f64() < gate_frames, bend)
+    s.host.tick(raw, raw)
+}
+
+priv fn Live.raw_sample(mut s: Live, age: u64, gate_open: bool, bend: f64) -> f64 {
+    let patch = s.patch
     let v_vca_lin = 4.5
+    // 1. Glide & MG (Triangle LFO)
+    s.cur_midi = s.cur_midi + (s.target_midi - s.cur_midi) * s.glide_coeff
+    s.mg_phase = retake.instruments.wrap_phase(s.mg_phase + s.mg_inc)
+    let mg_sig = if s.mg_phase < 0.5 { 4.0 * s.mg_phase - 1.0 } else { 3.0 - 4.0 * s.mg_phase }
 
-    for i in 0..n_frames {
-        let gate_open = i < gate_frames
+    // 2. Envelopes (EG1 DAR, EG2 HADSR)
+    let e1 = s.eg1.tick(gate_open)
+    let e2 = s.eg2.tick(gate_open)
 
-        // 1. Glide & MG (Triangle LFO)
-        cur_midi = cur_midi + (target_midi - cur_midi) * glide_coeff
-        mg_phase = retake.instruments.wrap_phase(mg_phase + mg_inc)
-        let mg_sig = if mg_phase < 0.5 { 4.0 * mg_phase - 1.0 } else { 3.0 - 4.0 * mg_phase }
+    // 3. Dual VCO frequencies & waveforms
+    let pitch_mod = patch.eg1_pitch_amt * e1 + patch.mg_pitch_amt * mg_sig
+    let key_midi = s.cur_midi + 2.0 * bend
+    let m1 = key_midi + s.vco1_oct_semi + pitch_mod
+    let m2 = key_midi + s.vco2_oct_semi + patch.vco2_pitch_semi + patch.vco2_fine + s.cal_vco2 + pitch_mod
+    let f1 = std.f64.clamp(retake.instruments.midi_to_hz(m1), 12.0, 18000.0)
+    let f2 = std.f64.clamp(retake.instruments.midi_to_hz(m2), 12.0, 18000.0)
 
-        // 2. Envelopes (EG1 DAR, EG2 HADSR)
-        let e1 = eg1.tick(gate_open)
-        let e2 = eg2.tick(gate_open)
+    let (o1, o2) = s.vcos.tick(f1, f2, patch.vco1_wave, patch.vco1_pw, patch.vco2_wave, s.flt.noise_enabled)
 
-        // 3. Dual VCO frequencies & waveforms
-        let pitch_mod = patch.eg1_pitch_amt * e1 + patch.mg_pitch_amt * mg_sig
-        let m1 = cur_midi + vco1_oct_semi + pitch_mod
-        let m2 = cur_midi + vco2_oct_semi + patch.vco2_pitch_semi + patch.vco2_fine + cal_vco2 + pitch_mod
-        let f1 = std.f64.clamp(retake.instruments.midi_to_hz(m1), 12.0, 18000.0)
-        let f2 = std.f64.clamp(retake.instruments.midi_to_hz(m2), 12.0, 18000.0)
+    // 4. Resistive VCO mixer -> ESP Drive (Volts at HPF input; +-11 V op-amp rail limit)
+    let mix_unit = (o1 * patch.vco1_level + o2 * patch.vco2_level) * 0.65 * s.drive
+    // Tiny deterministic 200 uV startup pulse on sample 0 excites self-oscillation even in clean bench mode
+    let kick_v = if age == 0 { 2.0e-4 } else { 0.0 }
+    let mix_v_raw = mix_unit * NOMINAL_AUDIO_VOLTS + kick_v
+    let (t_mix, _) = retake.instruments.circuit.tanh_sech2(mix_v_raw / 11.0)
+    let mix_v = 11.0 * t_mix
 
-        let (o1, o2) = vcos.tick(f1, f2, patch.vco1_wave, patch.vco1_pw, patch.vco2_wave, profile.noise_enabled)
+    // 5. Serial Sallen-Key HPF (6 dB/oct) -> LPF (12 dB/oct)
+    let kbd_oct = (key_midi - 60.0) / 12.0
+    let hpf_mod_oct = kbd_oct * std.f64.clamp(patch.hpf_kbd, 0.0, 1.0)
+        + patch.hpf_eg2_amt * e2
+        + patch.eg1_hpf_amt * e1
+        + patch.hpf_mg_amt * mg_sig
+    let lpf_mod_oct = kbd_oct * std.f64.clamp(patch.lpf_kbd, 0.0, 1.0)
+        + patch.lpf_eg2_amt * e2
+        + patch.lpf_mg_amt * mg_sig
+    let hpf_fc = std.f64.clamp(patch.hpf_cutoff_hz * std.f64.exp2(hpf_mod_oct), 15.0, 20000.0)
+    let lpf_fc = std.f64.clamp(patch.lpf_cutoff_hz * std.f64.exp2(lpf_mod_oct), 20.0, 22000.0)
 
-        // 4. Resistive VCO mixer -> ESP Drive (Volts at HPF input; +-11 V op-amp rail limit)
-        let mix_unit = (o1 * patch.vco1_level + o2 * patch.vco2_level) * 0.65 * drive
-        // Tiny deterministic 200 uV startup pulse on sample 0 excites self-oscillation even in clean bench mode
-        let kick_v = if i == 0 { 2.0e-4 } else { 0.0 }
-        let mix_v_raw = mix_unit * NOMINAL_AUDIO_VOLTS + kick_v
-        let (t_mix, _) = retake.instruments.circuit.tanh_sech2(mix_v_raw / 11.0)
-        let mix_v = 11.0 * t_mix
+    let vcf_v = s.flt.tick(mix_v, hpf_fc, patch.hpf_peak, lpf_fc, patch.lpf_peak)
 
-        // 5. Serial Sallen-Key HPF (6 dB/oct) -> LPF (12 dB/oct)
-        let kbd_oct = (cur_midi - 60.0) / 12.0
-        let hpf_mod_oct = kbd_oct * std.f64.clamp(patch.hpf_kbd, 0.0, 1.0)
-            + patch.hpf_eg2_amt * e2
-            + patch.eg1_hpf_amt * e1
-            + patch.hpf_mg_amt * mg_sig
-        let lpf_mod_oct = kbd_oct * std.f64.clamp(patch.lpf_kbd, 0.0, 1.0)
-            + patch.lpf_eg2_amt * e2
-            + patch.lpf_mg_amt * mg_sig
-        let hpf_fc = std.f64.clamp(patch.hpf_cutoff_hz * std.f64.exp2(hpf_mod_oct), 15.0, 20000.0)
-        let lpf_fc = std.f64.clamp(patch.lpf_cutoff_hz * std.f64.exp2(lpf_mod_oct), 20.0, 22000.0)
+    // 6. AC coupling + soft-saturating analog VCA driven by EG2
+    let v_ac = s.dc_block.process(vcf_v)
+    let (t_vca, _) = retake.instruments.circuit.tanh_sech2(v_ac / v_vca_lin)
+    let vca_v = v_vca_lin * t_vca * e2
 
-        let vcf_v = flt.tick(mix_v, hpf_fc, patch.hpf_peak, lpf_fc, patch.lpf_peak)
+    s.pitch_hz = f1
+    s.hpf_fc = hpf_fc
+    s.lpf_fc = lpf_fc
+    vca_v / NOMINAL_AUDIO_VOLTS
+}
 
-        // 6. AC coupling + soft-saturating analog VCA driven by EG2
-        let v_ac = dc_block.process(vcf_v)
-        let (t_vca, _) = retake.instruments.circuit.tanh_sech2(v_ac / v_vca_lin)
-        let vca_v = v_vca_lin * t_vca * e2
-        let sample_raw = vca_v / NOMINAL_AUDIO_VOLTS
+/// Full component-level MS-20 render returning separated raw hardware output, hosted output,
+/// limiter diagnostics, solver statistics, and per-block provenance tags.
+pub fn play_model_output(
+    t: retake.engine.Trigger,
+    patch: Ms20Patch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let base_hz = if t.hz.len() > 0 && t.hz[0] > 1.0 { t.hz[0] } else { 110.0 }
+    let total_s = duration_seconds(patch, t.gate)
+    let full_frames = std.num.max(240, (total_s * retake.instruments.RATE).round().to_u64())
+    let n_frames = if t.max_frames > 0 && t.max_frames < full_frames { t.max_frames } else { full_frames }
+    let gate_frames = (std.f64.max(0.02, t.gate) * retake.instruments.RATE).round().to_u64()
 
-        raw.set(i, sample_raw, sample_raw)
-        raw.trace("pitch", "Hz", i, f1)
-        raw.trace("hpf_cutoff", "Hz", i, hpf_fc)
-        raw.trace("lpf_cutoff", "Hz", i, lpf_fc)
-        raw.trace("level", "", i, e2 * vel)
+    let raw = retake.engine.Sound {
+        soft_strike: false,
+        decays: true,
+        samples: Vec.filled<f32>(n_frames * 2, 0.0),
+        traces: [],
     }
 
-    let (hosted, lim) = retake.instruments.circuit.host_stage(
-        raw,
-        patch.output_gain * vel,
-        patch.pan,
-        0.54,
-        0.66,
-        profile.host_limit,
-    )
+    let s = Live.prepare(patch, profile, base_hz, t.from_hz, t.gain, t.seed)
+    for i in 0..n_frames {
+        let sample_raw = s.raw_sample(i, i < gate_frames, 0.0)
+        raw.set(i, sample_raw, sample_raw)
+        raw.trace("pitch", "Hz", i, s.pitch_hz)
+        raw.trace("hpf_cutoff", "Hz", i, s.hpf_fc)
+        raw.trace("lpf_cutoff", "Hz", i, s.lpf_fc)
+        raw.trace("level", "", i, s.eg2.level * s.vel)
+    }
+
+    let (hosted, lim) = s.host.render(raw)
     hosted.traces = raw.traces.clone()
 
     retake.instruments.circuit.CircuitOutput {
         raw,
         hosted,
         limiter: lim,
-        solver: flt.merged_stats(),
+        solver: s.flt.merged_stats(),
         profile,
         blocks: ms20_block_tags(patch.filter_rev),
         volts_per_unit: NOMINAL_AUDIO_VOLTS,

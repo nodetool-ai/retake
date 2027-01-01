@@ -1,0 +1,85 @@
+namespace retake.webclap
+
+priv fn drum_families() -> Vec<str> {
+    ["drumx", "modern", "tr808", "tr606", "tr909", "cr78", "dr110",
+     "kr55", "sdsv", "linndrum", "dmx", "drumtraks", "breakbeat"]
+}
+
+test "WebCLAP kits cover every registered drum hit exactly once in the bank" {
+    assert kit_map("rt_kick").0.is_empty()
+    assert kit_map("kit_missing").1.is_empty()
+    let registry = retake.instruments.builtin_sounds()
+    let total = 0u64
+    for family in drum_families() {
+        let (sounds, slots) = kit_map("kit_${family}")
+        assert slots.len() == 128
+        for slot in slots { assert slot < sounds.len() }
+
+        // Every hit is reachable within C2–B3, including the Modern variants.
+        let reachable: Set<str> = Set.new()
+        for key in 48..60 { let _ = reachable.insert(sounds[slots[key]].clone()) }
+        assert reachable.len() == std.num.min(sounds.len(), 12)
+        for key in 36..48 { let _ = reachable.insert(sounds[slots[key]].clone()) }
+        assert reachable.len() == sounds.len()
+        let expected = 0u64
+        for info in registry {
+            if info.file != "instruments/${family}.blood" { continue }
+            if info.sound == "rt_bass_808" || (family == "breakbeat" && info.symbol != "strike") { continue }
+            assert reachable.contains(info.sound)
+            expected += 1
+        }
+        assert expected == sounds.len()
+        total += expected
+
+        for key in 0..12 { assert slots[key] == slots[key+48] }
+        assert slots[36] == slots[48] && slots[38] == slots[50]
+        assert slots[39] == slots[52] && slots[42] == slots[54] && slots[46] == slots[58]
+        if family != "sdsv" {
+            for key in [42u64, 44u64, 46u64] { assert is_hat(sounds[slots[key]]) }
+        }
+        assert !is_hat(sounds[slots[36]]) && !is_hat(sounds[slots[38]])
+    }
+    assert total == 96
+}
+
+test "WebCLAP kit MIDI notes select the expected articulations" {
+    for (kit, key, hit) in [
+        ("kit_drumx", 36u64, "rt_kick"), ("kit_drumx", 38u64, "rt_snare"),
+        ("kit_drumx", 44u64, "rt_hat_tick"), ("kit_drumx", 51u64, "rt_hat_silk"),
+        ("kit_modern", 37u64, "rt_rim"), ("kit_modern", 40u64, "rt_snare_dust"),
+        ("kit_modern", 41u64, "rt_kick_trap"), ("kit_modern", 43u64, "rt_kick_future"),
+        ("kit_modern", 47u64, "rt_snare_future"), ("kit_modern", 70u64, "rt_hat_shaker"),
+        ("kit_tr808", 35u64, "rt_808_bd_sub"), ("kit_tr808", 56u64, "rt_808_cb"),
+        ("kit_tr909", 35u64, "rt_909_bd_punchy"), ("kit_tr909", 37u64, "rt_909_rs"),
+        ("kit_tr909", 39u64, "rt_909_hc"), ("kit_tr909", 49u64, "rt_909_cr"),
+        ("kit_tr909", 51u64, "rt_909_rd"), ("kit_cr78", 73u64, "rt_cr78_guiro"),
+        ("kit_sdsv", 41u64, "rt_sdsv_tom_low"), ("kit_sdsv", 45u64, "rt_sdsv_tom_mid"),
+        ("kit_sdsv", 47u64, "rt_sdsv_tom_high"), ("kit_breakbeat", 38u64, "rt_brk_ghost"),
+    ] {
+        let (sounds, slots) = kit_map(kit)
+        assert sounds[slots[key]] == hit
+    }
+    assert is_hat("rt_hat_silk") && !is_hat("rt_hat_shaker") && !is_hat("rt_909_rd")
+}
+
+test "WebCLAP kit hits render distinct non-silent attacks at native tuning" {
+    for family in drum_families() {
+        let attacks: Vec<Vec<f32>> = []
+        for sound in kit_map("kit_${family}").0 {
+            let t = retake.engine.Trigger {
+                sound:sound.clone(), gate:1.0, hz:[], gain:1.0, from_hz:0.0,
+                vowel:"", seed:61, beat:0.5, max_frames:4096,
+            }
+            let .Some(hit) = retake.instruments.play_builtin(t) else { assert false; continue }
+            let peak = 0.0
+            for sample in hit.samples {
+                let v = sample.to_f64()
+                assert v.is_finite()
+                peak = std.f64.max(peak, v.abs())
+            }
+            assert peak > 0.001
+            for prior in attacks { assert prior != hit.samples }
+            attacks.push(hit.samples.clone())
+        }
+    }
+}

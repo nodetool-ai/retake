@@ -1024,6 +1024,242 @@ pub fn voice_pan_position(
 // Full OB-Xa Polyphonic Voice-Card Renderer
 // ============================================================================
 
+priv fn release_seconds(p: ObxaPatch) -> f64 {
+    std.f64.min(norm_to_time(p.amp_release, 0.0025, 14.0), 3.0)
+}
+
+/// Post-key-up length at 48 kHz, including the desktop renderer's margin.
+pub fn tail_frames(p: ObxaPatch) -> u64 {
+    ((release_seconds(p) + 0.02) * retake.instruments.RATE).round().to_u64()
+}
+
+// One hardware card. The filter, its oversampling history and the feedback
+// path live in the card so every frame can advance without a render buffer.
+priv struct VoiceCard {
+    patch: ObxaPatch,
+    norm: f64,
+    bus_load: f64,
+    noise_enabled: bool,
+    trim_scale: f64,
+    lfo_hz: f64,
+    base_cut_hz: f64,
+    kbd_fac: f64,
+    glide_coeff: f64,
+    cal_v1: f64,
+    cal_v2: f64,
+    cal_pw1: f64,
+    cal_pw2: f64,
+    cal_cut: f64,
+    vca_trim: f64,
+    drift_rate: f64,
+    drift_phase: f64,
+    pan_l: f64,
+    pan_r: f64,
+    audio_noise_rng: retake.engine.Rng,
+    noise_lp: retake.instruments.OnePole,
+    target_m: f64,
+    cur_m: f64,
+    vco: ObxaVcoPair,
+    filt_env: ObxaEnv,
+    amp_env: ObxaEnv,
+    res_eff: f64,
+    flt: ObxaCem3320Filter,
+    dc_ac: retake.instruments.DcBlocker,
+    xmod_slew: retake.instruments.OnePole,
+    prev_v2_xmod: f64 = 0.0,
+    lfo_phase: f64 = 0.0,
+}
+
+priv fn VoiceCard.new(
+    p: ObxaPatch, profile: retake.instruments.circuit.ModelProfile,
+    hz: f64, seed: u64, k: u64, n_voices: u64, from_hz: f64,
+) -> VoiceCard {
+    let poles_mode: i64 = if p.filter_poles == 4 { 4 } else { 2 }
+    let norm = 1.0 / (n_voices.to_f64()).sqrt()
+    let bus_load = 1.0 / (1.0 + 0.018 * n_voices.to_f64())
+
+    let vint = std.f64.clamp(p.vintage, 0.0, 1.0)
+    let trim_scale = std.f64.clamp(profile.tolerance_scale * vint, 0.0, 2.0)
+    let lfo_hz = 0.12 * std.f64.pow(180.0, std.f64.clamp(p.lfo_rate, 0.0, 1.0))
+    let base_cut_hz = 20.0 * std.f64.pow(1000.0, std.f64.clamp(p.filter_cutoff, 0.0, 1.0))
+    let kbd_fac = if p.filter_kbd == 2 { 1.0 } else if p.filter_kbd == 1 { 0.5 } else { 0.0 }
+    let glide_sec = if p.glide > 0.001 { 0.004 * std.f64.pow(450.0, p.glide) } else if from_hz > 0.0 { 0.08 } else { 0.0 }
+    let glide_coeff = if glide_sec > 0.0 { 1.0 - (-1.0 / (glide_sec * retake.instruments.RATE)).exp() } else { 1.0 }
+    let from_midi = if from_hz > 0.0 { retake.instruments.hz_to_midi(from_hz) } else { 0.0 }
+
+    let us = profile.unit_seed
+    let os_fac = if profile.oversample == 0 { 4u64 } else { profile.oversample }
+
+    // Fixed per-voice component tolerances keyed strictly by (unit_seed, voice_idx, comp_id)
+    let cal_v1 = retake.instruments.circuit.component_offset(us, k, COMP_VCO1_TUNE, 0.11, trim_scale)
+    let cal_v2 = retake.instruments.circuit.component_offset(us, k, COMP_VCO2_TUNE, 0.13, trim_scale)
+    let cal_pw1 = retake.instruments.circuit.component_offset(us, k, COMP_VCO1_PW, 0.018, trim_scale)
+    let cal_pw2 = retake.instruments.circuit.component_offset(us, k, COMP_VCO2_PW, 0.018, trim_scale)
+    let cal_cut = retake.instruments.circuit.component_offset(us, k, COMP_VCF_CUTOFF_TRIM, 1.15, trim_scale)
+    let cal_res = retake.instruments.circuit.component_offset(us, k, COMP_VCF_RES_TRIM, 0.035, trim_scale)
+    let cal_fe = retake.instruments.circuit.component_spread(us, k, COMP_EG_FILT_CAP, 0.08, trim_scale)
+    let cal_ae = retake.instruments.circuit.component_spread(us, k, COMP_EG_AMP_CAP, 0.07, trim_scale)
+    let vca_trim = retake.instruments.circuit.component_spread(us, k, COMP_VCA_GAIN, 0.04, trim_scale)
+
+    // Slow per-voice thermal pitch drift (fixed per voice card)
+    let drift_rng = retake.engine.Rng.new(retake.instruments.circuit.unit_component_seed(us, k, COMP_DRIFT_RATE))
+    let drift_rate = 0.06 + drift_rng.unit() * 0.11
+    let drift_phase = drift_rng.unit()
+
+    // A single card is centered. Chord voices alternate across the stereo field.
+    let pan = if n_voices == 1 {
+        0.0
+    } else {
+        voice_pan_position(k, p.voice_pan_spread, us, trim_scale)
+    }
+    let angle = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
+    let pan_l = angle.cos() * 1.4142135623730951
+    let pan_r = angle.sin() * 1.4142135623730951
+
+    // Independent RNG streams for voice noise & VCF thermal floor
+    let audio_noise_rng = retake.engine.Rng.new(
+        retake.instruments.circuit.noise_stream_seed(us, seed, COMP_NOISE_AUDIO_STREAM + k),
+    )
+    let noise_lp = retake.instruments.OnePole.new(10500.0)
+
+    let ev_rng = retake.engine.Rng.new(
+        retake.instruments.circuit.event_component_seed(seed, k, COMP_EVENT_OSC_PHASE),
+    )
+    let init_p1 = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { k.to_f64() * 0.137 }
+    let init_p2 = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { k.to_f64() * 0.097 }
+
+    let target_m = retake.instruments.hz_to_midi(hz)
+    let cur_m = if k == 0 && from_hz > 0.0 { from_midi } else { target_m }
+    let vco = ObxaVcoPair.new(init_p1, init_p2)
+    let filt_env = ObxaEnv.new(p.filter_attack, p.filter_decay, p.filter_sustain, p.filter_release, cal_fe)
+    let amp_env = ObxaEnv.new(p.amp_attack, p.amp_decay, p.amp_sustain, p.amp_release, cal_ae)
+    let res_eff = std.f64.clamp(p.filter_res + cal_res, 0.0, 1.0)
+
+    let thermal_seed = retake.instruments.circuit.noise_stream_seed(us, seed, COMP_VCF_THERMAL_STREAM + k)
+    let init_cut = std.f64.clamp(base_cut_hz * std.f64.exp2(cal_cut / 12.0), 18.0, 20000.0)
+    let flt = ObxaCem3320Filter.new(
+        ObxaCem3320Params.for_voice(poles_mode, profile, k, vint),
+        thermal_seed, os_fac, init_cut, res_eff, profile.noise_enabled,
+    )
+
+    let dc_ac = retake.instruments.DcBlocker.new(10.0)
+    let xmod_slew = retake.instruments.OnePole.new(22000.0)
+    VoiceCard {
+        patch: p, norm, bus_load, noise_enabled: profile.noise_enabled,
+        trim_scale, lfo_hz, base_cut_hz, kbd_fac, glide_coeff,
+        cal_v1, cal_v2, cal_pw1, cal_pw2, cal_cut, vca_trim,
+        drift_rate, drift_phase, pan_l, pan_r, audio_noise_rng, noise_lp,
+        target_m, cur_m, vco, filt_env, amp_env, res_eff, flt, dc_ac, xmod_slew,
+    }
+}
+
+// Return the raw stereo bus and the desktop pitch, level, cutoff and X-Mod traces.
+priv fn VoiceCard.frame(mut s: VoiceCard, gate_open: bool, bend: f64) -> (f64, f64, f64, f64, f64, f64) {
+    let p = s.patch
+    let v_vca_lin = 8.5
+    s.cur_m += s.glide_coeff * (s.target_m - s.cur_m)
+    let cur_m = s.cur_m + 2.0 * bend
+
+    s.drift_phase = retake.instruments.wrap_phase(s.drift_phase + s.drift_rate * retake.instruments.INV_RATE)
+    let thermal_semi = if s.trim_scale > 1.0e-4 {
+        (retake.instruments.TAU * s.drift_phase).sin() * 0.020 * s.trim_scale
+    } else {
+        0.0
+    }
+
+    s.lfo_phase = retake.instruments.wrap_phase(s.lfo_phase + s.lfo_hz * retake.instruments.INV_RATE)
+    let lfo_tri = if s.lfo_phase < 0.5 { 4.0 * s.lfo_phase - 1.0 } else { 3.0 - 4.0 * s.lfo_phase }
+    let lfo_sig = lfo_tri * p.lfo_depth
+
+    let (fe_norm, _) = s.filt_env.tick(gate_open)
+    let (ae_norm, _) = s.amp_env.tick(gate_open)
+
+    let xmod_sig = s.xmod_slew.lp(s.prev_v2_xmod * p.xmod)
+
+    // VCO 1 frequency (master; receives X-Mod from VCO 2 and LFO)
+    let lfo_f1 = if p.lfo_to_freq1 { lfo_sig * 5.0 } else { 0.0 }
+    let xm_f1 = xmod_sig * 24.0
+    let note_1 = std.f64.clamp(cur_m + p.osc1_semi + s.cal_v1 + thermal_semi + lfo_f1 + xm_f1, -24.0, 148.0)
+    let freq_1 = retake.instruments.midi_to_hz(note_1)
+
+    // VCO 2 frequency (sync slave; receives Filter EG sweep `fenv_to_osc2` and LFO)
+    let lfo_f2 = if p.lfo_to_freq2 { lfo_sig * 5.0 } else { 0.0 }
+    let fe_v2 = p.fenv_to_osc2 * fe_norm
+    let note_2 = std.f64.clamp(
+        cur_m + p.osc2_semi + p.osc2_fine + s.cal_v2 + thermal_semi * 1.15 + lfo_f2 + fe_v2,
+        -24.0, 148.0,
+    )
+    let freq_2 = retake.instruments.midi_to_hz(note_2)
+
+    let pw1 = std.f64.clamp(p.osc1_pw + s.cal_pw1 + (if p.lfo_to_pw1 { lfo_sig * 0.36 } else { 0.0 }), 0.04, 0.96)
+    let pw2 = std.f64.clamp(p.osc2_pw + s.cal_pw2 + (if p.lfo_to_pw2 { lfo_sig * 0.36 } else { 0.0 }), 0.04, 0.96)
+
+    let (osc1, osc2, v2_mod) = s.vco.tick(
+        freq_1, freq_2,
+        p.osc1_saw, p.osc1_pulse, pw1,
+        p.osc2_saw, p.osc2_pulse, pw2,
+        p.osc2_sync,
+    )
+    s.prev_v2_xmod = v2_mod
+
+    let n_raw = if s.noise_enabled && p.noise_level > 1.0e-5 {
+        s.noise_lp.lp(s.audio_noise_rng.noise())
+    } else {
+        0.0
+    }
+
+    // Resistive voice mixer summing node into CEM3320 Pin 1 (+-11 V op-amp ceiling = +-5.5 units)
+    let mix_sum = osc1 * p.osc1_level + osc2 * p.osc2_level + n_raw * p.noise_level * 0.85
+    let (t_mix, _) = retake.instruments.circuit.tanh_sech2((mix_sum * 0.72) / 5.5)
+    let mix_out = 5.5 * t_mix
+
+    // CEM3320 Pin 12 cutoff CV (1 V/oct)
+    let kbd_semi = (cur_m - 60.0) * s.kbd_fac
+    let env_semi = p.filter_env_amt * fe_norm * 84.0
+    let lfo_f = if p.lfo_to_filter { lfo_sig * 24.0 } else { 0.0 }
+    let xm_f = if p.xmod_to_filter { xmod_sig * 36.0 } else { 0.0 }
+    let cutoff_hz = std.f64.clamp(
+        s.base_cut_hz * std.f64.exp2((kbd_semi + env_semi + lfo_f + xm_f + s.cal_cut) / 12.0),
+        18.0, 20000.0,
+    )
+
+    // Switchable 2-pole / 4-pole CEM3320 circuit solver
+    let flt_unit = s.flt.tick(mix_out, cutoff_hz, s.res_eff)
+
+    // AC coupling + CEM3360/CA3280-class OTA VCA
+    let flt_ac_v = s.dc_ac.process(flt_unit) * NOMINAL_AUDIO_VOLTS
+    let (t_vca, _) = retake.instruments.circuit.tanh_sech2(flt_ac_v / v_vca_lin)
+    let vca_v = v_vca_lin * t_vca * ae_norm * s.vca_trim
+    let voice_bus = (vca_v / NOMINAL_AUDIO_VOLTS) * s.bus_load * s.norm
+
+    (voice_bus * s.pan_l, voice_bus * s.pan_r, freq_1, ae_norm, cutoff_hz, xmod_sig)
+}
+
+/// A single OB-Xa card and its host output stage at 48 kHz.
+pub struct Live {
+    card: VoiceCard,
+    host: retake.instruments.circuit.HostStage,
+}
+
+pub fn Live.new(p: ObxaPatch) -> Live {
+    Live {
+        card: VoiceCard.new(p, default_profile(), 440.0, 0, 0, 1, 0.0),
+        host: retake.instruments.circuit.HostStage.new(0.0, 0.0, 0.48, 0.64),
+    }
+}
+
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    let p = s.card.patch
+    s.card = VoiceCard.new(p, default_profile(), hz, seed, 0, 1, 0.0)
+    s.host.gain = p.output_gain * velocity
+}
+
+/// Gate is in seconds since note-on, bend spans ±2 semitones.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    let frame = s.card.frame(age.to_f64() * retake.instruments.INV_RATE < gate, bend)
+    s.host.tick(frame.0, frame.1)
+}
+
 /// Renders one note or polyphonic chord through the component-level Oberheim OB-Xa engine,
 /// returning raw hardware stereo bus audio, hosted Retake audio, limiter & solver diagnostics,
 /// and truthful per-block provenance tags.
@@ -1033,170 +1269,19 @@ pub fn play_model_output(
     profile: retake.instruments.circuit.ModelProfile,
 ) -> retake.instruments.circuit.CircuitOutput {
     let poles_mode: i64 = if p.filter_poles == 4 { 4 } else { 2 }
-    let rel_sec = std.f64.min(norm_to_time(p.amp_release, 0.0025, 14.0), 3.0)
-    let raw = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
+    let raw = retake.engine.Sound.new_capped(t.gate + release_seconds(p) + 0.02, t.max_frames)
     let n_frames = raw.frames()
-
     let pitches = retake.instruments.trigger_pitches(t, 261.625565)
     let n_voices = pitches.len()
-    let norm = 1.0 / (n_voices.to_f64()).sqrt()
-    let bus_load = 1.0 / (1.0 + 0.018 * n_voices.to_f64())
-
-    let vint = std.f64.clamp(p.vintage, 0.0, 1.0)
-    let trim_scale = std.f64.clamp(profile.tolerance_scale * vint, 0.0, 2.0)
-    let lfo_hz = 0.12 * std.f64.pow(180.0, std.f64.clamp(p.lfo_rate, 0.0, 1.0))
-    let base_cut_hz = 20.0 * std.f64.pow(1000.0, std.f64.clamp(p.filter_cutoff, 0.0, 1.0))
-    let kbd_fac = if p.filter_kbd == 2 { 1.0 } else if p.filter_kbd == 1 { 0.5 } else { 0.0 }
-    let glide_sec = if p.glide > 0.001 { 0.004 * std.f64.pow(450.0, p.glide) } else if t.from_hz > 0.0 { 0.08 } else { 0.0 }
-    let glide_coeff = if glide_sec > 0.0 { 1.0 - (-1.0 / (glide_sec * retake.instruments.RATE)).exp() } else { 1.0 }
-    let from_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { 0.0 }
-
     let agg_solver = retake.instruments.circuit.SolverStats {}
-    let us = profile.unit_seed
-    let os_fac = if profile.oversample == 0 { 4u64 } else { profile.oversample }
-
     for k in 0..n_voices {
-        // Fixed per-voice component tolerances keyed strictly by (unit_seed, voice_idx, comp_id)
-        let cal_v1 = retake.instruments.circuit.component_offset(us, k, COMP_VCO1_TUNE, 0.11, trim_scale)
-        let cal_v2 = retake.instruments.circuit.component_offset(us, k, COMP_VCO2_TUNE, 0.13, trim_scale)
-        let cal_pw1 = retake.instruments.circuit.component_offset(us, k, COMP_VCO1_PW, 0.018, trim_scale)
-        let cal_pw2 = retake.instruments.circuit.component_offset(us, k, COMP_VCO2_PW, 0.018, trim_scale)
-        let cal_cut = retake.instruments.circuit.component_offset(us, k, COMP_VCF_CUTOFF_TRIM, 1.15, trim_scale)
-        let cal_res = retake.instruments.circuit.component_offset(us, k, COMP_VCF_RES_TRIM, 0.035, trim_scale)
-        let cal_fe = retake.instruments.circuit.component_spread(us, k, COMP_EG_FILT_CAP, 0.08, trim_scale)
-        let cal_ae = retake.instruments.circuit.component_spread(us, k, COMP_EG_AMP_CAP, 0.07, trim_scale)
-        let vca_trim = retake.instruments.circuit.component_spread(us, k, COMP_VCA_GAIN, 0.04, trim_scale)
-
-        // Slow per-voice thermal pitch drift (fixed per voice card)
-        let drift_rng = retake.engine.Rng.new(retake.instruments.circuit.unit_component_seed(us, k, COMP_DRIFT_RATE))
-        let drift_rate = 0.06 + drift_rng.unit() * 0.11
-        let drift_phase = drift_rng.unit()
-
-        // OB-Xa motherboard hardware pan pot (mono center for single-voice unless spread > 0;
-        // for chords, voices alternate across the stereo field)
-        let pan = if n_voices == 1 {
-            0.0
-        } else {
-            voice_pan_position(k, p.voice_pan_spread, us, trim_scale)
-        }
-        let angle = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
-        let pan_l = angle.cos() * 1.4142135623730951
-        let pan_r = angle.sin() * 1.4142135623730951
-
-        // Independent RNG streams for voice noise & VCF thermal floor
-        let audio_noise_rng = retake.engine.Rng.new(
-            retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_NOISE_AUDIO_STREAM + k),
-        )
-        let noise_lp = retake.instruments.OnePole.new(10500.0)
-
-        let ev_rng = retake.engine.Rng.new(
-            retake.instruments.circuit.event_component_seed(t.seed, k, COMP_EVENT_OSC_PHASE),
-        )
-        let init_p1 = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { k.to_f64() * 0.137 }
-        let init_p2 = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { k.to_f64() * 0.097 }
-
-        let target_m = retake.instruments.hz_to_midi(pitches[k])
-        let cur_m = if k == 0 && t.from_hz > 0.0 { from_midi } else { target_m }
-        let vco = ObxaVcoPair.new(init_p1, init_p2)
-        let filt_env = ObxaEnv.new(p.filter_attack, p.filter_decay, p.filter_sustain, p.filter_release, cal_fe)
-        let amp_env = ObxaEnv.new(p.amp_attack, p.amp_decay, p.amp_sustain, p.amp_release, cal_ae)
-        let res_eff = std.f64.clamp(p.filter_res + cal_res, 0.0, 1.0)
-
-        let thermal_seed = retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_VCF_THERMAL_STREAM + k)
-        let init_cut = std.f64.clamp(base_cut_hz * std.f64.exp2(cal_cut / 12.0), 18.0, 20000.0)
-        let flt = ObxaCem3320Filter.new(
-            ObxaCem3320Params.for_voice(poles_mode, profile, k, vint),
-            thermal_seed, os_fac, init_cut, res_eff, profile.noise_enabled,
-        )
-
-        let dc_ac = retake.instruments.DcBlocker.new(10.0)
-        let xmod_slew = retake.instruments.OnePole.new(22000.0)
-        let v_vca_lin = 8.5
-        let prev_v2_xmod: f64 = 0.0
-        let lfo_phase: f64 = 0.0
-
+        let card = VoiceCard.new(p, profile, pitches[k], t.seed, k, n_voices, t.from_hz)
         for i in 0..n_frames {
-            let s = i.to_f64() * retake.instruments.INV_RATE
-            let gate_open = s < t.gate
-            cur_m += glide_coeff * (target_m - cur_m)
-
-            drift_phase = retake.instruments.wrap_phase(drift_phase + drift_rate * retake.instruments.INV_RATE)
-            let thermal_semi = if trim_scale > 1.0e-4 {
-                (retake.instruments.TAU * drift_phase).sin() * 0.020 * trim_scale
-            } else {
-                0.0
-            }
-
-            lfo_phase = retake.instruments.wrap_phase(lfo_phase + lfo_hz * retake.instruments.INV_RATE)
-            let lfo_tri = if lfo_phase < 0.5 { 4.0 * lfo_phase - 1.0 } else { 3.0 - 4.0 * lfo_phase }
-            let lfo_sig = lfo_tri * p.lfo_depth
-
-            let (fe_norm, _) = filt_env.tick(gate_open)
-            let (ae_norm, _) = amp_env.tick(gate_open)
-
-            let xmod_sig = xmod_slew.lp(prev_v2_xmod * p.xmod)
-
-            // VCO 1 frequency (master; receives X-Mod from VCO 2 and LFO)
-            let lfo_f1 = if p.lfo_to_freq1 { lfo_sig * 5.0 } else { 0.0 }
-            let xm_f1 = xmod_sig * 24.0
-            let note_1 = std.f64.clamp(cur_m + p.osc1_semi + cal_v1 + thermal_semi + lfo_f1 + xm_f1, -24.0, 148.0)
-            let freq_1 = retake.instruments.midi_to_hz(note_1)
-
-            // VCO 2 frequency (sync slave; receives Filter EG sweep `fenv_to_osc2` and LFO)
-            let lfo_f2 = if p.lfo_to_freq2 { lfo_sig * 5.0 } else { 0.0 }
-            let fe_v2 = p.fenv_to_osc2 * fe_norm
-            let note_2 = std.f64.clamp(
-                cur_m + p.osc2_semi + p.osc2_fine + cal_v2 + thermal_semi * 1.15 + lfo_f2 + fe_v2,
-                -24.0, 148.0,
-            )
-            let freq_2 = retake.instruments.midi_to_hz(note_2)
-
-            let pw1 = std.f64.clamp(p.osc1_pw + cal_pw1 + (if p.lfo_to_pw1 { lfo_sig * 0.36 } else { 0.0 }), 0.04, 0.96)
-            let pw2 = std.f64.clamp(p.osc2_pw + cal_pw2 + (if p.lfo_to_pw2 { lfo_sig * 0.36 } else { 0.0 }), 0.04, 0.96)
-
-            let (osc1, osc2, v2_mod) = vco.tick(
-                freq_1, freq_2,
-                p.osc1_saw, p.osc1_pulse, pw1,
-                p.osc2_saw, p.osc2_pulse, pw2,
-                p.osc2_sync,
-            )
-            prev_v2_xmod = v2_mod
-
-            let n_raw = if profile.noise_enabled && p.noise_level > 1.0e-5 {
-                noise_lp.lp(audio_noise_rng.noise())
-            } else {
-                0.0
-            }
-
-            // Resistive voice mixer summing node into CEM3320 Pin 1 (+-11 V op-amp ceiling = +-5.5 units)
-            let mix_sum = osc1 * p.osc1_level + osc2 * p.osc2_level + n_raw * p.noise_level * 0.85
-            let (t_mix, _) = retake.instruments.circuit.tanh_sech2((mix_sum * 0.72) / 5.5)
-            let mix_out = 5.5 * t_mix
-
-            // CEM3320 Pin 12 cutoff CV (1 V/oct)
-            let kbd_semi = (cur_m - 60.0) * kbd_fac
-            let env_semi = p.filter_env_amt * fe_norm * 84.0
-            let lfo_f = if p.lfo_to_filter { lfo_sig * 24.0 } else { 0.0 }
-            let xm_f = if p.xmod_to_filter { xmod_sig * 36.0 } else { 0.0 }
-            let cutoff_hz = std.f64.clamp(
-                base_cut_hz * std.f64.exp2((kbd_semi + env_semi + lfo_f + xm_f + cal_cut) / 12.0),
-                18.0, 20000.0,
-            )
-
-            // Switchable 2-pole / 4-pole CEM3320 circuit solver
-            let flt_unit = flt.tick(mix_out, cutoff_hz, res_eff)
-
-            // AC coupling + CEM3360/CA3280-class OTA VCA
-            let flt_ac_v = dc_ac.process(flt_unit) * NOMINAL_AUDIO_VOLTS
-            let (t_vca, _) = retake.instruments.circuit.tanh_sech2(flt_ac_v / v_vca_lin)
-            let vca_v = v_vca_lin * t_vca * ae_norm * vca_trim
-            let voice_bus = (vca_v / NOMINAL_AUDIO_VOLTS) * bus_load * norm
-
-            // Hardware OB-Xa stereo summing bus via motherboard per-voice pan pots
+            let gate_open = i.to_f64() * retake.instruments.INV_RATE < t.gate
+            let (l, r, freq_1, ae_norm, cutoff_hz, xmod_sig) = card.frame(gate_open, 0.0)
             let idx = i * 2
-            raw.samples[idx] = raw.samples[idx] + (voice_bus * pan_l).to_f32()
-            raw.samples[idx + 1] = raw.samples[idx + 1] + (voice_bus * pan_r).to_f32()
-
+            raw.samples[idx] = raw.samples[idx] + l.to_f32()
+            raw.samples[idx + 1] = raw.samples[idx + 1] + r.to_f32()
             if n_voices == 1 {
                 raw.trace("pitch", "Hz", i, freq_1)
             } else {
@@ -1211,7 +1296,7 @@ pub fn play_model_output(
             }
         }
 
-        agg_solver.merge(flt.stats)
+        agg_solver.merge(card.flt.stats)
     }
 
     let host_gain = p.output_gain * t.gain

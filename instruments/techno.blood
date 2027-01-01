@@ -1,0 +1,54 @@
+namespace retake.instruments.techno
+
+pub fn play(t: retake.engine.Trigger, cached: Option<retake.instruments.sampler.Bank>) -> Option<retake.engine.Sound> {
+    if cached is .Some(bank) {
+        if sampled(t, bank) is .Some(hit) { return .Some(hit) }
+    }
+    sampled(t, load([t.sound.clone()]))
+}
+
+priv fn sampled(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> Option<retake.engine.Sound> {
+    if t.sound == "rt_mt_bass" && bank.find("a1") is .Some(_) { return .Some(bass_voice(t, bank)) }
+    if t.sound == "rt_mt_arp" && bank.find("arp_a3") is .Some(_) { return .Some(arp_voice(t, bank)) }
+    if t.sound == "rt_mt_kick" { return strike(t, bank, "kick", 0.96) }
+    if t.sound == "rt_mt_clap" { return strike(t, bank, "clap", 0.86) }
+    if t.sound == "rt_mt_hat" { return strike(t, bank, "hat", 1.38) }
+    if t.sound == "rt_mt_hat_open" { return strike(t, bank, "hat_open", 0.84) }
+    if t.sound == "rt_mt_perc" { return strike(t, bank, "perc", 0.9) }
+    if t.sound == "rt_mt_pulse" { return strike(t, bank, "pulse", 1.0) }
+    if t.sound == "rt_mt_shaker" { return strike(t, bank, "shaker", 1.0) }
+    .None
+}
+
+priv fn strike(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, name: str, trim: f64) -> Option<retake.engine.Sound> {
+    retake.instruments.breakbeat.strike(t, bank, name, trim)
+}
+
+priv fn pitched(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, roots: [f64], names: [str], fallback: f64, trim: f64) -> retake.engine.Sound {
+    let pitch = retake.instruments.hz_to_midi(t.frequency(fallback))
+    let best = 0u64
+    for i in 1..roots.len() {
+        if (pitch - roots[i]).abs() < (pitch - roots[best]).abs() { best = i }
+    }
+    let id = names[best].clone()
+    if t.sound == "rt_mt_bass" && t.gain > 1.05 && best < 4 && !id.starts_with("hold_") { id = "${id}_bright" }
+    retake.instruments.study_voice.key(t, bank, id, roots[best], trim)
+}
+
+priv fn bass_voice(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> retake.engine.Sound {
+    // Only the recorded sustained roots have a long articulation.
+    if t.gate > t.beat * 0.75 {
+        let root = retake.instruments.hz_to_midi(t.frequency(55.0)).round()
+        if root == 29.0 || root == 33.0 || root == 38.0 || root == 43.0 {
+            return pitched(t, bank, [29.0, 33.0, 38.0, 43.0],
+                ["hold_f1", "hold_a1", "hold_d2", "hold_g2"], 55.0, 1.0)
+        }
+    }
+    pitched(t, bank, [29.0, 31.0, 33.0, 38.0, 41.0, 43.0, 45.0, 50.0],
+        ["f1", "g1", "a1", "d2", "f2", "g2", "a2", "d3"], 55.0, 1.0)
+}
+
+priv fn arp_voice(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> retake.engine.Sound {
+    retake.instruments.study_voice.play(t, bank, [45, 52, 55, 57, 59, 60, 62, 64], "",
+        ["arp_a2", "arp_e3", "arp_g3", "arp_a3", "arp_b3", "arp_c4", "arp_d4", "arp_e4"])
+}

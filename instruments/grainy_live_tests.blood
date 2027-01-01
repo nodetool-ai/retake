@@ -1,0 +1,66 @@
+namespace retake.instruments.grainy
+
+test "grainy live matches both built-ins through sustain, release and voice reuse" {
+    let bank = GrainyBank.for_builtins()
+    let patches: [Patch; 2] = [glass_cathedral(), nordic_horizon()]
+    for p in patches {
+        let t = retake.engine.Trigger {
+            sound: "strata", hz: [329.63], gate: 1.125, from_hz: 0.0, gain: 0.73,
+            seed: 65, beat: 0.5, vowel: "",
+        }
+        let rendered = play_bank(t, p, bank)
+        let voice = Live.new(p)
+        // Steal a voice with several overlapping grains and nonzero filter history.
+        voice.start(196.0, 0.8, 56)
+        for i in 0..12000u64 {
+            let (l, r) = voice.tick(i, 1000.0, -1.0, bank)
+            assert l.to_f64().is_finite() && r.to_f64().is_finite()
+        }
+
+        voice.start(t.hz[0], t.gain, t.seed)
+        let held = 0.0
+        let tail = 0.0
+        for i in 0..rendered.frames() {
+            let gate = if i < 54000 { 1000.0 } else { t.gate }
+            let (l, r) = voice.tick(i, gate, 0.0, bank)
+            assert l == rendered.samples[2*i] && r == rendered.samples[2*i + 1]
+            assert l.to_f64().is_finite() && r.to_f64().is_finite()
+            let magnitude = l.to_f64().abs() + r.to_f64().abs()
+            if i >= 49200 && i < 54000 { held += magnitude }
+            if i + 4800 >= rendered.frames() { tail += magnitude }
+        }
+        assert held > 1.0
+        assert tail > 0.0 && tail < held * 0.1
+    }
+}
+
+test "grainy live bends sounding grains before the next spawn" {
+    let p = glass_cathedral()
+    p.sub_level = 0.0
+    let bank = GrainyBank.for_subset([p.source_index], [p.window_type])
+    let plain = Live.new(p)
+    let bent = Live.new(p)
+    plain.start(261.625565, 1.0, 61)
+    bent.start(261.625565, 1.0, 61)
+    let diff = 0.0
+    // At 20 grains/sec the first grain plays alone for 2400 frames.
+    for i in 0..2048u64 {
+        let (l, r) = plain.tick(i, 1.0, 0.0, bank)
+        let (bl, br) = bent.tick(i, 1.0, if i < 1024 { 0.0 } else { 1.0 }, bank)
+        if i < 1024 { assert l == bl && r == br }
+        diff += (l - bl).to_f64().abs() + (r - br).to_f64().abs()
+    }
+    assert diff > 0.001
+}
+
+test "grainy live missing source or window stays silent" {
+    let voice = Live.new(nordic_horizon())
+    voice.start(220.0, 1.0, 58)
+    let no_source = GrainyBank.for_subset([], [1])
+    let no_window = GrainyBank.for_subset([1], [])
+    for i in 0..128u64 {
+        let (a, b) = voice.tick(i, 1.0, 0.0, no_source)
+        let (c, d) = voice.tick(i, 1.0, 0.0, no_window)
+        assert a == 0.0f32 && b == 0.0f32 && c == 0.0f32 && d == 0.0f32
+    }
+}

@@ -1,7 +1,11 @@
 // WebCLAP ABI and planar audio I/O. Blood owns the DSP and each voice bank.
 // Native workspace tests exercise the Blood functions directly.
-#if defined(__wasm32__)
+#if defined(__wasm32__) || defined(RETAKE_CLAP_NATIVE)
 #include <float.h>
+#if !defined(__wasm32__)
+#include <stdatomic.h>
+#include <stdlib.h>
+#endif
 #include <clap/entry.h>
 #include <clap/factory/plugin-factory.h>
 #include <clap/ext/audio-ports.h>
@@ -11,6 +15,7 @@
 #include <clap/ext/state.h>
 #include "catalog.h"
 
+extern void retake_wc_init(void);
 extern uint64_t retake_wc_open(const char *, double);
 extern uint32_t retake_wc_latency(uint64_t);
 extern void retake_wc_event(uint64_t, int32_t, int32_t, double);
@@ -18,9 +23,22 @@ extern void retake_wc_choke(uint64_t, int32_t);
 extern void retake_wc_render(uint64_t, float *, size_t, double);
 extern void retake_wc_close(uint64_t);
 
+#if defined(__wasm32__)
 // Blood's freestanding wasm32 runtime already defines both functions.
 extern void *malloc(size_t);
 extern void free(void *);
+typedef double level_t;
+static double load_level(const level_t *p) { return *p; }
+static void store_level(level_t *p, double v) { *p = v; }
+#else
+typedef _Atomic double level_t;
+static double load_level(const level_t *p) {
+    return atomic_load_explicit(p, memory_order_relaxed);
+}
+static void store_level(level_t *p, double v) {
+    atomic_store_explicit(p, v, memory_order_relaxed);
+}
+#endif
 
 static bool eq(const char *a, const char *b) {
     if (!a || !b)
@@ -35,7 +53,7 @@ static bool eq(const char *a, const char *b) {
 typedef struct {
     clap_plugin_t plugin;
     const clap_host_t *host;
-    double level;
+    level_t level;
     const char *sound;
     uint64_t player;
     // The physical player retriggers a key in place. Keep the latest owner
@@ -67,7 +85,7 @@ static bool param_info(const clap_plugin_t *p, uint32_t index, clap_param_info_t
 static bool param_get(const clap_plugin_t *p, clap_id id, double *out) {
     if (id != 1 || !out)
         return false;
-    *out = state(p)->level;
+    *out = load_level(&state(p)->level);
     return true;
 }
 static bool param_text(const clap_plugin_t *p, clap_id id, double value, char *out, uint32_t size) {
@@ -118,7 +136,7 @@ static void param_event(instance_t *s, const clap_event_header_t *e) {
         return;
     const clap_event_param_value_t *pv = (const void *)e;
     if (pv->param_id == 1 && pv->value >= 0 && pv->value <= 100)
-        s->level = pv->value;
+        store_level(&s->level, pv->value);
 }
 static void flush(const clap_plugin_t *p, const clap_input_events_t *in,
                   const clap_output_events_t *out) {
@@ -133,7 +151,7 @@ typedef struct {
     double level;
 } saved_t;
 static bool save_state(const clap_plugin_t *p, const clap_ostream_t *out) {
-    const saved_t data = {0x52545048, 1, state(p)->level};
+    const saved_t data = {0x52545048, 1, load_level(&state(p)->level)};
     size_t i = 0;
     while (i < sizeof data) {
         int64_t n = out->write(out, (const char *)&data + i, sizeof data - i);
@@ -155,7 +173,7 @@ static bool load_state(const clap_plugin_t *p, const clap_istream_t *in) {
     if (data.tag != 0x52545048 || data.version != 1 || !(data.level >= 0 && data.level <= 100))
         return false;
     instance_t *s = state(p);
-    s->level = data.level;
+    store_level(&s->level, data.level);
     const clap_host_params_t *params = s->host->get_extension(s->host, CLAP_EXT_PARAMS);
     if (params && params->rescan)
         params->rescan(s->host, CLAP_PARAM_RESCAN_VALUES);
@@ -276,7 +294,7 @@ static float output_sample(float x) {
 static void render(instance_t *s, float **channels, uint32_t at, uint32_t end) {
     while (at < end) {
         uint32_t n = end - at > 128 ? 128 : end - at;
-        retake_wc_render(s->player, s->scratch, n * 2, s->level * 0.01);
+        retake_wc_render(s->player, s->scratch, n * 2, load_level(&s->level) * 0.01);
         for (uint32_t j = 0; j < n; ++j) {
             channels[0][at + j] = output_sample(s->scratch[j * 2]);
             channels[1][at + j] = output_sample(s->scratch[j * 2 + 1]);
@@ -377,7 +395,7 @@ static const clap_plugin_t *create(const clap_plugin_factory_t *f, const clap_ho
             return NULL;
         s->player = 0;
         s->host = h;
-        s->level = 100.0;
+        store_level(&s->level, 100.0);
         s->sound = retake_models[i].sound;
         s->plugin = (clap_plugin_t){&retake_models[i].desc, s,    init,  destroy, activate,  deactivate,
                                     start,           noop, reset, process, extension, noop};
@@ -390,6 +408,13 @@ static const void *factory(const char *id) {
     return eq(id, CLAP_PLUGIN_FACTORY_ID) ? &f : NULL;
 }
 static bool entry_init(const char *path) {
+#if defined(__wasm32__)
+    retake_wc_init();
+#else
+    static _Atomic bool inited = false;
+    if (!atomic_exchange_explicit(&inited, true, memory_order_acq_rel))
+        retake_wc_init();
+#endif
     return true;
 }
 static void entry_deinit(void) {
@@ -397,4 +422,4 @@ static void entry_deinit(void) {
 CLAP_EXPORT const clap_plugin_entry_t clap_entry = {CLAP_VERSION_INIT, entry_init, entry_deinit,
                                                     factory};
 
-#endif // __wasm32__
+#endif // __wasm32__ || RETAKE_CLAP_NATIVE

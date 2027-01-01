@@ -7,7 +7,7 @@ namespace retake.instruments.choirx
 // - Register-aware Auto-SATB / Soprano / Alto / Tenor / Bass / Boys / Solo vocal tract scaling
 // - Authentic Soprano F1 jaw-opening tracking & effort-driven Singer's Formant Cluster
 // - 5-formant alternating-polarity parallel TPT SVF resonator bank + MM nasal antiformant
-// - Multi-singer ensemble (1, 2, 4, or 8 singers) with golden-ratio stereo spread,
+// - Multi-singer ensemble (1, 2, 4, or 6 singers) with golden-ratio stereo spread,
 //   micro-detune, tract scatter, and uncorrelated delayed human vibrato
 
 /// Patch parameters for CHOIRX (matching NodeTool SynthParams).
@@ -388,19 +388,64 @@ priv fn vowel_coords(vowel: str, default_x: f64, default_y: f64) -> (f64, f64) {
     else { (default_x, default_y) }
 }
 
-/// Renders one note (or chord) through the CHOIRX vocal & choir engine.
-pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
-    let rel_sec = std.f64.clamp(p.release, 0.05, 2.5)
-    let out = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
-    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
-    let n_voices = pitches.len()
+@derive(Copy)
+priv struct Singer {
+    glottal: Glottal,
+    fbank: FormantBank,
+    vib_phase: f64 = 0.0,
+    drift_phase: f64 = 0.0,
+    detune_semi: f64 = 0.0,
+    scatter: f64 = 1.0,
+    pan_l: f64 = 1.0,
+    pan_r: f64 = 1.0,
+    vib_rate: f64 = 0.0,
+    vib_del: f64 = 0.05,
+    drift_rate: f64 = 0.0,
+}
+
+/// Post-key-up length at 48 kHz, including the desktop renderer's margin.
+pub fn tail_frames(p: Patch) -> u64 {
+    ((std.f64.clamp(p.release, 0.05, 2.5) + 0.02) * retake.instruments.RATE).round().to_u64()
+}
+
+/// One reusable note. Singers share the note's glide and envelope, with
+/// independent excitation, formant banks, drift and vibrato.
+pub struct Live {
+    patch: Patch,
+    n_singers: u64,
+    singers: [Singer; 6],
+    att_step: f64,
+    dec_coeff: f64,
+    rel_coeff: f64,
+    env_val: f64 = 0.0,
+    env_stage: i64 = 0,
+    target_m: f64 = 0.0,
+    local_m: f64 = 0.0,
+    glide_coeff: f64 = 1.0,
+    gain_out: f64 = 0.0,
+    trace_hz: f64 = 0.0,
+    trace_f1: f64 = 680.0,
+}
+
+pub fn Live.new(p: Patch) -> Live {
     let n_singers: u64 = if p.ensemble_size <= 0 { 1 } else if p.ensemble_size == 1 { 2 } else if p.ensemble_size == 2 { 4 } else { 6 }
-    let norm = 1.0 / ((n_voices * n_singers).to_f64()).sqrt()
+    let blank = Singer { glottal: Glottal.new(1, 0.0, p.whisper), fbank: FormantBank.new() }
+    let att_sec = std.f64.max(0.008, p.attack)
+    let dec_sec = std.f64.max(0.02, p.decay)
+    let rel_sec = std.f64.clamp(p.release, 0.05, 2.5)
+    Live {
+        patch: p, n_singers, singers: [blank; 6],
+        att_step: retake.instruments.INV_RATE / att_sec,
+        dec_coeff: (-2.8 * retake.instruments.INV_RATE / dec_sec).exp(),
+        rel_coeff: (-5.2 * retake.instruments.INV_RATE / rel_sec).exp(),
+    }
+}
 
-    let vc = vowel_coords(t.vowel, p.vowel_x, p.vowel_y)
-    let base_vx = vc.0
-    let base_vy = vc.1
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    s.strike(hz, velocity, seed, 0, 1, 0.0)
+}
 
+priv fn Live.strike(mut s: Live, hz: f64, velocity: f64, seed: u64, k: u64, n_voices: u64, from_hz: f64) {
     let pan_tbl: [f64; 6] = [0.00, -0.58, 0.58, -0.92, 0.92, -0.32]
     let det_tbl: [f64; 6] = [0.00, -0.45, 0.48, -0.88, 0.91, -0.24]
     let sct_tbl: [f64; 6] = [0.00, 0.52, -0.48, 0.92, -0.90, -0.26]
@@ -408,93 +453,115 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
     let vd_tbl: [f64; 6] = [0.95, 1.12, 0.82, 1.26, 0.76, 1.04]
     let dr_tbl: [f64; 6] = [0.16, 0.23, 0.13, 0.29, 0.19, 0.31]
 
-    let from_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { 0.0 }
-    let glide_coeff = if t.from_hz > 0.0 { 1.0 - (-1.0 / (0.09 * retake.instruments.RATE)).exp() } else { 1.0 }
+    s.target_m = retake.instruments.hz_to_midi(hz)
+    s.local_m = if k == 0 && from_hz > 0.0 { retake.instruments.hz_to_midi(from_hz) } else { s.target_m }
+    s.glide_coeff = if from_hz > 0.0 { 1.0 - (-1.0 / (0.09 * retake.instruments.RATE)).exp() } else { 1.0 }
+    s.env_val = 0.0
+    s.env_stage = 0
+    let norm = 1.0 / ((n_voices * s.n_singers).to_f64()).sqrt()
+    s.gain_out = norm * s.patch.output_gain * velocity
+
+    let v_sign = if k % 2 == 0 { 1.0 } else { -1.0 }
+    for j in 0..s.n_singers {
+        let init_p = retake.instruments.wrap_phase(k.to_f64() * 0.6180339 + j.to_f64() * 0.3819660)
+        let pan = std.f64.clamp(pan_tbl[j] * v_sign * s.patch.stereo_width, -0.92, 0.92)
+        let ang = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
+        s.singers[j] = Singer {
+            glottal: Glottal.new(retake.instruments.mix_seed(seed, k * 13 + j + 1), init_p, s.patch.whisper),
+            fbank: FormantBank.new(),
+            vib_phase: retake.instruments.wrap_phase(k.to_f64() * 0.7548 + j.to_f64() * 0.5698),
+            drift_phase: init_p,
+            detune_semi: det_tbl[j] * v_sign * s.patch.detune_spread * 0.22,
+            scatter: 1.0 + sct_tbl[j] * v_sign * s.patch.detune_spread * 0.08,
+            pan_l: ang.cos() * 1.41421356,
+            pan_r: ang.sin() * 1.41421356,
+            vib_rate: s.patch.vibrato_rate * vr_tbl[j],
+            vib_del: std.f64.max(0.05, s.patch.vibrato_delay * vd_tbl[j]),
+            drift_rate: dr_tbl[j],
+        }
+    }
+}
+
+/// Advance one 48 kHz frame. Gate is in seconds, bend spans ±2 semitones.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    s.mix_frame(age, gate, bend, 0.0, 0.0)
+}
+
+// Start from the preceding chord voices to preserve the original order of
+// per-singer f32 additions, including any rounding at each addition.
+priv fn Live.mix_frame(mut s: Live, age: u64, gate: f64, bend: f64, left: f32, right: f32) -> (f32, f32) {
+    let sec = age.to_f64() * retake.instruments.INV_RATE
+    s.local_m += s.glide_coeff * (s.target_m - s.local_m)
+    let midi = s.local_m + 2.0 * bend
+    if sec >= gate { s.env_stage = 3 }
+    if s.env_stage == 0 {
+        s.env_val += s.att_step
+        if s.env_val >= 1.0 { s.env_val = 1.0; s.env_stage = 1 }
+    } else if s.env_stage == 1 {
+        s.env_val = s.patch.sustain + (s.env_val - s.patch.sustain) * s.dec_coeff
+    } else {
+        s.env_val *= s.rel_coeff
+    }
+
+    // Update vowel coordinates and formant banks at a 750 Hz control rate.
+    if age % 64 == 0 {
+        let morph_u = s.patch.vowel_morph * (0.5 + 0.5 * (retake.instruments.TAU * 0.22 * sec).sin())
+        let vx = std.f64.clamp(s.patch.vowel_x + (0.5 - s.patch.vowel_x) * morph_u * 0.35, 0.0, 1.0)
+        let vy = std.f64.clamp(s.patch.vowel_y + (0.95 - s.patch.vowel_y) * morph_u * 0.35, 0.0, 1.0)
+        for j in 0..s.n_singers {
+            let fp = compute_formants(vx, vy, s.patch.section, midi, s.patch.tract_shift, s.patch.effort, s.singers[j].scatter)
+            s.singers[j].fbank.update(fp)
+            if j == 0 { s.trace_f1 = fp.freq[0] }
+        }
+    }
+
+    let l = left
+    let r = right
+    for j in 0..s.n_singers {
+        let vib_phase = retake.instruments.wrap_phase(s.singers[j].vib_phase + s.singers[j].vib_rate * retake.instruments.INV_RATE)
+        let drift_phase = retake.instruments.wrap_phase(s.singers[j].drift_phase + s.singers[j].drift_rate * retake.instruments.INV_RATE)
+        s.singers[j].vib_phase = vib_phase
+        s.singers[j].drift_phase = drift_phase
+        let vib_del = s.singers[j].vib_del
+        let vib_ramp = std.f64.clamp((sec - vib_del * 0.4) / vib_del, 0.0, 1.0)
+        let vib_semi = (retake.instruments.TAU * vib_phase).sin() * s.patch.vibrato_depth * 0.42 * vib_ramp
+        let drift_semi = (retake.instruments.TAU * drift_phase).sin() * 0.05 * s.patch.detune_spread
+        let hz = retake.instruments.midi_to_hz(midi + s.singers[j].detune_semi + vib_semi + drift_semi)
+        if j == 0 { s.trace_hz = hz }
+        let exc = s.singers[j].glottal.tick(hz, s.patch.softness, s.patch.effort, s.patch.breath)
+        let vocal = s.singers[j].fbank.tick(exc) * s.env_val
+        l += retake.instruments.soft_knee_limit(vocal * s.singers[j].pan_l * s.gain_out, 0.44, 0.60).to_f32()
+        r += retake.instruments.soft_knee_limit(vocal * s.singers[j].pan_r * s.gain_out, 0.44, 0.60).to_f32()
+    }
+    (l, r)
+}
+
+/// Renders one note (or chord) through the CHOIRX vocal & choir engine.
+pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    let rel_sec = std.f64.clamp(p.release, 0.05, 2.5)
+    let out = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_voices = pitches.len()
     let n_frames = out.frames()
-    let att_sec = std.f64.max(0.008, p.attack)
-    let dec_sec = std.f64.max(0.02, p.decay)
-    let dec_coeff = (-2.8 * retake.instruments.INV_RATE / dec_sec).exp()
-    let rel_coeff = (-5.2 * retake.instruments.INV_RATE / rel_sec).exp()
-
+    let s = Live.new(p)
+    let vc = vowel_coords(t.vowel, p.vowel_x, p.vowel_y)
+    s.patch.vowel_x = vc.0
+    s.patch.vowel_y = vc.1
     for k in 0..n_voices {
-        let target_m = retake.instruments.hz_to_midi(pitches[k])
-        let cur_m = if k == 0 && t.from_hz > 0.0 { from_midi } else { target_m }
-        let v_sign = if k % 2 == 0 { 1.0 } else { -1.0 }
-
-        for s_idx in 0..n_singers {
-            let init_p = retake.instruments.wrap_phase(k.to_f64() * 0.6180339 + s_idx.to_f64() * 0.3819660)
-            let glottal = Glottal.new(retake.instruments.mix_seed(t.seed, k * 13 + s_idx + 1), init_p, p.whisper)
-            let fbank = FormantBank.new()
-            let vib_phase = retake.instruments.wrap_phase(k.to_f64() * 0.7548 + s_idx.to_f64() * 0.5698)
-            let drift_phase = init_p
-            let detune_semi = det_tbl[s_idx] * v_sign * p.detune_spread * 0.22
-            let scatter = 1.0 + sct_tbl[s_idx] * v_sign * p.detune_spread * 0.08
-            let pan = std.f64.clamp(pan_tbl[s_idx] * v_sign * p.stereo_width, -0.92, 0.92)
-            let ang = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
-            let pan_l = ang.cos() * 1.41421356
-            let pan_r = ang.sin() * 1.41421356
-            let vib_rate = p.vibrato_rate * vr_tbl[s_idx]
-            let vib_del = std.f64.max(0.05, p.vibrato_delay * vd_tbl[s_idx])
-            let drift_rate = dr_tbl[s_idx]
-
-            let env_val: f64 = 0.0
-            let env_stage: i64 = 0
-            let local_m = cur_m
-            let trace_f1: f64 = 680.0
-
-            for i in 0..n_frames {
-                let sec = i.to_f64() * retake.instruments.INV_RATE
-                let gate_open = sec < t.gate
-                local_m += glide_coeff * (target_m - local_m)
-
-                if !gate_open && env_stage < 3 { env_stage = 3 }
-                if env_stage == 0 {
-                    env_val += retake.instruments.INV_RATE / att_sec
-                    if env_val >= 1.0 { env_val = 1.0; env_stage = 1 }
-                } else if env_stage == 1 {
-                    env_val = p.sustain + (env_val - p.sustain) * dec_coeff
-                } else {
-                    env_val *= rel_coeff
-                }
-
-                // Update formant bank at ~750 Hz control rate (every 64 samples)
-                if i % 64 == 0 {
-                    let morph_u = p.vowel_morph * (0.5 + 0.5 * (retake.instruments.TAU * 0.22 * sec).sin())
-                    let eff_vx = std.f64.clamp(base_vx + (0.5 - base_vx) * morph_u * 0.35, 0.0, 1.0)
-                    let eff_vy = std.f64.clamp(base_vy + (0.95 - base_vy) * morph_u * 0.35, 0.0, 1.0)
-                    let fp = compute_formants(eff_vx, eff_vy, p.section, local_m, p.tract_shift, p.effort, scatter)
-                    fbank.update(fp)
-                    trace_f1 = fp.freq[0]
-                }
-
-                vib_phase = retake.instruments.wrap_phase(vib_phase + vib_rate * retake.instruments.INV_RATE)
-                drift_phase = retake.instruments.wrap_phase(drift_phase + drift_rate * retake.instruments.INV_RATE)
-                let vib_ramp = std.f64.clamp((sec - vib_del * 0.4) / vib_del, 0.0, 1.0)
-                let vib_semi = (retake.instruments.TAU * vib_phase).sin() * p.vibrato_depth * 0.42 * vib_ramp
-                let drift_semi = (retake.instruments.TAU * drift_phase).sin() * 0.05 * p.detune_spread
-
-                let inst_hz = retake.instruments.midi_to_hz(local_m + detune_semi + vib_semi + drift_semi)
-                let exc = glottal.tick(inst_hz, p.softness, p.effort, p.breath)
-                let vocal = fbank.tick(exc) * env_val
-
-                let g_out = norm * p.output_gain * t.gain
-                let yl = retake.instruments.soft_knee_limit(vocal * pan_l * g_out, 0.44, 0.60)
-                let yr = retake.instruments.soft_knee_limit(vocal * pan_r * g_out, 0.44, 0.60)
-                let idx = i * 2
-                out.samples[idx] = out.samples[idx] + yl.to_f32()
-                out.samples[idx + 1] = out.samples[idx + 1] + yr.to_f32()
-
-                if s_idx == 0 {
-                    if n_voices == 1 {
-                        out.trace("pitch", "Hz", i, inst_hz)
-                    } else {
-                        out.trace_note(k, "pitch", "Hz", i, inst_hz)
-                    }
-                    if k == 0 {
-                        out.trace("level", "", i, env_val * t.gain)
-                        out.trace("formant 1", "Hz", i, trace_f1)
-                    }
-                }
+        s.strike(pitches[k], t.gain, t.seed, k, n_voices, t.from_hz)
+        for i in 0..n_frames {
+            let idx = i * 2
+            let (l, r) = s.mix_frame(i, t.gate, 0.0, out.samples[idx], out.samples[idx + 1])
+            out.samples[idx] = l
+            out.samples[idx + 1] = r
+            if n_voices == 1 {
+                out.trace("pitch", "Hz", i, s.trace_hz)
+            } else {
+                out.trace_note(k, "pitch", "Hz", i, s.trace_hz)
+            }
+            if k == 0 {
+                out.trace("level", "", i, s.env_val * t.gain)
+                out.trace("formant 1", "Hz", i, s.trace_f1)
             }
         }
     }

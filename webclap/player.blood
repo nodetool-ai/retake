@@ -37,6 +37,15 @@ priv fn kernels(rate: f64) -> Vec<f64> {
     move table
 }
 
+// Pre-initialize Blood's one-time box handle table during CLAP entry init so
+// it stays pinned at the bottom of Wasm linear memory instead of splitting
+// freed activation buffers on the first plugin destroy cycle.
+@export("retake_wc_init")
+pub fn wc_init() {
+    let h = std.hot.box_new_shared(0u64)
+    std.hot.box_drop<u64>(h)
+}
+
 @export("retake_wc_open")
 pub fn open(name: std.ffi.CStr, rate: f64) -> u64 {
     // At 1 kHz even a rounded-up filter delay fits inside the history buffer.
@@ -49,7 +58,7 @@ pub fn open(name: std.ffi.CStr, rate: f64) -> u64 {
         bank.table = kernels(rate)
         bank.buffer = Vec.filled<f32>(2 * (HISTORY + CAPACITY), 0.0)
     }
-    std.hot.box_new(move bank)
+    std.hot.box_new_shared(move bank)
 }
 
 @export("retake_wc_latency")

@@ -1,0 +1,116 @@
+namespace retake.webclap
+
+// One octave per kit, C through B. The browser labels the keys from these same
+// rows. Every pad is a registered Retake preset, played at its native tuning.
+priv fn kit_pads(kit: str) -> Vec<str> {
+    match kit {
+        "kit_drumx" => [
+            "rt_kick", "rt_crash", "rt_snare", "rt_hat_silk", "rt_clap", "rt_tom",
+            "rt_hat", "rt_tom", "rt_hat_tick", "rt_crash", "rt_hat_open", "rt_hat_silk",
+        ],
+        "kit_modern" => [
+            "rt_kick_knock", "rt_kick_club", "rt_snare_break", "rt_snare_stack", "rt_clap_pop", "rt_kick_felt",
+            "rt_hat_trap", "rt_rim", "rt_hat_shaker", "rt_kick_crush", "rt_hat_trap_open", "rt_clap_trap",
+        ],
+        "kit_tr808" => [
+            "rt_808_bd", "rt_808_cy", "rt_808_sd", "rt_808_cy", "rt_808_cp", "rt_808_bd_sub",
+            "rt_808_ch", "rt_808_sd", "rt_808_cb", "rt_808_cy", "rt_808_oh", "rt_808_cy",
+        ],
+        "kit_tr606" => [
+            "rt_606_bd", "rt_606_cy", "rt_606_sd", "rt_606_cy", "rt_606_sd", "rt_606_bd",
+            "rt_606_ch", "rt_606_sd", "rt_606_cy", "rt_606_cy", "rt_606_oh", "rt_606_cy",
+        ],
+        "kit_tr909" => [
+            "rt_909_bd", "rt_909_cr", "rt_909_sd", "rt_909_rd", "rt_909_hc", "rt_909_bd_punchy",
+            "rt_909_ch", "rt_909_rs", "rt_909_rd", "rt_909_cr", "rt_909_oh", "rt_909_rd",
+        ],
+        "kit_cr78" => [
+            "rt_cr78_bd", "rt_cr78_metal", "rt_cr78_sd", "rt_cr78_guiro", "rt_cr78_sd", "rt_cr78_bd",
+            "rt_cr78_ch", "rt_cr78_metal", "rt_cr78_guiro", "rt_cr78_metal", "rt_cr78_ch", "rt_cr78_guiro",
+        ],
+        "kit_dr110" => [
+            "rt_dr110_bd", "rt_dr110_oh", "rt_dr110_sd", "rt_dr110_ch", "rt_dr110_cp", "rt_dr110_bd",
+            "rt_dr110_ch", "rt_dr110_sd", "rt_dr110_cp", "rt_dr110_oh", "rt_dr110_oh", "rt_dr110_ch",
+        ],
+        "kit_kr55" => [
+            "rt_kr55_bd", "rt_kr55_cabasa", "rt_kr55_sd", "rt_kr55_tom", "rt_kr55_sd", "rt_kr55_tom",
+            "rt_kr55_ch", "rt_kr55_tom", "rt_kr55_cabasa", "rt_kr55_cabasa", "rt_kr55_ch", "rt_kr55_tom",
+        ],
+        "kit_sdsv" => [
+            "rt_sdsv_bass", "rt_sdsv_tom_high", "rt_sdsv_snare", "rt_sdsv_tom_mid", "rt_sdsv_snare", "rt_sdsv_tom_low",
+            "rt_sdsv_tom_high", "rt_sdsv_tom_mid", "rt_sdsv_tom_low", "rt_sdsv_tom_high", "rt_sdsv_tom_mid", "rt_sdsv_tom_high",
+        ],
+        "kit_linndrum" => [
+            "rt_linn_bd", "rt_linn_cr", "rt_linn_sd", "rt_linn_cr", "rt_linn_cp", "rt_linn_tom",
+            "rt_linn_ch", "rt_linn_tom", "rt_linn_cb", "rt_linn_cr", "rt_linn_oh", "rt_linn_cr",
+        ],
+        "kit_dmx" => [
+            "rt_dmx_bd", "rt_dmx_cr", "rt_dmx_sd", "rt_dmx_cr", "rt_dmx_cp", "rt_dmx_tom",
+            "rt_dmx_ch", "rt_dmx_rim", "rt_dmx_tom", "rt_dmx_cr", "rt_dmx_oh", "rt_dmx_cr",
+        ],
+        "kit_drumtraks" => [
+            "rt_drumtraks_bd", "rt_drumtraks_cb", "rt_drumtraks_sd", "rt_drumtraks_tom", "rt_drumtraks_cp", "rt_drumtraks_tom",
+            "rt_drumtraks_ch", "rt_drumtraks_rim", "rt_drumtraks_cb", "rt_drumtraks_tom", "rt_drumtraks_oh", "rt_drumtraks_cb",
+        ],
+        "kit_breakbeat" => [
+            "rt_brk_kick", "rt_brk_hat_open", "rt_brk_ghost", "rt_brk_hat", "rt_brk_clap", "rt_brk_kick",
+            "rt_brk_hat", "rt_brk_ghost", "rt_brk_clap", "rt_brk_hat_open", "rt_brk_hat_open", "rt_brk_hat",
+        ],
+        _ => [],
+    }
+}
+
+// Keep the familiar General MIDI drum keys below the browser octave. Modern
+// has four extra voices, accessible from C2 as well as an alternate kick on B1.
+priv fn drum_key(kit: str, pads: [str], key: u64) -> str {
+    if kit == "kit_modern" {
+        match key {
+            35 | 41 => return "rt_kick_trap",
+            40 => return "rt_snare_dust",
+            43 => return "rt_kick_future",
+            47 => return "rt_snare_future",
+            70 => return "rt_hat_shaker",
+            _ => {},
+        }
+    }
+    if kit == "kit_cr78" && (key == 73 || key == 74) { return "rt_cr78_guiro" }
+    let pad = match key {
+        35 => if kit == "kit_tr808" || kit == "kit_tr909" { 5u64 } else { 0u64 },
+        37 => 7, // side stick
+        39 => 4, // clap
+        40 => 2, // second snare
+        43 => 5, // floor tom
+        44 => if kit == "kit_drumx" { 8u64 } else { 6u64 }, // pedal hat
+        45 => if kit == "kit_sdsv" { 7u64 } else { 5u64 },
+        47 => if kit == "kit_sdsv" { 9u64 } else { 5u64 },
+        _ => key % 12,
+    }
+    pads[pad].clone()
+}
+
+// Only prepare one buffer per distinct sound. The audio callback uses the
+// 128 slot numbers directly, without searching by name or allocating.
+fn kit_map(kit: str) -> (Vec<str>, Vec<u64>) {
+    let pads = kit_pads(kit)
+    if pads.is_empty() { return ([], []) }
+    let sounds: Vec<str> = []
+    let slots: Vec<u64> = Vec.with_capacity(128)
+    for key in 0..128u64 {
+        let sound = drum_key(kit, pads.view_of(), key)
+        let slot = sounds.len()
+        for i in 0..sounds.len() {
+            if sounds[i] == sound { slot = i; break }
+        }
+        if slot == sounds.len() { sounds.push(move sound) }
+        slots.push(slot)
+    }
+    (move sounds, move slots)
+}
+
+fn is_hat(sound: str) -> bool {
+    match sound {
+        "rt_hat" | "rt_hat_open" | "rt_hat_tick" | "rt_hat_silk" | "rt_hat_trap" | "rt_hat_trap_open"
+        | "rt_brk_hat" | "rt_brk_hat_open" => true,
+        _ => sound.ends_with("_ch") || sound.ends_with("_oh"),
+    }
+}

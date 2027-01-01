@@ -1,0 +1,507 @@
+/// Study instruments. No audio assets enter synth(). Hybrid layers are
+/// explicit, downstream of synthesis, and use the original factory sampler.
+namespace retake.instruments.design
+
+@derive(Copy, std.Eq)
+pub enum Model { Tone, Wave, Membrane, Noise, Sweep }
+
+@derive(Copy)
+pub struct Patch {
+    pub model: Model,
+    pub gain: f64,
+    pub attack: f64 = 0.002,
+    pub decay: f64 = 0.09,
+    pub sustain: f64 = 0.7,
+    pub release: f64 = 0.09,
+    pub cutoff: f64 = 2000.0,
+    pub resonance: f64 = 0.72,
+    pub sweep: f64 = 0.0,     // octaves at onset
+    pub fall: f64 = 0.065,    // filter / FM time constant
+    pub touch: f64 = 1.0,     // velocity sensitivity of the excitation and filter
+    pub drive: f64 = 1.0,
+    pub width: f64 = 0.0,
+    pub scoop: f64 = 0.0,     // semitones away from the held pitch at the start
+    pub reflection: f64 = 0.0, // time of the first side reflection in seconds
+    pub room: f64 = 0.0,      // reflection level at the original width
+    pub side_cut: f64 = 0.0, // keep bass center stable below this frequency
+    pub rate: f64 = 0.6,
+    pub motion: f64 = 0.0,
+    pub second: f64 = 0.0,
+    pub third: f64 = 0.0,
+    pub fourth: f64 = 0.0,
+    pub saw: f64 = 0.0,
+    pub presence: f64 = 0.0, // high shelf relative to the played fundamental
+    pub stack: f64 = 0.0,    // detuned saw pair, with the lows removed
+    pub tine: f64 = 0.0,     // velocity-sensitive upper partials at the strike
+    pub index: f64 = 0.0,
+    pub ratio: f64 = 2.0,
+    pub detune: f64 = 0.0,    // cents
+    pub chord: bool = false,
+    pub table: i64 = 0,
+    pub position: f64 = 0.5,
+    pub voices: i64 = 3,
+    pub hz: f64 = 55.0,
+    pub bend: f64 = 0.0,      // pitch drop in Hz for drums
+    pub curve: f64 = 1.0,     // membrane pitch shape or sweep attack exponent
+    pub shimmer: f64 = 0.0,  // phase modulation depth for bright noise modes
+    pub spacing: f64 = 0.0,  // spacing of the sidebands relative to the shell
+    pub transfer: f64 = 0.0, // seconds to cross from the fundamental to a ringing second mode
+    pub skin: f64 = 0.018,    // beater noise time constant
+    pub wires: f64 = 0.0,     // snare response time, skin then damps the shell
+    pub dust: f64 = 0.0,
+    pub rattle: f64 = 0.0,   // noise-excited mode in place of a ringing sine
+    pub hold: f64 = 0.0,
+    pub length: f64 = 0.0,   // optional damped one-shot length
+    pub center: f64 = 0.0,   // positive enables balanced unison, setting center gain
+    pub anchor: f64 = 0.0,   // phase-stable fundamental under WT unison
+    pub layer: f64 = 0.0,
+    pub layer_time: f64 = 0.03,
+    pub alt_gain: f64 = 1.0,  // signed trim for the second alternating strike
+    pub duck: f64 = 0.0,     // make space for the sampled strike
+    pub lowpass: f64 = 0.0,  // optional post-drive filter
+    pub highpass: f64 = 800.0,
+}
+
+priv fn knob(t: retake.engine.Trigger, cc: u64) -> f64 {
+    std.f64.clamp(t.cc(cc, 0.0) ?? 0.5, 0.0, 1.0) - 0.5
+}
+
+/// Bipolar macros have neutral defaults. Time changes the articulation,
+/// never the key-up time or spacing between notes.
+pub fn macros(t: retake.engine.Trigger, p: Patch) -> Patch {
+    let q = p
+    let time = std.f64.exp2(knob(t, 75) * (if p.model == .Sweep { 6.0 } else { 2.0 }))
+    if p.model == .Sweep { q.attack *= time }
+    q.decay *= time
+    q.release *= time
+    q.hold *= time
+    q.length *= time
+    if p.model == .Membrane || p.model == .Noise || p.model == .Sweep {
+        q.hz = std.f64.min(17800.0, p.hz * std.f64.exp2(knob(t, 76)))
+        q.bend *= q.hz / p.hz
+        q.skin *= time.sqrt()
+        q.transfer *= time
+        q.wires *= time.sqrt()
+        // Longer one-shots overlap at sixteenth-note spacing. Compensate
+        // for the extra energy while keeping the short end at normal gain.
+        if time > 1.0 { q.gain /= time.sqrt() }
+        if p.model == .Membrane && time > 1.0 {
+            // Pitched tails can add coherently when the roll rate is an
+            // integer divisor of the tail pitch. Leave neutral Time intact.
+            let overlap = 1.0 + 0.24 * (time - 1.0)
+            q.gain /= overlap
+            q.layer /= overlap
+        }
+    }
+    q.fall *= time.sqrt()
+    q.cutoff = std.f64.clamp(p.cutoff * std.f64.exp2(knob(t, 21) * 3.0), 40.0, 17000.0)
+    if p.model == .Noise || p.model == .Sweep {
+        q.cutoff = std.f64.clamp(q.cutoff * std.f64.exp2(knob(t, 76)), 40.0, 17000.0)
+    }
+    let width = knob(t, 93)
+    // A mono sub can still grow stereo upper harmonics clockwise from noon.
+    q.width = std.f64.clamp(p.width * (1.0 + 1.6 * width) + std.f64.max(0.0, width) *
+        std.f64.max(0.0, 0.25 - p.width), 0.0, 1.25)
+    q.room *= 1.0 + 1.6 * width
+    q.drive *= std.f64.exp2(knob(t, 20) * 1.5)
+    q.layer *= 1.0 + 2.0 * knob(t, 16)
+    if p.model == .Tone && q.layer > 0.0 {
+        // A short tap with a reduced Time setting can end before the
+        // original transient. Shorten its fade independent of any frame cap.
+        q.layer_time = std.f64.min(q.layer_time, std.f64.max(0.004, t.gate) + q.release)
+    }
+    if q.length > 0.0 && q.layer > 0.0 {
+        q.layer_time = std.f64.min(q.layer_time, q.length)
+    }
+    q
+}
+
+/// Use recorded strike velocity for timbre without applying the note's level twice.
+priv fn velocity(t: retake.engine.Trigger) -> f64 {
+    if t.velocities.is_empty() { std.f64.clamp(t.gain, 0.0, 1.0) }
+    else { std.num.min(t.velocities[0], 127u64).to_f64() / 127.0 }
+}
+
+// Back off the timbral change on soft accents without compressing the
+// amplitude response. Full strikes always use the authored spectrum.
+priv fn touch(t: retake.engine.Trigger, p: Patch) -> f64 {
+    let v = velocity(t)
+    v + (1.0 - v) * (1.0 - p.touch)
+}
+
+priv fn wave(t: retake.engine.Trigger, p: Patch, bank: Option<retake.instruments.fablesynth.Bank>) -> retake.engine.Sound {
+    let vel = touch(t, p)
+    let w = retake.instruments.fablesynth.Patch {
+        performance: true,
+        sub_on: p.anchor > 0.0, sub_level: p.anchor, sub_oct: 0,
+        osc_a: retake.instruments.fablesynth.OscPatch {
+            table: p.table, pos: p.position, unison: p.voices,
+            detune: p.detune / 50.0, spread: p.width, blend: 0.76, level: 0.84, center: p.center,
+        },
+        osc_b: retake.instruments.fablesynth.OscPatch {
+            on: p.second > 0.0, table: 0, pos: 0.39, oct: 1, fine: -p.detune * 0.37, level: p.second,
+        },
+        filter1: retake.instruments.fablesynth.FilterPatch {
+            cutoff: p.cutoff * (0.52 + 0.48 * vel), key: 0.45, res: p.resonance,
+            drive: std.f64.clamp((p.drive - 0.58) * 0.24, 0.0, 0.7), env: p.sweep / 4.0,
+        },
+        env1: retake.instruments.fablesynth.EnvPatch { a: p.attack, d: p.decay * 4.5, s: p.sustain, r: p.release },
+        env2: retake.instruments.fablesynth.EnvPatch { a: 0.002, d: p.fall * 4.5, s: 0.0, r: p.release },
+        lfo1: retake.instruments.fablesynth.LfoPatch { rate: p.rate, rise: 0.09 },
+        mod1: retake.instruments.fablesynth.ModRoute { src: 1, dst: 1, amt: p.motion },
+        mod2: retake.instruments.fablesynth.ModRoute { src: 3, dst: 1, amt: 0.055 * vel },
+        mod3: retake.instruments.fablesynth.ModRoute { src: 2, dst: 4, amt: 0.0022 },
+        fx_chorus_on: p.width > 0.1, fx_chorus_depth: 0.32, fx_chorus_rate: p.rate * 0.67,
+        fx_chorus_mix: p.width * 0.29, output_gain: p.gain,
+    }
+    if bank is .Some(b) { retake.instruments.fablesynth.play_bank(t, w, b) }
+    else { retake.instruments.fablesynth.play(t, w) }
+}
+
+priv fn ease(x: f64) -> f64 {
+    let a = std.f64.clamp(x, 0.0, 1.0)
+    a * a * (3.0 - 2.0 * a)
+}
+
+// Smooth control-rate targets in the integrator filter. A hard coefficient
+// change is most audible at a resonant peak on the acid and pluck patches.
+priv fn smooth(mut c: retake.engine.SvfCoeff, target: retake.engine.SvfCoeff) {
+    c.a1 += 0.16 * (target.a1 - c.a1)
+    c.a2 += 0.16 * (target.a2 - c.a2)
+    c.a3 += 0.16 * (target.a3 - c.a3)
+}
+
+/// Phase-locked partials, a decaying FM strike and a BLEP saw. The
+/// detuned pair lives above the fundamental to keep the sub centered.
+priv fn tone(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    let gate = std.f64.max(0.004, t.gate)
+    let out = retake.engine.Sound.new_capped(gate + p.release, t.max_frames)
+    let target = std.f64.clamp(t.frequency(p.hz), 16.0, 6500.0)
+    let vel = touch(t, p)
+    let left = retake.engine.SvfState {}
+    let right = retake.engine.SvfState {}
+    let coeff = retake.engine.SvfCoeff {}
+    let goal = retake.engine.SvfCoeff {}
+    let dl = retake.instruments.AdaaTanh {}
+    let dr = retake.instruments.AdaaTanh {}
+    let dc_l = retake.instruments.DcBlocker.new(7.0)
+    let dc_r = retake.instruments.DcBlocker.new(7.0)
+    let side_a = retake.instruments.Biquad {}
+    let side_b = retake.instruments.Biquad {}
+    if p.side_cut > 0.0 {
+        side_a.set_highpass(p.side_cut, 0.5411961)
+        side_b.set_highpass(p.side_cut, 1.30656296)
+    }
+    let phase: f64 = 0.0
+    let tine_phase: f64 = 0.0
+    let mod_phase: f64 = 0.0
+    let drift: f64 = 0.0
+    let pair_l = retake.instruments.OnePole.new(target * 1.75)
+    let pair_r = retake.instruments.OnePole.new(target * 1.75)
+    let phi_l: f64 = 0.19
+    let phi_r: f64 = 0.81
+    let freq = if t.from_hz > 0.0 { t.from_hz } else { target }
+    let cut = p.cutoff
+    let wheel: f64 = 0.0
+    let bend: f64 = 0.0
+    let env: f64 = 1.0
+    let fall = (-1.0 / (48000.0 * p.fall)).exp()
+    let loud: f64 = 1.0
+    let decay = (-1.0 / (48000.0 * p.decay)).exp()
+    let det = std.f64.exp2(p.detune / 1200.0) - 1.0
+    for i in 0..out.frames() {
+        let s = i.to_f64() / 48000.0
+        if i % 16 == 0 {
+            let lfo = (std.f64.TAU * p.rate * s).sin()
+            wheel = t.cc(1, s) ?? 0.0
+            bend = t.pitch_bend(s) * 2.0 + wheel * 0.24 * (s * 33.0).sin()
+            let oct = p.sweep * env * (0.5 + 0.5 * vel) + lfo * p.motion + wheel
+            cut = std.f64.clamp(p.cutoff * std.f64.exp2(oct) * (0.58 + 0.42 * vel) * (target / p.hz).sqrt(), target * 1.18, 16500.0)
+            goal = retake.engine.SvfCoeff.new(cut, p.resonance)
+            if i == 0 { coeff = goal }
+        }
+        smooth(mut coeff, goal)
+        let offset = if p.scoop == 0.0 { 0.0 } else { p.scoop * ease(1.0 - s / p.fall) }
+        let hz = std.f64.clamp(freq * std.f64.exp2((bend + offset) / 12.0), 12.0, 7600.0)
+        let dt = hz / 48000.0
+        let a = phase * std.f64.TAU
+        let bright = (0.44 + 0.56 * vel) * (0.65 + env * 0.35)
+        let fm = p.index * (env + 0.09 + wheel * 0.4) * vel * ease((19000.0 / hz - 1.0) / (p.ratio * (2.0 + p.index)))
+        let core = (a + fm * mod_phase.sin()).sin()
+        let saw = 1.0 - 2.0 * phase + retake.instruments.poly_blep(phase, dt)
+        let body = core + bright * (p.saw * saw + p.second * (a * 2.0).sin()
+            + p.third * (a * 3.0).sin() * ease((21000.0 - hz * 3.0) / 4000.0)
+            + p.fourth * (a * 4.0).sin() * ease((21000.0 - hz * 4.0) / 4000.0))
+        let spread = p.width * bright * 0.46
+        let wide_l: f64 = 0.0
+        let wide_r: f64 = 0.0
+        if p.stack > 0.0 {
+            let up = dt * (1.0 + det)
+            let down = dt / (1.0 + det)
+            let u = pair_l.hp(1.0 - 2.0 * phi_l + retake.instruments.poly_blep(phi_l, up))
+            let v = pair_r.hp(1.0 - 2.0 * phi_r + retake.instruments.poly_blep(phi_r, down))
+            let mid = 0.5 * (u + v)
+            let side = 0.5 * (u - v) * p.width
+            wide_l = (mid + side) * p.stack * bright
+            wide_r = (mid - side) * p.stack * bright
+            phi_l += up
+            phi_r += down
+            if phi_l >= 1.0 { phi_l -= 1.0 }
+            if phi_r >= 1.0 { phi_r -= 1.0 }
+        }
+        // The tine ratios are deliberately inharmonic. Their phase must
+        // continue across wraps of the fundamental oscillator.
+        let tine = p.tine * env * vel * (
+            (tine_phase * 4.009).sin() * ease((20700.0 - 4.009 * hz) / 4000.0)
+            + 0.59 * (tine_phase * 7.021).sin() * ease((20700.0 - 7.021 * hz) / 4000.0))
+        let l = left.run(coeff, body + wide_l + tine + spread * (2.0 * a + drift + 0.68).sin()).low
+        let r = right.run(coeff, body + wide_r + tine + spread * (2.0 * a - drift - 0.68).sin()).low
+        // Freeze the attack at note-off, even for a tap shorter than the attack.
+        let amp = ease(std.f64.min(gate, s) / p.attack) * (p.sustain + (1.0 - p.sustain) * loud)
+            * ease(1.0 - (s - gate) / p.release)
+        let gain = amp * p.gain * t.gain
+        let a_l = dc_l.process(dl.process(l * p.drive))
+        let a_r = dc_r.process(dr.process(r * p.drive))
+        if p.side_cut > 0.0 {
+            // Remove low-frequency differences produced by both the detuned
+            // pair and the nonlinear drive. The mono sum remains unchanged.
+            let mid = 0.5 * (a_l + a_r)
+            let side = side_b.process(side_a.process(0.5 * (a_l - a_r)))
+            out.set(i, (mid + side) * gain, (mid - side) * gain)
+        } else { out.set(i, a_l * gain, a_r * gain) }
+        out.trace("pitch", "Hz", i, hz)
+        out.trace("cutoff", "Hz", i, cut)
+        out.trace("level", "", i, amp * t.gain)
+        phase += dt
+        if phase >= 1.0 { phase -= 1.0 }
+        tine_phase += dt * std.f64.TAU
+        mod_phase += dt * p.ratio * std.f64.TAU
+        drift += dt * std.f64.TAU * 2.0 * det
+        freq += (target - freq) * 0.00072
+        env *= fall
+        loud *= decay
+    }
+    out
+}
+
+/// One continuous excitation per hit. Independent pitch and amplitude
+/// contours keep long kicks round without burying the start of the next hit.
+priv fn hit(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    let dur = if p.length > 0.0 { p.length } else { p.attack + p.hold + 6.0 * p.decay }
+    let damp = if p.length > 0.0 { dur * 0.28 } else { 0.008 }
+    let out = retake.engine.Sound.new_capped(dur, t.max_frames)
+    let rng = retake.engine.Rng.new(t.seed)
+    let vel = touch(t, p)
+    let bp = retake.engine.SvfState {}
+    let side = retake.engine.SvfState {}
+    let mid_c = retake.engine.SvfCoeff {}
+    let side_c = retake.engine.SvfCoeff {}
+    let mid_goal = retake.engine.SvfCoeff {}
+    let side_goal = retake.engine.SvfCoeff {}
+    let hp = retake.instruments.Biquad {}
+    let hp_side = retake.instruments.Biquad {}
+    let air = retake.instruments.Biquad {}
+    let lp_l = retake.instruments.Biquad {}
+    let lp_r = retake.instruments.Biquad {}
+    if p.lowpass > 0.0 {
+        lp_l.set_lowpass(p.lowpass, 0.7071)
+        lp_r.set_lowpass(p.lowpass, 0.7071)
+    }
+    let ring = retake.instruments.Biquad {}
+    ring.set_bandpass(p.hz, 6.0)
+    let ring_gain = (134000.0 / p.hz).sqrt()
+    let flutter = retake.instruments.OnePole.new(std.f64.max(1.0, p.rate))
+    hp.set_highpass(p.highpass, 0.72)
+    hp_side.set_highpass(p.highpass, 0.72)
+    air.set_bandpass(std.f64.min(14500.0, p.cutoff * 1.65), 1.2)
+    let phase: f64 = 0.0
+    let cut = p.cutoff
+    let bend: f64 = 1.0
+    let tick: f64 = 1.0
+    let head: f64 = 1.0
+    let head_fall = std.f64.exp(-1.0 / (48000.0 * p.skin))
+    let fall = (-1.0 / (48000.0 * p.fall)).exp()
+    let snap = std.f64.exp(-1.0 / 144.0)
+    let membrane = p.model == .Membrane
+    let noise = p.model == .Noise
+    for i in 0..out.frames() {
+        let s = i.to_f64() / 48000.0
+        if i % 16 == 0 {
+            let movement = if p.model == .Sweep { std.f64.min(1.0, s / (p.attack + p.hold + p.decay)) } else { bend }
+            cut = std.f64.clamp(p.cutoff * (0.76 + 0.24 * vel) * std.f64.exp2(p.sweep * movement), 55.0, 16900.0)
+            mid_goal = retake.engine.SvfCoeff.new(cut, p.resonance)
+            side_goal = retake.engine.SvfCoeff.new(cut * 1.025, p.resonance)
+            if i == 0 { mid_c = mid_goal; side_c = side_goal }
+        }
+        smooth(mut mid_c, mid_goal)
+        smooth(mut side_c, side_goal)
+        // A rounded descent makes room for the punch before the sub settles.
+        // Keep the bright, velocity-dependent strike much shorter.
+        let drop = if membrane { (-std.f64.pow(s / p.fall, p.curve)).exp() } else { bend }
+        let hz = p.hz + p.bend * (drop + tick * vel * 1.26)
+        phase += std.f64.TAU * hz / 48000.0
+        let white = rng.noise()
+        let x = hp.process(white)
+        let wide = side.run(side_c, hp_side.process(rng.noise())).band * side_c.k * p.width
+        let grit = bp.run(mid_c, x).band * mid_c.k + air.process(x) * p.third
+        let carrier = if p.shimmer > 0.0 {
+            let depth = p.shimmer * (0.72 + 0.28 * vel) * ease((20700.0 - hz) / (4000.0 + 4.0 * hz * p.spacing))
+            phase + depth * (phase * p.spacing).sin()
+        } else { phase }
+        let pitched = if membrane && p.transfer > 0.0 {
+            let swap = ease(s / p.transfer)
+            phase.sin() * (1.0 - 0.92 * swap) + p.second * (phase * p.ratio).sin() * (0.32 + 0.68 * swap)
+        } else { carrier.sin() + p.second * (phase * p.ratio).sin() * bend }
+        let shell = if p.rattle > 0.0 {
+            pitched * (1.0 - p.rattle) + ring.process(white) * ring_gain * p.rattle
+        } else { pitched }
+        // The snare wires take over from a short, pitched head without
+        // triggering a second event or sustaining the tone into the tail.
+        let shell_amp = if p.wires > 0.0 { std.f64.exp(-(s / p.skin) * (s / p.skin)) } else { 0.3 + bend * 0.7 }
+        let tone = if membrane { shell } else { shell * p.index * shell_amp }
+        let wires = if p.wires > 0.0 { 0.1 + 0.9 * ease(s / p.wires) } else { 1.0 }
+        let dust = p.dust * (0.65 + 0.35 * vel) * (if membrane { tick + 0.14 * bend } else if noise { wires * (1.0 + tick * 0.55) } else { 1.0 })
+        let elapsed = std.f64.max(0.0, s - p.attack - p.hold)
+        let rise = ease(s / p.attack)
+        let attack = if p.model == .Sweep && p.curve != 1.0 { std.f64.pow(rise, p.curve) } else { rise }
+        let amp = attack * (-elapsed / p.decay).exp() * ease((dur - s) / damp)
+        let air_level = if p.model == .Sweep && p.motion > 0.0 {
+            std.f64.clamp(1.0 + flutter.lp(white) * p.motion * 16.0, 0.22, 1.94)
+        } else { 1.0 }
+        let gain = t.gain * p.gain * amp * air_level
+        // The beater has its own short decay outside the driven membrane.
+        // This keeps the leading edge audible even on heavily saturated shells.
+        let edge = if membrane { p.dust * head * (0.29 + 0.48 * vel) } else { 0.0 }
+        let knock = edge * (grit + 0.37 * (phase * 2.17).sin() * tick)
+        let mid = tone + dust * grit
+        let stereo = wide * dust
+        let l = retake.instruments.fast_tanh(p.drive * (mid + stereo)) + knock + edge * wide
+        let r = retake.instruments.fast_tanh(p.drive * (mid - stereo)) + knock - edge * wide
+        if p.lowpass > 0.0 {
+            out.set(i, gain * lp_l.process(l), gain * lp_r.process(r))
+        } else { out.set(i, gain * l, gain * r) }
+        head *= head_fall
+        out.trace("level", "", i, amp * t.gain)
+        out.trace("cutoff", "Hz", i, cut)
+        if membrane { out.trace("pitch", "Hz", i, hz) }
+        tick *= snap
+        bend *= fall
+    }
+    out
+}
+
+priv fn single(t: retake.engine.Trigger, p: Patch, bank: Option<retake.instruments.fablesynth.Bank>) -> retake.engine.Sound {
+    let out = if p.model == .Wave { wave(t, p, bank) } else { tone(t, p) }
+    // A key-tracking shelf adds definition after the saturator, independently
+    // of the filter envelope. Apply it per key before summing a chord.
+    if p.presence > 0.0 {
+        let hz = std.f64.clamp(t.frequency(p.hz) * 3.2, 130.0, 10500.0)
+        let l = retake.instruments.OnePole.new(hz)
+        let r = retake.instruments.OnePole.new(hz)
+        let lift = p.presence * (0.32 + 0.68 * velocity(t))
+        // The post-envelope shelf retains some state after short bass notes.
+        // Fade only its contribution, relative to the natural end so capped
+        // renders are exact prefixes of the full note.
+        let end = (std.f64.max(0.004, t.gate) + p.release) * 48000.0 - 1.0
+        for i in 0..out.frames() {
+            let a = out.samples[2*i].to_f64()
+            let b = out.samples[2*i+1].to_f64()
+            let wet = if p.model == .Tone { lift * ease((end - i.to_f64()) / 144.0) } else { lift }
+            out.set(i, a + wet * l.hp(a), b + wet * r.hp(b))
+        }
+    }
+    if p.model == .Tone && p.room > 0.0 && p.reflection > 0.0 {
+        // A short, one-way reflection introduces width after the strike.
+        // Work backwards to keep the tap dry and the mono sum unchanged.
+        let delay = std.num.max(1u64, (48000.0 * p.reflection).round().to_u64())
+        let end = (std.f64.max(0.004, t.gate) + p.release) * 48000.0 - 1.0
+        let i = out.frames()
+        while i > delay {
+            i -= 1
+            let k = 2 * (i - delay)
+            let mid = 0.5 * (out.samples[k].to_f64() + out.samples[k + 1].to_f64())
+            let side = mid * p.room * ease((end - i.to_f64()) / 960.0)
+            out.set(i, out.samples[2*i].to_f64() + side, out.samples[2*i+1].to_f64() - side)
+        }
+    }
+    out
+}
+
+pub fn synth(t: retake.engine.Trigger, p: Patch, bank: Option<retake.instruments.fablesynth.Bank> = .None) -> retake.engine.Sound {
+    if p.model != .Tone && p.model != .Wave { return hit(t, p) }
+    if p.chord && t.hz.len() == 1 {
+        // Atoll's C3/D3 open major voicings and E3 open minor.
+        // Explicit chords bypass the single-key harmonizer.
+        let root = t.hz[0]
+        let note = retake.instruments.hz_to_midi(root).round().to_u64()
+        let upper = if note % 12 == 4 { 15.0 } else { 16.0 }
+        let v = velocity(t)
+        let chord = retake.engine.Trigger {
+            hz: [root, root * std.f64.exp2(7.0 / 12.0), root * std.f64.exp2(upper / 12.0)],
+            velocities: [(110.0 * v).round().to_u64(), (117.0 * v).round().to_u64(),
+                (if upper == 15.0 { 62.0 * v } else { 97.0 * v }).round().to_u64()], ..t.clone()
+        }
+        return poly(chord, p, bank)
+    }
+    if t.hz.len() < 2 { return single(t, p, bank) }
+    poly(t, p, bank)
+}
+
+priv fn poly(t: retake.engine.Trigger, p: Patch, bank: Option<retake.instruments.fablesynth.Bank>) -> retake.engine.Sound {
+    let duration = if p.model == .Tone { std.f64.max(0.004, t.gate) + p.release }
+        else { t.gate + std.f64.clamp(p.release * 2.15 + 0.12, 0.18, 12.0) }
+    let out = retake.engine.Sound.new_capped(duration, t.max_frames)
+    let norm = 1.0 / t.hz.len().to_f64().sqrt()
+    let loudest: u64 = 1
+    for v in t.velocities { loudest = std.num.max(loudest, v) }
+    for k in 0..t.hz.len() {
+        let v = if k < t.velocities.len() { t.velocities[k].to_f64() / loudest.to_f64() } else { 1.0 }
+        let key = retake.engine.Trigger {
+            hz: [t.hz[k]], gain: t.gain * v,
+            velocities: if k < t.velocities.len() { [t.velocities[k]] } else { [] },
+            from_hz: if k == 0 { t.from_hz } else { 0.0 },
+            seed: retake.instruments.mix_seed(t.seed, k + 1), ..t.clone()
+        }
+        let note = single(key, p, bank)
+        for i in 0..std.num.min(out.frames(), note.frames()) {
+            out.samples[2 * i] += note.samples[2 * i] * norm.to_f32()
+            out.samples[2 * i + 1] += note.samples[2 * i + 1] * norm.to_f32()
+        }
+        for trace in move note.traces {
+            out.traces.push(retake.engine.Trace { chord_note: .Some(k), ..move trace })
+        }
+    }
+    out
+}
+
+/// The sample contributes only the upper transient or a short bed of
+/// texture. Its own decay is independent of the synthesized release.
+pub fn finish(mut out: retake.engine.Sound, p: Patch, sample: Option<retake.engine.Sound>, variant: u64 = 0) {
+    // Live preparation renders a full-velocity note once. Let the monitor
+    // soften its upper partials for quiet keys, as it does for mallets.
+    out.soft_strike = p.model == .Tone || p.model == .Wave
+    if sample is .Some(layer) {
+        let n = std.num.min(layer.frames(), out.frames())
+        // Correct phase or level of an alternate recording independently
+        // of the synth ducking curve and the original sampler's gain.
+        let trim = if variant == 1 { p.alt_gain } else { 1.0 }
+        for ch in 0..2u64 {
+            let hp = retake.instruments.Biquad {}
+            hp.set_highpass(p.highpass, 0.68)
+            for i in 0..n {
+                let x = i.to_f64() / (48000.0 * p.layer_time)
+                if x >= 1.0 { break }
+                let index = 2 * i + ch
+                let wet = hp.process(layer.samples[index].to_f64()) * trim
+                let mix = (1.0 - ease(x)) * p.layer
+                let dry = out.samples[index].to_f64() * (1.0 - std.f64.min(0.9, p.duck * mix))
+                out.samples[index] = (dry + wet * mix).to_f32()
+            }
+        }
+    }
+    for i in 0..out.frames() {
+        let l = out.samples[2*i].to_f64()
+        let r = out.samples[2*i+1].to_f64()
+        out.set(i, retake.instruments.soft_knee_limit(l, 0.49, 0.68), retake.instruments.soft_knee_limit(r, 0.49, 0.68))
+    }
+}

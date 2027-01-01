@@ -1290,42 +1290,51 @@ pub fn odyssey_block_tags(rev: FilterRev) -> Vec<retake.instruments.circuit.Bloc
     ]
 }
 
-/// Renders one trigger through the component-level ARP Odyssey engine, returning raw + hosted
-/// `Sound`s, limiter statistics, solver convergence telemetry, and truthful provenance tags.
-///
-/// Duophonic keyboard logic: when `t.hz` contains 2 or more pitches, VCO 1 tracks `min(hz)`
-/// (low-note priority) and VCO 2 tracks `max(hz)` (high-note priority) through the single shared
-/// VCF -> HPF -> VCA path.
-pub fn play_model_output(
-    t: retake.engine.Trigger,
-    patch: OdysseyPatch,
-    profile: retake.instruments.circuit.ModelProfile,
-) -> retake.instruments.circuit.CircuitOutput {
+priv fn tail_seconds(patch: OdysseyPatch) -> f64 {
     let rel_s = std.f64.max(
         if patch.vca_adsr_amt > 0.01 { patch.adsr_release } else { 0.04 },
         if patch.vca_ar_amt > 0.01 { patch.ar_release } else { 0.04 },
     )
-    let tail_s = std.f64.clamp(rel_s * 1.15 + 0.04, 0.06, 3.5)
-    let raw = retake.engine.Sound.new_capped(t.gate + tail_s, t.max_frames)
-    let n_frames = raw.frames()
+    std.f64.clamp(rel_s * 1.15 + 0.04, 0.06, 3.5)
+}
 
-    // Duophonic low/high note assignment
-    let pitches = retake.instruments.trigger_pitches(t, 220.0)
-    let lo_hz = pitches[0]
-    let hi_hz = pitches[0]
-    for k in 1..pitches.len() {
-        if pitches[k] < lo_hz { lo_hz = pitches[k] }
-        if pitches[k] > hi_hz { hi_hz = pitches[k] }
-    }
-    let is_duo = pitches.len() >= 2 && (hi_hz - lo_hz).abs() > 0.01
+pub fn tail_frames(p: OdysseyPatch) -> u64 {
+    (tail_seconds(p) * retake.instruments.RATE).round().to_u64()
+}
+
+/// One 48 kHz voice. The offline duophonic path can assign a different note
+/// to each oscillator while sharing the same filter, envelopes and VCA.
+pub struct Live {
+    patch: OdysseyPatch,
+    host: retake.instruments.circuit.HostStage,
+    target_m1: f64, target_m2: f64, cur_m1: f64, cur_m2: f64,
+    porta_coeff: f64, cal_vco1: f64, cal_vco2: f64, cal_cut_oct: f64,
+    vco: OdysseyVcoPair, last_vco1_saw: f64 = 0.0,
+    noise: OdysseyNoise, thermal_rng: retake.engine.Rng, noise_enabled: bool,
+    sh: OdysseySampleHold, adsr: OdysseyAdsr, ar: OdysseyAr,
+    f4023: Odyssey4023Filter, f4035: Odyssey4035Filter, f4075: Odyssey4075Filter,
+    hpf: OdysseyHpf, dc_out: retake.instruments.DcBlocker,
+    rc: retake.instruments.circuit.RateConverter, dt_sub: f64,
+    lfo_hz: f64, lfo_phase: f64 = 0.0,
+    res_eff: f64, base_cut_log2: f64, drive: f64,
+    // Last frame's trace values for play_model_output.
+    pitch1_hz: f64 = 0.0, pitch2_hz: f64 = 0.0,
+    cutoff_hz: f64 = 0.0, vca_cv: f64 = 0.0, sh_val: f64 = 0.0,
+}
+
+priv fn Live.prepare(
+    patch: OdysseyPatch, profile: retake.instruments.circuit.ModelProfile,
+    lo_hz: f64, hi_hz: f64, from_hz: f64, gain: f64, seed: u64,
+) -> Live {
+    let is_duo = (hi_hz - lo_hz).abs() > 0.01
     let target_m1 = retake.instruments.hz_to_midi(lo_hz)
     let target_m2 = retake.instruments.hz_to_midi(hi_hz)
-    let cur_m1 = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { target_m1 }
-    let cur_m2 = if t.from_hz > 0.0 && !is_duo { cur_m1 } else { target_m2 }
+    let cur_m1 = if from_hz > 0.0 { retake.instruments.hz_to_midi(from_hz) } else { target_m1 }
+    let cur_m2 = if from_hz > 0.0 && !is_duo { cur_m1 } else { target_m2 }
 
     let porta_s = if patch.portamento > 0.001 {
         0.004 * std.f64.pow(250.0, std.f64.clamp(patch.portamento, 0.0, 1.0))
-    } else if t.from_hz > 0.0 {
+    } else if from_hz > 0.0 {
         0.045
     } else {
         0.0005
@@ -1339,13 +1348,13 @@ pub fn play_model_output(
     let cal_cut_oct = retake.instruments.circuit.component_offset(us, 0, COMP_VCF_CUT_TRIM, 0.08, trim_sc)
     let cal_res = retake.instruments.circuit.component_offset(us, 0, COMP_VCF_RES_TRIM, 0.025, trim_sc)
 
-    let ev_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(t.seed, 0, COMP_EVENT_PHASE))
+    let ev_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(seed, 0, COMP_EVENT_PHASE))
     let init_p1 = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { 0.0 }
     let init_p2 = if profile.tolerance_scale > 0.0 { ev_rng.unit() } else { 0.17 }
 
     let vco = OdysseyVcoPair.new(init_p1, init_p2)
-    let noise = OdysseyNoise.new(retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_NOISE_STREAM))
-    let thermal_rng = retake.engine.Rng.new(retake.instruments.circuit.noise_stream_seed(us, t.seed, COMP_THERMAL_STREAM))
+    let noise = OdysseyNoise.new(retake.instruments.circuit.noise_stream_seed(us, seed, COMP_NOISE_STREAM))
+    let thermal_rng = retake.engine.Rng.new(retake.instruments.circuit.noise_stream_seed(us, seed, COMP_THERMAL_STREAM))
     let sh = OdysseySampleHold {}
     let adsr = OdysseyAdsr.new(patch.adsr_attack, patch.adsr_decay, patch.adsr_sustain, patch.adsr_release)
     let ar = OdysseyAr.new(patch.ar_attack, patch.ar_release)
@@ -1361,138 +1370,189 @@ pub fn play_model_output(
     let dt_sub = rc.step_dt(retake.instruments.RATE)
 
     let lfo_hz = std.f64.clamp(patch.lfo_hz, 0.1, 40.0)
-    let lfo_phase: f64 = 0.0
     let res_eff = std.f64.clamp(patch.vcf_res + cal_res, 0.0, 0.995)
     let base_cut_log2 = std.f64.log2(std.f64.clamp(patch.vcf_cutoff_hz, 16.0, 22000.0))
     let drive = std.f64.clamp(patch.vcf_drive, 0.1, 4.0)
 
-    let last_vco1_saw: f64 = 0.0
+    Live {
+        patch, target_m1, target_m2, cur_m1, cur_m2, porta_coeff,
+        cal_vco1, cal_vco2, cal_cut_oct, vco, noise, thermal_rng, noise_enabled: profile.noise_enabled,
+        sh, adsr, ar, f4023, f4035, f4075, hpf, dc_out, rc, dt_sub,
+        lfo_hz, res_eff, base_cut_log2, drive,
+        host: retake.instruments.circuit.HostStage.new(patch.output_gain * gain, patch.pan, 0.54, 0.68, profile.host_limit),
+    }
+}
+
+pub fn Live.new(p: OdysseyPatch) -> Live {
+    Live.prepare(p, default_profile(), 220.0, 220.0, 0.0, 0.0, 0)
+}
+
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    s = Live.prepare(s.patch, default_profile(), hz, hz, 0.0, velocity, seed)
+}
+
+/// Age is a frame index, gate is the key-up time in seconds, bend spans ±2 semitones.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    let raw = s.raw_sample(age.to_f64() * retake.instruments.INV_RATE < gate, bend)
+    s.host.tick(raw, raw)
+}
+
+priv fn Live.raw_sample(mut s: Live, gate_open: bool, bend: f64) -> f64 {
+    let patch = s.patch
+    s.cur_m1 += s.porta_coeff * (s.target_m1 - s.cur_m1)
+    s.cur_m2 += s.porta_coeff * (s.target_m2 - s.cur_m2)
+
+    let env_adsr = s.adsr.tick(gate_open, retake.instruments.INV_RATE)
+    let env_ar = s.ar.tick(gate_open, retake.instruments.INV_RATE)
+
+    // LFO + Sample & Hold clock edge detection
+    let next_lfo = s.lfo_phase + s.lfo_hz * retake.instruments.INV_RATE
+    let lfo_edge = next_lfo >= 1.0
+    s.lfo_phase = if lfo_edge { next_lfo - next_lfo.floor() } else { next_lfo }
+    let lfo_sine = (retake.instruments.TAU * s.lfo_phase).sin()
+
+    let sh_noise = s.noise.tick(patch.noise_pink)
+    let sh_val = s.sh.tick(
+        lfo_edge,
+        s.last_vco1_saw,
+        sh_noise,
+        patch.sh_mix_vco1,
+        patch.sh_mix_noise,
+        patch.sh_lag,
+        retake.instruments.INV_RATE,
+    )
+
+    // Pitch calculations (1 V/oct)
+    let key1 = s.cur_m1 + 2.0 * bend
+    let key2 = s.cur_m2 + 2.0 * bend
+    let m1 = std.f64.clamp(
+        key1 + patch.vco1_semi + s.cal_vco1 + lfo_sine * patch.vco1_lfo_amt + sh_val * patch.vco1_sh_amt,
+        -12.0, 144.0,
+    )
+    let m2 = std.f64.clamp(
+        key2 + patch.vco2_semi + patch.vco2_fine + s.cal_vco2
+            + env_adsr * patch.vco2_adsr_amt
+            + sh_val * patch.vco2_sh_amt,
+        -12.0, 144.0,
+    )
+    let f1_hz = retake.instruments.midi_to_hz(m1)
+    let f2_hz = retake.instruments.midi_to_hz(m2)
+    let pw2 = std.f64.clamp(patch.vco2_pw + lfo_sine * patch.vco2_pwm_lfo * 0.42, 0.05, 0.95)
+
+    // VCF cutoff CV summing (1 V/oct)
+    let kbd_oct = ((key1 - 60.0) / 12.0) * std.f64.clamp(patch.vcf_kbd, 0.0, 1.2)
+    let cut_oct = s.base_cut_log2
+        + kbd_oct
+        + env_adsr * patch.vcf_adsr_amt
+        + env_ar * patch.vcf_ar_amt
+        + sh_val * patch.vcf_sh_amt
+        + lfo_sine * patch.vcf_lfo_amt
+        + s.cal_cut_oct
+    let cutoff_hz = std.f64.clamp(std.f64.exp2(cut_oct), 16.0, 22000.0)
+
+    let vca_cv = std.f64.clamp(
+        patch.vca_gain_bias + patch.vca_ar_amt * env_ar + patch.vca_adsr_amt * env_adsr,
+        0.0, 1.25,
+    )
+
+    let out_sub: [f64; 8] = [0.0; 8]
+    for sub in 0..s.rc.factor {
+        let vo = s.vco.tick(
+            f1_hz, f2_hz,
+            patch.vco1_pulse, patch.vco1_pw,
+            patch.vco2_pulse, pw2,
+            patch.vco2_sync,
+            s.dt_sub,
+        )
+        s.last_vco1_saw = vo.vco1_saw
+
+        let n_audio = if s.noise_enabled && patch.mix_noise > 1.0e-5 {
+            s.noise.tick(patch.noise_pink)
+        } else {
+            0.0
+        }
+
+        // Resistive audio mixer summing into VCF input (Volts)
+        let mix_unit = vo.vco1 * patch.mix_vco1
+            + vo.vco2 * patch.mix_vco2
+            + vo.ring_xor * patch.mix_ring
+            + n_audio * patch.mix_noise * 0.85
+        let thermal_v = if s.noise_enabled { s.thermal_rng.noise() * 1.5e-4 } else { 0.0 }
+        let v_vcf_in = (mix_unit * 0.55 * s.drive) * NOMINAL_AUDIO_VOLTS + thermal_v
+
+        // Selected VCF submodule (4023 / 4035 / 4075)
+        let v_vcf_out = match patch.filter_rev {
+            .Rev4023 => s.f4023.step_dt(v_vcf_in, cutoff_hz, s.res_eff, s.dt_sub),
+            .Rev4035 => s.f4035.step_dt(v_vcf_in, cutoff_hz, s.res_eff, s.dt_sub),
+            .Rev4075 => s.f4075.step_dt(v_vcf_in, cutoff_hz, s.res_eff, s.dt_sub),
+        }
+
+        // Dedicated series 1-pole RC HPF -> CA3080 OTA VCA
+        let v_hpf = if patch.hpf_cutoff_hz > 16.5 {
+            s.hpf.step_dt(v_vcf_out, patch.hpf_cutoff_hz, s.dt_sub)
+        } else {
+            v_vcf_out
+        }
+        let v_vca = ota_vca_process(v_hpf, vca_cv)
+        out_sub[sub] = v_vca / NOMINAL_AUDIO_VOLTS
+    }
+
+    s.pitch1_hz = f1_hz
+    s.pitch2_hz = f2_hz
+    s.cutoff_hz = cutoff_hz
+    s.vca_cv = vca_cv
+    s.sh_val = sh_val
+    s.dc_out.process(s.rc.decimate_from(out_sub))
+}
+
+/// Renders one trigger through the component-level ARP Odyssey engine, returning raw + hosted
+/// `Sound`s, limiter statistics, solver convergence telemetry, and truthful provenance tags.
+///
+/// Duophonic keyboard logic: when `t.hz` contains 2 or more pitches, VCO 1 tracks `min(hz)`
+/// (low-note priority) and VCO 2 tracks `max(hz)` (high-note priority) through the single shared
+/// VCF -> HPF -> VCA path.
+pub fn play_model_output(
+    t: retake.engine.Trigger,
+    patch: OdysseyPatch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let tail_s = tail_seconds(patch)
+    let raw = retake.engine.Sound.new_capped(t.gate + tail_s, t.max_frames)
+    let n_frames = raw.frames()
+
+    // Duophonic low/high note assignment
+    let pitches = retake.instruments.trigger_pitches(t, 220.0)
+    let lo_hz = pitches[0]
+    let hi_hz = pitches[0]
+    for k in 1..pitches.len() {
+        if pitches[k] < lo_hz { lo_hz = pitches[k] }
+        if pitches[k] > hi_hz { hi_hz = pitches[k] }
+    }
+    let is_duo = pitches.len() >= 2 && (hi_hz - lo_hz).abs() > 0.01
+    let s = Live.prepare(patch, profile, lo_hz, hi_hz, t.from_hz, t.gain, t.seed)
 
     for i in 0..n_frames {
-        let sec = i.to_f64() * retake.instruments.INV_RATE
-        let gate_open = sec < t.gate
-
-        cur_m1 += porta_coeff * (target_m1 - cur_m1)
-        cur_m2 += porta_coeff * (target_m2 - cur_m2)
-
-        let env_adsr = adsr.tick(gate_open, retake.instruments.INV_RATE)
-        let env_ar = ar.tick(gate_open, retake.instruments.INV_RATE)
-
-        // LFO + Sample & Hold clock edge detection
-        let next_lfo = lfo_phase + lfo_hz * retake.instruments.INV_RATE
-        let lfo_edge = next_lfo >= 1.0
-        lfo_phase = if lfo_edge { next_lfo - next_lfo.floor() } else { next_lfo }
-        let lfo_sine = (retake.instruments.TAU * lfo_phase).sin()
-
-        let sh_noise = noise.tick(patch.noise_pink)
-        let sh_val = sh.tick(
-            lfo_edge,
-            last_vco1_saw,
-            sh_noise,
-            patch.sh_mix_vco1,
-            patch.sh_mix_noise,
-            patch.sh_lag,
-            retake.instruments.INV_RATE,
-        )
-
-        // Pitch calculations (1 V/oct)
-        let m1 = std.f64.clamp(
-            cur_m1 + patch.vco1_semi + cal_vco1 + lfo_sine * patch.vco1_lfo_amt + sh_val * patch.vco1_sh_amt,
-            -12.0, 144.0,
-        )
-        let m2 = std.f64.clamp(
-            cur_m2 + patch.vco2_semi + patch.vco2_fine + cal_vco2
-                + env_adsr * patch.vco2_adsr_amt
-                + sh_val * patch.vco2_sh_amt,
-            -12.0, 144.0,
-        )
-        let f1_hz = retake.instruments.midi_to_hz(m1)
-        let f2_hz = retake.instruments.midi_to_hz(m2)
-        let pw2 = std.f64.clamp(patch.vco2_pw + lfo_sine * patch.vco2_pwm_lfo * 0.42, 0.05, 0.95)
-
-        // VCF cutoff CV summing (1 V/oct)
-        let kbd_oct = ((cur_m1 - 60.0) / 12.0) * std.f64.clamp(patch.vcf_kbd, 0.0, 1.2)
-        let cut_oct = base_cut_log2
-            + kbd_oct
-            + env_adsr * patch.vcf_adsr_amt
-            + env_ar * patch.vcf_ar_amt
-            + sh_val * patch.vcf_sh_amt
-            + lfo_sine * patch.vcf_lfo_amt
-            + cal_cut_oct
-        let cutoff_hz = std.f64.clamp(std.f64.exp2(cut_oct), 16.0, 22000.0)
-
-        let vca_cv = std.f64.clamp(
-            patch.vca_gain_bias + patch.vca_ar_amt * env_ar + patch.vca_adsr_amt * env_adsr,
-            0.0, 1.25,
-        )
-
-        let out_sub: [f64; 8] = [0.0; 8]
-        for sub in 0..rc.factor {
-            let vo = vco.tick(
-                f1_hz, f2_hz,
-                patch.vco1_pulse, patch.vco1_pw,
-                patch.vco2_pulse, pw2,
-                patch.vco2_sync,
-                dt_sub,
-            )
-            last_vco1_saw = vo.vco1_saw
-
-            let n_audio = if profile.noise_enabled && patch.mix_noise > 1.0e-5 {
-                noise.tick(patch.noise_pink)
-            } else {
-                0.0
-            }
-
-            // Resistive audio mixer summing into VCF input (Volts)
-            let mix_unit = vo.vco1 * patch.mix_vco1
-                + vo.vco2 * patch.mix_vco2
-                + vo.ring_xor * patch.mix_ring
-                + n_audio * patch.mix_noise * 0.85
-            let thermal_v = if profile.noise_enabled { thermal_rng.noise() * 1.5e-4 } else { 0.0 }
-            let v_vcf_in = (mix_unit * 0.55 * drive) * NOMINAL_AUDIO_VOLTS + thermal_v
-
-            // Selected VCF submodule (4023 / 4035 / 4075)
-            let v_vcf_out = match patch.filter_rev {
-                .Rev4023 => f4023.step_dt(v_vcf_in, cutoff_hz, res_eff, dt_sub),
-                .Rev4035 => f4035.step_dt(v_vcf_in, cutoff_hz, res_eff, dt_sub),
-                .Rev4075 => f4075.step_dt(v_vcf_in, cutoff_hz, res_eff, dt_sub),
-            }
-
-            // Dedicated series 1-pole RC HPF -> CA3080 OTA VCA
-            let v_hpf = if patch.hpf_cutoff_hz > 16.5 {
-                hpf.step_dt(v_vcf_out, patch.hpf_cutoff_hz, dt_sub)
-            } else {
-                v_vcf_out
-            }
-            let v_vca = ota_vca_process(v_hpf, vca_cv)
-            out_sub[sub] = v_vca / NOMINAL_AUDIO_VOLTS
-        }
-
-        let y_raw = dc_out.process(rc.decimate_from(out_sub))
+        let y_raw = s.raw_sample(i.to_f64() * retake.instruments.INV_RATE < t.gate, 0.0)
         raw.set(i, y_raw, y_raw)
-
-        raw.trace("pitch", "Hz", i, f1_hz)
+        raw.trace("pitch", "Hz", i, s.pitch1_hz)
         if is_duo {
-            raw.trace("pitch_2", "Hz", i, f2_hz)
+            raw.trace("pitch_2", "Hz", i, s.pitch2_hz)
         }
-        raw.trace("cutoff", "Hz", i, cutoff_hz)
-        raw.trace("level", "", i, vca_cv * t.gain)
-        raw.trace("adsr", "", i, env_adsr)
+        raw.trace("cutoff", "Hz", i, s.cutoff_hz)
+        raw.trace("level", "", i, s.vca_cv * t.gain)
+        raw.trace("adsr", "", i, s.adsr.level)
         if patch.vcf_sh_amt != 0.0 || patch.vco1_sh_amt != 0.0 || patch.vco2_sh_amt != 0.0 {
-            raw.trace("sh", "", i, sh_val)
+            raw.trace("sh", "", i, s.sh_val)
         }
     }
 
     let solver_stats = match patch.filter_rev {
-        .Rev4023 => f4023.stats,
-        .Rev4035 => f4035.stats,
-        .Rev4075 => f4075.stats,
+        .Rev4023 => s.f4023.stats,
+        .Rev4035 => s.f4035.stats,
+        .Rev4075 => s.f4075.stats,
     }
 
-    let host_gain = patch.output_gain * t.gain
-    let (hosted, lim) = retake.instruments.circuit.host_stage(
-        raw, host_gain, patch.pan, 0.54, 0.68, profile.host_limit,
-    )
+    let (hosted, lim) = s.host.render(raw)
     hosted.traces = raw.traces.clone()
 
     retake.instruments.circuit.CircuitOutput {

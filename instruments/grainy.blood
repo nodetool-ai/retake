@@ -354,20 +354,32 @@ priv struct Grain {
     amp: f64 = 1.0,
 }
 
-priv fn render_with(
-    t: retake.engine.Trigger, p: Patch,
-    src_l: [f32], src_r: [f32], win_lut: [f64],
-) -> retake.engine.Sound {
-    let rel_sec = std.f64.clamp(p.env_release, 0.06, 2.5)
-    let out = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
-    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
-    let n_voices = pitches.len()
-    let norm = 1.0 / (n_voices.to_f64()).sqrt()
+/// One reusable 48 kHz STRATA voice. All 24 grains live in the voice. The
+/// caller prepares one shared GrainyBank before starting the audio callback.
+pub struct Live {
+    patch: Patch,
+    src_idx: u64, win_idx: u64,
+    drv: f64, inv_tanh_drv: f64,
+    grain_phase_inc: f64, trig_rate: f64, grain_norm: f64,
+    att_sec: f64, dec_coeff: f64, rel_coeff: f64, q: f64, sub_mult: f64,
 
+    rng: retake.engine.Rng = retake.engine.Rng { state: 0 },
+    note_hz: f64 = 0.0, pitch_ratio: f64 = 1.0,
+    velocity: f64 = 0.0, norm: f64 = 1.0,
+    grains: [Grain; 24] = [Grain {}; 24],
+    trig_accum: f64 = 1.0, scan_pos: f64 = 0.0, sub_phase: f64 = 0.0,
+    svf_l: retake.engine.Svf = retake.engine.Svf {},
+    svf_r: retake.engine.Svf = retake.engine.Svf {},
+    adaa_l: retake.instruments.AdaaTanh = retake.instruments.AdaaTanh {},
+    adaa_r: retake.instruments.AdaaTanh = retake.instruments.AdaaTanh {},
+    env_val: f64 = 0.0, env_stage: i64 = 0,
+    cut_hz: f64 = 0.0, active_cnt: u64 = 0,
+}
+
+pub fn Live.new(p: Patch) -> Live {
+    let rel_sec = std.f64.clamp(p.env_release, 0.06, 2.5)
     let drv = 1.0 + p.filter_drive * 2.2
     let inv_tanh_drv = 1.0 / drv.tanh()
-    let src_len_f = src_l.len().to_f64()
-    let root_hz = 261.625565
     let grain_samples = std.f64.clamp(p.grain_size_ms * 0.001 * retake.instruments.RATE, 512.0, 28800.0)
     let grain_phase_inc = 1.0 / grain_samples
     let trig_rate = std.f64.clamp(p.density, 2.0, 48.0) * retake.instruments.INV_RATE
@@ -379,136 +391,182 @@ priv fn render_with(
     let rel_coeff = (-4.8 * retake.instruments.INV_RATE / rel_sec).exp()
     let q = 0.707 + std.f64.clamp(p.filter_res, 0.0, 0.92) * 5.0
     let sub_mult = if p.sub_octave == 0 { 0.25 } else { 0.5 }
+    Live {
+        patch: p, src_idx: std.num.clamp(p.source_index, 0, 7).to_u64(), win_idx: window_slot(p.window_type),
+        drv, inv_tanh_drv, grain_phase_inc, trig_rate, grain_norm,
+        att_sec, dec_coeff, rel_coeff, q, sub_mult,
+    }
+}
+
+/// Starts or steals a single voice. Velocity has the same scale as Trigger.gain.
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    s.start_voice(hz, velocity, seed, 0, 1.0)
+}
+
+priv fn Live.start_voice(mut s: Live, hz: f64, velocity: f64, seed: u64, k: u64, norm: f64) {
+    s.rng = retake.engine.Rng.new(retake.instruments.mix_seed(seed, k + 1))
+    s.note_hz = hz * std.f64.exp2(s.patch.pitch_semi / 12.0)
+    s.pitch_ratio = std.f64.clamp(s.note_hz / 261.625565, 0.125, 4.0)
+    s.velocity = velocity
+    s.norm = norm
+    for j in 0..24u64 { s.grains[j].active = false }
+    s.trig_accum = 1.0 // Spawn first grain immediately on onset
+    s.scan_pos = std.f64.clamp(s.patch.position, 0.0, 1.0)
+    s.sub_phase = 0.0
+    s.svf_l = retake.engine.Svf.new(s.patch.filter_cutoff, s.q)
+    s.svf_r = retake.engine.Svf.new(s.patch.filter_cutoff, s.q)
+    s.adaa_l = retake.instruments.AdaaTanh {}
+    s.adaa_r = retake.instruments.AdaaTanh {}
+    s.env_val = 0.0
+    s.env_stage = 0
+}
+
+/// Advance one frame. Age starts at zero, gate is the key-up time in seconds
+/// (a large value while held) and bend is -1..1 for +/- two semitones.
+/// Missing textures or windows produce silence without synthesizing a bank.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64, bank: GrainyBank) -> (f32, f32) {
+    if s.src_idx < bank.sources.len() && s.win_idx < bank.windows.len() {
+        if bank.sources[s.src_idx] is .Some(src) && bank.windows[s.win_idx] is .Some(win) {
+            let ratio = if bend == 0.0 { 1.0 } else { std.f64.exp2(std.f64.clamp(bend, -1.0, 1.0) / 6.0) }
+            return s.step(age, gate, ratio, src.left.view_of(), src.right.view_of(), win.view_of())
+        }
+    }
+    (0.0f32, 0.0f32)
+}
+
+priv fn Live.step(
+    mut s: Live, i: u64, gate: f64, bend_ratio: f64,
+    src_l: [f32], src_r: [f32], win_lut: [f64],
+) -> (f32, f32) {
+    let time = i.to_f64() * retake.instruments.INV_RATE
+    let gate_open = time < gate
+
+    if !gate_open && s.env_stage < 3 { s.env_stage = 3 }
+    if s.env_stage == 0 {
+        s.env_val += retake.instruments.INV_RATE / s.att_sec
+        if s.env_val >= 1.0 { s.env_val = 1.0; s.env_stage = 1 }
+    } else if s.env_stage == 1 {
+        s.env_val = s.patch.env_sustain + (s.env_val - s.patch.env_sustain) * s.dec_coeff
+    } else {
+        s.env_val *= s.rel_coeff
+    }
+
+    // Advance scan position through the procedural texture buffer
+    s.scan_pos = retake.instruments.wrap_phase(s.scan_pos + s.patch.scan_speed * 0.25 * retake.instruments.INV_RATE)
+
+    // Spawn new grains according to density
+    s.trig_accum += s.trig_rate
+    if s.trig_accum >= 1.0 {
+        s.trig_accum -= 1.0
+        // Find free grain slot or steal oldest
+        let slot: u64 = 0
+        let best_phase: f64 = -1.0
+        for g_i in 0..24u64 {
+            if !s.grains[g_i].active {
+                slot = g_i
+                break
+            }
+            if s.grains[g_i].phase > best_phase {
+                best_phase = s.grains[g_i].phase
+                slot = g_i
+            }
+        }
+        let jitter_pos = (s.rng.unit() - 0.5) * s.patch.pos_spray
+        let start_norm = retake.instruments.wrap_phase(s.scan_pos + jitter_pos)
+        let rev = s.rng.unit() < s.patch.reverse_prob
+        let halo_semi = if s.rng.unit() < s.patch.harmonic_halo * 0.45 {
+            if s.rng.unit() < 0.65 { 12.0 } else { 7.0 }
+        } else {
+            0.0
+        }
+        let spray_semi = (s.rng.unit() * 2.0 - 1.0) * s.patch.pitch_spray
+        let g_ratio = s.pitch_ratio * std.f64.exp2((halo_semi + spray_semi) / 12.0)
+        let pan = (s.rng.unit() * 2.0 - 1.0) * s.patch.stereo_spread
+        let ang = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
+        s.grains[slot] = Grain {
+            active: true,
+            src_pos: start_norm * src_l.len().to_f64(),
+            src_inc: if rev { -g_ratio } else { g_ratio },
+            phase: 0.0,
+            phase_inc: s.grain_phase_inc,
+            pan_l: ang.cos() * 1.41421356,
+            pan_r: ang.sin() * 1.41421356,
+            amp: if halo_semi > 0.0 { 0.68 } else { 1.0 },
+        }
+    }
+
+    let sum_l: f64 = 0.0
+    let sum_r: f64 = 0.0
+    s.active_cnt = 0
+    for g_i in 0..24u64 {
+        if !s.grains[g_i].active { continue }
+        s.active_cnt += 1
+        let win = lookup_window(win_lut, s.grains[g_i].phase)
+        let s_l = read_sample_hermite(src_l, s.grains[g_i].src_pos)
+        let s_r = read_sample_hermite(src_r, s.grains[g_i].src_pos)
+        let g_amp = win * s.grains[g_i].amp
+        sum_l += s_l * g_amp * s.grains[g_i].pan_l
+        sum_r += s_r * g_amp * s.grains[g_i].pan_r
+
+        s.grains[g_i].src_pos += s.grains[g_i].src_inc * bend_ratio
+        s.grains[g_i].phase += s.grains[g_i].phase_inc
+        if s.grains[g_i].phase >= 1.0 { s.grains[g_i].active = false }
+    }
+
+    // Optional warm sub-oscillator
+    s.sub_phase = retake.instruments.wrap_phase(s.sub_phase + s.note_hz * bend_ratio * s.sub_mult * retake.instruments.INV_RATE)
+    let sub = (retake.instruments.TAU * s.sub_phase).sin() * s.patch.sub_level * 0.45
+
+    let dry_l = sum_l * s.grain_norm + sub
+    let dry_r = sum_r * s.grain_norm + sub
+    let in_l = if s.patch.filter_drive > 0.01 { s.adaa_l.process(dry_l * s.drv) * s.inv_tanh_drv } else { dry_l }
+    let in_r = if s.patch.filter_drive > 0.01 { s.adaa_r.process(dry_r * s.drv) * s.inv_tanh_drv } else { dry_r }
+
+    s.cut_hz = std.f64.clamp(s.patch.filter_cutoff * std.f64.exp2(s.env_val * s.patch.filter_env_amt * 3.0), 40.0, 18000.0)
+    if i % 16 == 0 {
+        s.svf_l.set(s.cut_hz, s.q)
+        s.svf_r.set(s.cut_hz, s.q)
+    }
+    let bl = s.svf_l.run(in_l)
+    let br = s.svf_r.run(in_r)
+    let fl = if s.patch.filter_mode == 1 { bl.band } else if s.patch.filter_mode == 2 { bl.high } else { bl.low }
+    let fr = if s.patch.filter_mode == 1 { br.band } else if s.patch.filter_mode == 2 { br.high } else { br.low }
+
+    let g_out = s.env_val * s.norm * s.patch.output_gain * s.velocity
+    let yl = retake.instruments.soft_knee_limit(fl * g_out, 0.44, 0.60)
+    let yr = retake.instruments.soft_knee_limit(fr * g_out, 0.44, 0.60)
+    (yl.to_f32(), yr.to_f32())
+}
+
+priv fn render_with(
+    t: retake.engine.Trigger, p: Patch,
+    src_l: [f32], src_r: [f32], win_lut: [f64],
+) -> retake.engine.Sound {
+    let rel_sec = std.f64.clamp(p.env_release, 0.06, 2.5)
+    let out = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_voices = pitches.len()
+    let norm = 1.0 / (n_voices.to_f64()).sqrt()
+
     let n_frames = out.frames()
-
+    let voice = Live.new(p)
     for k in 0..n_voices {
-        let rng = retake.engine.Rng.new(retake.instruments.mix_seed(t.seed, k + 1))
-        let note_hz = pitches[k] * std.f64.exp2(p.pitch_semi / 12.0)
-        let pitch_ratio = std.f64.clamp(note_hz / root_hz, 0.125, 4.0)
-
-        let grains: [Grain; 24] = [Grain {}; 24]
-        let trig_accum: f64 = 1.0 // Spawn first grain immediately on onset
-        let scan_pos = std.f64.clamp(p.position, 0.0, 1.0)
-        let sub_phase: f64 = 0.0
-        let svf_l = retake.engine.Svf.new(p.filter_cutoff, q)
-        let svf_r = retake.engine.Svf.new(p.filter_cutoff, q)
-        let adaa_l = retake.instruments.AdaaTanh {}
-        let adaa_r = retake.instruments.AdaaTanh {}
-
-        let env_val: f64 = 0.0
-        let env_stage: i64 = 0
-
+        voice.start_voice(pitches[k], t.gain, t.seed, k, norm)
         for i in 0..n_frames {
-            let s = i.to_f64() * retake.instruments.INV_RATE
-            let gate_open = s < t.gate
-
-            if !gate_open && env_stage < 3 { env_stage = 3 }
-            if env_stage == 0 {
-                env_val += retake.instruments.INV_RATE / att_sec
-                if env_val >= 1.0 { env_val = 1.0; env_stage = 1 }
-            } else if env_stage == 1 {
-                env_val = p.env_sustain + (env_val - p.env_sustain) * dec_coeff
-            } else {
-                env_val *= rel_coeff
-            }
-
-            // Advance scan position through the procedural texture buffer
-            scan_pos = retake.instruments.wrap_phase(scan_pos + p.scan_speed * 0.25 * retake.instruments.INV_RATE)
-
-            // Spawn new grains according to density
-            trig_accum += trig_rate
-            if trig_accum >= 1.0 {
-                trig_accum -= 1.0
-                // Find free grain slot or steal oldest
-                let slot: u64 = 0
-                let best_phase: f64 = -1.0
-                for g_i in 0..24u64 {
-                    if !grains[g_i].active {
-                        slot = g_i
-                        break
-                    }
-                    if grains[g_i].phase > best_phase {
-                        best_phase = grains[g_i].phase
-                        slot = g_i
-                    }
-                }
-                let jitter_pos = (rng.unit() - 0.5) * p.pos_spray
-                let start_norm = retake.instruments.wrap_phase(scan_pos + jitter_pos)
-                let rev = rng.unit() < p.reverse_prob
-                let halo_semi = if rng.unit() < p.harmonic_halo * 0.45 {
-                    if rng.unit() < 0.65 { 12.0 } else { 7.0 }
-                } else {
-                    0.0
-                }
-                let spray_semi = (rng.unit() * 2.0 - 1.0) * p.pitch_spray
-                let g_ratio = pitch_ratio * std.f64.exp2((halo_semi + spray_semi) / 12.0)
-                let pan = (rng.unit() * 2.0 - 1.0) * p.stereo_spread
-                let ang = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
-                grains[slot] = Grain {
-                    active: true,
-                    src_pos: start_norm * src_len_f,
-                    src_inc: if rev { -g_ratio } else { g_ratio },
-                    phase: 0.0,
-                    phase_inc: grain_phase_inc,
-                    pan_l: ang.cos() * 1.41421356,
-                    pan_r: ang.sin() * 1.41421356,
-                    amp: if halo_semi > 0.0 { 0.68 } else { 1.0 },
-                }
-            }
-
-            let sum_l: f64 = 0.0
-            let sum_r: f64 = 0.0
-            let active_cnt: u64 = 0
-            for g_i in 0..24u64 {
-                if !grains[g_i].active { continue }
-                active_cnt += 1
-                let win = lookup_window(win_lut, grains[g_i].phase)
-                let s_l = read_sample_hermite(src_l, grains[g_i].src_pos)
-                let s_r = read_sample_hermite(src_r, grains[g_i].src_pos)
-                let g_amp = win * grains[g_i].amp
-                sum_l += s_l * g_amp * grains[g_i].pan_l
-                sum_r += s_r * g_amp * grains[g_i].pan_r
-
-                grains[g_i].src_pos += grains[g_i].src_inc
-                grains[g_i].phase += grains[g_i].phase_inc
-                if grains[g_i].phase >= 1.0 { grains[g_i].active = false }
-            }
-
-            // Optional warm sub-oscillator
-            sub_phase = retake.instruments.wrap_phase(sub_phase + note_hz * sub_mult * retake.instruments.INV_RATE)
-            let sub = (retake.instruments.TAU * sub_phase).sin() * p.sub_level * 0.45
-
-            let dry_l = sum_l * grain_norm + sub
-            let dry_r = sum_r * grain_norm + sub
-            let in_l = if p.filter_drive > 0.01 { adaa_l.process(dry_l * drv) * inv_tanh_drv } else { dry_l }
-            let in_r = if p.filter_drive > 0.01 { adaa_r.process(dry_r * drv) * inv_tanh_drv } else { dry_r }
-
-            let cut_hz = std.f64.clamp(p.filter_cutoff * std.f64.exp2(env_val * p.filter_env_amt * 3.0), 40.0, 18000.0)
-            if i % 16 == 0 {
-                svf_l.set(cut_hz, q)
-                svf_r.set(cut_hz, q)
-            }
-            let bl = svf_l.run(in_l)
-            let br = svf_r.run(in_r)
-            let fl = if p.filter_mode == 1 { bl.band } else if p.filter_mode == 2 { bl.high } else { bl.low }
-            let fr = if p.filter_mode == 1 { br.band } else if p.filter_mode == 2 { br.high } else { br.low }
-
-            let g_out = env_val * norm * p.output_gain * t.gain
-            let yl = retake.instruments.soft_knee_limit(fl * g_out, 0.44, 0.60)
-            let yr = retake.instruments.soft_knee_limit(fr * g_out, 0.44, 0.60)
+            let (yl, yr) = voice.step(i, t.gate, 1.0, src_l, src_r, win_lut)
             let idx = i * 2
-            out.samples[idx] = out.samples[idx] + yl.to_f32()
-            out.samples[idx + 1] = out.samples[idx + 1] + yr.to_f32()
+            out.samples[idx] = out.samples[idx] + yl
+            out.samples[idx + 1] = out.samples[idx + 1] + yr
 
             if n_voices == 1 {
-                out.trace("pitch", "Hz", i, note_hz)
+                out.trace("pitch", "Hz", i, voice.note_hz)
             } else {
-                out.trace_note(k, "pitch", "Hz", i, note_hz)
+                out.trace_note(k, "pitch", "Hz", i, voice.note_hz)
             }
             if k == 0 {
-                out.trace("level", "", i, env_val * t.gain)
-                out.trace("cutoff", "Hz", i, cut_hz)
-                out.trace("grains", "", i, active_cnt.to_f64())
+                out.trace("level", "", i, voice.env_val * t.gain)
+                out.trace("cutoff", "Hz", i, voice.cut_hz)
+                out.trace("grains", "", i, voice.active_cnt.to_f64())
             }
         }
     }

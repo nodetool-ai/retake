@@ -1,0 +1,66 @@
+namespace retake.instruments.tropical
+
+/// Keep every key, velocity and round-robin zone for each requested donor.
+/// Synths use no bank. A hybrid and its fallback share the same files.
+fn required_samples(sounds: [str]) -> Vec<str> {
+    let names: Vec<str> = []
+    for id in sounds {
+        if !id.starts_with("rt_th_") && !id.starts_with("rt_hy_th_") { continue }
+        if id.starts_with("rt_hy_") && retake.instruments.design.patch(id).is_none() { continue }
+        let keys = retake.engine.study_zone_keys(retake.engine.design_source(id))
+        for key in move keys {
+            if !names.contains(key) { names.push(move key) }
+        }
+    }
+    names
+}
+
+/// Render and prepare binaries both live in build/work/<song>/.
+pub fn load(sounds: [str]) -> Option<retake.instruments.sampler.Bank> needs { std.sys.Fs, std.sys.Process } fails { retake.song.SongError } {
+    let names = required_samples(sounds)
+    if names.is_empty() { return .None }
+    let path = try { std.sys.Process.self_path()? } catch {
+        _ => { fail retake.song.problem("assets/suno", "", "cannot locate the Tropical House bank") }
+    }
+    let root = path.clone()
+    for _ in 0..4 { root = retake.song.parent_folder(root, std.path.host_flavor()) }
+    let dir = std.path.join(root, "assets/suno/presets/03_tropical_house_116")
+    let bank = retake.instruments.sampler.Bank.new()
+    for name in names {
+        let sample = retake.instruments.sampler.load(retake.engine.study_zone_path(dir, name))?
+        bank.insert(name, move sample)
+    }
+    .Some(move bank)
+}
+
+pub fn play(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> retake.engine.Sound {
+    if t.sound == "rt_th_tide_kick" { return strike(t, bank, "kick") }
+    if t.sound == "rt_th_cay_snap" { return strike(t, bank, "snap") }
+    if t.sound == "rt_th_shell_hat" { return strike(t, bank, "hat") }
+    if t.sound == "rt_th_palm_shaker" { return strike(t, bank, "shaker") }
+    if t.sound == "rt_th_lagoon_bass" {
+        // Quiet notes swell under the kick. Other notes start immediately.
+        if t.gain < 0.6 { return voice(t, bank, [36, 38, 40], "s", 2.0) }
+        return voice(t, bank, [36, 38, 40], "b", 1.0)
+    }
+    if t.sound == "rt_th_coral_pluck" { return voice(t, bank, [69, 71, 74, 76, 78, 79, 81], "p", 1.0) }
+    if t.sound == "rt_th_atoll_chords" { return stab(t, bank) }
+    retake.engine.Sound.new(0.0)
+}
+
+priv fn strike(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, id: str) -> retake.engine.Sound {
+    retake.instruments.breakbeat.strike(t, bank, id, 1.0) ?? retake.engine.Sound.new(0.0)
+}
+
+priv fn voice(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank, roots: [u64], prefix: str, trim: f64) -> retake.engine.Sound {
+    retake.instruments.study_voice.play(t, bank, roots, prefix, [], trim)
+}
+
+/// The Atoll samples contain the whole native chord, including its release.
+priv fn stab(t: retake.engine.Trigger, bank: retake.instruments.sampler.Bank) -> retake.engine.Sound {
+    let key = retake.instruments.hz_to_midi(t.frequency(retake.instruments.midi_to_hz(48.0)))
+    let root: f64 = if key < 49.0 { 48.0 } else if key < 51.0 { 50.0 } else { 52.0 }
+    retake.instruments.sampler.play_bank(t, bank, "c${root.to_u64()}", retake.instruments.sampler.Patch {
+        root_hz: retake.instruments.midi_to_hz(root), attack: 0.0015, release: 0.072, output_gain: 1.0,
+    })
+}

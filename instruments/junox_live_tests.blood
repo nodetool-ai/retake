@@ -1,0 +1,60 @@
+namespace retake.instruments.junox_live_tests
+
+priv fn compare_live(p: retake.instruments.junox.Patch) {
+    let t = retake.engine.Trigger {
+        sound: "rt_juno_pad", gate: 0.125, hz: [329.627557], from_hz: 0.0,
+        gain: 0.76, seed: 7821, beat: 0.5, vowel: "",
+    }
+    let reference = retake.instruments.junox.play(t, p)
+    let live = retake.instruments.junox.Live.new(p)
+    // Steal a sounding voice so oscillator, filters and delays all need resetting.
+    live.start(110.0, 0.92, 459)
+    for i in 0..4096u64 { let _ = live.tick(i, 1.0e6, -0.5) }
+    live.start(t.hz[0], t.gain, t.seed)
+    let peak = 0.0
+    for i in 0..reference.frames() {
+        let gate = if i < 6000 { 1.0e6 } else { t.gate }
+        let frame = live.tick(i, gate, 0.0)
+        assert frame.0 == reference.samples[2 * i]
+        assert frame.1 == reference.samples[2 * i + 1]
+        peak = std.f64.max(peak, frame.0.to_f64().abs())
+    }
+    assert peak > 0.001
+}
+
+test "junox live retrigger matches play for every built-in preset" {
+    compare_live(retake.instruments.junox.warm_strings())
+    compare_live(retake.instruments.junox.dreamy_pad())
+    compare_live(retake.instruments.junox.sub_bass())
+    compare_live(retake.instruments.junox.synthwave_pluck())
+}
+
+test "junox live holds, bends and releases cleanly" {
+    let p = retake.instruments.junox.dreamy_pad()
+    let live = retake.instruments.junox.Live.new(p)
+    let straight = retake.instruments.junox.Live.new(p)
+    live.start(220.0, 0.84, 572)
+    straight.start(220.0, 0.84, 572)
+    let held = 0.0
+    let changed = 0.0
+    let tail = 0.0
+    for i in 0..81600u64 {
+        let gate = if i < 48000 { 1.0e6 } else { 1.0 }
+        let bend = if i < 36000 { 0.0 } else if i < 42000 { 1.0 } else { -1.0 }
+        let frame = live.tick(i, gate, bend)
+        let x = frame.0.to_f64()
+        let y = frame.1.to_f64()
+        assert x.is_finite() && y.is_finite()
+        if i < 48000 {
+            let ref = straight.tick(i, gate, 0.0)
+            if i >= 42000 {
+                held = std.f64.max(held, x.abs())
+                changed = std.f64.max(changed, (x - ref.0.to_f64()).abs())
+            }
+        }
+        if i >= 81504 { tail = std.f64.max(tail, x.abs() + y.abs()) }
+    }
+    assert held > 0.001
+    assert changed > 0.001
+    assert tail < 0.0001
+}

@@ -101,31 +101,62 @@ pub fn backbeat(t: retake.engine.Trigger, p: Backbeat) -> retake.engine.Sound {
     out
 }
 
+const BASS_TAIL_SECONDS: f64 = 0.14
+
+pub fn tail_frames() -> u64 {
+    (BASS_TAIL_SECONDS * retake.instruments.RATE).round().to_u64()
+}
+
+/// One pitched 808 bass voice. The initial pitch drop is independent of MIDI bend.
+pub struct Live {
+    target: f64, hz: f64, glide: f64, sweep: f64, drop: f64,
+    env: f64 = 1.0, fall: f64, release: f64, phase: f64 = 0.0,
+    vel: f64, gain: f64, pitch_hz: f64 = 0.0, level: f64 = 0.0,
+}
+
+priv fn Live.voice(hz: f64, from_hz: f64, gain: f64) -> Live {
+    let target = std.f64.clamp(hz, 16.0, 8000.0)
+    Live {
+        target, hz: if from_hz > 0.0 { std.f64.clamp(from_hz, 16.0, 8000.0) } else { target },
+        glide: decay(0.035), sweep: if from_hz > 0.0 { 0.0 } else { 0.56 },
+        drop: decay(0.012), fall: decay(0.92), release: decay(0.018),
+        vel: std.f64.clamp(gain, 0.0, 1.0), gain,
+    }
+}
+
+pub fn Live.new() -> Live {
+    Live.voice(55.0, 0.0, 0.0)
+}
+
+/// The 808 always starts at zero phase, independent of the host's seed.
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    s = Live.voice(hz, 0.0, velocity)
+}
+
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    let sec = age.to_f64() * retake.instruments.INV_RATE
+    let ratio = if bend == 0.0 { 1.0 } else { std.f64.exp2(bend / 6.0) }
+    s.pitch_hz = s.hz * (1.0 + s.sweep) * ratio
+    s.phase += std.f64.TAU * s.pitch_hz * retake.instruments.INV_RATE
+    let amp = std.f64.min(1.0, sec * 650.0) * s.env
+    let tone = s.phase.sin() + 0.17 * s.env * (2.0 * s.phase).sin()
+    let x = output(0.39 * retake.instruments.fast_tanh((1.1 + s.vel) * tone * amp), s.gain)
+    s.level = amp * s.vel
+    s.env *= if sec < gate { s.fall } else { s.release }
+    s.sweep *= s.drop
+    s.hz = s.target + (s.hz - s.target) * s.glide
+    (x.to_f32(), x.to_f32())
+}
+
 pub fn bass808(t: retake.engine.Trigger) -> retake.engine.Sound {
-    let out = retake.engine.Sound.new_capped(t.gate + 0.14, t.max_frames)
-    let target = std.f64.clamp(if t.hz.is_empty() { 55.0 } else { t.hz[0] }, 16.0, 8000.0)
-    let hz = if t.from_hz > 0.0 { std.f64.clamp(t.from_hz, 16.0, 8000.0) } else { target }
-    let glide = decay(0.035)
-    let bend = if t.from_hz > 0.0 { 0.0 } else { 0.56 }
-    let drop = decay(0.012)
-    let env: f64 = 1.0
-    let fall = decay(0.92)
-    let release = decay(0.018)
-    let phase: f64 = 0.0
-    let vel = std.f64.clamp(t.gain, 0.0, 1.0)
+    let out = retake.engine.Sound.new_capped(t.gate + BASS_TAIL_SECONDS, t.max_frames)
+    let v = Live.voice(t.frequency(55.0), t.from_hz, t.gain)
     for i in 0..out.frames() {
-        let sec = i.to_f64() * retake.instruments.INV_RATE
-        let freq = hz * (1.0 + bend)
-        phase += std.f64.TAU * freq * retake.instruments.INV_RATE
-        let amp = std.f64.min(1.0, sec * 650.0) * env
-        let tone = phase.sin() + 0.17 * env * (2.0 * phase).sin()
-        let x = output(0.39 * retake.instruments.fast_tanh((1.1 + vel) * tone * amp), t.gain)
-        out.set(i, x, x)
-        out.trace("pitch", "Hz", i, freq)
-        out.trace("level", "", i, amp * vel)
-        env *= if sec < t.gate { fall } else { release }
-        bend *= drop
-        hz = target + (hz - target) * glide
+        let (l, r) = v.tick(i, t.gate, 0.0)
+        out.samples[2*i] = l
+        out.samples[2*i + 1] = r
+        out.trace("pitch", "Hz", i, v.pitch_hz)
+        out.trace("level", "", i, v.level)
     }
     out
 }

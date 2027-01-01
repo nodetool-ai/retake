@@ -466,20 +466,38 @@ priv fn MoogContour.tick(mut c: MoogContour, gate_open: bool) -> f64 {
     std.f64.clamp(c.value, 0.0, 1.0)
 }
 
-/// Renders one note (or chord) through the MOOGX D engine.
-pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
-    let rel_sec = if p.decay_switch { std.f64.min(std.f64.max(p.a_env_decay, 0.02), 2.5) } else { 0.02 }
-    let out = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
-    let pitches = retake.instruments.trigger_pitches(t, 110.0)
-    let n_voices = pitches.len()
-    let norm = 1.0 / (n_voices.to_f64()).sqrt()
+priv fn release_seconds(p: Patch) -> f64 {
+    if p.decay_switch { std.f64.min(std.f64.max(p.a_env_decay, 0.02), 2.5) } else { 0.02 }
+}
 
+/// Frames to render after note-off, including the same 20 ms margin as play.
+pub fn tail_frames(p: Patch) -> u64 {
+    ((release_seconds(p) + 0.02) * retake.instruments.RATE).round().to_u64()
+}
+
+/// One 48 kHz voice. All oscillator, filter and envelope state lives inline.
+pub struct Live {
+    patch: Patch, gain: f64, norm: f64,
+    target_midi: f64, cur_midi: f64, glide_coeff: f64,
+    base_log2_cut: f64, kbd_track: f64, bass_comp: f64,
+    lfo_freq: f64, lfo_phase: f64 = 0.0,
+    osc1: MoogVco, osc2: MoogVco, osc3: MoogVco, noise: MoogNoise,
+    ladder: MoogLadder, f_env: MoogContour, a_env: MoogContour,
+    dc_mix: retake.instruments.DcBlocker, dc_fb: retake.instruments.DcBlocker,
+    adaa_cp3: retake.instruments.AdaaTanh, adaa_fb: retake.instruments.AdaaTanh,
+    adaa_vca: retake.instruments.AdaaTanh, cp3_z0: f64,
+    fb_lp_coeff: f64, fb_lp: f64 = 0.0, last_vca: f64 = 0.0,
+    // Last frame's trace values for the song renderer.
+    pitch_hz: f64 = 0.0, cutoff_hz: f64 = 0.0, level: f64 = 0.0,
+}
+
+priv fn Live.voice(p: Patch, hz: f64, gain: f64, seed: u64, k: u64, from_hz: f64, norm: f64) -> Live {
     let base_log2_cut = std.f64.log2(std.f64.clamp(p.filter_cutoff, 20.0, 20000.0))
     let kbd_track = (if p.filter_kbd1 { 1.0 / 3.0 } else { 0.0 }) + (if p.filter_kbd2 { 2.0 / 3.0 } else { 0.0 })
     let bass_comp = if p.filter_bass_comp { 0.32 } else { 0.0 }
     let glide_sec = if p.glide_on && p.glide_time > 0.001 {
         0.004 * std.f64.pow(450.0, p.glide_time)
-    } else if t.from_hz > 0.0 {
+    } else if from_hz > 0.0 {
         0.08
     } else {
         0.0005
@@ -488,101 +506,133 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
     let lfo_freq = std.f64.clamp(p.lfo_rate, 0.1, 25.0)
     let fb_lp_coeff = 1.0 - (-retake.instruments.TAU * 10500.0 * retake.instruments.INV_RATE).exp()
 
-    let from_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { 0.0 }
+    let from_midi = if from_hz > 0.0 { retake.instruments.hz_to_midi(from_hz) } else { 0.0 }
+
+    let target_midi = retake.instruments.hz_to_midi(hz)
+    let cur_midi = if k == 0 && from_hz > 0.0 { from_midi } else { target_midi }
+    let osc1 = MoogVco.new(false, 0.0)
+    let osc2 = MoogVco.new(false, 0.17)
+    let osc3 = MoogVco.new(true, 0.31)
+    let noise = MoogNoise.new(retake.instruments.mix_seed(seed, k * 2 + 1))
+    let ladder = MoogLadder.new(retake.instruments.mix_seed(seed, k * 2 + 2))
+    let f_env = MoogContour.new(p.f_env_attack, p.f_env_decay, p.f_env_sustain, p.decay_switch)
+    let a_env = MoogContour.new(p.a_env_attack, p.a_env_decay, p.a_env_sustain, p.decay_switch)
+    let dc_mix = retake.instruments.DcBlocker.new(10.0)
+    let dc_fb = retake.instruments.DcBlocker.new(18.0)
+    let adaa_cp3 = retake.instruments.AdaaTanh {}
+    let adaa_fb = retake.instruments.AdaaTanh {}
+    let adaa_vca = retake.instruments.AdaaTanh {}
+    let cp3_bias: f64 = 1.06 * 0.11
+    let cp3_z0 = cp3_bias.tanh()
+    Live {
+        patch: p, gain, norm, target_midi, cur_midi, glide_coeff,
+        base_log2_cut, kbd_track, bass_comp, lfo_freq, osc1, osc2, osc3,
+        noise, ladder, f_env, a_env, dc_mix, dc_fb,
+        adaa_cp3, adaa_fb, adaa_vca, cp3_z0, fb_lp_coeff,
+    }
+}
+
+pub fn Live.new(p: Patch) -> Live {
+    Live.voice(p, 440.0, 0.0, 0, 0, 0.0, 1.0)
+}
+
+/// Restart as a single note, resetting the same state as a fresh render.
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    s = Live.voice(s.patch, hz, velocity, seed, 0, 0.0, 1.0)
+}
+
+/// Use a large gate while held, then the release time in seconds since note-on.
+/// Apply ±2 semitones of bend after glide so it never changes the glide target.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    let p = s.patch
+    let gate_open = age.to_f64() * retake.instruments.INV_RATE < gate
+    s.cur_midi += s.glide_coeff * (s.target_midi - s.cur_midi)
+    let cur_midi = s.cur_midi + 2.0 * bend
+    let base_hz = retake.instruments.midi_to_hz(cur_midi)
+
+    s.lfo_phase = retake.instruments.wrap_phase(s.lfo_phase + s.lfo_freq * retake.instruments.INV_RATE)
+    let lfo_tri = if s.lfo_phase < 0.5 { 4.0 * s.lfo_phase - 1.0 } else { 3.0 - 4.0 * s.lfo_phase }
+    let n_samp = s.noise.tick(p.noise_pink)
+
+    // Osc 3 frequency (supports free-running LO LFO or keyboard-tracked audio rate)
+    let f3 = if !p.osc3_kbd_ctrl {
+        if p.osc3_range == 0 {
+            2.0 * std.f64.pow(11.0, p.osc3_freq / 7.0)
+        } else {
+            220.0 * range_mult(p.osc3_range) * std.f64.exp2(p.osc3_freq / 12.0)
+        }
+    } else {
+        base_hz * range_mult(p.osc3_range) * std.f64.exp2(p.osc3_freq / 12.0)
+    }
+    let s3 = s.osc3.tick(std.f64.clamp(f3, 0.05, 22000.0), p.osc3_wave)
+
+    let alt_mod = if p.mod_alt_noise { n_samp } else { lfo_tri }
+    let mod_src = s3 * (1.0 - p.mod_mix) + alt_mod * p.mod_mix
+    let mod_depth = std.f64.clamp(p.mod_wheel, 0.0, 1.0)
+    let osc_mod_semi = if p.osc_mod_on { mod_src * mod_depth * 3.5 } else { 0.0 }
+
+    let f1 = std.f64.clamp(base_hz * range_mult(p.osc1_range) * std.f64.exp2(osc_mod_semi / 12.0), 4.0, 22000.0)
+    let f2 = std.f64.clamp(base_hz * range_mult(p.osc2_range) * std.f64.exp2((p.osc2_freq + osc_mod_semi) / 12.0), 4.0, 22000.0)
+    let s1 = s.osc1.tick(f1, p.osc1_wave)
+    let s2 = s.osc2.tick(f2, p.osc2_wave)
+
+    // CP3 Mixer + Post-VCA Overload Feedback
+    let sum: f64 = 0.0
+    if p.mix_osc1_on { sum += s1 * mixer_taper(p.mix_osc1_vol) }
+    if p.mix_osc2_on { sum += s2 * mixer_taper(p.mix_osc2_vol) }
+    if p.mix_osc3_on { sum += s3 * mixer_taper(p.mix_osc3_vol) }
+    if p.mix_noise_on { sum += n_samp * mixer_taper(p.mix_noise_vol) * 0.85 }
+    if p.mix_overload_on && p.mix_overload_vol > 0.001 {
+        let fb_clean = s.dc_fb.process(s.last_vca)
+        s.fb_lp = retake.instruments.flush_denormal(s.fb_lp + s.fb_lp_coeff * (fb_clean - s.fb_lp))
+        sum += s.adaa_fb.process(s.fb_lp * 1.65) * mixer_taper(p.mix_overload_vol) * 1.45
+    }
+    let cp3 = (s.adaa_cp3.process(1.06 * (sum * 0.58 + 0.11)) - s.cp3_z0) * 1.18
+    let mixed = s.dc_mix.process(cp3)
+
+    let fe = s.f_env.tick(gate_open)
+    let ae = s.a_env.tick(gate_open)
+
+    let kbd_oct = s.kbd_track * (cur_midi - 69.0) / 12.0
+    let env_oct = fe * p.filter_contour * 6.5
+    let fm_oct = if p.filter_mod_on { mod_src * mod_depth * 3.8 } else { 0.0 }
+    let cutoff_hz = std.f64.clamp(std.f64.exp2(s.base_log2_cut + kbd_oct + env_oct + fm_oct), 16.0, 20500.0)
+
+    let filtered = s.ladder.tick(mixed, cutoff_hz, p.filter_emphasis, s.bass_comp)
+    let vca = s.adaa_vca.process(filtered * ae * 1.15)
+    s.last_vca = vca
+
+    let y = retake.instruments.soft_knee_limit(vca * s.norm * p.output_gain * s.gain, 0.45, 0.62)
+    s.pitch_hz = f1
+    s.cutoff_hz = cutoff_hz
+    s.level = ae * s.gain
+    (y.to_f32(), y.to_f32())
+}
+
+/// Renders one note (or chord) through the MOOGX D engine.
+pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    let rel_sec = release_seconds(p)
+    let out = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
+    let pitches = retake.instruments.trigger_pitches(t, 110.0)
+    let n_voices = pitches.len()
+    let norm = 1.0 / (n_voices.to_f64()).sqrt()
     let n_frames = out.frames()
-
     for k in 0..n_voices {
-        let target_midi = retake.instruments.hz_to_midi(pitches[k])
-        let cur_midi = if k == 0 && t.from_hz > 0.0 { from_midi } else { target_midi }
-        let osc1 = MoogVco.new(false, 0.0)
-        let osc2 = MoogVco.new(false, 0.17)
-        let osc3 = MoogVco.new(true, 0.31)
-        let noise = MoogNoise.new(retake.instruments.mix_seed(t.seed, k * 2 + 1))
-        let ladder = MoogLadder.new(retake.instruments.mix_seed(t.seed, k * 2 + 2))
-        let f_env = MoogContour.new(p.f_env_attack, p.f_env_decay, p.f_env_sustain, p.decay_switch)
-        let a_env = MoogContour.new(p.a_env_attack, p.a_env_decay, p.a_env_sustain, p.decay_switch)
-        let dc_mix = retake.instruments.DcBlocker.new(10.0)
-        let dc_fb = retake.instruments.DcBlocker.new(18.0)
-        let adaa_cp3 = retake.instruments.AdaaTanh {}
-        let adaa_fb = retake.instruments.AdaaTanh {}
-        let adaa_vca = retake.instruments.AdaaTanh {}
-        let cp3_bias: f64 = 1.06 * 0.11
-        let cp3_z0 = cp3_bias.tanh()
-        let fb_lp: f64 = 0.0
-        let last_vca: f64 = 0.0
-        let lfo_phase: f64 = 0.0
-
+        let v = Live.voice(p, pitches[k], t.gain, t.seed, k, t.from_hz, norm)
         for i in 0..n_frames {
-            let s = i.to_f64() * retake.instruments.INV_RATE
-            let gate_open = s < t.gate
-            cur_midi += glide_coeff * (target_midi - cur_midi)
-            let base_hz = retake.instruments.midi_to_hz(cur_midi)
-
-            lfo_phase = retake.instruments.wrap_phase(lfo_phase + lfo_freq * retake.instruments.INV_RATE)
-            let lfo_tri = if lfo_phase < 0.5 { 4.0 * lfo_phase - 1.0 } else { 3.0 - 4.0 * lfo_phase }
-            let n_samp = noise.tick(p.noise_pink)
-
-            // Osc 3 frequency (supports free-running LO LFO or keyboard-tracked audio rate)
-            let f3 = if !p.osc3_kbd_ctrl {
-                if p.osc3_range == 0 {
-                    2.0 * std.f64.pow(11.0, p.osc3_freq / 7.0)
-                } else {
-                    220.0 * range_mult(p.osc3_range) * std.f64.exp2(p.osc3_freq / 12.0)
-                }
-            } else {
-                base_hz * range_mult(p.osc3_range) * std.f64.exp2(p.osc3_freq / 12.0)
-            }
-            let s3 = osc3.tick(std.f64.clamp(f3, 0.05, 22000.0), p.osc3_wave)
-
-            let alt_mod = if p.mod_alt_noise { n_samp } else { lfo_tri }
-            let mod_src = s3 * (1.0 - p.mod_mix) + alt_mod * p.mod_mix
-            let mod_depth = std.f64.clamp(p.mod_wheel, 0.0, 1.0)
-            let osc_mod_semi = if p.osc_mod_on { mod_src * mod_depth * 3.5 } else { 0.0 }
-
-            let f1 = std.f64.clamp(base_hz * range_mult(p.osc1_range) * std.f64.exp2(osc_mod_semi / 12.0), 4.0, 22000.0)
-            let f2 = std.f64.clamp(base_hz * range_mult(p.osc2_range) * std.f64.exp2((p.osc2_freq + osc_mod_semi) / 12.0), 4.0, 22000.0)
-            let s1 = osc1.tick(f1, p.osc1_wave)
-            let s2 = osc2.tick(f2, p.osc2_wave)
-
-            // CP3 Mixer + Post-VCA Overload Feedback
-            let sum: f64 = 0.0
-            if p.mix_osc1_on { sum += s1 * mixer_taper(p.mix_osc1_vol) }
-            if p.mix_osc2_on { sum += s2 * mixer_taper(p.mix_osc2_vol) }
-            if p.mix_osc3_on { sum += s3 * mixer_taper(p.mix_osc3_vol) }
-            if p.mix_noise_on { sum += n_samp * mixer_taper(p.mix_noise_vol) * 0.85 }
-            if p.mix_overload_on && p.mix_overload_vol > 0.001 {
-                let fb_clean = dc_fb.process(last_vca)
-                fb_lp = retake.instruments.flush_denormal(fb_lp + fb_lp_coeff * (fb_clean - fb_lp))
-                sum += adaa_fb.process(fb_lp * 1.65) * mixer_taper(p.mix_overload_vol) * 1.45
-            }
-            let cp3 = (adaa_cp3.process(1.06 * (sum * 0.58 + 0.11)) - cp3_z0) * 1.18
-            let mixed = dc_mix.process(cp3)
-
-            let fe = f_env.tick(gate_open)
-            let ae = a_env.tick(gate_open)
-
-            let kbd_oct = kbd_track * (cur_midi - 69.0) / 12.0
-            let env_oct = fe * p.filter_contour * 6.5
-            let fm_oct = if p.filter_mod_on { mod_src * mod_depth * 3.8 } else { 0.0 }
-            let cutoff_hz = std.f64.clamp(std.f64.exp2(base_log2_cut + kbd_oct + env_oct + fm_oct), 16.0, 20500.0)
-
-            let filtered = ladder.tick(mixed, cutoff_hz, p.filter_emphasis, bass_comp)
-            let vca = adaa_vca.process(filtered * ae * 1.15)
-            last_vca = vca
-
-            let y = retake.instruments.soft_knee_limit(vca * norm * p.output_gain * t.gain, 0.45, 0.62)
+            let (left, right) = v.tick(i, t.gate, 0.0)
             let idx = i * 2
-            out.samples[idx] = out.samples[idx] + y.to_f32()
-            out.samples[idx + 1] = out.samples[idx + 1] + y.to_f32()
+            out.samples[idx] = out.samples[idx] + left
+            out.samples[idx + 1] = out.samples[idx + 1] + right
 
             if n_voices == 1 {
-                out.trace("pitch", "Hz", i, f1)
+                out.trace("pitch", "Hz", i, v.pitch_hz)
             } else {
-                out.trace_note(k, "pitch", "Hz", i, f1)
+                out.trace_note(k, "pitch", "Hz", i, v.pitch_hz)
             }
             if k == 0 {
-                out.trace("level", "", i, ae * t.gain)
-                out.trace("cutoff", "Hz", i, cutoff_hz)
+                out.trace("level", "", i, v.level)
+                out.trace("cutoff", "Hz", i, v.cutoff_hz)
             }
         }
     }
@@ -595,7 +645,7 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
 // Audited 4-stage transistor ladder (Board 4, 4x C = 68 nF polyester film capacitors,
 // matched differential BJT pairs, finite beta stage loading, R_out = 1 MOhm buffer load,
 // inverting emphasis return with natural bass loss) driven by `ModelDMixer` and optional
-// `ExtFeedbackPath`. Legacy `play(t, patch)` above is 100% frozen and unchanged.
+// `ExtFeedbackPath`. Legacy `play(t, patch)` above retains its original sound and traces.
 
 /// Nominal Board 4 ladder stage capacitor (0.068 uF = 68 nF).
 pub const C_LADDER_NOM: f64 = 68.0e-9

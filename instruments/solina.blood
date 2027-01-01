@@ -314,10 +314,13 @@ pub fn DivideDownBank.new(
 /// Advances all 12 top-octave master oscillators by one host sample (mod 256.0 = 2^8).
 @inline
 pub fn DivideDownBank.step(mut bank: DivideDownBank) {
-    for pc in 0..12u64 {
-        let next = bank.top_cycles[pc] + bank.top_incs[pc]
-        bank.top_cycles[pc] = if next >= 256.0 { next - 256.0 } else { next }
-    }
+    for pc in 0..12u64 { bank.step_class(pc) }
+}
+
+@inline
+priv fn DivideDownBank.step_class(mut bank: DivideDownBank, pc: u64) {
+    let next = bank.top_cycles[pc] + bank.top_incs[pc]
+    bank.top_cycles[pc] = if next >= 256.0 { next - 256.0 } else { next }
 }
 
 /// Returns the phase-locked divider phase in [0, 1) and per-sample frequency increment `dt`
@@ -911,10 +914,14 @@ pub struct Tda1022Explicit {
 }
 
 pub fn Tda1022Explicit.new(clean_mode: bool, seed: u64) -> Tda1022Explicit {
+    Tda1022Explicit.with_buffer(clean_mode, seed, Vec.filled<f64>(TDA1022_STAGES, 0.0))
+}
+
+priv fn Tda1022Explicit.with_buffer(clean_mode: bool, seed: u64, move buffer: Vec<f64>) -> Tda1022Explicit {
     let rng = retake.engine.Rng.new(seed)
     let bias = if clean_mode { 0.0 } else { 0.028 + 0.015 * rng.noise() }
     Tda1022Explicit {
-        q: Vec.filled<f64>(TDA1022_STAGES, 0.0),
+        q: move buffer,
         clean_mode,
         transfer_ineff: if clean_mode { 0.0 } else { 2.5e-4 },
         bias_offset: bias,
@@ -1030,10 +1037,14 @@ pub struct Tda1022Compact {
 }
 
 pub fn Tda1022Compact.new(clean_mode: bool, seed: u64) -> Tda1022Compact {
+    Tda1022Compact.with_buffer(clean_mode, seed, Vec.filled<f64>(256, 0.0))
+}
+
+priv fn Tda1022Compact.with_buffer(clean_mode: bool, seed: u64, move buffer: Vec<f64>) -> Tda1022Compact {
     let rng = retake.engine.Rng.new(seed)
     let bias = if clean_mode { 0.0 } else { 0.028 + 0.015 * rng.noise() }
     Tda1022Compact {
-        ring: Vec.filled<f64>(256, 0.0),
+        ring: move buffer,
         clean_mode,
         transfer_ineff: if clean_mode { 0.0 } else { 2.5e-4 },
         bias_offset: bias,
@@ -1195,6 +1206,18 @@ pub struct SolinaEnsembleChorus {
 }
 
 pub fn SolinaEnsembleChorus.new(cfg: SolinaEnsembleConfig) -> SolinaEnsembleChorus {
+    SolinaEnsembleChorus.with_buffers(cfg,
+        Vec.filled<f64>(TDA1022_STAGES, 0.0), Vec.filled<f64>(TDA1022_STAGES, 0.0), Vec.filled<f64>(TDA1022_STAGES, 0.0),
+        Vec.filled<f64>(256, 0.0), Vec.filled<f64>(256, 0.0), Vec.filled<f64>(256, 0.0))
+}
+
+// Both render paths initialize identical filters, component tolerances and
+// noise streams. The live path supplies the existing compact delay rings.
+priv fn SolinaEnsembleChorus.with_buffers(
+    cfg: SolinaEnsembleConfig,
+    move q_a: Vec<f64>, move q_b: Vec<f64>, move q_c: Vec<f64>,
+    move ring_a: Vec<f64>, move ring_b: Vec<f64>, move ring_c: Vec<f64>,
+) -> SolinaEnsembleChorus {
     let trim_rng = retake.engine.Rng.new(retake.instruments.mix_seed(cfg.seed, 0x501Au64))
     let no_trim = cfg.clean_mode || cfg.fixed_clock_hz > 0.0
     let clk_trim_a = if no_trim { 1.0 } else { 1.0 + 0.003 * trim_rng.noise() }
@@ -1224,12 +1247,12 @@ pub fn SolinaEnsembleChorus.new(cfg: SolinaEnsembleConfig) -> SolinaEnsembleChor
         de_c: SolinaDeEmphasis.new(),
         dc_l: retake.instruments.DcBlocker.new(12.0),
         dc_r: retake.instruments.DcBlocker.new(12.0),
-        exp_a: Tda1022Explicit.new(cfg.clean_mode, seed_a),
-        exp_b: Tda1022Explicit.new(cfg.clean_mode, seed_b),
-        exp_c: Tda1022Explicit.new(cfg.clean_mode, seed_c),
-        cmp_a: Tda1022Compact.new(cfg.clean_mode, seed_a),
-        cmp_b: Tda1022Compact.new(cfg.clean_mode, seed_b),
-        cmp_c: Tda1022Compact.new(cfg.clean_mode, seed_c),
+        exp_a: Tda1022Explicit.with_buffer(cfg.clean_mode, seed_a, move q_a),
+        exp_b: Tda1022Explicit.with_buffer(cfg.clean_mode, seed_b, move q_b),
+        exp_c: Tda1022Explicit.with_buffer(cfg.clean_mode, seed_c, move q_c),
+        cmp_a: Tda1022Compact.with_buffer(cfg.clean_mode, seed_a, move ring_a),
+        cmp_b: Tda1022Compact.with_buffer(cfg.clean_mode, seed_b, move ring_b),
+        cmp_c: Tda1022Compact.with_buffer(cfg.clean_mode, seed_c, move ring_c),
         out_noise_l: retake.engine.Rng.new(seed_nl),
         out_noise_r: retake.engine.Rng.new(seed_nr),
         out_noise_amp: if cfg.clean_mode { 0.0 } else { 5.5e-5 },
@@ -1398,58 +1421,66 @@ priv struct KeyVoice {
     pub env: RcKeyEnv,
 }
 
-/// Renders one note or polyphonic chord through the full Solina component-level circuit,
-/// returning `CircuitOutput` with raw hardware audio, hosted audio, limiter stats, and block tags.
-pub fn render_model(
-    t: retake.engine.Trigger,
-    patch: SolinaPatch,
-    profile: retake.instruments.circuit.ModelProfile,
-) -> retake.instruments.circuit.CircuitOutput {
-    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
-    let n_notes = pitches.len()
-
+priv fn release_seconds(patch: SolinaPatch) -> f64 {
     // Compute physical RC release tail (4.5 * tau_rel, clamped to [0.06, 4.5] s)
     let r_rel = sustain_to_r_ohm(patch.sustain)
     let tau_rel = r_rel * 1.0e-6
-    let rel_sec = std.f64.clamp(4.5 * tau_rel + 0.03, 0.06, 4.5)
-    let raw = retake.engine.Sound.new_capped(std.f64.max(0.0, t.gate) + rel_sec, t.max_frames)
-    let n_frames = raw.frames()
-    let gate_frames = (std.f64.max(0.0, t.gate) * retake.instruments.RATE).round().to_u64()
+    std.f64.clamp(4.5 * tau_rel + 0.03, 0.06, 4.5)
+}
 
-    // Shared 12-note MK50240 + CD4024 divide-down bank (strictly phase-locked across all voices!)
-    let bank = DivideDownBank.new(patch.use_mk50240_tuning, patch.master_tune_cents, profile, t.seed)
+/// Number of 48 kHz frames for the physical RC release after key-up.
+pub fn tail_frames(p: SolinaPatch) -> u64 {
+    (release_seconds(p) * retake.instruments.RATE).round().to_u64()
+}
 
-    // Per-key voices & RC keying gates
-    let voices: Vec<KeyVoice> = []
-    let trace_hz: Vec<f64> = []
-    for k in 0..n_notes {
-        let midi = std.num.clamp(retake.instruments.hz_to_midi(pitches[k]).round().to_i64(), 24, 108)
-        let pc = (((midi % 12) + 12) % 12).to_u64()
-        let oct = midi / 12 - 1 // MIDI 60 -> oct 4 -> stage_8ft = 4
-        let st8 = std.num.clamp(8 - oct, 1, 7).to_u64()
-        let st4 = if st8 > 0 { st8 - 1 } else { 0u64 }
-        let st16 = std.num.min(st8 + 1, 8u64)
+priv fn KeyVoice.new(
+    patch: SolinaPatch, profile: retake.instruments.circuit.ModelProfile,
+    hz: f64, vel: f64, k: u64,
+) -> KeyVoice {
+    let midi = std.num.clamp(retake.instruments.hz_to_midi(hz).round().to_i64(), 24, 108)
+    let pc = (((midi % 12) + 12) % 12).to_u64()
+    let oct = midi / 12 - 1 // MIDI 60 -> oct 4 -> stage_8ft = 4
+    let st8 = std.num.clamp(8 - oct, 1, 7).to_u64()
+    let st4 = if st8 > 0 { st8 - 1 } else { 0u64 }
+    let st16 = std.num.min(st8 + 1, 8u64)
 
-        let vel = if k < t.velocities.len() {
-            std.f64.clamp(t.velocities[k].to_f64() / 127.0, 0.15, 1.0)
-        } else {
-            1.0
-        }
-        let cap_sp = retake.instruments.circuit.component_spread(profile.unit_seed, k, 201, 0.06, profile.tolerance_scale)
-        voices.push(KeyVoice {
-            pc,
-            stage_8ft: st8,
-            stage_4ft: st4,
-            stage_16ft: st16,
-            vel_gain: vel,
-            env: RcKeyEnv.new(patch.crescendo, patch.sustain, cap_sp),
-        })
-        let actual_hz = bank.top_freqs[pc] / std.f64.exp2(st8.to_f64())
-        trace_hz.push(actual_hz)
+    let cap_sp = retake.instruments.circuit.component_spread(profile.unit_seed, k, 201, 0.06, profile.tolerance_scale)
+    KeyVoice {
+        pc,
+        stage_8ft: st8,
+        stage_4ft: st4,
+        stage_16ft: st16,
+        vel_gain: vel,
+        env: RcKeyEnv.new(patch.crescendo, patch.sustain, cap_sp),
     }
+}
 
-    // 6 shared formant filter banks (per Solina hardware architecture: keyed voices sum onto
-    // 16' / 8' / 4' footage buses which feed the 6 parallel formant filter networks)
+// Footage buses collect the keyed signal before the six registration
+// filters. A chord shares those filters and one ensemble board.
+priv struct Footage {
+    bus_4ft: f64 = 0.0,
+    bus_8ft: f64 = 0.0,
+    bus_16ft: f64 = 0.0,
+    env_peak: f64 = 0.0,
+}
+
+priv struct Registrations {
+    flt_violin: SolinaFormantBank,
+    flt_viola: SolinaFormantBank,
+    flt_cello: SolinaFormantBank,
+    flt_cbass: SolinaFormantBank,
+    flt_horn: SolinaFormantBank,
+    flt_trumpet: SolinaFormantBank,
+    v_violin: f64,
+    v_viola: f64,
+    v_cello: f64,
+    v_cbass: f64,
+    v_horn: f64,
+    v_trumpet: f64,
+    bus_norm: f64,
+}
+
+priv fn Registrations.new(patch: SolinaPatch, n_notes: u64) -> Registrations {
     let flt_violin = SolinaFormantBank.violin()
     let flt_viola = SolinaFormantBank.viola()
     let flt_cello = SolinaFormantBank.cello()
@@ -1467,9 +1498,52 @@ pub fn render_model(
     let reg_sum = v_violin + v_viola + v_cello + v_cbass + v_horn + v_trumpet
     let bus_norm = (0.34 / (n_notes.to_f64()).sqrt()) / std.f64.max(1.0, reg_sum * 0.52)
 
+    Registrations {
+        flt_violin, flt_viola, flt_cello, flt_cbass, flt_horn, flt_trumpet,
+        v_violin, v_viola, v_cello, v_cbass, v_horn, v_trumpet, bus_norm,
+    }
+}
+
+@inline
+priv fn KeyVoice.mix(mut key: KeyVoice, held: bool, bank: DivideDownBank, reg: Registrations, mut bus: Footage) {
+    let ev = key.env.tick(held)
+    if ev > bus.env_peak { bus.env_peak = ev }
+    if ev > 1.0e-6 {
+        let amp = ev * key.vel_gain
+        if reg.v_violin > 0.001 || reg.v_trumpet > 0.001 {
+            let (p4, dt4) = bank.divider_phase_dt(key.pc, key.stage_4ft)
+            bus.bus_4ft += amp * resistor_ladder_saw(p4, dt4)
+        }
+        if reg.v_viola > 0.001 || reg.v_cello > 0.001 || reg.v_horn > 0.001 {
+            let (p8, dt8) = bank.divider_phase_dt(key.pc, key.stage_8ft)
+            bus.bus_8ft += amp * resistor_ladder_saw(p8, dt8)
+        }
+        if reg.v_cbass > 0.001 {
+            let (p16, dt16) = bank.divider_phase_dt(key.pc, key.stage_16ft)
+            bus.bus_16ft += amp * resistor_ladder_saw(p16, dt16)
+        }
+    }
+}
+
+@inline
+priv fn Registrations.filter(mut reg: Registrations, bus: Footage) -> f64 {
+    let formant_sum: f64 = 0.0
+    if reg.v_violin > 0.001  { formant_sum += reg.v_violin  * reg.flt_violin.tick(bus.bus_4ft) }
+    if reg.v_viola > 0.001   { formant_sum += reg.v_viola   * reg.flt_viola.tick(bus.bus_8ft) }
+    if reg.v_cello > 0.001   { formant_sum += reg.v_cello   * reg.flt_cello.tick(bus.bus_8ft) }
+    if reg.v_cbass > 0.001   { formant_sum += reg.v_cbass   * reg.flt_cbass.tick(bus.bus_16ft) }
+    if reg.v_horn > 0.001    { formant_sum += reg.v_horn    * reg.flt_horn.tick(bus.bus_8ft) }
+    if reg.v_trumpet > 0.001 { formant_sum += reg.v_trumpet * reg.flt_trumpet.tick(bus.bus_4ft) }
+
+    formant_sum * reg.bus_norm
+}
+
+priv fn ensemble_config(
+    patch: SolinaPatch, profile: retake.instruments.circuit.ModelProfile, seed: u64,
+) -> SolinaEnsembleConfig {
     // Shared 3-phase TDA1022 BBD Ensemble Chorus board
-    let ens_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(t.seed, 0, 301))
-    let ens_cfg = SolinaEnsembleConfig {
+    let ens_rng = retake.engine.Rng.new(retake.instruments.circuit.event_component_seed(seed, 0, 301))
+    SolinaEnsembleConfig {
         enabled: patch.ensemble_on,
         depth: patch.ensemble_depth,
         mix: patch.ensemble_mix,
@@ -1482,9 +1556,118 @@ pub fn render_model(
         fixed_clock_hz: 0.0,
         lfo_init_slow: ens_rng.unit(),
         lfo_init_fast: ens_rng.unit(),
-        seed: retake.instruments.circuit.noise_stream_seed(profile.unit_seed, t.seed, 401),
+        seed: retake.instruments.circuit.noise_stream_seed(profile.unit_seed, seed, 401),
     }
-    let ensemble = SolinaEnsembleChorus.new(ens_cfg)
+}
+
+// Live playback uses the same compact BBD path as render_model. The explicit
+// bench-model charge arrays are unused and stay empty for the life of a slot.
+priv fn SolinaEnsembleChorus.restart(mut c: SolinaEnsembleChorus, cfg: SolinaEnsembleConfig) {
+    for i in 0..c.cmp_a.ring.len() {
+        c.cmp_a.ring[i] = 0.0
+        c.cmp_b.ring[i] = 0.0
+        c.cmp_c.ring[i] = 0.0
+    }
+    c = SolinaEnsembleChorus.with_buffers(cfg, [], [], [],
+        std.mem.take(mut c.cmp_a.ring), std.mem.take(mut c.cmp_b.ring), std.mem.take(mut c.cmp_c.ring))
+}
+
+/// One reusable 48 kHz voice. All delay storage is allocated before note-on.
+pub struct Live {
+    patch: SolinaPatch,
+    key: KeyVoice,
+    bank: DivideDownBank,
+    reg: Registrations,
+    ensemble: SolinaEnsembleChorus,
+    host: retake.instruments.circuit.HostStage,
+    tail: u64,
+    end: u64 = 0,
+    bend: f64 = 0.0,
+}
+
+pub fn Live.new(p: SolinaPatch) -> Live {
+    let profile = solina_default_profile()
+    let cfg = ensemble_config(p, profile, 1)
+    Live {
+        patch: p,
+        key: KeyVoice.new(p, profile, 261.625565, 1.0, 0),
+        bank: DivideDownBank.new(p.use_mk50240_tuning, p.master_tune_cents, profile, 1),
+        reg: Registrations.new(p, 1),
+        ensemble: SolinaEnsembleChorus.with_buffers(cfg, [], [], [],
+            Vec.filled<f64>(256, 0.0), Vec.filled<f64>(256, 0.0), Vec.filled<f64>(256, 0.0)),
+        host: retake.instruments.circuit.HostStage.new(0.0, 0.0, 0.54, 0.66, profile.host_limit),
+        tail: tail_frames(p),
+    }
+}
+
+/// Velocity is the single-note Trigger gain. All keyed stages use the same
+/// component spreads, oscillator phases and ensemble seed as play.
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    let profile = solina_default_profile()
+    s.key = KeyVoice.new(s.patch, profile, hz, 1.0, 0)
+    s.bank = DivideDownBank.new(s.patch.use_mk50240_tuning, s.patch.master_tune_cents, profile, seed)
+    s.reg = Registrations.new(s.patch, 1)
+    s.ensemble.restart(ensemble_config(s.patch, profile, seed))
+    s.host.gain = s.patch.output_gain * std.f64.clamp(velocity, 0.0, 1.0)
+    s.end = 0
+    s.bend = 0.0
+}
+
+/// age is measured in frames since note-on, gate in seconds. Bend the active
+/// top-octave clock continuously to keep all three footage taps phase-locked.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    if s.end == 0 && gate * retake.instruments.RATE < age.to_f64() + 0.5 {
+        s.end = age + s.tail
+    }
+    if s.end > 0 && age >= s.end { return (0.0, 0.0) }
+    let pc = s.key.pc
+    if bend != s.bend {
+        let ratio = std.f64.exp2(std.f64.clamp(bend, -1.0, 1.0) / 6.0)
+        s.bank.top_incs[pc] = s.bank.top_freqs[pc] * retake.instruments.INV_RATE * ratio
+        s.bend = bend
+    }
+    s.bank.step_class(pc)
+    let bus = Footage {}
+    s.key.mix(s.end == 0, s.bank, s.reg, mut bus)
+    let (l, r) = s.ensemble.tick(s.reg.filter(bus))
+    s.host.tick(l, r)
+}
+
+/// Renders one note or polyphonic chord through the full Solina component-level circuit,
+/// returning `CircuitOutput` with raw hardware audio, hosted audio, limiter stats, and block tags.
+pub fn render_model(
+    t: retake.engine.Trigger,
+    patch: SolinaPatch,
+    profile: retake.instruments.circuit.ModelProfile,
+) -> retake.instruments.circuit.CircuitOutput {
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_notes = pitches.len()
+
+    let rel_sec = release_seconds(patch)
+    let raw = retake.engine.Sound.new_capped(std.f64.max(0.0, t.gate) + rel_sec, t.max_frames)
+    let n_frames = raw.frames()
+    let gate_frames = (std.f64.max(0.0, t.gate) * retake.instruments.RATE).round().to_u64()
+
+    // Shared 12-note MK50240 + CD4024 divide-down bank (strictly phase-locked across all voices!)
+    let bank = DivideDownBank.new(patch.use_mk50240_tuning, patch.master_tune_cents, profile, t.seed)
+
+    // Per-key voices & RC keying gates
+    let voices: Vec<KeyVoice> = []
+    let trace_hz: Vec<f64> = []
+    for k in 0..n_notes {
+        let vel = if k < t.velocities.len() {
+            std.f64.clamp(t.velocities[k].to_f64() / 127.0, 0.15, 1.0)
+        } else {
+            1.0
+        }
+        let key = KeyVoice.new(patch, profile, pitches[k], vel, k)
+        voices.push(key)
+        let actual_hz = bank.top_freqs[key.pc] / std.f64.exp2(key.stage_8ft.to_f64())
+        trace_hz.push(actual_hz)
+    }
+
+    let reg = Registrations.new(patch, n_notes)
+    let ensemble = SolinaEnsembleChorus.new(ensemble_config(patch, profile, t.seed))
 
     let lvl_frames: Vec<u32> = []
     let lvl_vals: Vec<f32> = []
@@ -1495,47 +1678,15 @@ pub fn render_model(
         let held = i < gate_frames
         bank.step()
 
-        let bus_4ft: f64 = 0.0
-        let bus_8ft: f64 = 0.0
-        let bus_16ft: f64 = 0.0
-        let env_peak: f64 = 0.0
-
-        for k in 0..n_notes {
-            let ev = voices[k].env.tick(held)
-            if ev > env_peak { env_peak = ev }
-            if ev > 1.0e-6 {
-                let amp = ev * voices[k].vel_gain
-                if v_violin > 0.001 || v_trumpet > 0.001 {
-                    let (p4, dt4) = bank.divider_phase_dt(voices[k].pc, voices[k].stage_4ft)
-                    bus_4ft += amp * resistor_ladder_saw(p4, dt4)
-                }
-                if v_viola > 0.001 || v_cello > 0.001 || v_horn > 0.001 {
-                    let (p8, dt8) = bank.divider_phase_dt(voices[k].pc, voices[k].stage_8ft)
-                    bus_8ft += amp * resistor_ladder_saw(p8, dt8)
-                }
-                if v_cbass > 0.001 {
-                    let (p16, dt16) = bank.divider_phase_dt(voices[k].pc, voices[k].stage_16ft)
-                    bus_16ft += amp * resistor_ladder_saw(p16, dt16)
-                }
-            }
-        }
-
-        // 6-voice parallel formant filter banks
-        let formant_sum: f64 = 0.0
-        if v_violin > 0.001  { formant_sum += v_violin  * flt_violin.tick(bus_4ft) }
-        if v_viola > 0.001   { formant_sum += v_viola   * flt_viola.tick(bus_8ft) }
-        if v_cello > 0.001   { formant_sum += v_cello   * flt_cello.tick(bus_8ft) }
-        if v_cbass > 0.001   { formant_sum += v_cbass   * flt_cbass.tick(bus_16ft) }
-        if v_horn > 0.001    { formant_sum += v_horn    * flt_horn.tick(bus_8ft) }
-        if v_trumpet > 0.001 { formant_sum += v_trumpet * flt_trumpet.tick(bus_4ft) }
-
-        let formant_bus = formant_sum * bus_norm
+        let bus = Footage {}
+        for k in 0..n_notes { voices[k].mix(held, bank, reg, mut bus) }
+        let formant_bus = reg.filter(bus)
         let pr = ensemble.tick_probe(formant_bus)
         raw.set(i, pr.out_l, pr.out_r)
 
         if i % 48 == 0 || i + 1 == n_frames {
             lvl_frames.push(i.to_u32())
-            lvl_vals.push((env_peak * t.gain).to_f32())
+            lvl_vals.push((bus.env_peak * t.gain).to_f32())
             if patch.ensemble_on {
                 ens_frames.push(i.to_u32())
                 ens_vals.push(pr.delay_a_ms.to_f32())

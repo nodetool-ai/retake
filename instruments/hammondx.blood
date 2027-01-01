@@ -180,7 +180,7 @@ priv struct ScannerVibrato {
     delay: retake.instruments.DelayLine,
 }
 
-priv fn ScannerVibrato.new(mode: i64, init_phase: f64) -> ScannerVibrato {
+priv fn ScannerVibrato.new(mode: i64) -> ScannerVibrato {
     let m = std.num.clamp(mode, 0, 6)
     let depth_ms = if m == 1 { 0.42 } else if m == 2 { 0.48 } else if m == 3 { 0.82 } else if m == 4 { 0.90 } else if m == 5 { 1.38 } else if m == 6 { 1.48 } else { 0.0 }
     let is_chorus = m == 2 || m == 4 || m == 6
@@ -190,9 +190,25 @@ priv fn ScannerVibrato.new(mode: i64, init_phase: f64) -> ScannerVibrato {
     lc.set_lowpass(3800.0, 0.85)
     ScannerVibrato {
         mode: m, depth_samples: depth_ms * 0.001 * retake.instruments.RATE,
-        dry_mix: dry, wet_mix: wet, phase: init_phase,
+        dry_mix: dry, wet_mix: wet,
         lc, delay: retake.instruments.DelayLine.new(256),
     }
+}
+
+priv fn clear_delay(mut d: retake.instruments.DelayLine) {
+    d.write_idx = 0
+    for i in 0..d.buf.len() { d.buf[i] = 0.0 }
+}
+
+priv fn clear_filter(mut f: retake.instruments.Biquad) {
+    f.z1 = 0.0
+    f.z2 = 0.0
+}
+
+priv fn ScannerVibrato.reset(mut v: ScannerVibrato, phase: f64) {
+    v.phase = phase
+    clear_filter(mut v.lc)
+    clear_delay(mut v.delay)
 }
 
 @inline
@@ -363,7 +379,7 @@ priv struct Leslie {
     ctrl_cnt: u64 = 0,
 }
 
-priv fn Leslie.new(bypass: bool, speed: i64, horn_level: f64, mic_dist: f64, stereo_width: f64, seed_p: f64) -> Leslie {
+priv fn Leslie.new(bypass: bool, speed: i64, horn_level: f64, mic_dist: f64, stereo_width: f64) -> Leslie {
     let h_hz = if speed == 0 { 0.0 } else if speed == 1 { 0.81 } else { 6.82 }
     let d_hz = if speed == 0 { 0.0 } else if speed == 1 { 0.69 } else { 5.92 }
     let lp1 = retake.instruments.Biquad {}; lp1.set_lowpass(800.0, 0.70710678)
@@ -373,8 +389,6 @@ priv fn Leslie.new(bypass: bool, speed: i64, horn_level: f64, mic_dist: f64, ste
     let hr = retake.instruments.Biquad {}; hr.set_lowpass(7200.0, 0.72)
     Leslie {
         bypass, horn_hz: h_hz, drum_hz: d_hz,
-        horn_phase: retake.instruments.wrap_phase(0.12 + seed_p * 0.25),
-        drum_phase: retake.instruments.wrap_phase(0.67 + seed_p * 0.25),
         horn_level: std.f64.clamp(horn_level, 0.0, 1.0),
         mic_dist: std.f64.clamp(mic_dist, 0.0, 1.0),
         stereo_width: std.f64.clamp(stereo_width, 0.0, 1.0),
@@ -382,6 +396,20 @@ priv fn Leslie.new(bypass: bool, speed: i64, horn_level: f64, mic_dist: f64, ste
         horn_del: retake.instruments.DelayLine.new(512),
         drum_del: retake.instruments.DelayLine.new(512),
     }
+}
+
+priv fn Leslie.reset(mut l: Leslie, seed_p: f64) {
+    l.horn_phase = retake.instruments.wrap_phase(0.12 + seed_p * 0.25)
+    l.drum_phase = retake.instruments.wrap_phase(0.67 + seed_p * 0.25)
+    clear_filter(mut l.lp1); clear_filter(mut l.lp2)
+    clear_filter(mut l.hp1); clear_filter(mut l.hp2)
+    clear_filter(mut l.horn_roll)
+    clear_delay(mut l.horn_del); clear_delay(mut l.drum_del)
+    l.horn_disp_l = 0.0; l.horn_disp_r = 0.0
+    l.drum_disp_l = 0.0; l.drum_disp_r = 0.0
+    l.hc_l = 0.3; l.hc_r = 0.3
+    l.dc_l = 0.1; l.dc_r = 0.1
+    l.ctrl_cnt = 0
 }
 
 @inline
@@ -447,66 +475,80 @@ priv fn Leslie.tick(mut l: Leslie, x: f64) -> (f64, f64) {
     (mid + side, mid - side)
 }
 
-/// Renders one note (or chord) through the HammondX B-3 tonewheel organ engine.
-pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
-    let rel_sec = 0.06
-    let out = retake.engine.Sound.new_capped(t.gate + rel_sec, t.max_frames)
-    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
-    let n_notes = pitches.len()
-    let rng = retake.engine.Rng.new(t.seed)
+// Fold all drawbars onto the 91 physical wheels before starting their phases.
+// Keeping RNG consumption in drawbar then wheel order preserves chord calibration.
+priv struct Taps {
+    rng: retake.engine.Rng,
+    gain: [f64; 91] = [0.0; 91],
+    perc: [f64; 91] = [0.0; 91],
+    delay: [u64; 91] = [0; 91],
+}
 
+priv fn Taps.add(mut taps: Taps, p: Patch, hz: f64) {
+    let perc_db: u64 = if p.perc_third { 4 } else { 3 }
+    let midi = std.num.clamp(retake.instruments.hz_to_midi(hz).round().to_i64(), 24, 96)
+    for d in 0..9u64 {
+        let g = if d == 8 && p.perc_on { 0.0 } else { drawbar_gain(p.drawbars[d]) }
+        let w = folded_wheel(midi, d, p.lower_foldback).to_u64()
+        if g > 0.001 {
+            taps.gain[w] += g
+            let stag = ((d.to_f64() / 8.0 * 0.45 + taps.rng.unit() * 0.55) * 0.0018 * retake.instruments.RATE).to_u64()
+            taps.delay[w] = stag
+        }
+        if p.perc_on && d == perc_db {
+            taps.perc[w] += 1.0
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Wheel {
+    index: i64 = 0,
+    phase: f64 = 0.0,
+    inc: f64 = 0.0,
+    calib: f64 = 0.0,
+    gain: f64 = 0.0,
+    perc: f64 = 0.0,
+    delay: u64 = 0,
+    env: f64 = 0.0,
+    closed: bool = false,
+}
+
+/// A 48 kHz streaming Hammond voice. A rendered chord uses the same engine
+/// with more taps, sharing tonewheels, percussion, scanner, preamp and Leslie.
+pub struct Live {
+    patch: Patch,
+    rng: retake.engine.Rng,
+    wheels: Vec<Wheel>,
+    n_active: u64 = 0,
+    gain: f64 = 0.0,
+    bus_norm: f64,
+    warm_blend: f64,
+    contact_rise: f64,
+    contact_fall: f64,
+    perc_att_c: f64,
+    perc_dec_c: f64,
+    perc_lvl: f64,
+    main_atten: f64,
+    clk_a1: f64,
+    clk_a2: f64,
+    clk_b0: f64,
+    clk_lp_c: f64,
+    clk_z1: f64 = 0.0,
+    clk_z2: f64 = 0.0,
+    clk_lp: f64 = 0.0,
+    scanner: ScannerVibrato,
+    preamp: TubePreamp,
+    leslie: Leslie,
+    motor_phase: f64 = 0.0,
+    perc_env: f64 = 0.0,
+    perc_att: f64 = 0.0,
+    env_peak: f64 = 0.0,
+}
+
+priv fn Live.prepare(p: Patch, n_notes: u64) -> Live {
     let age = std.f64.clamp(p.generator_age, 0.0, 1.0)
     let warm_blend = 0.35 + 0.65 * age
-    let steal_1ft = p.perc_on
-    let perc_db: u64 = if p.perc_third { 4 } else { 3 }
-
-    // Collect active unique tonewheel slots for all chord notes + 9 drawbars
-    // Maximum distinct wheel taps per chord: build compact tap list per wheel 0..90
-    let wheel_gain: [f64; 91] = [0.0; 91]
-    let wheel_perc: [f64; 91] = [0.0; 91]
-    let wheel_delay: [u64; 91] = [0; 91]
-    for k in 0..n_notes {
-        let midi = std.num.clamp(retake.instruments.hz_to_midi(pitches[k]).round().to_i64(), 24, 96)
-        for d in 0..9u64 {
-            let g = if d == 8 && steal_1ft { 0.0 } else { drawbar_gain(p.drawbars[d]) }
-            let w = folded_wheel(midi, d, p.lower_foldback).to_u64()
-            if g > 0.001 {
-                wheel_gain[w] += g
-                let stag = ((d.to_f64() / 8.0 * 0.45 + rng.unit() * 0.55) * 0.0018 * retake.instruments.RATE).to_u64()
-                wheel_delay[w] = stag
-            }
-            if p.perc_on && d == perc_db {
-                wheel_perc[w] += 1.0
-            }
-        }
-    }
-
-    // Gather active wheel indices for fast inner loop
-    let active_w: Vec<u64> = []
-    let w_phases: Vec<f64> = []
-    let w_incs: Vec<f64> = []
-    let w_calibs: Vec<f64> = []
-    let w_gains: Vec<f64> = []
-    let w_percs: Vec<f64> = []
-    let w_delays: Vec<u64> = []
-    let w_envs: Vec<f64> = []
-    let w_closed: Vec<bool> = []
-
-    for w in 0..91u64 {
-        if wheel_gain[w] > 0.001 || wheel_perc[w] > 0.001 {
-            active_w.push(w)
-            w_phases.push(rng.unit())
-            w_incs.push(tonewheel_freq(w.to_i64()) * retake.instruments.INV_RATE)
-            let tol = 0.93 + 0.14 * rng.unit()
-            w_calibs.push(wheel_calib(w.to_i64(), age) * (1.0 + (tol - 1.0) * (0.20 + 0.80 * age)))
-            w_gains.push(wheel_gain[w] / (1.0 + 0.16 * wheel_gain[w]))
-            w_percs.push(wheel_perc[w] / (1.0 + 0.20 * wheel_perc[w]))
-            w_delays.push(wheel_delay[w])
-            w_envs.push(0.0)
-            w_closed.push(false)
-        }
-    }
-
     let contact_rise = 1.0 - (-1.0 / (retake.instruments.RATE * 0.00024)).exp()
     let contact_fall = 1.0 - (-1.0 / (retake.instruments.RATE * 0.00075)).exp()
     let perc_att_c = 1.0 - (-1.0 / (retake.instruments.RATE * 0.0012)).exp()
@@ -525,91 +567,151 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
     let clk_a2 = r_clk * r_clk
     let clk_b0 = 1.0 - r_clk
     let clk_lp_c = 1.0 - (-retake.instruments.TAU * 380.0 * retake.instruments.INV_RATE).exp()
-    let clk_z1: f64 = 0.0
-    let clk_z2: f64 = 0.0
-    let clk_lp: f64 = 0.0
 
-    let scanner = ScannerVibrato.new(p.vibrato_mode, rng.unit())
-    let preamp = TubePreamp.new(p.swell, p.drive, p.body_warmth)
-    let leslie = Leslie.new(p.leslie_bypass, p.leslie_speed, p.leslie_horn_level, p.leslie_mic_dist, p.leslie_stereo_width, rng.unit())
+    // Each note can reach at most nine wheels, even with percussion enabled.
+    let capacity = std.num.min(91u64, 9 * n_notes)
+    Live {
+        patch: p, rng: retake.engine.Rng.new(0),
+        wheels: Vec.filled<Wheel>(capacity, Wheel {}),
+        bus_norm: 0.064 * 1.15 / (n_notes.to_f64()).sqrt(),
+        warm_blend, contact_rise, contact_fall, perc_att_c, perc_dec_c,
+        perc_lvl, main_atten, clk_a1, clk_a2, clk_b0, clk_lp_c,
+        scanner: ScannerVibrato.new(p.vibrato_mode),
+        preamp: TubePreamp.new(p.swell, p.drive, p.body_warmth),
+        leslie: Leslie.new(p.leslie_bypass, p.leslie_speed, p.leslie_horn_level, p.leslie_mic_dist, p.leslie_stereo_width),
+    }
+}
 
-    let motor_phase: f64 = 0.0
-    let perc_env: f64 = if p.perc_on { 1.0 } else { 0.0 }
-    let perc_att: f64 = 0.0
-    let n_active = active_w.len()
+pub fn Live.new(p: Patch) -> Live { Live.prepare(p, 1) }
+
+priv fn Live.start_taps(mut s: Live, taps: Taps, gain: f64) {
+    let p = s.patch
+    let age = std.f64.clamp(p.generator_age, 0.0, 1.0)
+    s.gain = gain
+    s.rng = taps.rng
+    s.n_active = 0
+    for w in 0..91u64 {
+        if taps.gain[w] > 0.001 || taps.perc[w] > 0.001 {
+            let phase = s.rng.unit()
+            let tol = 0.93 + 0.14 * s.rng.unit()
+            s.wheels[s.n_active] = Wheel {
+                index: w.to_i64(), phase,
+                inc: tonewheel_freq(w.to_i64()) * retake.instruments.INV_RATE,
+                calib: wheel_calib(w.to_i64(), age) * (1.0 + (tol - 1.0) * (0.20 + 0.80 * age)),
+                gain: taps.gain[w] / (1.0 + 0.16 * taps.gain[w]),
+                perc: taps.perc[w] / (1.0 + 0.20 * taps.perc[w]),
+                delay: taps.delay[w],
+            }
+            s.n_active += 1
+        }
+    }
+
+    s.clk_z1 = 0.0; s.clk_z2 = 0.0; s.clk_lp = 0.0
+    s.scanner.reset(s.rng.unit())
+    s.preamp = TubePreamp.new(p.swell, p.drive, p.body_warmth)
+    s.leslie.reset(s.rng.unit())
+    s.motor_phase = 0.0
+    s.perc_env = if p.perc_on { 1.0 } else { 0.0 }
+    s.perc_att = 0.0
+}
+
+/// Reuse the preallocated wheel slots and all three delay lines.
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    let taps = Taps { rng: retake.engine.Rng.new(seed) }
+    taps.add(s.patch, hz)
+    s.start_taps(taps, velocity)
+}
+
+/// Age is a frame index, gate is the key-up time in seconds, bend spans ±2 semitones.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    let p = s.patch
+    let time = age.to_f64() * retake.instruments.INV_RATE
+    let held = time < gate
+
+    s.motor_phase = retake.instruments.wrap_phase(s.motor_phase + 20.0 * retake.instruments.INV_RATE)
+    let flutter = 1.0 + 0.00022 * (retake.instruments.TAU * s.motor_phase).sin()
+    let speed = if bend == 0.0 { flutter } else { flutter * std.f64.exp2(bend / 6.0) }
+    let upper_sum: f64 = 0.0
+    let perc_sum: f64 = 0.0
+    let click_exc: f64 = 0.0
+    s.env_peak = 0.0
+
+    for j in 0..s.n_active {
+        s.wheels[j].phase = retake.instruments.wrap_phase(s.wheels[j].phase + s.wheels[j].inc * speed)
+        let wave = wheel_sample(s.wheels[j].index, s.wheels[j].phase, s.warm_blend) * s.wheels[j].calib
+
+        if held && age < s.wheels[j].delay {
+            continue
+        }
+        if held && !s.wheels[j].closed {
+            s.wheels[j].closed = true
+            let cw = if s.wheels[j].gain > 0.001 { 0.35 + 0.65 * std.f64.min(s.wheels[j].gain, 1.0) } else { 0.45 }
+            click_exc += (wave * 0.72 + s.rng.noise() * 0.42) * cw
+        }
+        let target = if held { 1.0 } else { 0.0 }
+        let coeff = if held { s.contact_rise } else { s.contact_fall }
+        s.wheels[j].env = retake.instruments.flush_denormal(s.wheels[j].env + coeff * (target - s.wheels[j].env))
+        let ev = s.wheels[j].env
+        if ev > s.env_peak { s.env_peak = ev }
+        if ev > 1.0e-5 {
+            upper_sum += ev * s.wheels[j].gain * wave
+            if p.perc_on && s.wheels[j].perc > 0.001 {
+                perc_sum += ev * s.wheels[j].perc * wave
+            }
+        }
+    }
+
+    // Key click resonator
+    let c_band = retake.instruments.flush_denormal(s.clk_b0 * click_exc - s.clk_a1 * s.clk_z1 - s.clk_a2 * s.clk_z2)
+    s.clk_z2 = s.clk_z1
+    s.clk_z1 = c_band
+    s.clk_lp = retake.instruments.flush_denormal(s.clk_lp + s.clk_lp_c * (click_exc - s.clk_lp))
+    upper_sum += (c_band * 0.78 + s.clk_lp * 0.28) * (p.key_click * 0.24)
+
+    // Percussion
+    let perc_out: f64 = 0.0
+    if p.perc_on && s.perc_env > 1.0e-5 {
+        s.perc_att += s.perc_att_c * (1.0 - s.perc_att)
+        s.perc_env = retake.instruments.flush_denormal(s.perc_env * s.perc_dec_c)
+        perc_out = perc_sum * s.perc_env * s.perc_att * s.perc_lvl
+    }
+
+    let organ_dry = (upper_sum * s.main_atten + perc_out * 1.45) * s.bus_norm * 3.2
+    let vib_out = s.scanner.tick(organ_dry)
+    let amp_out = s.preamp.tick(vib_out)
+    let stereo = s.leslie.tick(amp_out)
+
+    let g_out = p.output_gain * s.gain
+    let left = retake.instruments.soft_knee_limit(stereo.0 * g_out, 0.45, 0.62)
+    let right = retake.instruments.soft_knee_limit(stereo.1 * g_out, 0.45, 0.62)
+    (left.to_f32(), right.to_f32())
+}
+
+/// Renders one note (or chord) through the HammondX B-3 tonewheel organ engine.
+pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    let rel_sec = 0.06
+    let out = retake.engine.Sound.new_capped(t.gate + rel_sec, t.max_frames)
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_notes = pitches.len()
+    let taps = Taps { rng: retake.engine.Rng.new(t.seed) }
+    for k in 0..n_notes { taps.add(p, pitches[k]) }
+    let v = Live.prepare(p, n_notes)
+    v.start_taps(taps, t.gain)
+
     let n_frames = out.frames()
-    let bus_norm = 0.064 * 1.15 / (n_notes.to_f64()).sqrt()
-
     for i in 0..n_frames {
-        let s = i.to_f64() * retake.instruments.INV_RATE
-        let held = s < t.gate
-
-        motor_phase = retake.instruments.wrap_phase(motor_phase + 20.0 * retake.instruments.INV_RATE)
-        let flutter = 1.0 + 0.00022 * (retake.instruments.TAU * motor_phase).sin()
-
-        let upper_sum: f64 = 0.0
-        let perc_sum: f64 = 0.0
-        let click_exc: f64 = 0.0
-        let env_peak: f64 = 0.0
-
-        for j in 0..n_active {
-            w_phases[j] = retake.instruments.wrap_phase(w_phases[j] + w_incs[j] * flutter)
-            let wave = wheel_sample(active_w[j].to_i64(), w_phases[j], warm_blend) * w_calibs[j]
-
-            if held && i < w_delays[j] {
-                continue
-            }
-            if held && !w_closed[j] {
-                w_closed[j] = true
-                let cw = if w_gains[j] > 0.001 { 0.35 + 0.65 * std.f64.min(w_gains[j], 1.0) } else { 0.45 }
-                click_exc += (wave * 0.72 + rng.noise() * 0.42) * cw
-            }
-            let target = if held { 1.0 } else { 0.0 }
-            let coeff = if held { contact_rise } else { contact_fall }
-            w_envs[j] = retake.instruments.flush_denormal(w_envs[j] + coeff * (target - w_envs[j]))
-            let ev = w_envs[j]
-            if ev > env_peak { env_peak = ev }
-            if ev > 1.0e-5 {
-                upper_sum += ev * w_gains[j] * wave
-                if p.perc_on && w_percs[j] > 0.001 {
-                    perc_sum += ev * w_percs[j] * wave
-                }
-            }
-        }
-
-        // Key click resonator
-        let c_band = retake.instruments.flush_denormal(clk_b0 * click_exc - clk_a1 * clk_z1 - clk_a2 * clk_z2)
-        clk_z2 = clk_z1
-        clk_z1 = c_band
-        clk_lp = retake.instruments.flush_denormal(clk_lp + clk_lp_c * (click_exc - clk_lp))
-        upper_sum += (c_band * 0.78 + clk_lp * 0.28) * (p.key_click * 0.24)
-
-        // Percussion
-        let perc_out: f64 = 0.0
-        if p.perc_on && perc_env > 1.0e-5 {
-            perc_att += perc_att_c * (1.0 - perc_att)
-            perc_env = retake.instruments.flush_denormal(perc_env * perc_dec_c)
-            perc_out = perc_sum * perc_env * perc_att * perc_lvl
-        }
-
-        let organ_dry = (upper_sum * main_atten + perc_out * 1.45) * bus_norm * 3.2
-        let vib_out = scanner.tick(organ_dry)
-        let amp_out = preamp.tick(vib_out)
-        let stereo = leslie.tick(amp_out)
-
-        let g_out = p.output_gain * t.gain
-        let left = retake.instruments.soft_knee_limit(stereo.0 * g_out, 0.45, 0.62)
-        let right = retake.instruments.soft_knee_limit(stereo.1 * g_out, 0.45, 0.62)
-        out.set(i, left, right)
+        let stereo = v.tick(i, t.gate, 0.0)
+        out.samples[2 * i] = stereo.0
+        out.samples[2 * i + 1] = stereo.1
 
         if n_notes == 1 {
             out.trace("pitch", "Hz", i, pitches[0])
         } else {
             for k in 0..n_notes { out.trace_note(k, "pitch", "Hz", i, pitches[k]) }
         }
-        out.trace("level", "", i, env_peak * t.gain)
+        out.trace("level", "", i, v.env_peak * t.gain)
         if !p.leslie_bypass {
-            out.trace("leslie", "", i, (retake.instruments.TAU * leslie.horn_phase).sin())
+            out.trace("leslie", "", i, (retake.instruments.TAU * v.leslie.horn_phase).sin())
         }
     }
     out
@@ -619,7 +721,7 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
 // Component-Model Engine (Section 4 of references/component-modelling.md)
 // ============================================================================
 //
-// Legacy `play(t, patch)` above is frozen and untouched.
+// The legacy `play(t, patch)` output is frozen.
 // The opt-in component model (`play_model`, `play_model_circuit`, `play_model_probed`,
 // `render_key_schedule_probed`) decomposes the Hammond B-3 + Leslie 122/147 into
 // separately testable physical stages:

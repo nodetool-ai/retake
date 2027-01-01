@@ -524,124 +524,176 @@ priv fn ProphetFilter.tick(mut f: ProphetFilter, x_in: f64, cutoff_hz: f64) -> f
     dec_out * f.out_scale
 }
 
-/// Renders one note (or chord) through the PROPHET-X 5 engine.
-pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
-    let rel_sec = std.f64.min(norm_to_time(p.amp_release, 0.0025, 14.0), 3.0)
-    let out = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
-    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
-    let n_voices = pitches.len()
-    let norm = 1.0 / (n_voices.to_f64()).sqrt()
+priv fn release_seconds(p: Patch) -> f64 {
+    std.f64.min(norm_to_time(p.amp_release, 0.0025, 14.0), 3.0)
+}
 
+/// Frames to render after note-off, including the same 20 ms margin as play.
+pub fn tail_frames(p: Patch) -> u64 {
+    ((release_seconds(p) + 0.02) * retake.instruments.RATE).round().to_u64()
+}
+
+/// One 48 kHz voice. All oscillator, filter and envelope state lives inline.
+pub struct Live {
+    patch: Patch, gain: f64, norm: f64,
+    target_m: f64, cur_m: f64, glide_coeff: f64,
+    base_cut_hz: f64, kbd_fac: f64, blo_base: f64,
+    lfo_hz: f64, lfo_phase: f64 = 0.0,
+    vint: f64, cal_a: f64, cal_b: f64, cal_cut: f64,
+    drift_rate: f64, drift_phase: f64, pan_l: f64, pan_r: f64,
+    rng: retake.engine.Rng, noise_lp: retake.instruments.OnePole,
+    vco: ProphetVcoPair, prev_b_mod: f64 = 0.0,
+    filt_env: ProphetEnv, amp_env: ProphetEnv, filter: ProphetFilter,
+    dc: retake.instruments.DcBlocker, adaa_mix: retake.instruments.AdaaTanh,
+    // Last frame's trace values for the song renderer.
+    pitch_hz: f64 = 0.0, cutoff_hz: f64 = 0.0, level: f64 = 0.0, poly_mod: f64 = 0.0,
+}
+
+priv fn Live.voice(p: Patch, hz: f64, gain: f64, seed: u64, k: u64, from_hz: f64, norm: f64) -> Live {
     let vint = std.f64.clamp(p.vintage, 0.0, 1.0)
     let lfo_hz = 0.10 * std.f64.pow(200.0, std.f64.clamp(p.lfo_freq, 0.0, 1.0))
     let base_cut_hz = 20.0 * std.f64.pow(1000.0, std.f64.clamp(p.filter_cutoff, 0.0, 1.0))
     let kbd_fac = if p.filter_kbd == 2 { 1.0 } else if p.filter_kbd == 1 { 0.5 } else { 0.0 }
-    let glide_sec = if p.glide > 0.001 { 0.004 * std.f64.pow(450.0, p.glide) } else if t.from_hz > 0.0 { 0.08 } else { 0.0 }
+    let glide_sec = if p.glide > 0.001 { 0.004 * std.f64.pow(450.0, p.glide) } else if from_hz > 0.0 { 0.08 } else { 0.0 }
     let glide_coeff = if glide_sec > 0.0 { 1.0 - (-1.0 / (glide_sec * retake.instruments.RATE)).exp() } else { 1.0 }
-    let from_midi = if t.from_hz > 0.0 { retake.instruments.hz_to_midi(t.from_hz) } else { 0.0 }
+    let from_midi = if from_hz > 0.0 { retake.instruments.hz_to_midi(from_hz) } else { 0.0 }
     let nb_lo = std.f64.clamp((p.osc_b_freq + 24.0) / 48.0 + p.osc_b_fine * 0.04, 0.0, 1.0)
     let blo_base = 0.08 * std.f64.pow(35.0 / 0.08, nb_lo)
+
+    let rng = retake.engine.Rng.new(retake.instruments.mix_seed(seed, k * 3 + 1))
+    let noise_lp = retake.instruments.OnePole.new(10500.0)
+    // Deterministic per-voice vintage tolerances
+    let cal_a = (rng.unit() * 2.0 - 1.0) * 0.12 * vint
+    let cal_b = (rng.unit() * 2.0 - 1.0) * 0.14 * vint
+    let cal_cut = (rng.unit() * 2.0 - 1.0) * 1.4 * vint
+    let cal_res = (rng.unit() * 2.0 - 1.0) * 0.04 * vint
+    let cal_fe = 1.0 + (rng.unit() * 2.0 - 1.0) * 0.12 * vint
+    let cal_ae = 1.0 + (rng.unit() * 2.0 - 1.0) * 0.10 * vint
+    let drift_rate = 0.08 + rng.unit() * 0.14
+    let drift_phase = rng.unit()
+    let pan = std.f64.clamp((rng.unit() * 2.0 - 1.0) * 0.35 * vint, -0.75, 0.75)
+    let angle = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
+    let pan_l = angle.cos() * 1.41421356
+    let pan_r = angle.sin() * 1.41421356
+
+    let target_m = retake.instruments.hz_to_midi(hz)
+    let cur_m = if k == 0 && from_hz > 0.0 { from_midi } else { target_m }
+    let p_off = k.to_f64() * 0.137
+    let vco = ProphetVcoPair.new(p_off, p_off * 0.73)
+    let filt_env = ProphetEnv.new(p.filter_attack, p.filter_decay, p.filter_sustain, p.filter_release, cal_fe)
+    let amp_env = ProphetEnv.new(p.amp_attack, p.amp_decay, p.amp_sustain, p.amp_release, cal_ae)
+    let res_eff = std.f64.clamp(p.filter_res + cal_res, 0.0, 1.0)
+    let filter = ProphetFilter.new(retake.instruments.mix_seed(seed, k * 3 + 2), res_eff, p.filter_rev)
+    let dc = retake.instruments.DcBlocker.new(12.0)
+    let adaa_mix = retake.instruments.AdaaTanh {}
+    Live {
+        patch: p, gain, norm, target_m, cur_m, glide_coeff,
+        base_cut_hz, kbd_fac, blo_base, lfo_hz,
+        vint, cal_a, cal_b, cal_cut, drift_rate, drift_phase, pan_l, pan_r,
+        rng, noise_lp, vco, filt_env, amp_env, filter, dc, adaa_mix,
+    }
+}
+
+pub fn Live.new(p: Patch) -> Live {
+    Live.voice(p, 440.0, 0.0, 0, 0, 0.0, 1.0)
+}
+
+/// Restart as a single note, resetting the same state as a fresh render.
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64) {
+    s = Live.voice(s.patch, hz, velocity, seed, 0, 0.0, 1.0)
+}
+
+/// Use a large gate while held, then the release time in seconds since note-on.
+/// Apply ±2 semitones of bend after glide so it never changes the glide target.
+pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
+    let p = s.patch
+    let gate_open = age.to_f64() * retake.instruments.INV_RATE < gate
+    s.cur_m += s.glide_coeff * (s.target_m - s.cur_m)
+    let cur_m = s.cur_m + 2.0 * bend
+
+    s.drift_phase = retake.instruments.wrap_phase(s.drift_phase + s.drift_rate * retake.instruments.INV_RATE)
+    let thermal_semi = if s.vint > 1.0e-4 { (retake.instruments.TAU * s.drift_phase).sin() * 0.035 * s.vint } else { 0.0 }
+
+    s.lfo_phase = retake.instruments.wrap_phase(s.lfo_phase + s.lfo_hz * retake.instruments.INV_RATE)
+    let lfo_tri = if s.lfo_phase < 0.5 { 4.0 * s.lfo_phase - 1.0 } else { 3.0 - 4.0 * s.lfo_phase }
+    let wheel_sig = lfo_tri * p.wheel_amount
+
+    let fe = s.filt_env.tick(gate_open)
+    let ae = s.amp_env.tick(gate_open)
+
+    let poly_sig = p.poly_filt_env * fe + p.poly_osc_b * s.prev_b_mod
+
+    let wf_b = if p.wheel_dest_freq_b { wheel_sig * 7.0 } else { 0.0 }
+    let freq_b = if p.osc_b_lo_freq {
+        let blo_k = if p.osc_b_kbd { s.blo_base * std.f64.exp2((cur_m - 60.0) * 0.5 / 12.0) } else { s.blo_base }
+        blo_k * std.f64.exp2(wf_b / 12.0)
+    } else {
+        let base_b = if p.osc_b_kbd { cur_m } else { 60.0 }
+        retake.instruments.midi_to_hz(base_b + p.osc_b_freq + p.osc_b_fine + s.cal_b + thermal_semi * 1.15 + wf_b)
+    }
+
+    let pf_a = if p.poly_dest_freq_a { poly_sig * 36.0 } else { 0.0 }
+    let wf_a = if p.wheel_dest_freq_a { wheel_sig * 7.0 } else { 0.0 }
+    let note_a = std.f64.clamp(cur_m + p.osc_a_freq + s.cal_a + thermal_semi + wf_a + pf_a, -24.0, 148.0)
+    let freq_a = retake.instruments.midi_to_hz(note_a)
+
+    let pw_a = std.f64.clamp(
+        p.osc_a_pw + (if p.poly_dest_pw_a { poly_sig * 0.42 } else { 0.0 }) + (if p.wheel_dest_pw_a { wheel_sig * 0.38 } else { 0.0 }),
+        0.04, 0.96
+    )
+    let pw_b = std.f64.clamp(p.osc_b_pw + (if p.wheel_dest_pw_b { wheel_sig * 0.38 } else { 0.0 }), 0.04, 0.96)
+
+    let v_out = s.vco.tick(freq_a, freq_b, p.osc_a_saw, p.osc_a_pulse, pw_a, p.osc_a_sync, p.osc_b_saw, p.osc_b_tri, p.osc_b_pulse, pw_b)
+    s.prev_b_mod = v_out.2
+
+    let n_samp = if p.mix_noise > 1.0e-5 { s.noise_lp.lp(s.rng.noise()) } else { 0.0 }
+    let raw_mix = v_out.0 * p.mix_osc_a + v_out.1 * p.mix_osc_b + n_samp * p.mix_noise * 0.85
+    let mix_out = s.adaa_mix.process(raw_mix * 0.65) * 1.15
+
+    let kbd_semi = (cur_m - 60.0) * s.kbd_fac
+    let env_semi = p.filter_env_amt * fe * 84.0
+    let poly_f = if p.poly_dest_filter { poly_sig * 48.0 } else { 0.0 }
+    let wheel_f = if p.wheel_dest_filter { wheel_sig * 24.0 } else { 0.0 }
+    let cutoff_hz = std.f64.clamp(s.base_cut_hz * std.f64.exp2((kbd_semi + env_semi + poly_f + wheel_f + s.cal_cut) / 12.0), 18.0, 20000.0)
+
+    let f_out = s.filter.tick(mix_out, cutoff_hz)
+    let vca = s.dc.process(f_out) * ae
+    let scale = s.norm * p.output_gain * s.gain
+    let yl = retake.instruments.soft_knee_limit(vca * s.pan_l * scale, 0.45, 0.62)
+    let yr = retake.instruments.soft_knee_limit(vca * s.pan_r * scale, 0.45, 0.62)
+    s.pitch_hz = freq_a
+    s.cutoff_hz = cutoff_hz
+    s.level = ae * s.gain
+    s.poly_mod = poly_sig
+    (yl.to_f32(), yr.to_f32())
+}
+
+/// Renders one note (or chord) through the PROPHET-X 5 engine.
+pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
+    let rel_sec = release_seconds(p)
+    let out = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
+    let pitches = retake.instruments.trigger_pitches(t, 261.625565)
+    let n_voices = pitches.len()
+    let norm = 1.0 / (n_voices.to_f64()).sqrt()
     let n_frames = out.frames()
-
     for k in 0..n_voices {
-        let rng = retake.engine.Rng.new(retake.instruments.mix_seed(t.seed, k * 3 + 1))
-        let noise_lp = retake.instruments.OnePole.new(10500.0)
-        // Deterministic per-voice vintage tolerances
-        let cal_a = (rng.unit() * 2.0 - 1.0) * 0.12 * vint
-        let cal_b = (rng.unit() * 2.0 - 1.0) * 0.14 * vint
-        let cal_cut = (rng.unit() * 2.0 - 1.0) * 1.4 * vint
-        let cal_res = (rng.unit() * 2.0 - 1.0) * 0.04 * vint
-        let cal_fe = 1.0 + (rng.unit() * 2.0 - 1.0) * 0.12 * vint
-        let cal_ae = 1.0 + (rng.unit() * 2.0 - 1.0) * 0.10 * vint
-        let drift_rate = 0.08 + rng.unit() * 0.14
-        let drift_phase = rng.unit()
-        let pan = std.f64.clamp((rng.unit() * 2.0 - 1.0) * 0.35 * vint, -0.75, 0.75)
-        let angle = (pan * 0.5 + 0.5) * (retake.instruments.PI * 0.5)
-        let pan_l = angle.cos() * 1.41421356
-        let pan_r = angle.sin() * 1.41421356
-
-        let target_m = retake.instruments.hz_to_midi(pitches[k])
-        let cur_m = if k == 0 && t.from_hz > 0.0 { from_midi } else { target_m }
-        let p_off = k.to_f64() * 0.137
-        let vco = ProphetVcoPair.new(p_off, p_off * 0.73)
-        let filt_env = ProphetEnv.new(p.filter_attack, p.filter_decay, p.filter_sustain, p.filter_release, cal_fe)
-        let amp_env = ProphetEnv.new(p.amp_attack, p.amp_decay, p.amp_sustain, p.amp_release, cal_ae)
-        let res_eff = std.f64.clamp(p.filter_res + cal_res, 0.0, 1.0)
-        let filter = ProphetFilter.new(retake.instruments.mix_seed(t.seed, k * 3 + 2), res_eff, p.filter_rev)
-        let dc = retake.instruments.DcBlocker.new(12.0)
-        let adaa_mix = retake.instruments.AdaaTanh {}
-        let prev_b_mod: f64 = 0.0
-        let lfo_phase: f64 = 0.0
-
+        let v = Live.voice(p, pitches[k], t.gain, t.seed, k, t.from_hz, norm)
         for i in 0..n_frames {
-            let s = i.to_f64() * retake.instruments.INV_RATE
-            let gate_open = s < t.gate
-            cur_m += glide_coeff * (target_m - cur_m)
-
-            drift_phase = retake.instruments.wrap_phase(drift_phase + drift_rate * retake.instruments.INV_RATE)
-            let thermal_semi = if vint > 1.0e-4 { (retake.instruments.TAU * drift_phase).sin() * 0.035 * vint } else { 0.0 }
-
-            lfo_phase = retake.instruments.wrap_phase(lfo_phase + lfo_hz * retake.instruments.INV_RATE)
-            let lfo_tri = if lfo_phase < 0.5 { 4.0 * lfo_phase - 1.0 } else { 3.0 - 4.0 * lfo_phase }
-            let wheel_sig = lfo_tri * p.wheel_amount
-
-            let fe = filt_env.tick(gate_open)
-            let ae = amp_env.tick(gate_open)
-
-            let poly_sig = p.poly_filt_env * fe + p.poly_osc_b * prev_b_mod
-
-            let wf_b = if p.wheel_dest_freq_b { wheel_sig * 7.0 } else { 0.0 }
-            let freq_b = if p.osc_b_lo_freq {
-                let blo_k = if p.osc_b_kbd { blo_base * std.f64.exp2((cur_m - 60.0) * 0.5 / 12.0) } else { blo_base }
-                blo_k * std.f64.exp2(wf_b / 12.0)
-            } else {
-                let base_b = if p.osc_b_kbd { cur_m } else { 60.0 }
-                retake.instruments.midi_to_hz(base_b + p.osc_b_freq + p.osc_b_fine + cal_b + thermal_semi * 1.15 + wf_b)
-            }
-
-            let pf_a = if p.poly_dest_freq_a { poly_sig * 36.0 } else { 0.0 }
-            let wf_a = if p.wheel_dest_freq_a { wheel_sig * 7.0 } else { 0.0 }
-            let note_a = std.f64.clamp(cur_m + p.osc_a_freq + cal_a + thermal_semi + wf_a + pf_a, -24.0, 148.0)
-            let freq_a = retake.instruments.midi_to_hz(note_a)
-
-            let pw_a = std.f64.clamp(
-                p.osc_a_pw + (if p.poly_dest_pw_a { poly_sig * 0.42 } else { 0.0 }) + (if p.wheel_dest_pw_a { wheel_sig * 0.38 } else { 0.0 }),
-                0.04, 0.96
-            )
-            let pw_b = std.f64.clamp(p.osc_b_pw + (if p.wheel_dest_pw_b { wheel_sig * 0.38 } else { 0.0 }), 0.04, 0.96)
-
-            let v_out = vco.tick(freq_a, freq_b, p.osc_a_saw, p.osc_a_pulse, pw_a, p.osc_a_sync, p.osc_b_saw, p.osc_b_tri, p.osc_b_pulse, pw_b)
-            prev_b_mod = v_out.2
-
-            let n_samp = if p.mix_noise > 1.0e-5 { noise_lp.lp(rng.noise()) } else { 0.0 }
-            let raw_mix = v_out.0 * p.mix_osc_a + v_out.1 * p.mix_osc_b + n_samp * p.mix_noise * 0.85
-            let mix_out = adaa_mix.process(raw_mix * 0.65) * 1.15
-
-            let kbd_semi = (cur_m - 60.0) * kbd_fac
-            let env_semi = p.filter_env_amt * fe * 84.0
-            let poly_f = if p.poly_dest_filter { poly_sig * 48.0 } else { 0.0 }
-            let wheel_f = if p.wheel_dest_filter { wheel_sig * 24.0 } else { 0.0 }
-            let cutoff_hz = std.f64.clamp(base_cut_hz * std.f64.exp2((kbd_semi + env_semi + poly_f + wheel_f + cal_cut) / 12.0), 18.0, 20000.0)
-
-            let f_out = filter.tick(mix_out, cutoff_hz)
-            let vca = dc.process(f_out) * ae
-            let scale = norm * p.output_gain * t.gain
-            let yl = retake.instruments.soft_knee_limit(vca * pan_l * scale, 0.45, 0.62)
-            let yr = retake.instruments.soft_knee_limit(vca * pan_r * scale, 0.45, 0.62)
+            let (left, right) = v.tick(i, t.gate, 0.0)
             let idx = i * 2
-            out.samples[idx] = out.samples[idx] + yl.to_f32()
-            out.samples[idx + 1] = out.samples[idx + 1] + yr.to_f32()
+            out.samples[idx] = out.samples[idx] + left
+            out.samples[idx + 1] = out.samples[idx + 1] + right
 
             if n_voices == 1 {
-                out.trace("pitch", "Hz", i, freq_a)
+                out.trace("pitch", "Hz", i, v.pitch_hz)
             } else {
-                out.trace_note(k, "pitch", "Hz", i, freq_a)
+                out.trace_note(k, "pitch", "Hz", i, v.pitch_hz)
             }
             if k == 0 {
-                out.trace("level", "", i, ae * t.gain)
-                out.trace("cutoff", "Hz", i, cutoff_hz)
+                out.trace("level", "", i, v.level)
+                out.trace("cutoff", "Hz", i, v.cutoff_hz)
                 if p.poly_filt_env != 0.0 || p.poly_osc_b != 0.0 {
-                    out.trace("poly_mod", "", i, poly_sig)
+                    out.trace("poly_mod", "", i, v.poly_mod)
                 }
             }
         }
@@ -651,7 +703,7 @@ pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
 
 // ============================================================================
 // Opt-in Component-Modelled Prophet-5 Voice Card (`play_model` / `play_model_output`)
-// Legacy `play(t, patch)` above is frozen and 100% unchanged.
+// Legacy `play(t, patch)` above retains its original sound and traces.
 // ============================================================================
 
 /// Read-only bench wrapper around legacy `ProphetFilter` for baseline comparison sweeps.
