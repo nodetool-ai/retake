@@ -107,7 +107,7 @@ fn replay_stage(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, m: retak
         }
         let words = if m.words.is_empty() { "Compare takes" } else { title(m.words) }
         v.text("words",fit_replay(words,full,title_size),v.style(ui.Style { font: ui.Font.sized(title_size,ui.FACE_SEMIBOLD),color: .Some(p.text) }))
-        let summary = if count == 1 { "Marked passage on take ${m.take}" } else { m.summary ?? "Compare each option with the original take." }
+        let summary = if count == 1 { "Marked passage on take ${m.take}" } else { m.summary.clone() ?? "Compare each option with the original take." }
         v.row("sub",ui.Box { h: .Fixed { pt: 32.0 },align: .Center }) { mut v =>
             v.text("summary",fit_replay(summary,full,14.0),text_st(mut v,14.0,p.muted))
         }

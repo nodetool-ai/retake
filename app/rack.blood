@@ -445,7 +445,7 @@ priv fn rack_group(mut v: ui.View<Msg>, s: State, p: Palette, panel: u64, width:
             v.text("name", name, text_st(mut v, 12.0, if on { p.text } else { p.muted }))
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
             let captions: [str; 7] = ["4 BAND", "3 BAND", "SOFT KNEE", "STEREO", "8X OVERSAMPLED", "SAFETY CEILING", "SHARED SEND"]
-            let caption = if on { captions[panel] } else { "BYPASS" }
+            let caption = if on { captions[panel].clone() } else { "BYPASS" }
             let color = p.muted
             if s.playing && panel == 0 {
                 caption = if on { "LIVE OUT" } else { "BYPASS  ·  LIVE OUT" }

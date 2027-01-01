@@ -1,5 +1,5 @@
 Package {
     name: "retake.instruments"
     version: "0.1.0"
-    deps: [Dep { name: "retake.engine" }]
+    deps: [Dep { name: "retake.engine" }, Dep { name: "retake.song" }]
 }
