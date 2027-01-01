@@ -1,0 +1,286 @@
+/// Hardware drawing primitives in panel coordinates. Keep the silkscreen,
+/// moving parts and their hit boxes together at every scale.
+namespace retake.app
+
+fn enamel(rgb:u32, alpha:f32 = 1.0) -> ui.Color { ui.Color.from_rgb(rgb,alpha) }
+
+fn Instrument.box(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, fill:u32, r:f32 = 0.0, alpha:f32 = 1.0) {
+    d.rects.push(ui.PaintRect { at:ui.Rect.new(x,y,w,h),fill:enamel(fill,alpha),radius:r })
+}
+
+fn Instrument.outline(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, ink:u32, r:f32 = 0.0, weight:f32 = 1.0, alpha:f32 = 1.0) {
+    d.rects.push(ui.PaintRect { at:ui.Rect.new(x,y,w,h),fill:ui.Color.clear(),radius:r,border_w:weight,border_color:enamel(ink,alpha) })
+}
+
+fn Instrument.disc(mut d:Instrument, x:f32, y:f32, radius:f32, ink:u32, alpha:f32 = 1.0) {
+    d.box(x-radius,y-radius,2.0*radius,2.0*radius,ink,radius,alpha)
+}
+
+fn Instrument.shade(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, top:u32, bottom:u32, vertical:bool = true, count:u64 = 20) {
+    let a = enamel(top)
+    let b = enamel(bottom)
+    for i in 0..count {
+        let t = i.to_f32()/count.to_f32()
+        let box = if vertical { ui.Rect.new(x,y+h*t,w,h/count.to_f32()+0.3) }
+            else { ui.Rect.new(x+w*t,y,w/count.to_f32()+0.3,h) }
+        d.rects.push(ui.PaintRect { at:box,fill:ui.Color.mix_srgb(a,b,t) })
+    }
+}
+
+/// A fine, directional grain on the instrument's rails. Deterministic at every zoom.
+fn Instrument.wood(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, vertical:bool = false) {
+    d.shade(x,y,w,h,0x8c4d2d,0x4c261b,!vertical)
+    let span = if vertical { w } else { h }
+    let seed = (x+y*17.0).to_u64()
+    for i in 0..(span*2.7).to_u64() {
+        let t = ((i*431+seed+907)%997).to_f32()/997.0
+        let z = ((i*i*73+i*89+seed)%787).to_f32()/787.0
+        let ink = if i%4 == 0 { 0xffc386u32 } else { 0x230f09u32 }
+        let length = 0.04+0.67*((i*131+43)%307).to_f32()/307.0
+        let start = z*(1.0-length)
+        let opacity = 0.045+((i*37)%109).to_f32()*0.001
+        let weight = if i%7 == 0 { 1.3f32 } else { 0.65 }
+        if vertical { d.box(x+t*(w-weight),y+start*h,weight,length*h,ink,0.0,opacity) }
+        else { d.box(x+start*w,y+t*(h-weight),w*length,weight,ink,0.0,opacity) }
+    }
+    d.outline(x,y,w,h,0x331b13,1.0)
+    d.box(x+1.0,y+1.0,w-2.0,1.3,0xffcf97,0.0,0.45)
+    d.box(x+1.0,y+2.0,1.0,h-4.0,0xffcf97,0.0,0.28)
+    d.box(x+w-3.0,y+1.0,2.0,h-2.0,0x241109,0.0,0.38)
+}
+
+fn Instrument.stroke(mut d:Instrument, x:f32, y:f32, u:f32, v:f32, size:f32, ink:u32, alpha:f32 = 1.0) {
+    let len = std.f32.max(0.001,((u-x)*(u-x)+(v-y)*(v-y)).sqrt())
+    let a = (v-y)*size*0.5/len
+    let b = (x-u)*size*0.5/len
+    let c = enamel(ink,alpha)
+    d.lines.push(ui.engine.tri_solid(x-a,y-b,x+a,y+b,u+a,v+b,c,1.0,std.u32.MAX,ui.engine.TRI_SHARP_CA))
+    d.lines.push(ui.engine.tri_solid(x-a,y-b,u+a,v+b,u-a,v-b,c,1.0,std.u32.MAX,ui.engine.TRI_SHARP_AB))
+}
+
+fn Instrument.print(mut d:Instrument, x:f32, y:f32, w:f32, text:str, size:f32, ink:u32, face:u8 = ui.FACE_BOLD, align:ui.TextAlign = .Center) {
+    if text.is_empty() { return }
+    let h = size*1.5
+    let start = match align { .Center => x-w*0.5, .Right => x-w, _ => x }
+    d.labels.push(PanelLabel { text:text.clone(),mark:ui.PaintText {
+        at:ui.Rect.new(start,y-h*0.5,w,h),color:enamel(ink),
+        font:ui.Font { align,..ui.Font.sized(size,face) },
+    } })
+}
+
+fn Instrument.legend(mut d:Instrument, x:f32, y:f32, text:str, size:f32 = 10.0, w:f32 = 100.0) {
+    d.print(x,y,w,text,size,d.ink,ui.FACE_SEMIBOLD)
+}
+
+fn Instrument.spot(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, label:str, action:SurfaceAction, motion:PanelMotion = .Rotary) {
+    d.keys.push(PanelKey { at:ui.Rect.new(x,y,w,h),title:label.clone(),action,motion })
+}
+
+fn Instrument.bind_at(mut d:Instrument, key:str, x:f32, y:f32, w:f32, h:f32, choice:Option<f64> = .None,
+    flip:bool = false, motion:PanelMotion = .Rotary) {
+    if d.control(key) is .Some(i) {
+        d.spot(x,y,w,h,title(key.replace("_"," ")),.Control { voice:d.current,index:i,ev:.Drop,choice,flip },motion)
+    } else { d.unbound.push(key.clone()) }
+}
+
+fn Instrument.screw(mut d:Instrument, x:f32, y:f32, steel:bool = false) {
+    d.disc(x,y+0.7,4.7,0x000000,0.45)
+    d.disc(x,y,4.0,if steel { 0xdbd6c6 } else { 0x727379 })
+    d.disc(x,y+0.6,3.8,if steel { 0x8c877f } else { 0x252629 })
+    d.stroke(x-2.6,y-1.0,x+2.6,y+1.0,1.2,0x080908)
+    d.stroke(x+0.9,y-2.3,x-0.9,y+2.3,1.2,0x080908)
+}
+
+fn Instrument.lamp(mut d:Instrument, x:f32, y:f32, on:bool, r:f32 = 3.4, tint:u32 = 0xff3d1c) {
+    d.disc(x,y,r+1.4,0x0b0908)
+    d.disc(x,y,r,if on { tint } else { 0x612820 })
+    if on {
+        d.disc(x,y,r*2.7,tint,0.12)
+        d.disc(x,y,r*1.7,tint,0.25)
+        d.disc(x,y,r*0.67,0xffe6ae)
+    } else { d.disc(x-r*0.24,y-r*0.35,r*0.30,0xffb49b,0.4) }
+}
+
+fn Instrument.cap(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, color:u32, down:bool = false, r:f32 = 2.5) {
+    let dy = if down { 2.0f32 } else { 0.0 }
+    d.box(x-1.4,y-1.3,w+2.8,h+3.0,0x0f1011,r+1.0)
+    d.box(x+1.0,y+3.0,w+1.4,h,0x060707,r+0.8,0.34)
+    d.box(x,y+dy,w,h-dy,color,r)
+    d.box(x,y+h-4.0,w,4.0,0x050505,r*0.65,if down { 0.35 } else { 0.24 })
+    d.box(x+1.0,y+dy+0.8,w-2.0,1.5,0xffffff,0.7,if down { 0.14 } else { 0.40 })
+    d.box(x+w-2.0,y+dy+1.0,1.8,h-3.0-dy,0x050505,1.0,0.2)
+    if down { d.box(x,y+dy,w,h-dy,0x181511,r,0.1) }
+}
+
+@derive(Copy, Eq)
+enum CapStyle { Black, Silver, Grey, Moog, Amber, Ivory, Cream, Red, Blue }
+
+fn Instrument.rotary(mut d:Instrument, x:f32, y:f32, r:f32, pos:f32, style:CapStyle, ticks:u64 = 11) {
+    let steel = style == .Silver || style == .Moog
+    let case = match style {
+        .Silver => 0xa39e92u32, .Grey => 0x5d5c56u32, .Cream => 0xdcd5bdu32, _ => 0x18191bu32,
+    }
+    let face = match style {
+        .Black => 0x303134u32, .Grey => 0x74736eu32, .Silver | .Moog => 0xcacbc6u32,
+        .Amber => 0xf78229u32, .Ivory | .Cream => 0xf7eccdu32, .Red => 0xd55133u32, .Blue => 0x6da5b3u32,
+    }
+    for i in 0..ticks {
+        let a = (i.to_f32()/std.f32.max((ticks-1).to_f32(),1.0)-0.5)*4.82
+        let s = a.sin()
+        let c = -a.cos()
+        let large = i == 0 || i+1 == ticks || i*2 == ticks-1
+        let l = if large { 5.2f32 } else { 3.0 }
+        d.stroke(x+(r+2.0)*s,y+(r+2.0)*c,x+(r+2.0+l)*s,y+(r+2.0+l)*c,if large { 1.45 } else { 1.0 },d.ink,if large { 1.0 } else { 0.82 })
+    }
+    d.disc(x+r*0.1,y+r*0.24,r+1.2,0x080707,0.28)
+    d.disc(x+0.7,y+2.0,r+0.7,0x060707,0.53)
+    d.disc(x,y,r,0x080a0b)
+    d.disc(x,y-0.9,r-0.8,if steel { 0xd7d4ca } else { 0x686967 })
+    d.disc(x,y,r-1.0,case)
+    let cap = if style == .Moog { r*0.58 } else if style == .Amber || style == .Ivory { r*0.54 } else { r*0.77 }
+    if r >= 11.0 && style != .Grey {
+        for i in 0..22u64 {
+            let a = i.to_f32()*0.2855993
+            let k = a.sin()
+            let m = a.cos()
+            d.disc(x+k*(r-1.9),y-m*(r-1.9),0.66,if steel && style != .Moog { 0x302f2b } else { 0xbfc4c6 },0.32)
+        }
+    }
+    d.disc(x,y+0.4,cap+1.0,0x080908,0.82)
+    d.disc(x,y-0.9,cap,if steel { 0xf9fafa } else { 0xa2a09b })
+    d.disc(x,y-0.1,cap-0.5,face)
+    if steel {
+        d.disc(x+cap*0.09,y+cap*0.13,cap*0.82,0x7d848a,0.24)
+        d.disc(x-cap*0.12,y-cap*0.18,cap*0.71,0xf5f4ed,0.35)
+        d.disc(x,y,cap*0.48,0xb4babc,0.4)
+    }
+    let a = (pos-0.5)*4.82
+    let s = a.sin()
+    let c = -a.cos()
+    let notch = if style == .Grey { 0xff7c39u32 } else if style == .Black || style == .Moog { 0xfaf5e9u32 } else { 0x181714u32 }
+    let inner = if style == .Moog { cap+0.4 } else { cap*0.30 }
+    d.stroke(x+s*inner,y+c*inner,x+s*(r-1.0),y+c*(r-1.0),if r > 20.0 { 2.9 } else { 2.1 },notch)
+}
+
+fn Instrument.auto_dot(mut d:Instrument, x:f32, y:f32) {
+    d.disc(x,y,4.6,0x141517,0.85)
+    d.disc(x,y,3.1,0x4de2ff)
+    d.disc(x,y,1.3,0xffffff)
+}
+
+fn Instrument.knob(mut d:Instrument, x:f32, y:f32, r:f32, key:str, label:str, style:CapStyle = .Black, ticks:u64 = 11, above:bool = true) {
+    d.rotary(x,y,r,d.position(key),style,ticks)
+    if d.is_automated(key) { d.auto_dot(x+r*0.78,y-r*0.78) }
+    let delta = if above { -r-15.5 } else { r+12.0 }
+    d.legend(x,y+delta,label,if r <= 13.0 { 9.0 } else { 10.0 })
+    d.bind_at(key,x-r-5.0,y-r-5.0,r*2.0+10.0,r*2.0+10.0)
+}
+
+fn Instrument.fader(mut d:Instrument, x:f32, y:f32, h:f32, key:str, label:str, stripe:u32 = 0xeee7d3, w:f32 = 18.0, flip:bool = false, ivory:bool = false) {
+    let pos = d.position(key)
+    let point = y+(if flip { pos } else { 1.0-pos })*h
+    d.legend(x,y-19.0,label,9.5,76.0)
+    for i in 0..11u64 {
+        let wide = i%5 == 0
+        let t = y+i.to_f32()*h*0.1
+        let size = if wide { 10.0f32 } else { 7.0 }
+        d.box(x-size,t,size*2.0,1.0,d.ink,0.0,if wide { 0.78 } else { 0.38 })
+    }
+    d.box(x-2.5,y-3.0,5.0,h+7.0,0x6b6964,2.0)
+    d.box(x-2.7,y-3.5,4.9,h+6.6,0x08090a,2.0)
+    d.box(x-w*0.5+0.7,point-6.0,w+1.0,16.0,0x000000,2.0,0.56)
+    d.box(x-w*0.5,point-8.0,w,15.5,if ivory { 0xeee3bd } else { 0x0f1011 },1.5)
+    d.box(x-w*0.5+0.5,point-7.5,w-1.0,4.2,if ivory { 0xfff9df } else { 0x4c4d4e },1.0)
+    d.box(x-w*0.5+0.5,point-7.5,w-1.0,1.0,0x898783)
+    d.box(x-w*0.5+0.7,point+3.5,w-1.4,1.6,0x353639)
+    d.box(x-w*0.5-0.2,point-1.2,w+0.4,2.4,stripe,0.6)
+    if d.is_automated(key) { d.auto_dot(x+w*0.5+2.0,y-7.0) }
+    d.bind_at(key,x-w*0.5-4.0,y-9.0,w+8.0,h+18.0,.None,flip,.Vertical { travel:h })
+}
+
+fn Instrument.switch_at(mut d:Instrument, x:f32, y:f32, key:str, label:str, tint:u32 = 0x424441, w:f32 = 23.0, h:f32 = 18.0) {
+    let on = d.value(key) > 0.5
+    d.cap(x-w*0.5,y-h*0.5,w,h,tint,on)
+    d.lamp(x,y-h*0.5-7.0,on,2.5)
+    if d.is_automated(key) { d.auto_dot(x+w*0.5+2.0,y-h*0.5-4.0) }
+    d.legend(x,y+h*0.5+10.0,label,9.0)
+    d.bind_at(key,x-w*0.5-2.0,y-h*0.5-5.0,w+4.0,h+10.0,.Some(if on { 0.0 } else { 1.0 }))
+}
+
+fn Instrument.selector(mut d:Instrument, x:f32, y:f32, key:str, labels:[str], w:f32, color:u32 = 0xe9dec1) {
+    for i in 0..labels.len() {
+        let left = x + w*i.to_f32()
+        let on = d.value(key).round().to_u64() == i
+        let tone = if on { d.accent } else { color }
+        d.cap(left,y,w-4.0,19.0,tone,on)
+        d.print(left+(w-4.0)*0.5,y+9.0,w-4.0,labels[i],9.5,0x1b1715)
+        d.bind_at(key,left-1.5,y-3.0,w-1.0,25.0,.Some(i.to_f64()))
+    }
+}
+
+fn Instrument.trigger(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, id:str, strength:f64 = 1.0) {
+    if d.find(id) is .Some(i) { d.spot(x,y,w,h,d.voices[i].label,.Select { index:i,strength }) }
+    else { d.unbound.push(id.clone()) }
+}
+
+fn Instrument.piano(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, white:u64, start:u64, reverse:bool = false) {
+    let pitch = [0u64,2,4,5,7,9,11]
+    let hi_midi = if white > 0 { start + 12 * ((white - 1) / 7) + pitch[(white - 1) % 7] } else { start }
+    let width = w/white.to_f32()
+    d.box(x-2.0,y-3.0,w+4.0,h+5.0,0x0e0e0f,1.5)
+    for i in 0..white {
+        let a = i.to_f32()*width+x
+        let midi = start+12*(i/7)+pitch[i%7]
+        let active = d.key_lit(midi,start,hi_midi)
+        let len = if active { h-3.0 } else { h }
+        d.box(a+0.5,y,width-1.0,len,if reverse { 0x0a0a0b } else { 0xb5b0a7 },2.3)
+        d.box(a+0.5,y,width-1.0,len-4.0,if active { 0xffc889 } else if reverse { 0x262727 } else { 0xf6f3eb },2.0)
+        d.box(a+1.0,y,width-2.0,len-6.0,if reverse { 0x363738 } else { 0xffffff },1.0,0.35)
+        d.box(a+1.5,y+len-6.0,width-3.0,1.4,0xffffff,0.8,0.82)
+        d.spot(a,y,width,len,"Key ${midi}",.Audition { midi })
+    }
+    let bw = width*0.61
+    let bh = h*0.617
+    for i in 0..white-1 {
+        if i%7 == 2 || i%7 == 6 { continue }
+        let a = (i+1).to_f32()*width+x-bw*0.5
+        let midi = start+12*(i/7)+pitch[i%7]+1
+        let active = d.key_lit(midi,start,hi_midi)
+        let dy = if active { 2.0f32 } else { 0.0 }
+        d.box(a-1.0,y,bw+4.0,bh+3.2,0x080707,2.8,0.21)
+        d.box(a,y,bw,bh,0x070709,2.0)
+        d.box(a+1.2,y+dy,bw-2.4,bh-6.0-dy,if active { 0xe77630 } else if reverse { 0xf6f3ea } else { 0x242526 },1.5)
+        d.box(a+1.4,y+dy,1.2,bh-6.0-dy,0xffffff,0.5,0.20)
+        d.box(a+1.6,y+bh-7.0,bw-3.2,1.3,0xffffff,0.65,0.23)
+        d.spot(a,y,bw,bh,"Key ${midi}",.Audition { midi })
+    }
+    for i in 0..9u64 { d.box(x,y+i.to_f32(),w,1.0,0x100b09,0.0,0.4-i.to_f32()*0.044) }
+    d.box(x,y-2.0,w,2.0,0x8b3626)
+}
+
+fn Instrument.bender(mut d:Instrument, x:f32, y:f32, w:f32, cap:f32) {
+    d.box(x,y-7.5,w,15.0,0x0d0e0e,6.0)
+    d.box(x+w*0.5-1.0,y-12.0,2.0,24.0,0x9c9b95)
+    let left = x+2.0+(w-cap-4.0)*(0.5+d.bend*0.5)
+    d.cap(left,y-10.0,cap,21.0,0x383936)
+    for i in 1..5u64 { d.box(left+i.to_f32()*cap/5.0,y-7.0,0.9,14.0,0x171719) }
+    d.spot(x,y-15.0,w,30.0,"Preview pitch bend",.Bend {})
+}
+
+fn Instrument.wheels(mut d:Instrument, x:f32, y:f32, height:f32, mod:str) {
+    for i in 0..2u64 {
+        let left = x+i.to_f32()*36.0
+        d.box(left,y,21.0,height,0x060709,5.0)
+        d.box(left+3.0,y+4.0,15.0,height-8.0,0x343536,4.0)
+        d.box(left+4.0,y+5.0,2.5,height-10.0,0x69696a,2.0)
+        for j in 0..10u64 {
+            d.box(left+3.0,y+7.0+j.to_f32()*(height-14.0)/9.0,15.0,1.2,0x141415,0.4)
+        }
+        let pos = if i == 0 { 0.5+d.bend*0.5 } else { d.position(mod) }
+        let marker = 5.0+(height-14.0)*(1.0-pos)
+        d.box(left+2.0,y+marker,17.0,4.0,0x898789,1.5)
+        d.legend(left+10.5,y+height+13.0,if i == 0 { "PITCH" } else if mod == "filter1_env" { "ENV" } else { "MOD" },8.5)
+        if i == 0 { d.spot(left-4.0,y-3.0,29.0,height+6.0,"Preview pitch bend",.Bend {}) }
+        else { d.bind_at(mod,left-4.0,y-4.0,29.0,height+8.0,.None,false,.Vertical { travel:height }) }
+    }
+}

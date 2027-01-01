@@ -519,3 +519,17 @@ test "MIDI reset controllers CC 120, CC 123 and CC 121 clear voices and controll
         close(h)
     }
 }
+
+test "Juno inverse pad rings past the old 700 ms voice limit then falls silent" {
+    let h = open(c"rt_juno_inverse_pad",48000.0)
+    assert h != 0
+    let block = Vec.filled<f32>(8192,0.0)
+    event(h,144,60,0.8)
+    for _ in 0..6u64 { render(h,mut block.items.slice_mut(0,block.len()),1.0) }
+    event(h,128,60,0.0)
+    for _ in 0..10u64 { render(h,mut block.items.slice_mut(0,block.len()),1.0) }
+    assert check_finite_peak(block.view_of()) > 0.0001
+    for _ in 0..24u64 { render(h,mut block.items.slice_mut(0,block.len()),1.0) }
+    assert_all_zero(block.view_of())
+    close(h)
+}

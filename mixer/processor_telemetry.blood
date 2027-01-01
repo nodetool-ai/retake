@@ -1,0 +1,81 @@
+namespace retake.mixer
+
+/// Snapshot from the last active audio block. Phase is in turns, pan in
+/// [-1,1], the vocoder reports linear envelopes, and gain includes limiting.
+@derive(Copy)
+pub enum ProcessorDisplay {
+    Idle
+    Chorus { phase:f32 }
+    Pan { phase:f32, pan:f32 }
+    Motion { right:f32, front:f32, distance:f32 }
+    Vocoder { count:u64, levels:[f32;24] }
+    Wind { hz:f32 }
+    Leveler { gain:f32, gated:bool }
+}
+
+struct ProcessorTelemetry {
+    active: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    values: Vec<std.sync.Atomic<u32>>
+}
+
+fn ProcessorTelemetry.new() -> ProcessorTelemetry {
+    let values:Vec<std.sync.Atomic<u32>> = Vec.with_capacity(25)
+    for _ in 0..25u64 { values.push(std.sync.Atomic.new(0u32)) }
+    ProcessorTelemetry { values }
+}
+
+fn ProcessorTelemetry.capture(t:ProcessorTelemetry,chain:ChainDsp,mode:u64) {
+    if chain.studio.is_empty() || chain.wet[25+mode].cur == 0.0 {
+        t.active.store(false,std.sync.Ordering.Release)
+        return
+    }
+    t.active.store(t.measure(chain.studio[0],mode),std.sync.Ordering.Release)
+}
+
+// Read only once per callback, and only for an open window on this strip.
+fn ProcessorTelemetry.measure(t:ProcessorTelemetry,f:StudioFx,mode:u64) -> bool {
+    match mode {
+        1 => put(t.values[0],f.spatial_chorus.live_phase()),
+        8 => {
+            let (phase,pan)=f.auto_pan.live_motion()
+            put(t.values[0],phase)
+            put(t.values[1],pan)
+        },
+        12 => {
+            let count=f.live_vocoder.live_count()
+            put(t.values[24],count.to_f32())
+            for i in 0..count { put(t.values[i],f.live_vocoder.live_band(i)) }
+        },
+        17 => put(t.values[0],f.live_de_wind.live_cutoff()),
+        18 => {
+            let (gain,gated)=f.live_leveler.live_gain()
+            put(t.values[0],gain)
+            put(t.values[1],if gated { 1.0 } else { 0.0 })
+        },
+        26 | 27 => {
+            let (right,front,distance)=if mode==26 { f.space.motion.live_position() } else { f.space.flyby.live_position() }
+            put(t.values[0],right)
+            put(t.values[1],front)
+            put(t.values[2],distance)
+        },
+        _ => { return false },
+    }
+    true
+}
+
+fn ProcessorTelemetry.read(t:ProcessorTelemetry,mode:u64) -> ProcessorDisplay {
+    if !t.active.load(std.sync.Ordering.Acquire) { return .Idle }
+    match mode {
+        1 => .Chorus { phase:take(t.values[0]) },
+        8 => .Pan { phase:take(t.values[0]), pan:take(t.values[1]) },
+        12 => {
+            let levels:[f32;24]=[0.0;24]
+            for i in 0..24u64 { levels[i]=take(t.values[i]) }
+            .Vocoder { count:take(t.values[24]).to_u64(),levels }
+        },
+        17 => .Wind { hz:take(t.values[0]) },
+        18 => .Leveler { gain:take(t.values[0]), gated:take(t.values[1])>0.5 },
+        26 | 27 => .Motion { right:take(t.values[0]), front:take(t.values[1]), distance:take(t.values[2]) },
+        _ => .Idle,
+    }
+}

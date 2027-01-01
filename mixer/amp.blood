@@ -1,0 +1,230 @@
+/// Bass & instrument amp + cabinet simulator insert (4x oversampled preamp, 3-band tone stack,
+/// 5 voiced speaker cabinets, and clean DI blend).
+namespace retake.mixer
+
+/// First-order high-pass filter (~32 Hz at 48 kHz) to model speaker excursion limit.
+@derive(Copy)
+struct CabSubHp { lx: f32 = 0.0, ly: f32 = 0.0, rx: f32 = 0.0, ry: f32 = 0.0 }
+
+@inline
+fn CabSubHp.step(mut h: CabSubHp, l: f32, r: f32) -> (f32, f32) {
+    // a = exp(-2*pi*32/48000) ~= 0.99582
+    let yl = flush(0.99582 * (h.ly + l - h.lx))
+    let yr = flush(0.99582 * (h.ry + r - h.rx))
+    h.lx = l
+    h.ly = yl
+    h.rx = r
+    h.ry = yr
+    (yl, yr)
+}
+
+/// Nonlinear preamp + power-amp waveshaper for each amp topology (0=SVT, 1=B-15, 2=Modern, 3=Tweed).
+@inline
+fn amp_shape64(x: f64, drive_g: f64, w_svt: f64, w_b15: f64, w_mod: f64, w_tweed: f64) -> f64 {
+    let u = x * drive_g
+    // Auto-level compensation keeps -12 dBFS bass within ~2 dB across 0..36 dB gain.
+    let comp = 0.42 + 0.58 / std.f64.sqrt(drive_g)
+    let out = 0.0f64
+    if w_svt > 0.0 {
+        // 12AX7 asymmetric triode + 6550 push-pull soft power-tube compression.
+        let bias = 0.28 * std.f64.min(1.0, 0.30 + 0.45 * (drive_g - 1.0))
+        let tb = bias.tanh()
+        let pre = ((u * 0.95 + bias).tanh() - tb) / (1.0 + tb)
+        let pwr = (pre * 1.18).tanh()
+        out += w_svt * pwr * comp
+    }
+    if w_b15 > 0.0 {
+        // Vintage B-15 flip-top: warm even-order roundness with gentler knee.
+        let bias = 0.36 * std.f64.min(1.0, 0.25 + 0.40 * (drive_g - 1.0))
+        let tb = bias.tanh()
+        let y = ((u * 0.78 + bias).tanh() - tb) / (1.0 + tb)
+        out += w_b15 * (y * 1.06) * comp
+    }
+    if w_mod > 0.0 {
+        // Clean high-headroom solid-state head with tight, focused clip when pushed.
+        let a = u * 0.85
+        let t = a.abs()
+        let y = if t <= 0.72 { a } else {
+            let d = t - 0.72
+            let c = 0.72 + 0.28 * (d / 0.28).tanh()
+            if a < 0.0 { -c } else { c }
+        }
+        out += w_mod * y * comp
+    }
+    if w_tweed > 0.0 {
+        // 5F6-A Tweed Bassman: rich, gritty dual-stage cathode-biased crunch.
+        let s1 = (u * 1.15 + 0.22).tanh() - (0.22f64).tanh()
+        let s2 = (s1 * 1.35 - 0.10).tanh() + (0.10f64).tanh()
+        out += w_tweed * (s2 * 0.92) * comp
+    }
+    out
+}
+
+/// Cabinet voicing parameters: 3 biquad shaping bands + speaker cone low-pass cutoff (Hz).
+@derive(Copy)
+struct CabSpec {
+    f1_hz: f32, f1_db: f32, f1_q: f32
+    f2_hz: f32, f2_db: f32, f2_q: f32
+    f3_hz: f32, f3_db: f32, f3_q: f32
+    lp_hz: f32
+    bypass: bool
+}
+
+fn cab_spec(cab: u64) -> CabSpec {
+    match cab {
+        // 0: 8x10 sealed bass stack (tight 62 Hz punch, 160 Hz chest, 780 Hz bark, 3.8 kHz cone rolloff)
+        0 => CabSpec { f1_hz: 62.0, f1_db: 3.5, f1_q: 1.3, f2_hz: 160.0, f2_db: 2.5, f2_q: 0.9, f3_hz: 780.0, f3_db: 2.0, f3_q: 1.2, lp_hz: 3800.0, bypass: false },
+        // 1: 1x15 vintage flip-top (deep 52 Hz bloom, 220 Hz woody body, 1.1 kHz scoop, 2.6 kHz warm cone)
+        1 => CabSpec { f1_hz: 52.0, f1_db: 4.5, f1_q: 1.4, f2_hz: 220.0, f2_db: 2.0, f2_q: 0.85, f3_hz: 1100.0, f3_db: -2.5, f3_q: 0.9, lp_hz: 2600.0, bypass: false },
+        // 2: 4x10 modern + tweeter (tight 68 Hz sub, 340 Hz clean scoop, 2.2 kHz clank, 5.8 kHz tweeter)
+        2 => CabSpec { f1_hz: 68.0, f1_db: 3.0, f1_q: 1.2, f2_hz: 340.0, f2_db: -2.5, f2_q: 1.1, f3_hz: 2200.0, f3_db: 3.5, f3_q: 1.1, lp_hz: 5800.0, bypass: false },
+        // 3: 2x12 warm open-back (88 Hz punch, 1.35 kHz vocal midrange bite, 3.2 kHz tame, 4.3 kHz cone)
+        3 => CabSpec { f1_hz: 88.0, f1_db: 2.5, f1_q: 1.3, f2_hz: 1350.0, f2_db: 3.5, f2_q: 1.0, f3_hz: 3200.0, f3_db: -2.0, f3_q: 1.2, lp_hz: 4300.0, bypass: false },
+        // 4: Direct head (cabinet bypassed)
+        _ => CabSpec { f1_hz: 100.0, f1_db: 0.0, f1_q: 0.71, f2_hz: 500.0, f2_db: 0.0, f2_q: 0.71, f3_hz: 2000.0, f3_db: 0.0, f3_q: 0.71, lp_hz: 20000.0, bypass: true },
+    }
+}
+
+/// Second-order Butterworth low-pass magnitude response in dB for UI plotting.
+fn lp2_response_db(cutoff_hz: f32, hz: f32) -> f32 {
+    if cutoff_hz >= 19500.0 { return 0.0 }
+    let r = (hz / std.f32.max(20.0, cutoff_hz)).to_f64()
+    let r4 = r * r * r * r
+    (-10.0 * std.f64.log10(1.0 + r4)).to_f32()
+}
+
+/// Combined Tone Stack + Cabinet frequency response in dB at `hz` (for the AMP rack plot).
+pub fn amp_cab_response_db(cab: f32, bass_db: f32, mid_db: f32, treble_db: f32, hz: f32) -> f32 {
+    let f_bass = EqFilter.design(90.0, bass_db, 0.71, 0.0)
+    let f_mid = EqFilter.design(450.0, mid_db, 1.0, 1.0)
+    let f_treb = EqFilter.design(2800.0, treble_db, 0.71, 2.0)
+    let sum = f_bass.response(hz) + f_mid.response(hz) + f_treb.response(hz)
+    let sp = cab_spec(std.f32.round(cab).to_u64())
+    if sp.bypass { return sum }
+    let c1 = EqFilter.design(sp.f1_hz, sp.f1_db, sp.f1_q, 1.0)
+    let c2 = EqFilter.design(sp.f2_hz, sp.f2_db, sp.f2_q, 1.0)
+    let c3 = EqFilter.design(sp.f3_hz, sp.f3_db, sp.f3_q, 1.0)
+    // First-order 32 Hz sub-excursion rolloff: 1 / sqrt(1 + (32/hz)^2)
+    let hp_r = (32.0 / std.f32.max(10.0, hz)).to_f64()
+    let hp_db = (-10.0 * std.f64.log10(1.0 + hp_r * hp_r)).to_f32()
+    sum + c1.response(hz) + c2.response(hz) + c3.response(hz) + lp2_response_db(sp.lp_hz, hz) + hp_db
+}
+
+struct BassAmp {
+    prev_l: f64 = 0.0
+    prev_r: f64 = 0.0
+    dc: DcBlock = DcBlock {}
+    sub_hp: CabSubHp = CabSubHp {}
+    // 3-band tone stack
+    tone_bass: EqBand = EqBand {}
+    tone_mid: EqBand = EqBand {}
+    tone_treb: EqBand = EqBand {}
+    // Cabinet resonant filters + speaker cone low-pass
+    cab1: EqBand = EqBand {}
+    cab2: EqBand = EqBand {}
+    cab3: EqBand = EqBand {}
+    cab_lp: LowPass = LowPass.new()
+    cab_wet: Ramp = Ramp.at(1.0)
+    last_cab: u64 = 99
+    // Smoothly ramped parameters
+    drive: Ramp = Ramp.at(3.1622777) // 10 dB default
+    w_svt: Ramp = Ramp.at(1.0)
+    w_b15: Ramp = Ramp.at(0.0)
+    w_mod: Ramp = Ramp.at(0.0)
+    w_tweed: Ramp = Ramp.at(0.0)
+    mix: Ramp = Ramp.at(0.8)
+    out: Ramp = Ramp.at(1.0)
+}
+
+fn BassAmp.tune(mut a: BassAmp, c: Controls, first: bool, lane: u64, inst: u64 = 0) {
+    let gain_db = setting(c, lane, .AmpGain, inst)
+    let model = std.f32.round(setting(c, lane, .AmpModel, inst)).to_u64()
+    let cab = std.f32.round(setting(c, lane, .AmpCab, inst)).to_u64()
+    let bass_db = setting(c, lane, .AmpBass, inst)
+    let mid_db = setting(c, lane, .AmpMid, inst)
+    let treb_db = setting(c, lane, .AmpTreble, inst)
+    let mix_v = setting(c, lane, .AmpMix, inst) * 0.01
+    let out_g = db_to_gain(setting(c, lane, .AmpOut, inst))
+
+    a.drive.aim(db_to_gain(gain_db), SMOOTH_FRAMES)
+    a.w_svt.aim(if model == 0 { 1.0 } else { 0.0 }, SMOOTH_FRAMES)
+    a.w_b15.aim(if model == 1 { 1.0 } else { 0.0 }, SMOOTH_FRAMES)
+    a.w_mod.aim(if model == 2 { 1.0 } else { 0.0 }, SMOOTH_FRAMES)
+    a.w_tweed.aim(if model >= 3 { 1.0 } else { 0.0 }, SMOOTH_FRAMES)
+    a.mix.aim(mix_v, SMOOTH_FRAMES)
+    a.out.aim(out_g, SMOOTH_FRAMES)
+
+    a.tone_bass.tune(90.0, bass_db, 0.71, 0.0, first)
+    a.tone_mid.tune(450.0, mid_db, 1.0, 1.0, first)
+    a.tone_treb.tune(2800.0, treb_db, 0.71, 2.0, first)
+
+    let sp = cab_spec(cab)
+    if cab != a.last_cab || first {
+        a.last_cab = cab
+        a.cab1.tune(sp.f1_hz, sp.f1_db, sp.f1_q, 1.0, first)
+        a.cab2.tune(sp.f2_hz, sp.f2_db, sp.f2_q, 1.0, first)
+        a.cab3.tune(sp.f3_hz, sp.f3_db, sp.f3_q, 1.0, first)
+        a.cab_lp.tune(sp.lp_hz)
+    }
+    a.cab_wet.aim(if sp.bypass { 0.0 } else { 1.0 }, SMOOTH_FRAMES)
+
+    if first {
+        a.drive.snap()
+        a.w_svt.snap()
+        a.w_b15.snap()
+        a.w_mod.snap()
+        a.w_tweed.snap()
+        a.mix.snap()
+        a.out.snap()
+        a.cab_wet.snap()
+    }
+}
+
+fn BassAmp.step(mut a: BassAmp, l: f32, r: f32) -> (f32, f32) {
+    let drv = a.drive.next().to_f64()
+    let ws = a.w_svt.next().to_f64()
+    let wb = a.w_b15.next().to_f64()
+    let wm = a.w_mod.next().to_f64()
+    let wt = a.w_tweed.next().to_f64()
+    let mix = a.mix.next()
+    let out_g = a.out.next()
+    let cw = a.cab_wet.next()
+
+    // 4x oversampled preamp + power-amp waveshaping
+    let xl = l.to_f64()
+    let xr = r.to_f64()
+    let pl = a.prev_l
+    let pr = a.prev_r
+    let dl = (xl - pl) * 0.25
+    let dr = (xr - pr) * 0.25
+    let acc_l = 0.0f64
+    let acc_r = 0.0f64
+    for s in 1..5u64 {
+        let sf = s.to_f64()
+        acc_l += amp_shape64(pl + dl * sf, drv, ws, wb, wm, wt)
+        acc_r += amp_shape64(pr + dr * sf, drv, ws, wb, wm, wt)
+    }
+    a.prev_l = xl
+    a.prev_r = xr
+
+    let (dcl, dcr) = a.dc.step(acc_l * 0.25, acc_r * 0.25)
+    let (tl, tr) = a.tone_bass.step(dcl.to_f32(), dcr.to_f32())
+    let (ml, mr) = a.tone_mid.step(tl, tr)
+    let (hl, hr) = a.tone_treb.step(ml, mr)
+
+    // Cabinet resonance + speaker cone rolloff (smoothly crossfaded with bypass)
+    let (sl, sr) = a.sub_hp.step(hl, hr)
+    let (c1l, c1r) = a.cab1.step(sl, sr)
+    let (c2l, c2r) = a.cab2.step(c1l, c1r)
+    let (c3l, c3r) = a.cab3.step(c2l, c2r)
+    let cl = a.cab_lp.left(c3l)
+    let cr = a.cab_lp.right(c3r)
+
+    let wl = hl + cw * (cl - hl)
+    let wr = hr + cw * (cr - hr)
+
+    // Blend clean direct DI with driven Amp+Cab, then apply output trim
+    let ol = (l + mix * (wl - l)) * out_g
+    let or = (r + mix * (wr - r)) * out_g
+    (flush(ol), flush(or))
+}

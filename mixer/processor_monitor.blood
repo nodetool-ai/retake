@@ -1,0 +1,172 @@
+namespace retake.mixer
+
+// A strip has at most eight simultaneous inserts. Reuse its rings by chain
+// position, tagging each publication with the processor that owns the data.
+struct ProcessorTap {
+    mode: std.sync.Atomic<u64> = std.sync.Atomic.new(FX_COUNT)
+    end: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    before: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    reduction: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    after: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    telemetry: ProcessorTelemetry = ProcessorTelemetry.new()
+    input: Vec<std.sync.Atomic<u32>>
+    output: Vec<std.sync.Atomic<u32>>
+}
+
+struct ProcessorTaps {
+    mask: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    slots: Vec<ProcessorTap>
+}
+
+fn ProcessorTaps.new() -> ProcessorTaps {
+    let slots: Vec<ProcessorTap> = Vec.with_capacity(SLOTS)
+    for _ in 0..SLOTS {
+        let input: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(RING*2)
+        let output: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(RING*2)
+        for _ in 0..RING*2 {
+            input.push(std.sync.Atomic.new(0u32))
+            output.push(std.sync.Atomic.new(0u32))
+        }
+        slots.push(ProcessorTap { input, output })
+    }
+    ProcessorTaps { slots }
+}
+
+/// Bit i selects processor i. Sample taps are optional and only needed for FFT.
+pub fn Controls.monitor_processors(c: Controls, lane: u64, open: u64, fft: u64) {
+    if lane >= c.processor_taps.len() { return }
+    let mask = (open & 0xffffffffu64) | ((fft & open) << 32)
+    c.processor_taps[lane].subscribe(mask)
+}
+
+fn ProcessorTaps.subscribe(taps: ProcessorTaps, mask: u64) {
+    taps.mask.store(mask,std.sync.Ordering.Release)
+}
+
+@derive(Copy)
+struct CaptureSlot {
+    mode: u64 = FX_COUNT
+    before: f32 = 0.0
+    after: f32 = 0.0
+    reduction: f32 = 0.0
+    cursor: u64 = 0
+    fft: bool = false
+}
+
+struct ProcessorCapture {
+    active: u64 = 0
+    index: [u8;32] = [0u8;32]
+    slots: [CaptureSlot;8] = [CaptureSlot {};8]
+}
+
+fn ProcessorCapture.watching(b: ProcessorCapture, mode: u64) -> bool {
+    (b.active & (1u64 << mode)) != 0
+}
+
+fn ProcessorCapture.begin(mut b: ProcessorCapture, c: Controls, lane: u64, word: u64) {
+    if c.processor_taps.is_empty() { b.active = 0; return }
+    b.start(c.processor_taps[lane],word)
+}
+
+fn ProcessorCapture.start(mut b: ProcessorCapture, taps: ProcessorTaps, word: u64) {
+    let mask = taps.mask.load(std.sync.Ordering.Acquire)
+    if mask == 0 && b.active == 0 { return }
+    b.active = 0
+    for j in 0..SLOTS {
+        let code = (word >> (8*j)) & 255
+        let mode = FX_COUNT
+        if code >= 26 && code <= 25+FX_COUNT && (mask & (1u64 << (code-26))) != 0 {
+            mode = code-26
+            b.index[mode] = j.to_u8()
+            b.active = b.active | (1u64 << mode)
+        }
+        b.slots[j] = taps.slots[j].prepare(mode,mode < FX_COUNT && ((mask >> 32) & (1u64 << mode)) != 0)
+    }
+}
+
+fn ProcessorTap.prepare(tap: ProcessorTap, mode: u64, fft: bool) -> CaptureSlot {
+    if tap.mode.load(std.sync.Ordering.Relaxed) != mode {
+        tap.mode.store(FX_COUNT,std.sync.Ordering.Release)
+        put(tap.reduction,0.0)
+        tap.end.store(0u64,std.sync.Ordering.Release)
+    }
+    let cursor = if fft { tap.end.load(std.sync.Ordering.Relaxed) } else { 0u64 }
+    CaptureSlot { mode, fft, cursor }
+}
+
+fn ProcessorCapture.record(mut b: ProcessorCapture, taps: ProcessorTaps, mode: u64, cut: f32, l: f32, r: f32, x: f32, y: f32) {
+    let j = b.index[mode].to_u64()
+    b.slots[j].reduction = std.f32.max(b.slots[j].reduction,cut)
+    b.slots[j].before = std.f32.max(b.slots[j].before,std.f32.max(l.abs(),r.abs()))
+    b.slots[j].after = std.f32.max(b.slots[j].after,std.f32.max(x.abs(),y.abs()))
+    if b.slots[j].fft {
+        let k = b.slots[j].cursor%RING*2
+        taps.slots[j].record(k,l,r,x,y)
+        b.slots[j].cursor += 1
+    }
+}
+
+fn ProcessorTap.record(tap: ProcessorTap, k: u64, l: f32, r: f32, x: f32, y: f32) {
+    put(tap.input[k],l)
+    put(tap.input[k+1],r)
+    put(tap.output[k],x)
+    put(tap.output[k+1],y)
+}
+
+fn ProcessorCapture.publish(b: ProcessorCapture, c: Controls, lane: u64, n: u64, chain: ChainDsp) {
+    if b.active == 0 { return }
+    b.send(c.processor_taps[lane],n,chain)
+}
+
+fn ProcessorCapture.send(b: ProcessorCapture, taps: ProcessorTaps, n: u64, chain: ChainDsp) {
+    let release = n.to_f32()/48000.0 * 36.0
+    for j in 0..SLOTS {
+        let block = b.slots[j]
+        if block.mode >= FX_COUNT { continue }
+        taps.slots[j].publish(block,release,chain)
+    }
+}
+
+fn ProcessorTap.publish(tap: ProcessorTap, block: CaptureSlot, release: f32, chain: ChainDsp) {
+    tap.telemetry.capture(chain,block.mode)
+    let prev = tap.mode.load(std.sync.Ordering.Relaxed) == block.mode
+    let l = if prev { take(tap.before)-release } else { OFF_DB }
+    let r = if prev { take(tap.after)-release } else { OFF_DB }
+    // Retain brief cuts across callback boundaries until the UI takes them.
+    if block.reduction > take(tap.reduction) { put(tap.reduction,block.reduction) }
+    put(tap.before,std.f32.max(l,gain_to_db(block.before)))
+    put(tap.after,std.f32.max(r,gain_to_db(block.after)))
+    tap.end.store(block.cursor,std.sync.Ordering.Release)
+    tap.mode.store(block.mode,std.sync.Ordering.Release)
+}
+
+fn ProcessorTaps.read(taps: ProcessorTaps, mut meters: RackMeters, mode: u64) {
+    if mode >= FX_COUNT { return }
+    for j in 0..SLOTS {
+        if taps.slots[j].read(mut meters,mode) { return }
+    }
+    meters = RackMeters {}
+}
+
+fn ProcessorTap.read(tap: ProcessorTap, mut meters: RackMeters, mode: u64) -> bool {
+    if tap.mode.load(std.sync.Ordering.Acquire) != mode { return false }
+    let end = tap.end.load(std.sync.Ordering.Acquire)
+    meters.processor = tap.telemetry.read(mode)
+    meters.before = take(tap.before)
+    meters.after = take(tap.after)
+    for i in 0..89u64 {
+        meters.input_history[i] = meters.input_history[i+1]
+        meters.reduction_history[i] = meters.reduction_history[i+1]
+    }
+    meters.reduction_history[89] = std.f32.from_bits(tap.reduction.swap(0u32,std.sync.Ordering.AcqRel))
+    meters.input_history[89] = meters.before
+    if mode == 18 {
+        for i in 0..89u64 { meters.gain_history[i] = meters.gain_history[i+1] }
+        meters.gain_history[89] = if meters.processor is .Leveler { gain, gated:_ } { gain } else { 0.0 }
+    }
+    if end > 0 {
+        spectrum_fft(tap.input,end,mut meters.input_spectrum)
+        spectrum_fft(tap.output,end,mut meters.spectrum)
+    }
+    tap.mode.load(std.sync.Ordering.Acquire) == mode
+}

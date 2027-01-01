@@ -51,18 +51,20 @@ pub fn SolidVoice.new(p: Solid) -> SolidVoice {
         dc: retake.instruments.DcBlocker.new(18.0), side_dc: retake.instruments.DcBlocker.new(18.0) }
 }
 
-pub fn SolidVoice.start(mut v: SolidVoice, p: Solid, target: f64, seed: u64) {
+pub fn SolidVoice.start(mut v: SolidVoice, p: Solid, target: f64, seed: u64, ring:f64=1.0, hard:f64=1.0) {
+    let mallet=p.mallet*(1.0+2.5*(1.0-hard))
+    v.contact=std.f64.max(2.0,mallet*RATE/1.5)
     let hz = std.f64.clamp(target, 16.0, 12550.0)
     v.hz = hz
-    v.strike = Contact.new(hz, std.f64.clamp(1.9/p.mallet, 1150.0, 6200.0),
+    v.strike = Contact.new(hz, std.f64.clamp(1.9/mallet, 1150.0, 6200.0),
         if p.drop > 0.0 { 0.095 } else { 0.045 })
     v.count = 0
     for j in 0..p.ratios.len() {
         let ratio = p.ratios[j]
         let f = hz * ratio
         if f > 20500.0 || p.weights[j] == 0.0 { continue }
-        let scale = if p.scales.is_empty() { 1.0 / ratio.sqrt() } else { p.scales[j] }
-        let weight = p.weights[j] / (1.0 + f * p.mallet / 1.5)
+        let scale = (if p.scales.is_empty() { 1.0 / ratio.sqrt() } else { p.scales[j] })*(0.2+0.8*ring)
+        let weight = p.weights[j] / (1.0 + f * mallet / 1.5)
         v.modes[v.count] = Mode.new(f, p.decay * scale, weight)
         v.count += 1
         if !p.splits.is_empty() {
@@ -123,10 +125,12 @@ pub fn struck(t: retake.engine.Trigger, p: Solid) -> retake.engine.Sound {
     let notes = retake.instruments.trigger_pitches(t, 196.0)
     let order = voice_order(notes)
     let resonator = SolidVoice.new(p)
+    let ring=retake.instruments.physical_value(t,"gesture.pressure",1.0)
+    let hard=retake.instruments.physical_value(t,"gesture.bright",1.0)
     for rank in 0..order.len() {
         let k = order[rank]
         let voice = Voice.new(t, k, notes[k], !p.rim)
-        resonator.start(p, notes[k], retake.instruments.mix_seed(t.seed, rank+1))
+        resonator.start(p, notes[k], retake.instruments.mix_seed(t.seed, rank+1),ring,hard)
         for i in 0..out.frames() {
             let bend = if p.rim || p.pickup { t.pitch_bend(i.to_f64()/RATE) } else { 0.0 }
             let frame = resonator.tick(p, i, t.gate, bend)

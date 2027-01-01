@@ -977,6 +977,30 @@ priv fn render_cy_raw(
 // Public Entry Points (`play_detailed`, `play`, and Per-Voice Shortcuts)
 // ============================================================================
 
+/// Per-voice boundary conversion from raw hardware Volts into Retake's hosted bus so factory
+/// presets keep BD authoritative (~-6 dBFS), keep CP/SD/toms/congas out of the 0.68 host limiter,
+/// and bring metallic hats/cymbal into usable balance without altering raw circuit voltages.
+priv fn voice_host_scale(voice: Voice) -> f64 {
+    match voice {
+        .BD => 0.24,
+        .SD => 0.105,
+        .CP => 0.075,
+        .LT => 0.16,
+        .MT => 0.17,
+        .HT => 0.115,
+        .LC => 0.11,
+        .MC => 0.12,
+        .HC => 0.095,
+        .RS => 0.16,
+        .CL => 0.15,
+        .CB => 0.19,
+        .MA => 0.18,
+        .CH => 0.46,
+        .OH => 0.38,
+        .CY => 0.36,
+    }
+}
+
 /// Renders any TR-808 voice with full raw-vs-hosted separation, solver stats, and provenance tags.
 pub fn play_detailed(
     t: retake.engine.Trigger,
@@ -1003,8 +1027,13 @@ pub fn play_detailed(
         .CH => render_hat_raw(t, p, profile, false),
     }
 
-    // Boundary conversion: 1.0 raw unit = 1.0 V; host gain scales ~3.5 V nominal peak into Retake bus.
-    let host_gain = std.f64.clamp(p.level, 0.0, 1.5) * 0.22
+    // Boundary conversion: 1.0 raw unit = 1.0 V; calibrated per-voice scale + trigger level
+    // tracking (partially compensated for the accent bus's +4 V..+14 V floor so song note levels
+    // track dB dynamics faithfully while preserving analog accent punch on hotter hits).
+    let v_nom = accent_trigger_volts(p.accent, 1.0)
+    let v_trig = accent_trigger_volts(p.accent, t.gain)
+    let gain_track = std.f64.clamp(t.gain, 0.0, 2.0) * (v_nom / std.f64.max(v_trig, 0.1)).sqrt()
+    let host_gain = std.f64.clamp(p.level, 0.0, 1.5) * voice_host_scale(voice) * gain_track
     let (hosted, lim) = retake.instruments.circuit.host_stage(
         raw, host_gain, p.pan, 0.54, 0.68, profile.host_limit
     )

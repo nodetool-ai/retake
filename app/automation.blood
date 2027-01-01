@@ -5,7 +5,7 @@ fn enter_automation(mut s: State) {
     leave_field(mut s)
     if s.midi_learn { toggle_midi_learn(mut s) }
     if s.insert_menu.is_some() || s.insert_drag.is_some() { insert_action(mut s,.Cancel) }
-    s.drawer = false
+    close_drawer(mut s)
     s.take_menu = false
     s.settings_open = false
     s.midi_map_open = false
@@ -50,7 +50,7 @@ fn compatible_curve(t: TakeView,edit: retake.song.AutomationEdit) -> bool {
         if p.name != edit.pattern || p.lane != edit.lane || p.bars*t.beats_per_bar != edit.beats { continue }
         let found = false
         for c in p.controllers {
-            if !retake.song.matches_target(c,edit.cc) { continue }
+            if !retake.song.matches_edit(c,edit) { continue }
             if found || !(edit.before is .Some(old) && retake.song.same_controller(c,old)) { return false }
             found = true
         }

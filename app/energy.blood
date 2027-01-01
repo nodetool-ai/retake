@@ -93,7 +93,7 @@ fn energy_action(mut s: State, action: EnergyAction) {
         let e = Energy { take: t.take, seconds, levels: Vec.filled(n, 50) }
         leave_field(mut s)
         s.take_menu = false
-        s.drawer = false
+        close_drawer(mut s)
         s.energy = move e
         return
     }

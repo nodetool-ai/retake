@@ -1,0 +1,62 @@
+namespace retake.app
+
+/// Orange-on-black Odyssey. Split the rows at the printed signal path so
+/// related upper and lower faders are read as one group.
+fn panel_odyssey(mut d:Instrument) {
+    d.width = 1088.0
+    d.height = 628.0
+    let orange = 0xd55c33u32
+    let white = 0xe9e5d7u32
+    let cream = 0xeae7d7u32
+    let red = 0xef7d51u32
+    d.metal_edges(0x1d1e20,0x151618,17.0)
+    d.shade(18.0,5.0,1051.0,385.0,0x252629,0x191b1d)
+    d.ink = white
+    d.accent = red
+    d.outline(32.0,24.0,1024.0,362.0,orange,2.0,1.3)
+    let xs = [33.0f32,170.0,302.0,463.0,599.0,744.0,911.0,1056.0]
+    for i in 0..7u64 {
+        let x = xs[i]
+        let w = xs[i+1]-x
+        if i > 0 { d.box(x,25.0,1.0,361.0,orange) }
+        d.strip(x+4.0,161.0,w-8.0,["CONTROLLER","OSCILLATOR 1","OSCILLATOR 2","LFO  /  S&H","AUDIO MIXER","FILTER","AMPLIFIER"][i],orange,white,30.0)
+    }
+    d.slides(60.0,80.0,41.0,59.0,"portamento vintage pan","PORTA|AGE|PAN")
+    d.slides(193.0,80.0,41.0,59.0,"vco1_semi vco1_pw vco1_lfo_amt","FREQ|PW|LFO",red)
+    d.slides(326.0,80.0,38.0,59.0,"vco2_semi vco2_fine vco2_pw vco2_pwm_lfo","FREQ|FINE|PW|PWM",red)
+    d.slides(489.0,80.0,42.0,59.0,"lfo_hz sh_lag sh_mix_noise","RATE|LAG|NOISE")
+    d.slides(623.0,80.0,33.0,59.0,"mix_noise mix_ring mix_vco1 mix_vco2","NOISE|RING|OSC 1|OSC 2",red)
+    d.slides(768.0,80.0,39.0,59.0,"vcf_cutoff_hz vcf_res vcf_kbd hpf_cutoff_hz","FREQ|RES|KBD|HPF")
+    d.slides(934.0,80.0,33.0,59.0,"vca_ar_amt vca_adsr_amt vca_gain_bias output_gain","AR|ADSR|GAIN|VOL")
+    d.slides(74.0,246.0,55.0,58.0,"ar_attack ar_release","ATTACK|RELEASE")
+    d.dials(204.0,275.0,65.0,15.0,"vco1_sh_amt sh_mix_vco1","S&H|S&H MIX")
+    d.toggles(203.0,344.0,66.0,"vco1_pulse noise_pink","PULSE|PINK",0x292a2b,19.0,22.0)
+    d.slides(344.0,246.0,76.0,58.0,"vco2_sh_amt vco2_adsr_amt","S&H|ADSR",red)
+    d.toggles(344.0,344.0,76.0,"vco2_pulse vco2_sync","PULSE|SYNC",0x292a2b,19.0,22.0)
+    d.knob(531.0,267.0,20.0,"vcf_drive","DRIVE",.Black,15)
+    d.octaves(531.0,343.0,35.0,cream)
+    d.slides(620.0,246.0,35.0,58.0,"vcf_adsr_amt vcf_ar_amt vcf_sh_amt vcf_lfo_amt","ADSR|AR|S&H|LFO",red)
+    d.legend(671.0,339.0,"VCF  MODULATION",9.0,137.0)
+    d.slides(769.0,246.0,39.0,58.0,"adsr_attack adsr_decay adsr_sustain adsr_release","A|D|S|R")
+    d.legend(827.0,339.0,"ADSR  ENVELOPE",9.0,152.0)
+    d.legend(983.0,225.0,"PROGRAM",9.0)
+    for i in 0..d.voices.len() {
+        let a = 925.0+30.0*(i%4).to_f32()
+        let b = 251.0+55.0*(i/4).to_f32()
+        let on = i == d.selected
+        d.cap(a,b,24.0,25.0,if on { orange } else { 0x323336 },on)
+        d.print(a+12.0,b+12.0,24.0,"${i+1}",10.0,white)
+        d.spot(a-2.0,b-2.0,28.0,30.0,d.voices[i].label,.Select { index:i })
+    }
+    for i in 0..3u64 {
+        let a = 50.0+i.to_f32()*36.0
+        let key = [36u64,48,60][i]
+        d.cap(a,329.0,29.0,26.0,cream,d.key_down(key))
+        d.spot(a-2.0,325.0,33.0,34.0,"C${i+2}",.Audition { midi:key })
+    }
+    d.legend(100.0,370.0,"PITCH",9.0)
+    d.print(1033.0,409.0,246.0,"ODYSSEY",22.0,orange,ui.FACE_BOLD,.Right)
+    d.print(918.0,409.0,214.0,"R E T A K E",12.0,white,ui.FACE_BOLD,.Right)
+    d.piano(88.0,430.0,912.0,190.0,22,36)
+    for x in [45.0f32,1043.0] { for y in [459.0f32,597.0] { d.screw(x,y) } }
+}

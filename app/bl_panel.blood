@@ -1,0 +1,48 @@
+namespace retake.app
+
+fn panel_bl(mut d:Instrument) {
+    d.width = 1070.0
+    d.height = 544.0
+    let cyan = 0x7adcd4u32
+    let mint = 0xb7eee4u32
+    let face = 0x25312fu32
+    let black = 0x151d1du32
+    let paper = 0xf3ecddu32
+    d.ink = paper
+    d.accent = cyan
+    d.metal_edges(black,0x263531,12.0)
+    d.shade(12.0,4.0,1045.0,54.0,0x34433f,0x253431)
+    d.print(33.0,31.0,180.0,"BL-303",31.0,paper,ui.FACE_BOLD,.Left)
+    d.print(159.0,34.0,230.0,"F A B L E S Y N T H",12.5,cyan,ui.FACE_SEMIBOLD,.Left)
+    d.print(1031.0,31.0,339.0,"W A V E T A B L E    B A S S",11.0,cyan,ui.FACE_BOLD,.Right)
+    d.module(22.0,66.0,349.0,214.0,"OSCILLATOR","",face)
+    d.table_picker(34.0,99.0,192.0,"osc_table")
+    d.wave_scope(34.0,126.0,192.0,79.0,"osc_pos","osc_table",cyan)
+    d.dials(266.0,137.0,66.0,15.0,"osc_tune osc_fine","TUNE|FINE",.Black,9,true)
+    d.dials(266.0,211.0,66.0,15.0,"osc_spread osc_level","SPREAD|LEVEL",.Black,9,true)
+    d.dials(65.0,238.0,73.0,12.5,"osc_pos osc_unison osc_detune","WT POS|VOICES|DETUNE",.Black,7,false)
+    d.print(300.0,254.0,124.0,"× ${d.value("osc_unison").to_u64()}",15.0,cyan,ui.FACE_MONO)
+    d.module(378.0,66.0,321.0,214.0,"FILTER","",face)
+    d.pager(393.0,99.0,291.0,"flt_type",["Low Pass 12","Low Pass 24","Band Pass","High Pass","Notch"],mint)
+    d.dials(441.0,169.0,97.0,24.0,"flt_cut flt_res flt_env","CUTOFF|RESONANCE|ENV MOD",.Ivory,17,false)
+    d.dials(424.0,240.0,76.0,12.0,"flt_drive flt_track fenv_att fenv_dec","DRIVE|KEY|ATTACK|DECAY",.Black,7,false)
+    d.module(706.0,66.0,342.0,214.0,"AMPLITUDE","",face)
+    d.envelope(722.0,98.0,310.0,98.0,"aenv_att aenv_dec aenv_sus aenv_rel",cyan)
+    d.dials(757.0,234.0,81.0,16.0,"aenv_att aenv_dec aenv_sus aenv_rel","ATTACK|DECAY|SUSTAIN|RELEASE",.Black,9,false)
+
+    d.module(22.0,287.0,192.0,128.0,"SUB","",face)
+    d.pager(31.0,319.0,94.0,"sub_shape",["Sine","Square"],mint)
+    d.pager(31.0,356.0,94.0,"sub_oct",["−2 Oct","−1 Oct"],mint)
+    d.knob(169.0,353.0,17.0,"sub_level","LEVEL",.Black,11,false)
+    d.module(221.0,287.0,217.0,128.0,"LFO","",face)
+    d.pager(231.0,319.0,103.0,"lfo_shape",["Sine","Triangle","Saw","Square","S & H"],mint)
+    d.pager(231.0,356.0,103.0,"lfo_rate",["1/1","1/2","1/4","1/4.","1/4T","1/8","1/8.","1/8T","1/16","1/16T","1/32"],mint)
+    d.knob(386.0,353.0,17.0,"lfo_depth","DEPTH",.Black,11,false)
+    d.module(445.0,287.0,315.0,128.0,"DRIVE","fx_drive_on",face)
+    d.toggles(485.0,352.0,50.0,"fx_drive_tape","TAPE",0x51605b,26.0)
+    d.dials(552.0,353.0,78.0,17.0,"fx_drive_tone fx_drive_amt fx_drive_mix","TONE|AMOUNT|MIX",.Black,11,false)
+    d.module(767.0,287.0,281.0,128.0,"CHORUS","fx_chorus_on",face)
+    d.dials(814.0,353.0,93.0,17.0,"fx_chorus_rate fx_chorus_depth fx_chorus_mix","RATE|DEPTH|MIX",.Black,11,false)
+    d.dials(65.0,475.0,76.0,16.0,"acc_amt slide_time","ACCENT|SLIDE",.Ivory,11,false)
+    d.piano(190.0,427.0,855.0,106.0,15,36)
+}

@@ -1,0 +1,181 @@
+namespace retake.app
+
+/// Lay out the engine's graph as vertical operator stacks. Parallel sources
+/// and shared modulators use the same branching connections as the hardware.
+priv fn algorithm_diagram(mut d:Instrument, x:f32, y:f32, alg:u64, ink:u32) {
+    let a = retake.instruments.dxxx.algorithm_spec(alg.to_i64())
+    let rank = [0u64;6]
+    let columns = [0.0f32;6]
+    for i in 0..6u64 {
+        if i > 0 {
+            let stacked = (a.mod_mask[i-1] & (1u64 << i)) != 0
+            columns[i] = columns[i-1]+if stacked { 0.0 } else { 1.0 }
+        }
+        for j in i+1..6u64 {
+            if (a.mod_mask[i] & (1u64 << j)) != 0 { rank[j] = std.num.max(rank[j],rank[i]+1) }
+        }
+    }
+    let pitch = std.f32.min(8.5,26.0/std.f32.max(columns[5],1.0))
+    let start = x-columns[5]*pitch*0.5
+    for i in 0..6u64 {
+        let sum = 0.0f32
+        let count = 0u64
+        for j in 0..6u64 {
+            if (a.mod_mask[i] & (1u64 << j)) != 0 || (a.mod_mask[j] & (1u64 << i)) != 0 {
+                if rank[j] == rank[i]+1 || rank[i] == 1 && rank[j] == 0 && a.mod_mask[i] == 0 {
+                    sum += columns[j]
+                    count += 1
+                }
+            }
+        }
+        if count > 1 { columns[i] = sum/count.to_f32() }
+    }
+    let bottom = x
+    let end = x
+    for i in 0..6u64 {
+        let u = start+columns[i]*pitch
+        let v = y-rank[i].to_f32()*7.0
+        if (a.carrier_mask & (1u64 << i)) != 0 {
+            d.box(u-0.5,y,1.0,5.6,ink)
+            bottom = std.f32.min(bottom,u)
+            end = std.f32.max(end,u)
+        }
+        d.box(u-1.9,v-1.9,3.8,3.8,ink,0.35)
+        for j in i+1..6u64 {
+            if a.mod_mask[i] & (1u64 << j) == 0 { continue }
+            let z = start+columns[j]*pitch
+            d.box(u-0.5,v-4.0,1.0,4.0,ink)
+            d.box(std.f32.min(u,z)-0.5,v-4.0,(z-u).abs()+1.0,1.0,ink)
+            d.box(z-0.5,v-7.0,1.0,4.0,ink)
+        }
+    }
+    d.box(bottom-1.5,y+4.8,end-bottom+3.0,1.0,ink)
+    let fb = start+columns[a.fb_dest]*pitch
+    let top = y-rank[a.fb_dest].to_f32()*7.0-3.8
+    let low = y-rank[a.fb_src].to_f32()*7.0
+    d.box(fb-0.4,top,0.8,3.8,ink)
+    d.box(fb,top,3.8,0.8,ink)
+    d.box(fb+3.4,top,0.8,low-top+0.4,ink)
+    d.box(fb,low-0.4,3.8,0.8,ink)
+}
+
+/// Printed EG and keyboard scaling guides to the right of the algorithm chart.
+priv fn fm_guides(mut d:Instrument, ink:u32) {
+    let x = 970.0f32
+    let y = 35.0f32
+    d.print(x+50.0,25.0,101.0,"ENVELOPE",8.0,ink)
+    d.outline(x,y,100.0,65.0,ink)
+    for i in 1..6u64 { d.box(x+i.to_f32()*100.0/6.0,y,0.75,65.0,ink,0.0,0.6) }
+    for i in 1..4u64 { d.box(x,y+i.to_f32()*16.25,100.0,0.75,ink,0.0,0.6) }
+    let levels = [59.0f32,5.0,37.0,48.0,58.0]
+    let times = [6.0f32,28.0,46.0,75.0,94.0]
+    for i in 0..5u64 {
+        d.disc(x+times[i],y+levels[i],1.9,ink)
+        if i > 0 { d.stroke(x+times[i-1],y+levels[i-1],x+times[i],y+levels[i],1.35,ink) }
+    }
+    d.print(x+50.0,109.0,102.0,"R1     R2     R3     R4",7.5,ink)
+    let center = 1130.0f32
+    d.print(center,25.0,107.0,"KEY LEVEL SCALING",8.0,ink)
+    d.outline(center-46.0,y,92.0,65.0,ink)
+    d.box(center-0.5,y,1.0,65.0,ink)
+    d.box(center-46.0,y+32.0,92.0,1.0,ink)
+    for side in [-1.0f32,1.0] {
+        for sign in [-1.0f32,1.0] {
+            d.stroke(center,67.5,center+44.0*side,67.5+31.0*sign,1.1,ink)
+            for i in 0..9u64 {
+                let a = i.to_f32()/9.0
+                let b = (i+1).to_f32()/9.0
+                d.stroke(center+44.0*side*a,67.5+31.0*sign*a*a,center+44.0*side*b,67.5+31.0*sign*b*b,1.0,ink)
+            }
+        }
+    }
+    d.print(center,109.0,95.0,"BREAK POINT",7.5,ink)
+}
+
+priv fn membrane(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, label:str, color:u32, ink:u32, on:bool = false) {
+    d.box(x-1.0,y-1.0,w+2.0,h+2.0,0x151d1f,2.0)
+    d.box(x,y,w,h,color,1.4)
+    d.box(x+1.0,y+1.0,w-2.0,1.4,0xffffff,0.6,0.42)
+    d.box(x,y+h-2.0,w,2.0,0x15161a,0.4,0.40)
+    d.print(x+w*0.5,y+h*0.5,w,label,10.5,ink)
+    if on { d.box(x+4.0,y+h-4.2,w-8.0,2.5,0xfffcdd,1.1) }
+}
+
+fn panel_dx(mut d:Instrument) {
+    d.width = 1248.0
+    d.height = 504.0
+    let cyan = 0x29b5d8u32
+    let ink = 0xd7e9f2u32
+    let white = 0xf3f1deu32
+    let green = 0x233928u32
+    let black = 0x18272bu32
+    let pink = 0xe7a399u32
+    let blue = 0x315377u32
+    let alg = d.value("algorithm").round().to_u64()
+    let preset = d.voices[d.selected]
+    d.metal_edges(0x282222,0x2d2726,23.0)
+    d.ink = white
+    d.accent = cyan
+    d.shade(24.0,4.0,1198.0,124.0,0x171c19,0x131715)
+    d.shade(24.0,128.0,1198.0,148.0,0x493a39,0x372b2a)
+    d.box(24.0,276.0,1198.0,15.0,0x0d0e0e)
+    for x in [35.0f32,1210.0] { for y in [17.0f32,265.0] { d.screw(x,y) } }
+    d.print(59.0,65.0,115.0,"RETAKE",22.0,ink,ui.FACE_BOLD,.Left)
+    d.print(166.0,58.0,176.0,"DXXX",46.0,ink,ui.FACE_BOLD,.Left)
+    d.print(60.0,96.0,328.0,"D I G I T A L   P R O G R A M M A B L E   A L G O R I T H M",9.0,ink,ui.FACE_SEMIBOLD,.Left)
+    d.print(60.0,111.0,282.0,"F M    S Y N T H E S I Z E R",9.0,ink,ui.FACE_SEMIBOLD,.Left)
+    d.outline(353.0,23.0,605.0,87.0,ink,1.0)
+    d.box(353.0,66.0,605.0,0.9,ink)
+    for i in 1..4u64 { d.box(355.0+150.0*i.to_f32(),23.0,0.8,87.0,ink,0.0,0.75) }
+    fm_guides(mut d,ink)
+    for i in 0..32u64 {
+        let x = 355.0+(i%16).to_f32()*37.5
+        let y = 53.0+(i/16).to_f32()*43.0
+        let on = alg == i
+        if on { d.box(x+0.9,y-28.0,35.7,39.0,0x184556,1.2) }
+        algorithm_diagram(mut d,x+18.75,y,i,if on { cyan } else { ink })
+        d.bind_at("algorithm",x,y-29.0,37.5,42.0,.Some(i.to_f64()))
+    }
+    d.slides(69.0,178.0,51.0,65.0,"output_gain feedback","VOLUME|FB")
+    d.legend(228.0,156.0,"OPERATOR  ON / OFF",10.0,152.0)
+    for i in 0..6u64 {
+        let a = 157.0+(i%3).to_f32()*48.0
+        let b = 174.0+(i/3).to_f32()*39.0
+        let key = "enabled_${i}"
+        let on = d.value(key) > 0.5
+        membrane(mut d,a,b,44.0,28.0,"${i+1}",if on { cyan } else { blue },white,on)
+        d.bind_at(key,a-1.0,b-2.0,46.0,32.0,.Some(if on { 0.0 } else { 1.0 }))
+    }
+    d.box(314.0,167.0,249.0,77.0,0x181d1b,4.0)
+    d.timer(326.0,185.0,51.0,36.0,if alg < 9 { "0${alg+1}" } else { "${alg+1}" })
+    d.box(389.0,181.0,161.0,46.0,0xa0b49a,2.0)
+    d.print(396.0,194.0,149.0,preset.label,12.0,green,ui.FACE_MONO,.Left)
+    d.print(396.0,213.0,149.0,"ALG ${alg+1}   FB ${d.value("feedback").to_u64()}",12.0,green,ui.FACE_MONO,.Left)
+    d.spot(386.0,177.0,168.0,54.0,"Select preset",.Browser)
+    d.legend(349.0,155.0,"ALGORITHM",9.0)
+    d.legend(472.0,155.0,"VOICE",9.0)
+    for i in 0..32u64 {
+        let x = 590.0+(i%16).to_f32()*37.4
+        let y = 155.0+(i/16).to_f32()*45.0
+        let on = i == alg
+        membrane(mut d,x,y,34.0,26.0,"${i+1}",if on { pink } else { cyan },if on { black } else { white },on)
+        d.bind_at("algorithm",x-1.0,y-2.0,36.0,30.0,.Some(i.to_f64()))
+    }
+    d.print(888.0,142.0,456.0,"A L G O R I T H M     S E L E C T",9.0,ink)
+    for i in 0..6u64 {
+        let x = 592.0+98.0*i.to_f32()
+        let lvl = "level_${i}"
+        let freq = "coarse_${i}"
+        let on = d.value("enabled_${i}") > 0.5
+        d.print(x+45.5,236.0,95.0,"OP ${i+1}",9.0,if on { white } else { pink })
+        membrane(mut d,x,245.0,45.0,21.0,"L${d.value(lvl).to_u64()}",blue,white)
+        membrane(mut d,x+48.0,245.0,45.0,21.0,"C${d.value(freq).to_u64()}",blue,white)
+        d.bind_at(lvl,x,243.0,45.0,26.0)
+        d.bind_at(freq,x+48.0,243.0,45.0,26.0)
+    }
+    d.slides(48.0,335.0,34.0,39.0,"lfo_speed lfo_delay lfo_pmd lfo_amd lfo_pms","LFO|DLY|PMD|AMD|PMS")
+    d.selector(37.0,401.0,"dac_mode",["MK I","MK II","HI-FI"],54.0,0xd3ddd8)
+    d.switch_at(80.0,458.0,"osc_key_sync","SYNC",pink,32.0,18.0)
+    d.fader(151.0,450.0,29.0,"transpose","TRANS")
+    d.piano(211.0,295.0,1009.0,200.0,36,36)
+}

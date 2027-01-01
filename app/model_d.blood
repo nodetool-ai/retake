@@ -1,0 +1,132 @@
+namespace retake.app
+
+priv fn rocker(mut d:Instrument, x:f32, y:f32, id:str, label:str, color:u32 = 0x54aeb7) {
+    let on = d.value(id) > 0.5
+    let up = if on { x } else { x-15.0 }
+    d.box(x-17.5,y-10.0,35.0,22.0,0x0e0e0f,2.4)
+    d.box(x-15.0,y-8.5,30.0,17.0,color,1.5)
+    d.box(x+if on { -15.0 } else { 0.0 },y-8.5,15.0,17.0,0x141619,1.4,0.38)
+    d.box(x-15.0,y+6.0,30.0,3.0,0x0e0c0a,0.0,0.31)
+    d.box(up,y-10.0,15.0,16.5,color,1.5)
+    d.box(up+0.6,y-9.4,13.8,1.5,0xfffcf4,1.0,0.55)
+    d.box(up+if on { 0.0 } else { 13.6 },y-8.6,1.4,15.0,0xffffff,0.0,0.31)
+    d.legend(x,y-17.0,label,8.0)
+    d.bind_at(id,x-19.0,y-13.0,38.0,26.0,.Some(if on { 0.0 } else { 1.0 }))
+}
+
+/// Draw the six wave shapes in the same order as the VCO switch. The
+/// printed marks around each dial follow its detents, including LO.
+priv fn moog_scale(mut d:Instrument, y:f32) {
+    for i in 0..6u64 {
+        let a = (i.to_f32()/5.0-0.5)*4.82
+        let offset = a.sin()*33.5
+        let v = y-a.cos()*33.5
+        d.legend(228.0+offset,v,["LO","32′","16′","8′","4′","2′"][i],8.0,18.0)
+        let x = 381.0+offset
+        if i < 3 {
+            let peak = x+[0.0f32,2.8,5.0][i]
+            d.stroke(x-5.0,v+2.7,peak,v-2.7,1.2,d.ink)
+            d.stroke(peak,v-2.7,x+5.0,v+2.7,1.2,d.ink)
+        } else {
+            let edge = x+[0.0f32,2.5,-2.5][i-3]
+            d.box(x-5.0,v-3.0,1.1,6.0,d.ink)
+            d.box(x-5.0,v-3.0,edge-x+6.0,1.1,d.ink)
+            d.box(edge,v-3.0,1.1,6.0,d.ink)
+            d.box(edge,v+2.0,x+6.0-edge,1.1,d.ink)
+        }
+    }
+}
+
+/// Cream wheels in deep slots on the separate left-hand controller plate.
+priv fn moog_wheels(mut d:Instrument) {
+    d.outline(32.0,423.0,124.0,198.0,0xb4afa1,2.0,1.5)
+    d.octaves(94.0,460.0,33.0)
+    for i in 0..2u64 {
+        let x = 69.0+49.0*i.to_f32()
+        let pos = if i == 0 { 0.5+d.bend*0.5 } else { d.position("mod_wheel") }
+        let center = 581.0-74.0*pos
+        d.box(x-11.0,490.0,22.0,108.0,0x0a0909,6.0)
+        d.box(x-6.0,493.0,13.0,102.0,0x857f73,6.0)
+        d.box(x-6.0,499.0,10.5,90.0,0xd9d3be,4.0)
+        d.box(x-5.0,508.0,3.0,72.0,0xfffdf1,1.5)
+        d.disc(x,center+0.8,7.6,0xfff6df)
+        d.disc(x,center-0.3,6.6,0x726f67)
+        d.disc(x+0.7,center+1.3,5.5,0xc0bda9)
+        d.legend(x,608.0,if i == 0 { "PITCH" } else { "MOD" },9.0)
+        if i == 0 { d.spot(x-17.0,493.0,34.0,102.0,"Preview pitch bend",.Bend {}) }
+        else { d.bind_at("mod_wheel",x-17.0,493.0,34.0,102.0,.None,false,.Vertical { travel:74.0 }) }
+    }
+}
+
+fn panel_moog(mut d:Instrument) {
+    d.cheeks(1148.0,632.0,23.0,0x252527)
+    d.wood(24.0,0.0,1100.0,35.0)
+    d.wood(24.0,350.0,1100.0,67.0)
+    d.shade(26.0,37.0,1096.0,310.0,0x333333,0x1e1f21)
+    let silver = 0xcac9bdu32
+    let orange = 0xef7733u32
+    let white = 0xf3f0e5u32
+    d.ink = white
+    d.outline(27.5,36.0,1093.0,312.0,silver,1.5,2.5)
+    let xs = [29.0f32,183.0,421.0,656.0,946.0,1073.0]
+    for i in 0..5u64 {
+        let x = xs[i]
+        let label = ["CONTROLLERS","OSCILLATOR  BANK","MIXER","MODIFIERS","OUTPUT"][i]
+        d.box(xs[i+1],37.0,1.3,308.0,silver)
+        d.print((x+xs[i+1])*0.5,322.0,xs[i+1]-x,label,14.0,white,ui.FACE_MEDIUM)
+    }
+    d.knob(102.0,108.0,21.0,"lfo_rate","LFO RATE",.Moog)
+    d.dials(65.0,209.0,78.0,20.0,"glide_time mod_mix","GLIDE|MOD MIX",.Moog)
+    rocker(mut d,64.0,271.0,"glide_on","GLIDE",orange)
+    rocker(mut d,141.0,271.0,"mod_alt_noise","NOISE",orange)
+    d.print(103.0,153.0,120.0,"LFO      •      NOISE",9.0,white)
+    d.legend(228.0,57.0,"RANGE",10.0)
+    d.legend(381.0,57.0,"WAVEFORM",10.0)
+    for i in 0..3u64 {
+        let y = 104.0+i.to_f32()*83.0
+        let n = i+1
+        d.knob(228.0,y,21.0,"osc${n}_range","",.Moog,6)
+        d.knob(381.0,y,21.0,"osc${n}_wave","",.Moog,6)
+        moog_scale(mut d,y)
+        d.legend(303.0,y-34.0,"OSCILLATOR  ${n}",8.3)
+        if i > 0 { d.knob(303.0,y,21.0,"osc${n}_freq","",.Moog,13) }
+        else { rocker(mut d,303.0,y,"osc_mod_on","MODULATION",orange) }
+        if i != 0 { d.legend(303.0,y+30.0,"−7       0       +7",8.0) }
+        d.knob(464.0,y,21.0,"mix_osc${n}_vol",if i == 0 { "VOLUME" } else { "" },.Moog)
+        d.box(493.0,y,24.0,1.0,silver)
+        rocker(mut d,532.0,y,"mix_osc${n}_on","OSC ${n}")
+    }
+    d.knob(605.0,142.0,20.0,"mix_overload_vol","EXT INPUT",.Moog)
+    d.knob(605.0,225.0,20.0,"mix_noise_vol","NOISE",.Moog)
+    d.box(545.0,142.0,30.0,1.0,silver)
+    d.box(545.0,225.0,30.0,1.0,silver)
+    rocker(mut d,532.0,142.0,"mix_overload_on","EXT")
+    rocker(mut d,532.0,225.0,"mix_noise_on","NOISE")
+    rocker(mut d,602.0,282.0,"noise_pink","PINK")
+    d.lamp(608.0,77.0,d.value("mix_overload_on") > 0.5 && d.value("mix_overload_vol") > 0.60,4.0)
+    d.legend(608.0,61.0,"OVERLOAD",8.5)
+    rocker(mut d,688.0,98.0,"filter_mod_on","MOD",orange)
+    rocker(mut d,688.0,146.0,"filter_kbd1","KBD 1",orange)
+    rocker(mut d,688.0,194.0,"filter_kbd2","KBD 2",orange)
+    rocker(mut d,688.0,242.0,"filter_bass_comp","BASS",orange)
+    d.legend(821.0,51.0,"F I L T E R",9.0)
+    d.dials(749.0,102.0,76.0,20.0,"filter_cutoff filter_emphasis filter_contour","CUTOFF|EMPHASIS|CONTOUR",.Moog)
+    d.dials(749.0,180.0,76.0,20.0,"f_env_attack f_env_decay f_env_sustain","ATTACK|DECAY|SUSTAIN",.Moog)
+    d.box(722.0,215.0,206.0,1.0,silver)
+    d.box(750.0,207.0,150.0,16.0,0x272829)
+    d.legend(825.0,215.0,"LOUDNESS  CONTOUR",10.0,145.0)
+    d.dials(749.0,274.0,76.0,20.0,"a_env_attack a_env_decay a_env_sustain","ATTACK|DECAY|SUSTAIN",.Moog)
+    d.knob(1009.0,106.0,23.0,"output_gain","VOLUME",.Moog)
+    rocker(mut d,1009.0,182.0,"decay_switch","DECAY")
+    rocker(mut d,1009.0,250.0,"osc3_kbd_ctrl","OSC 3 KBD",orange)
+    d.lamp(1096.0,196.0,d.listen,6.0)
+    d.legend(1096.0,222.0,if d.listen { "ON" } else { "OFF" },9.0)
+    d.cap(1086.0,239.0,20.0,33.0,0x262625,d.listen)
+    d.spot(1082.0,232.0,29.0,46.0,"Toggle audition",.Monitor)
+    d.box(912.0,360.0,178.0,45.0,0x201e1c,2.0)
+    d.print(1001.0,378.0,173.0,"MOOGX",25.0,white)
+    d.print(1001.0,396.0,168.0,"M O D E L    D",9.0,white)
+    d.piano(164.0,421.0,956.0,202.0,26,36)
+    moog_wheels(mut d)
+    for x in [41.0f32,1107.0] { d.screw(x,17.0,true); d.screw(x,382.0,true) }
+}

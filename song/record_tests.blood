@@ -261,3 +261,48 @@ test "structural equality helpers match outside lane/record without JSON re-seri
     assert same_song_outside_record(sc0, sc1, "bass rec 1")
     assert !same_song_outside_record(sc0, sc1, "other_pat")
 }
+
+test "preset substitution updates implicit and explicit notes and undoes exactly" {
+    let text = two_lanes(LINES).replace("[\"sub\"]","[\"sub\", \"alt\"]").replace("\"pitch\": \"F2\"", "\"pitch\": \"F2\", \"sound\": \"sub\"")
+    let e = TrackEdit { add: true, lane: Lane { id: "bass", name: "Bass", sounds: ["sub","alt"] },
+        voice: .Some(VoiceChange { source: "sub", target: "rt_moog_bass" }) }
+    let applied = apply_track(text,e)?
+    let song = parse_song("song.json",applied.text)?.song
+    assert song.lanes[1].sounds[1] == "alt"
+    assert song.lanes[0].sounds[0] == "kick"
+    for note in song.patterns[1].notes { assert note_sound(song.lanes[1],note) == "rt_moog_bass" }
+    let back = track_edit_copy(e)
+    back.add = false
+    back.restore = .Some(applied.old.clone())
+    assert apply_track(applied.text,back)?.text == text
+}
+
+test "Instrument panel patches save several sounds together without touching notes and undo byte for byte" {
+    let text = two_lanes(LINES).replace("[\"sub\"]","[\"sub\", \"alt\"]")
+    let bass = Lane { id:"bass",name:"Bass",sounds:["sub","alt"] }
+    let sub = SoundPatch { sound:"sub",params:[Setting { name:"level",value:0.23 }] }
+    let alt = SoundPatch { sound:"alt",params:[Setting { name:"tone",value:0.62 }] }
+    let e = TrackEdit { add:true,lane:bass,voice:.Some(VoiceChange {
+        source:"sub",target:"sub",patches:[sub.clone(),alt.clone()],
+    }) }
+    let applied = apply_track(text,e)?
+    let a = parse_song("song.json",applied.text)?.song
+    let b = parse_song("song.json",text)?.song
+    assert std.json.encode(a.patterns) == std.json.encode(b.patterns)
+    assert a.lanes[1].settings("sub") == sub.params && a.lanes[1].settings("alt") == alt.params
+    assert a.lanes[0].patches.is_empty() && !same_lane(a.lanes[1],b.lanes[1])
+    let reset = track_edit_copy(e)
+    reset.voice = .Some(VoiceChange { source:"alt",target:"alt",patches:[SoundPatch { sound:"alt",params:[] }] })
+    let next = apply_track(applied.text,reset)?
+    let c = parse_song("song.json",next.text)?.song
+    assert c.lanes[1].patches == [sub.clone()]
+    let bad = track_edit_copy(e)
+    bad.voice = .Some(VoiceChange { source:"sub",target:"sub",patches:[alt.clone(),alt.clone()] })
+    assert (try apply_track(text,bad)) is .Err(_)
+    bad.voice = .Some(VoiceChange { source:"sub",target:"sub",patches:[SoundPatch { sound:"other",params:[] }] })
+    assert (try apply_track(text,bad)) is .Err(_)
+    let back = track_edit_copy(e)
+    back.add = false
+    back.restore = .Some(applied.old.clone())
+    assert apply_track(applied.text,back)?.text == text
+}

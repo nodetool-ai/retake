@@ -1,0 +1,173 @@
+namespace retake.app
+
+/// Native kits play chromatically from MIDI 36. Keep the numbered pads,
+/// preset stepping and new track sound slots in one order. The MD-16 puts
+/// kick, rim, snare and clap on the bottom row and the hats on 42 and 46.
+fn native_pad(id:str) -> u64 {
+    match id {
+        "rt_kick" | "rt_kick_trap" => 1,
+        "rt_snare" | "rt_rim" => 2,
+        "rt_clap" | "rt_snare_break" => 3,
+        "rt_tom" | "rt_clap_trap" => 4,
+        "rt_hat" | "rt_snare_stack" => 5,
+        "rt_hat_open" | "rt_snare_dust" => 6,
+        "rt_hat_tick" | "rt_hat_trap" => 7,
+        "rt_hat_silk" | "rt_hat_shaker" => 8,
+        "rt_crash" | "rt_snare_future" => 9,
+        "rt_clap_pop" => 10, "rt_hat_trap_open" => 11, "rt_kick_future" => 12,
+        "rt_kick_knock" => 13, "rt_kick_club" => 14, "rt_kick_felt" => 15, "rt_kick_crush" => 16,
+        _ => std.u64.MAX,
+    }
+}
+
+/// A sixteen-pad controller for the four modern synthesis types. The LCD
+/// and the bank of encoders follow the selected engine's actual parameters.
+fn panel_modern(mut d:Instrument) {
+    d.width = 931.0
+    d.height = 577.0
+    let navy = 0x272d3au32
+    let red = 0xb83c36u32
+    let cream = 0xebe8ddu32
+    let grey = 0x8e9397u32
+    let ink = 0x242d24u32
+    d.metal_edges(0xd0cec5,0xb3b4af,10.0)
+    d.shade(12.0,6.0,907.0,550.0,0xebe9e2,0xcac9c1)
+    d.ink = navy
+    d.accent = 0xe9a749u32
+    d.print(497.0,49.0,134.0,"RETAKE",26.0,red,ui.FACE_BOLD,.Left)
+    d.print(884.0,42.0,270.0,"MD - 16",33.0,navy,ui.FACE_MEDIUM,.Right)
+    d.box(629.0,65.0,254.0,2.2,red)
+    d.print(881.0,81.0,240.0,"M O D E R N    D R U M S",12.0,navy,ui.FACE_MEDIUM,.Right)
+    d.box(50.0,12.0,395.0,142.0,0x171b21,5.0)
+    d.box(69.0,24.0,356.0,111.0,0x2a3039,3.0)
+    d.box(92.0,43.0,311.0,76.0,0x0d1114,3.0)
+    d.shade(96.0,47.0,303.0,68.0,0x96a483,0xb7bd9b)
+    let id = d.voices[d.selected].id
+    let number = if d.selected < 9 { "0${d.selected+1}" } else { "${d.selected+1}" }
+    d.print(246.0,34.0,306.0,"VOICE   EDIT     •     STEREO   DRUM   SYNTHESIZER",8.5,cream)
+    d.print(109.0,64.0,277.0,"PAD ${number}     ${d.voices[d.selected].label}",14.0,ink,ui.FACE_MONO,.Left)
+    d.box(104.0,79.0,288.0,1.3,ink)
+    let is_hat = d.control("hp_hz").is_some()
+    let is_kick = d.control("bite").is_some()
+    let kind = if is_hat { "METALLIC" } else if is_kick { "KICK" } else { "BACKBEAT" }
+    d.print(109.0,97.0,275.0,"${kind}   /   ${d.tempo.round().to_u64()} BPM",12.0,ink,ui.FACE_MONO,.Left)
+    d.spot(91.0,40.0,316.0,82.0,"Sound bank",.Browser)
+    d.box(482.0,104.0,417.0,442.0,grey,1.5)
+    d.box(482.0,145.0,417.0,2.0,cream)
+    d.print(690.0,125.0,382.0,"D R U M   P A D S",11.0,navy)
+    for i in 0..d.voices.len() {
+        let v = d.voices[i]
+        let x = 502.0+(i%4).to_f32()*97.0
+        let y = 455.0-(i/4).to_f32()*95.0
+        let on = v.id == id
+        let hit_now = d.voice_lit(v.id)
+        d.print(x,y-10.0,63.0,"PAD ${i+1}",9.0,navy,ui.FACE_BOLD,.Left)
+        d.cap(x,y,85.0,72.0,if hit_now { 0x8b6743 } else if on { 0x57595a } else { 0x777777 },hit_now,5.0)
+        if on || hit_now { d.outline(x+1.5,y+1.5,82.0,68.0,if hit_now { 0xffa64d } else { 0xffd385 },4.0,2.5) }
+        d.lamp(x+77.0,y-10.0,on || hit_now,2.7)
+        let words = v.label.split(" ")
+        d.print(x+42.5,y+28.0,82.0,words[0],11.5,cream)
+        let sub = if v.id == "rt_hat_trap_open" { "open" } else if words.len() > 1 { words[1] } else { "" }
+        d.print(x+42.5,y+45.0,82.0,sub,10.0,cream,ui.FACE_MEDIUM)
+        d.trigger(x-1.0,y-1.0,87.0,74.0,v.id)
+    }
+    for i in 0..4u64 {
+        let x = 72.0+i.to_f32()*94.0
+        let label = ["PREV","NEXT","BANK","UNDO"][i]
+        let action:SurfaceAction = match i { 0 => .Step { next:false }, 1 => .Step { next:true }, 2 => .Browser, _ => .Undo }
+        d.cap(x,184.0,67.0,16.0,cream)
+        d.legend(x+33.5,172.0,label,9.0)
+        d.spot(x-3.0,173.0,74.0,34.0,label,action)
+    }
+    d.box(42.0,228.0,402.0,1.0,grey)
+    let main = if is_hat { "hp_hz" } else { "hz" }
+    d.knob(332.0,333.0,59.0,main,if is_hat { "HIGH PASS" } else { "TUNING" },.Black,41)
+    d.print(333.0,416.0,188.0,"${d.value(main).round().to_u64()} Hz",15.0,navy,ui.FACE_MONO)
+    let keys = if is_hat { "air_hz decay choke width metal level" } else if is_kick { "tail sweep bite drive" } else { "tail wire width tone" }
+    let labels = if is_hat { "AIR|DECAY|CHOKE|WIDTH|METAL|LEVEL" } else if is_kick { "TAIL|SWEEP|BITE|DRIVE" } else { "TAIL|WIRE|WIDTH|TONE" }
+    let ids = keys.split(" ")
+    let captions = labels.split("|")
+    for j in 0..ids.len() {
+        d.knob(91.0+(j%2).to_f32()*87.0,285.0+(j/2).to_f32()*72.0,16.0,ids[j],captions[j],.Grey)
+    }
+    if !is_hat && !is_kick { d.switch_at(134.0,424.0,"flam","FLAM",0xa94a40,45.0,23.0) }
+    d.box(42.0,464.0,402.0,1.0,grey)
+    for i in 0..3u64 {
+        let x = 58.0+79.0*i.to_f32()
+        let label = ["SOFT","MID","FULL"][i]
+        d.cap(x,485.0,60.0,37.0,if i == 2 { red } else { cream })
+        d.legend(x+30.0,536.0,label)
+        d.spot(x-2.0,483.0,64.0,42.0,label,.Audition { midi:36,strength:0.4+i.to_f64()*0.32 })
+    }
+    d.transport_key(302.0,485.0,55.0,37.0,"RESET",cream,false)
+    d.transport_key(375.0,485.0,55.0,37.0,"PLAY",cream)
+}
+
+fn panel_drumx(mut d:Instrument) {
+    d.width = 1038.0
+    d.height = 461.0
+    let orange = 0xff9046u32
+    let ivory = 0xf6efdeu32
+    let slate = 0x24292bu32
+    d.metal_edges(0x171a1c,0x252728,12.0)
+    d.ink = ivory
+    d.accent = orange
+    d.print(39.0,43.0,228.0,"DRUMX",36.0,orange,ui.FACE_BOLD,.Left)
+    d.print(205.0,49.0,325.0,"M O D A L    P E R C U S S I O N",12.0,ivory,ui.FACE_MEDIUM,.Left)
+    d.box(735.0,24.0,262.0,43.0,0x101213,4.0)
+    d.print(866.0,45.0,253.0,d.voices[d.selected].label,16.0,orange,ui.FACE_MONO)
+    d.spot(735.0,24.0,262.0,43.0,"Select drum",.Browser)
+    d.box(35.0,85.0,968.0,2.0,orange)
+    let labels = ["KICK","SNARE","CLAP","TOM","CLOSED","OPEN","TICK","SILK","CRASH"]
+    d.box(36.0,100.0,966.0,127.0,slate,5.0)
+    d.dials(101.0,160.0,119.0,25.0,"tune decay tone body snap pitch_env pan level",
+        "TUNING|DECAY|TONE|BODY|SNAP|PITCH ENV|PAN|LEVEL",.Ivory,15,false)
+    for i in 0..d.voices.len() {
+        let x = 42.0+i.to_f32()*107.0
+        let id = d.voices[i].id
+        let on = id == d.voices[d.selected].id
+        d.lamp(x+46.0,261.0,on,4.0)
+        d.hit_key(x,283.0,92.0,99.0,id,"",if on { 0x974c2f } else { 0x3c4144 },1.0,true,8.0)
+        let pad = native_pad(id)
+        let name = if pad <= labels.len() { labels[pad-1].clone() } else { d.voices[i].label.clone() }
+        d.print(x+46.0,332.0,86.0,name,11.5,ivory)
+        d.print(x+46.0,405.0,78.0,"0${i+1}",12.0,if on { orange } else { 0x919392 },ui.FACE_MONO)
+    }
+    for i in 0..16u64 {
+        d.box(40.0+i.to_f32()*60.0,433.0,55.0,4.0,if i == d.step { orange } else { 0x43403d },2.0)
+    }
+}
+
+fn panel_sub(mut d:Instrument) {
+    d.width = 911.0
+    d.height = 404.0
+    let orange = 0xff8f3cu32
+    let paper = 0xf6e1c1u32
+    d.ink = paper
+    d.accent = orange
+    d.metal_edges(0x262525,0x151617,15.0)
+    d.print(41.0,47.0,300.0,"808 Bass",33.0,orange,ui.FACE_BOLD,.Left)
+    d.print(860.0,51.0,340.0,"P I T C H E D    S U B    O S C I L L A T O R",11.0,paper,ui.FACE_SEMIBOLD,.Right)
+    d.box(38.0,80.0,835.0,2.0,orange)
+    d.dials(89.0,149.0,104.5,23.5,"glide bend drop decay release harmonic drive level",
+        "GLIDE|BEND|DROP|DECAY|RELEASE|HARMONIC|DRIVE|LEVEL",.Amber,13,false)
+    d.display(38.0,211.0,835.0,58.0,orange,0x131516)
+    let last = 0.0f32
+    let drop = d.value("drop").to_f32()
+    let bend = d.value("bend").to_f32()
+    let harmonic = d.value("harmonic").to_f32()
+    let decay = d.value("decay").to_f32()
+    let level = d.position("level").sqrt()
+    let drive = d.value("drive").to_f32()
+    for i in 0..321u64 {
+        let t = i.to_f32()/320.0
+        let theta = 69.115*t+69.115*bend*drop*(1.0-(-t/drop).exp())
+        let value = theta.sin()+harmonic*(2.0*theta).sin()
+        let amp = (-t/decay).exp()*level
+        let v = 240.0-22.0*amp*(value*drive).tanh()
+        let a = 38.0+835.0*t
+        if i > 0 { d.stroke(a-835.0/320.0,last,a,v,1.6,orange) }
+        last = v
+    }
+    d.piano(39.0,288.0,833.0,106.0,15,24)
+}

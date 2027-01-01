@@ -1,0 +1,155 @@
+namespace retake.app
+
+struct FxDrag {
+    handle:FxHandle
+    span:f32
+    w:f32
+    x:f32
+    y:f32
+    px:f32 = 0.0
+    py:f32 = 0.0
+    cents:f32 = 0.0
+    moved:bool = false
+}
+
+fn picture_start(mut s:State,h:FxHandle,x:f32,y:f32,w:f32) {
+    let d = FxDrag { handle:h,span:fx_span(s),x,y,w }
+    s.typing = .None
+    for binding in [h.horizontal,h.vertical] {
+        if binding is .Some(c) && s.midi_learn {
+            let actual = s.panel.control(c)
+            let lane = s.panel.lane
+            let inst = s.panel.slot.inst
+            midi_learn_pick(mut s,lane,actual,inst)
+            return
+        }
+    }
+    if h.horizontal is .Some(c) {
+        let v = panel_value(s,c)
+        let spec = c.spec()
+        d.px = if h.linear { (v-spec.min)/(spec.max-spec.min) } else { spec.to_position(v) }
+    }
+    if h.vertical is .Some(c) { d.py = c.spec().to_position(panel_value(s,c)) }
+    if s.panel.slot.kind.index() == 16 { d.cents = panel_value(s,fx_param(6,"cents")) }
+    s.panel.fx_drag = .Some(move d)
+}
+
+fn picture_move(mut s:State,x:f32,y:f32,fine:bool) {
+    let .Some(d) = s.panel.fx_drag.take() else { return }
+    let h = d.handle
+    let lane = s.panel.lane
+    let inst = s.panel.slot.inst
+    let id = lane_id(s,lane)
+    let scale:f32 = if fine && !h.linear { 0.1 } else { 1.0 }
+    d.px = std.f32.clamp(d.px+(x-d.x)*scale*h.dx,0.0,1.0)
+    let pitch = s.panel.slot.kind.index() == 16
+    if pitch && fine {
+        d.cents = fx_param(6,"cents").spec().clamp(d.cents+d.y-y)
+    } else { d.py = std.f32.clamp(d.py+(y-d.y)*scale*h.dy,0.0,1.0) }
+    d.x = x
+    d.y = y
+    let edits:Vec<(retake.mixer.Control,f32)> = []
+    if h.polar {
+        let (azimuth,distance) = fx_polar(s,d.w,x,y)
+        if h.horizontal is .Some(c) { edits.push((s.panel.control(c),azimuth)) }
+        if !fine && h.vertical is .Some(c) { edits.push((s.panel.control(c),distance)) }
+    } else {
+        if h.horizontal is .Some(c) { edits.push((s.panel.control(c),fx_drag_value(s,c,d.px,fine,d.w))) }
+        if pitch && fine { edits.push((s.panel.control(fx_param(6,"cents")),d.cents)) }
+        else if h.vertical is .Some(c) { edits.push((s.panel.control(c),c.spec().from_position(d.py))) }
+    }
+    for (control,value) in edits {
+        let next = fx_limit_at(s,lane,control,value,inst)
+        if control.spec().key.ends_with("_decay_scale") {
+            s.panel.pending_length = .Some((control,next))
+            continue
+        }
+        if s.mix.value(id,control,inst) == next { continue }
+        if !d.moved {
+            let entries:Vec<(retake.mixer.Control,retake.mixer.Entry)> = []
+            for binding in [h.horizontal,h.vertical] {
+                if binding is .Some(c) {
+                    let actual = s.panel.control(c)
+                    entries.push((actual,s.mix.entry(id,actual,inst)))
+                }
+            }
+            if pitch {
+                let c = s.panel.control(fx_param(6,"cents"))
+                entries.push((c,s.mix.entry(id,c,inst)))
+            }
+            remember_change(mut s,.Picture { lane_id:id.clone(),inst,entries })
+            d.moved = true
+        }
+        by_hand(mut s,lane,control,next,inst)
+    }
+    s.panel.fx_drag = .Some(move d)
+}
+
+
+fn rack_targets(mut v:ui.View<Msg>,s:State,w:f32,handles:Vec<FxHandle>) {
+    for i in 0..handles.len() {
+        let h = handles[i]
+        let left = std.f32.clamp(h.x-12.0,0.0,w-24.0)
+        let top = std.f32.clamp(h.y-12.0,0.0,104.0)
+        let pad = v.style(ui.Style { pad:ui.Insets { left,top,right:0.0,bottom:0.0 } })
+        let text = ""
+        for binding in [h.horizontal,h.vertical] {
+            if binding is .Some(c) {
+                if !text.is_empty() { text = "${text} · " }
+                text = "${text}${rack_label(c)} ${c.spec().format(panel_value(s,c))}"
+            }
+        }
+        if s.panel.slot.kind.index() == 16 {
+            let c = fx_param(6,"cents")
+            text = "${text} · ${c.spec().format(panel_value(s,c))}"
+        }
+        v.col_ix(1000+i,ui.Box { w:.Hug,h:.Hug,style:pad }) { mut v =>
+            let st = v.style(ui.Style { bg:.Some(ui.Color.clear()),color:.Some(ui.Color.clear()),pad:ui.Insets.zero(),font:ui.Font.sized(0.0,0u8) })
+            v.button_box("handle",text,.Fixed { pt:24.0 },.Fixed { pt:24.0 },st,Msg.PictureEnd)
+            v.on_input(|move ev:ui.InputEvent| -> ui.Reply<Msg> {
+                let x = left+ev.x
+                let y = top+ev.y
+                match ev.kind {
+                    .Down { clicks,.. } => if clicks >= 2 && h.polar { .Send(Msg.PictureReset { handle:h }) } else { .Send(Msg.PictureStart { handle:h,x,y,w }) },
+                    .Move => .Send(Msg.PictureMove { x,y,fine:ev.mods.shift }),
+                    .Up { .. } | .Cancel => .Send(Msg.PictureEnd),
+                    _ => .Pass,
+                }
+            })
+        }
+        if s.panel.fx_drag is .Some(d) && d.handle.horizontal == h.horizontal && d.handle.vertical == h.vertical {
+            let width = std.f32.min(w-8.0,18.0+text.len().to_f32()*6.0)
+            let pos = v.style(ui.Style { pad:ui.Insets { left:std.f32.clamp(h.x-width*0.5,4.0,w-width-4.0),top:if h.y > 44.0 { h.y-38.0 } else { h.y+14.0 },right:0.0,bottom:0.0 } })
+            let p = palette(s.dark)
+            v.row("readout",ui.Box { w:.Hug,h:.Hug,style:pos }) { mut v =>
+                v.decorative()
+                v.text_box("value",text,.Fixed { pt:width },.Fixed { pt:21.0 },v.style(ui.Style { bg:.Some(p.text),color:.Some(p.bg),font:ui.Font.sized(10.0,ui.FACE_MEDIUM),radius:4.0,text_align:.Some(.Center) }))
+            }
+        }
+    }
+}
+
+fn commit_length(mut s:State) {
+    let .Some((control,value)) = s.panel.pending_length.take() else { return }
+    let lane = s.panel.lane
+    let inst = s.panel.slot.inst
+    if s.mix.value(lane_id(s,lane),control,inst) != value {
+        update(mut s,.RackSet { lane,inst,control,value })
+    }
+}
+
+fn picture_reset(mut s:State,h:FxHandle) {
+    let lane = s.panel.lane
+    let id = lane_id(s,lane)
+    let inst = s.panel.slot.inst
+    let entries:Vec<(retake.mixer.Control,retake.mixer.Entry)> = []
+    for binding in [h.horizontal,h.vertical] {
+        if binding is .Some(c) {
+            let actual = s.panel.control(c)
+            entries.push((actual,s.mix.entry(id,actual,inst)))
+            by_hand(mut s,lane,actual,c.spec().default,inst)
+        }
+    }
+    remember_change(mut s,.Picture { lane_id:id.clone(),inst,entries })
+    s.panel.fx_drag = .None
+}

@@ -167,6 +167,15 @@ test "generated song main builds WithBuiltins banks conditionally per dispatch p
     assert !src.contains("WithBuiltins { song: Band {} }")
     assert src.contains("retake.engine.prepare_needed_sounds")
     assert src.contains("retake.engine.song_lane_sounds")
+    assert src.contains("tropical.load(needed.view_of())?")
+    assert src.contains("neurofunk.load(needed.view_of())?")
+    assert src.contains("collection.load(needed.view_of())?")
+    assert src.contains("tropical.load(lane_sounds.view_of())?")
+    assert src.contains("neurofunk.load(lane_sounds.view_of())?")
+    assert src.contains("collection.load(lane_sounds.view_of())?")
+    assert src.contains("kit.tropical_bank.is_none()")
+    assert src.contains("kit.neurofunk_bank.is_none()")
+    assert src.contains("kit.study_bank.is_none()")
     assert src.contains("retake.instruments.WithBuiltins.for_sounds(Band {}, needed.view_of())")
     assert src.contains("retake.instruments.WithBuiltins.for_sounds(Band {}, lane_sounds.view_of())")
 }
@@ -284,4 +293,16 @@ test "hand commit rebases after snapshot and refuses a late conflicting save or 
         assert retake.song.current_take("s")? == offered.number && retake.song.read_file_text(path)? == agent
         assert !retake.song.file_exists("s/takes/.hand-next")
     }
+}
+
+test "sounds_lock extracts only the blood-sound entry and song program wires whole-lane rendering" {
+    let sample_lock = "Lock {\n  deps: [\n    LockedDep {\n      name: \"sounds\"\n      url: \"https://github.com/anomalyco/blood-sound.git\"\n    }\n    LockedDep {\n      name: \"ui\"\n      url: \"https://github.com/anomalyco/blood.git\"\n    }\n  ]\n}\n"
+    let sub = sounds_lock(sample_lock)
+    assert sub.contains("name: \"sounds\"") && !sub.contains("name: \"ui\"")
+    let bs_only = program("song.demo", false, false, true)
+    assert bs_only.contains("retake.instruments.blood_sound.render_song(")
+    assert !bs_only.contains("retake.physical")
+    let combined = program("song.demo", true, false, true)
+    assert combined.contains("retake.instruments.blood_sound.mix_lane_all(")
+    assert combined.contains("retake.physical.mix_player(")
 }

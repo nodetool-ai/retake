@@ -6,24 +6,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <shobjidl.h>
-
-static BOOL CALLBACK to_back(HWND w, LPARAM unused) {
-    (void)unused;
-    SetWindowPos(w, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    return TRUE;
-}
 #endif
-
-uint64_t retake_bg_wanted(void) {
-    const char *v = getenv("RETAKE_BACKGROUND");
-    return v && v[0] == '1';
-}
-
-void retake_bg_order_back(void) {
-#ifdef _WIN32
-    EnumThreadWindows(GetCurrentThreadId(), to_back, 0);
-#endif
-}
 
 // menu.m for Linux and Windows: no native menus.
 uint64_t retake_menu_install(void) { return 0; }
@@ -75,7 +58,6 @@ double retake_gesture_take_zoom(void) { return 1.0; }
 uint64_t retake_gesture_take_smart(void) { return 0; }
 double retake_gesture_x(void) { return 0.0; }
 double retake_gesture_y(void) { return 0.0; }
-void retake_gesture_post_test(double magnification) { (void)magnification; }
 
 // 1 open hand, 2 closed hand, 3 cross, 0 the arrow. On Linux the app uses the shapes of the UI
 // library instead.
@@ -122,4 +104,14 @@ int32_t retake_menu_audio_clip(const uint8_t *input, uint64_t len, uint8_t *out,
 void retake_bg_front_plugin(const uint8_t *title, uint64_t len) {
     (void)title;
     (void)len;
+}
+
+uint64_t retake_bg_plugin_room(const uint8_t *title, uint64_t len) {
+    (void)title;
+    (void)len;
+#ifdef _WIN32
+    RECT area;
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0)) return area.bottom - area.top;
+#endif
+    return 700;
 }

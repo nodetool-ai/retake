@@ -1,0 +1,90 @@
+namespace retake.app
+
+test "processor pictures bind lane parameters and stay in bounds at range extremes" {
+    let s=loaded()
+    for mode in 0..retake.mixer.FX_COUNT {
+        let kind=retake.mixer.plugin_at(10+mode)
+        s.panel=Panel { active:true,lane:0,slot:retake.mixer.Slot { kind } }
+        for pass in 0..3u64 {
+            if pass>0 {
+                for j in 1..kind.size() {
+                    let c=retake.mixer.control_at(kind.power(false).index()+j)
+                    let spec=c.spec()
+                    s.mix.set_by_hand("bass",c,if pass==1 {spec.min} else {spec.max})
+                }
+            }
+            let sketch=fx_sketch(s,436.0,palette(true),true)
+            assert !sketch.shapes.is_empty()
+            if pass==0 { assert !sketch.handles.is_empty() }
+            for h in sketch.handles {
+                assert h.x>=12.0 && h.x<=424.0 && h.y>=12.0 && h.y<=116.0
+                assert h.horizontal.is_some() || h.vertical.is_some()
+                for binding in [h.horizontal,h.vertical] {
+                    if binding is .Some(c) {
+                        assert retake.mixer.plugin_of(c)==.Some(kind)
+                        assert c.spec().scope==.Lane && c!=kind.power(false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "processor pictures map polar coordinates and snap tape to dotted eighths" {
+    let s=loaded()
+    for mode in 25..28u64 {
+        s.panel=Panel {active:true,lane:0,slot:retake.mixer.Slot {kind:.Processor {mode}}}
+        let handles=fx_handles(s,436.0)
+        let (azimuth,distance)=fx_polar(s,436.0,handles[0].x,handles[0].y)
+        assert std.f32.abs(azimuth-fx_val(s,1))<0.01
+        assert std.f32.abs(distance-fx_val(s,if mode==25 {3} else {2}))<0.01
+    }
+    s.panel=Panel {active:true,lane:0,slot:retake.mixer.Slot {kind:.Processor {mode:0}}}
+    let c=fx_param(0,"time_ms")
+    let pos=(371.0f32-40.0)/860.0
+    assert fx_drag_value(s,c,pos,false,436.0)==375.0
+    assert std.f32.abs(fx_drag_value(s,c,pos,true,436.0)-371.0)<0.01
+}
+
+test "processor pictures only draw fresh reduction history during playback" {
+    let s=loaded()
+    for mode in [16u64,18u64] {
+        s.panel=Panel {active:true,lane:0,slot:retake.mixer.Slot {kind:.Processor {mode}}}
+        s.playing=true
+        let idle=fx_sketch(s,436.0,palette(true),true).shapes.len()
+        if mode==18 {
+            // Leveler reports signed gain including limiting, not a cut-only peak.
+            s.panel.meters.processor=.Leveler {gain:6.0,gated:false}
+            s.panel.meters.gain_history[89]=6.0
+            assert fx_sketch(s,436.0,palette(true),true).shapes.len()==idle+2
+            s.panel.meters.processor=.Leveler {gain:-6.0,gated:true}
+            s.panel.meters.gain_history[89]=-6.0
+            assert fx_sketch(s,436.0,palette(true),true).status=="Gated"
+        } else {
+            s.panel.meters.reduction_history[89]=6.0
+        }
+        assert fx_sketch(s,436.0,palette(true),true).shapes.len()==idle+2
+        s.playing=false
+        assert fx_sketch(s,436.0,palette(true),true).shapes.len()==idle
+    }
+}
+
+test "live processor overlays draw only when the DSP is active" {
+    let s=loaded()
+    for mode in [1u64,8,12,17,26,27] {
+        s.panel=Panel {active:true,lane:0,slot:retake.mixer.Slot {kind:.Processor {mode}}}
+        s.playing=true
+        let idle=fx_sketch(s,436.0,palette(true),true).shapes.len()
+        s.panel.meters.processor=match mode {
+            1=>retake.mixer.ProcessorDisplay.Chorus {phase:0.4},
+            8=>retake.mixer.ProcessorDisplay.Pan {phase:0.4,pan:-0.2},
+            12=>retake.mixer.ProcessorDisplay.Vocoder {count:16,levels:[0.5;24]},
+            17=>retake.mixer.ProcessorDisplay.Wind {hz:120.0},
+            _=>retake.mixer.ProcessorDisplay.Motion {right:0.6,front:0.8,distance:5.0},
+        }
+        assert fx_sketch(s,436.0,palette(true),true).shapes.len()>idle
+        assert fx_sketch(s,436.0,palette(true),false).shapes.len()==idle
+        s.playing=false
+        assert fx_sketch(s,436.0,palette(true),true).shapes.len()==idle
+    }
+}

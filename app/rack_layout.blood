@@ -1,0 +1,298 @@
+namespace retake.app
+
+fn rack_layout(s:State) -> FxLayout {
+    let kind = s.panel.slot.kind
+    if kind is .Processor { mode } { return fx_layout(s,mode) }
+    let a = FxLayout { picture:.Curve, keys:[], main:[], more:[] }
+    match kind {
+        .Eq => {
+            a.picture = .Spectrum
+            a.keys = [rack_band(s.panel.band,3,false)]
+            a.main = [rack_band(s.panel.band,1,false),rack_band(s.panel.band,0,false),rack_band(s.panel.band,2,false)]
+        },
+        .Ott => a.main = [.Depth,.OttTime,.Up,.Down],
+        .Comp => {
+            a.main = [.Threshold,.Ratio,.Attack,.Release]
+            a.more = [[.Key,.KeyHP]]
+        },
+        .Finish => {
+            a.picture = .Spectrum
+            a.main = [.LaneWidth,.LaneTilt,.LanePush,.LaneTrim]
+            a.keys = [.LaneClip]
+            a.more = [[.LaneRumble,.LaneMono]]
+        },
+        .Sat => {
+            a.keys = [.SatMode]
+            a.main = [.SatDrive,.SatTone,.SatMix,.SatOut]
+            a.more = [[.SatHiCut]]
+        },
+        .Amp => {
+            a.picture = .Spectrum
+            a.keys = [.AmpModel]
+            a.main = [.AmpGain,.AmpBass,.AmpMid,.AmpTreble]
+            a.more = [[.AmpCab,.AmpMix,.AmpOut]]
+        },
+        .Limiter => { a.picture = .History; a.main = [.Ceiling] },
+        .Reverb => { a.picture = .Tail; a.main = [.Plate,.Reverb,.Damp] },
+        _ => {},
+    }
+    a
+}
+
+fn rack_flags(s:State,a:FxLayout) -> Vec<u64> {
+    let flags:Vec<u64> = []
+    for row in a.more {
+        for c in row {
+            let actual = s.panel.control(c)
+            let e = s.mix.entry(lane_id(s,s.panel.lane),actual,s.panel.slot.inst)
+            if e.held { flags.push(2*actual.index()) }
+            if e.suggested.is_some() { flags.push(2*actual.index()+1) }
+        }
+    }
+    flags
+}
+
+fn rack_expanded(s:State,a:FxLayout) -> bool {
+    if s.panel.more { return true }
+    for ix in rack_flags(s,a) { if !s.panel.more_seen.contains(ix) { return true } }
+    if s.typing is .Some(t) {
+        for row in a.more { for c in row { if s.panel.control(c) == t.control { return true } } }
+    }
+    false
+}
+
+fn panel_field_id(s:State,c:retake.mixer.Control) -> ui.Id {
+    let kind = s.panel.slot.kind
+    if kind == .Fx { return ui.key("plugin").index(6).index(if c == .FxA || c == .FxB || c == .MasterFxA || c == .MasterFxB { 1 } else { 0 }).index(c.index()).child("field") }
+    let root = ui.key("plugin").index(kind.index())
+    let a = rack_layout(s)
+    for i in 0..a.more.len() {
+        for key in a.more[i] {
+            if s.panel.control(key) == c { return root.child("details").index(i+1).index(c.index()).child("field") }
+        }
+    }
+    for key in a.main { if s.panel.control(key) == c { return root.index(0).index(c.index()).child("field") } }
+    for key in a.keys {
+        if s.panel.control(key) == c { return root.child("keys").index(c.index()).child("field") }
+    }
+    root.index(0).index(c.index()).child("field")
+}
+
+fn rack_label(c:retake.mixer.Control) -> str {
+    match c {
+        .Band1Hz | .Band2Hz | .Band3Hz | .Band4Hz => "Frequency",
+        .Band1Gain | .Band2Gain | .Band3Gain | .Band4Gain => "Gain",
+        .Band1Q | .Band2Q | .Band3Q | .Band4Q => "Q",
+        .Reverb => "Decay", .KeyHP => "Key low cut", .LaneMono => "Mono", .LaneClip => "Clip",
+        .AmpOut | .SatOut => "Output", .AmpMix => "DI mix", .Key => "Sidechain",
+        _ => if c.spec().kind == .Shape { "Shape" } else { c.spec().title },
+    }
+}
+
+fn rack_kind(c:retake.mixer.Control) -> FxKind {
+    match c.spec().kind {
+        .Shape | .SatMode | .AmpModel | .AmpCab => .Keys,
+        .Source => .Lane,
+        _ => if c == .LaneClip { .Latch } else { fx_kind(c) },
+    }
+}
+
+fn rack_choices(c:retake.mixer.Control) -> Vec<str> {
+    let out:Vec<str> = []
+    match c.spec().kind {
+        .Shape | .SatMode | .AmpModel | .AmpCab => {
+            for i in 0..c.spec().max.to_u64()+1 { out.push(c.spec().format(i.to_f32())) }
+        },
+        _ => return fx_choices(c),
+    }
+    out
+}
+
+fn rack_key_style(mut v:ui.View<Msg>,p:Palette,active:bool,held:bool,suggested:bool,on:bool) -> ui.StyleId {
+    let ink = if !on { p.muted } else if held || suggested { p.accent } else { p.text }
+    v.style(ui.Style {
+        bg:.Some(if active { ink } else { p.bg }), hover_bg:.Some(if active { ink } else { p.track }),
+        color:.Some(if active { p.bg } else { ink }),border:.Some(if suggested { p.accent } else { p.line }),
+        border_w:if suggested { 1.5 } else { 0.6 },radius:5.0,pad:ui.Insets.zero(),
+        font:ui.Font.sized(10.0,ui.FACE_MEDIUM),text_align:.Some(.Center),
+    })
+}
+
+fn rack_key(mut v:ui.View<Msg>,s:State,p:Palette,c:retake.mixer.Control,key:str,label:str,w:f32,value:f32,active:bool,on:bool) {
+    let lane = s.panel.lane
+    let inst = s.panel.slot.inst
+    let control = s.panel.control(c)
+    let e = s.mix.entry(lane_id(s,lane),control,inst)
+    let suggested = e.suggested == .Some(value)
+    let marked = suggested || (e.suggested.is_some() && (key == "latch" || key == "new" || rack_kind(c) == .Mask))
+    let st = rack_key_style(mut v,p,active,active && e.held,marked,on)
+    let msg = if suggested && !s.midi_learn { Msg.Slide { lane,inst,control,ev:.Accept } } else { Msg.RackSet { lane,inst,control,value } }
+    v.button_box(key,label,.Fixed { pt:w },.Fixed { pt:24.0 },st,msg)
+    v.on_input(|move ev:ui.InputEvent| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Down { clicks,.. } => if clicks >= 2 { .Send(Msg.Slide { lane,inst,control,ev:.Release }) } else { .Pass },
+            .Key { key:k,.. } => match k {
+                .Left | .Down => .Send(Msg.Slide { lane,inst,control,ev:.Step { dir:-1,fine:false } }),
+                .Right | .Up => .Send(Msg.Slide { lane,inst,control,ev:.Step { dir:1,fine:false } }),
+                _ => .Pass,
+            },
+            _ => .Pass,
+        }
+    })
+}
+
+fn rack_discrete(mut v:ui.View<Msg>,s:State,p:Palette,c:retake.mixer.Control,w:f32,on:bool,top:bool) {
+    let control = s.panel.control(c)
+    let kind = rack_kind(c)
+    let lane = s.panel.lane
+    let inst = s.panel.slot.inst
+    let e = s.mix.entry(lane_id(s,lane),control,inst)
+    let label = rack_label(c)
+    let width = w-6.0
+    v.col_ix(control.index(),ui.Box { w:.Fixed { pt:w },h:.Fill,align:.Center,justify:.Center,gap:3.0 }) { mut v =>
+        if !top && kind != .Latch && kind != .Seed { v.text("label",label,text_st(mut v,10.0,p.muted)) }
+        if s.typing is .Some(t) && t.control == control && kind != .Seed && !(top && kind == .Dial) {
+            v.field("field",label,t.text,ui.FieldSpec { w:.Fixed { pt:width },h:.Fixed { pt:20.0 } },{ move text => Msg.TypeText { text } })
+            v.on_key(.Enter,ui.Mods {},Msg.TypeDone { apply:true })
+            v.on_key(.Escape,ui.Mods {},Msg.TypeDone { apply:false })
+        } else if kind == .Lane || kind == .Menu {
+            let name = if kind == .Lane && e.value >= 1.0 && e.value <= lane_count(s).to_f32() { lane_name(s,e.value.to_u64()-1) } else { control.spec().format(e.value) }
+            let st = rack_key_style(mut v,p,false,e.held,e.suggested.is_some(),on)
+            v.button_box("menu","${name}  ▾",.Fixed { pt:width },.Fixed { pt:24.0 },st,Msg.RackMenu { control })
+        } else if c == .LaneClip {
+            v.row("clip",ui.Box { w:.Hug,h:.Fixed { pt:24.0 },gap:3.0 }) { mut v =>
+                rack_key(mut v,s,p,c,"latch","Clip",76.0,if e.value > 0.0 { 0.0 } else { 100.0 },e.value > 0.0,on)
+                v.button_box("amount",control.spec().format(e.value),.Fixed { pt:58.0 },.Fixed { pt:24.0 },
+                    rack_key_style(mut v,p,false,e.held,e.suggested.is_some(),on),Msg.Type { lane,inst,control })
+            }
+        } else if kind == .Latch {
+            rack_key(mut v,s,p,c,"latch",label,width,if e.value > 0.0 { 0.0 } else { control.spec().max },e.value > 0.0,on)
+        } else if kind == .Seed {
+            let next = (1+(e.value.to_u64()*73+137)%control.spec().max.to_u64()).to_f32()
+            rack_key(mut v,s,p,c,"new","New",width,next,false,on)
+            dial_value_slot(mut v,s,p,control,label,width,on)
+        } else if kind == .Stepper {
+            v.row("stepper",ui.Box { w:.Fixed { pt:width },h:.Fixed { pt:24.0 },align:.Center,justify:.Center }) { mut v =>
+                rack_key(mut v,s,p,c,"minus","−",22.0,std.f32.max(control.spec().min,e.value-1.0),false,on)
+                let action = if e.suggested.is_some() { Msg.Slide { lane,inst,control,ev:.Accept } } else { Msg.Type { lane,inst,control } }
+                v.button_box("value",control.spec().format(e.value),.Fixed { pt:width-44.0 },.Fixed { pt:24.0 },
+                    rack_key_style(mut v,p,false,e.held,e.suggested.is_some(),on),action)
+                rack_key(mut v,s,p,c,"plus","+",22.0,std.f32.min(control.spec().max,e.value+1.0),false,on)
+            }
+        } else {
+            let choices = rack_choices(c)
+            let cell = (width+2.0)/choices.len().to_f32()-2.0
+            v.row("choices",ui.Box { w:.Fixed { pt:width },h:.Fixed { pt:24.0 },gap:2.0 }) { mut v =>
+                for j in 0..choices.len() {
+                    let val = if s.panel.slot.kind.index() < 10 { j.to_f32() } else { fx_choice_value(c,j) }
+                    let active = if kind == .Mask { (e.value.to_u64() & val.to_u64()) != 0 } else { e.value == val }
+                    let pick = if kind == .Mask { (e.value.to_u64() ^ val.to_u64()).to_f32() } else { val }
+                    rack_key(mut v,s,p,c,"s${j}",choices[j],cell,pick,active,on)
+                }
+            }
+        }
+    }
+}
+
+fn rack_menu(mut v:ui.View<Msg>,s:State,p:Palette,control:retake.mixer.Control,w:f32,on:bool) {
+    let lanes = control.spec().kind == .Source
+    let choices = rack_choices(control)
+    let count = if lanes { lane_count(s)+1 } else { choices.len() }
+    let lane = s.panel.lane
+    let inst = s.panel.slot.inst
+    let e = s.mix.entry(lane_id(s,lane),control,inst)
+    v.scroll("choices",ui.Box { w:.Fill,h:.Fixed { pt:146.0 },gap:2.0,style:fill_st(mut v,p.bg) }) { mut v =>
+        for i in 0..count {
+            let value = if lanes { i.to_f32() } else { fx_choice_value(control,i) }
+            let name = if !lanes { choices[i].clone() } else if i == 0 { "Self" } else { "${i}    ${lane_name(s,i-1)}" }
+            let wave = control.spec().key == "auto_pan_shape" || control.spec().key == "formant_lfo_shape"
+            if wave && i < 6 { name = "${["∿","△","↘","↗","⊓","⌁"][i]}    ${name}" }
+            v.row_ix(i,ui.Box { w:.Fill,h:.Fixed { pt:26.0 },align:.Center,gap:5.0 }) { mut v =>
+                if lanes { v.rect("color",ui.Box { w:.Fixed { pt:5.0 },h:.Fill,style:fill_st(mut v,if i == 0 { p.muted } else { lane_hue(p,i-1) }) }) }
+                let st = rack_key_style(mut v,p,e.value == value,e.held,e.suggested == .Some(value),on)
+                v.button_box("pick",name,.Fixed { pt:w-18.0 },.Fixed { pt:24.0 },st,Msg.RackSet { lane,inst,control,value })
+            }
+        }
+    }
+}
+
+fn rack_controls(mut v:ui.View<Msg>,s:State,p:Palette,row:Vec<retake.mixer.Control>,index:u64,w:f32,on:bool) {
+    if row.is_empty() { return }
+    let width = w/row.len().to_f32()
+    v.row_ix(index,ui.Box { w:.Fill,h:.Fixed { pt:76.0 },align:.Center,justify:.Center }) { mut v =>
+        for c in row {
+            let enabled = on && !fx_dim(s,c)
+            let cell = if s.panel.slot.kind == .Amp && index > 0 { if c == .AmpCab { w*0.52 } else { w*0.24 } } else { width }
+            if rack_kind(c) == .Dial {
+                dial(mut v,s,p,s.panel.control(c),rack_label(c),cell,enabled)
+            } else { rack_discrete(mut v,s,p,c,cell,enabled,false) }
+        }
+    }
+}
+
+fn rack_more(mut v:ui.View<Msg>,s:State,p:Palette,a:FxLayout,w:f32,on:bool) {
+    if a.more.is_empty() { return }
+    let open = rack_expanded(s,a)
+    let held = false
+    let suggestion = false
+    let summary = ""
+    let changed = 0u64
+    let shown = 0u64
+    for row in a.more {
+        for c in row {
+            let actual = s.panel.control(c)
+            let e = s.mix.entry(lane_id(s,s.panel.lane),actual,s.panel.slot.inst)
+            held = held || e.held
+            suggestion = suggestion || e.suggested.is_some()
+            if open || e.value == c.spec().default { continue }
+            changed += 1
+            let part = "${rack_label(c)} ${actual.spec().format(e.value)}"
+            if shown < 3 && shown+1 == changed && (summary.len()+part.len()).to_f32()*5.4 < w-113.0 {
+                summary = if shown == 0 { part } else { "${summary}  ·  ${part}" }
+                shown += 1
+            }
+        }
+    }
+    if changed > shown { summary = "${summary}  +${changed-shown}" }
+    let mark = if held { "●  " } else if suggestion { "○  " } else { "" }
+    let title = if open { "${mark}More  ▾" } else { "${mark}More  ›      ${summary}" }
+    let st = v.style(ui.Style { color:.Some(if held || suggestion { p.accent } else { p.muted }),bg:.Some(p.panel),hover_bg:.Some(p.track),font:ui.Font.sized(11.0,ui.FACE_MEDIUM),pad:ui.Insets.zero(),radius:4.0,text_align:.Some(.Left) })
+    v.button_box("more",title,.Fill,.Fixed { pt:24.0 },st,Msg.RackMore)
+    if open {
+        v.scroll("details",ui.Box { w:.Fill,h:.Fill,gap:4.0 }) { mut v =>
+            for i in 0..a.more.len() { rack_controls(mut v,s,p,a.more[i],i+1,w,on) }
+        }
+    }
+}
+
+fn rack_meter(mut v:ui.View<Msg>,p:Palette,key:str,name:str,level:f32,playing:bool) {
+    let val = if playing { level } else { -120.0 }
+    let hover = v.hover_within(v.scope_id().child(key))
+    let label = if val >= 0.0 { "Clip" } else if hover && playing { "${number1(val)} dB" } else { name.clone() }
+    v.row(key,ui.Box { w:.Hug,h:.Fixed { pt:20.0 },align:.Center,gap:4.0 }) { mut v =>
+        v.text("label",label,text_st(mut v,10.0,if val >= 0.0 { p.text } else { p.muted }))
+        let shapes:Vec<ui.engine.TriInst> = []
+        for i in 0..9u64 {
+            let x = 4.0*i.to_f32()
+            let ink = if val >= (i.to_f32()-9.0)*6.0 { signal_ink(p) } else { p.track }
+            quad(mut shapes,x,0.0,9.0,x+3.0,0.0,9.0,ink)
+        }
+        v.col("bars",ui.Box { w:.Fixed { pt:36.0 },h:.Fixed { pt:9.0 } }) { mut v =>
+            v.rect("track",ui.Box.fill())
+            v.tris(shapes.view_of())
+        }
+    }
+}
+
+fn rack_levels(mut v:ui.View<Msg>,s:State,p:Palette,panel:u64,on:bool) {
+    let m = s.panel.meters
+    let gr = match panel { 2 => m.comp, 3 => m.clip, 7 => m.limiter, _ => 0.0f32 }
+    if !on { v.text("off","BYPASS",text_st(mut v,10.0,p.muted)) }
+    else if panel >= 25 && panel <= 27 && panel_value(s,fx_param(panel-10,"delta")) > 0.5 {
+        v.text("listen","Listening to removed",text_st(mut v,10.0,p.text))
+    } else if s.playing && (panel == 2 || panel == 3 || panel == 7) {
+        v.text("gr","GR ${number1(gr)} dB",text_st(mut v,10.0,signal_ink(p)))
+    }
+    rack_meter(mut v,p,"input",if panel == 8 { "SEND" } else { "IN" },if panel == 8 { m.send } else { m.before },s.playing)
+    rack_meter(mut v,p,"output",if panel == 8 { "RETURN" } else { "OUT" },if panel == 8 { m.wet } else { m.after },s.playing)
+}

@@ -1,0 +1,147 @@
+namespace retake.app
+
+fn FxSketch.tail(mut g:FxSketch,m:retake.mixer.RackMeters) {
+    let v=g.values
+    let pred:u64=match g.mode { 2=>4,3=>7,19|20=>2,22=>6,_=>1 }
+    let offset=v[pred]/1000.0
+    let start=g.x(offset/g.span)
+    let scale=g.width/g.span
+    for i in 0..5u64 {
+        let t=i.to_f32()/4.0
+        g.axis[i]=if g.span>=4.0 { "${(t*g.span).to_u64()}" } else { number(t*g.span) }
+        g.line(g.x(t),12.0,g.x(t),116.0,ui.Color.scale_alpha(g.faint,0.2),0.8)
+    }
+    g.axis[4]="${g.span.to_u64()} s"
+    g.level(m.after)
+    g.line(12.0,12.0,12.0,116.0,g.faint)
+    g.line(start,24.0,start,116.0,g.ink)
+    g.handle(start,24.0,pred,0,1000.0/(scale*g.c(pred).spec().max),0.0)
+    if g.mode>=28 {
+        let peaks=fx_ir_peaks(g.mode)
+        let rt:[f32;4]=[0.5,1.4,0.9,1.59]
+        let t60=rt[g.mode-28]
+        let len=fx_ir_duration(g.mode)
+        let end=g.x((offset+t60*v[2])/g.span)
+        let x=start
+        let y=116.0f32
+        for i in 0..96u64 {
+            let time=len*(i.to_f32()+0.5)/96.0
+            let px=g.x((offset+time)/g.span)
+            let py=std.f32.clamp(12.0-peaks[i]*104.0/90.0,12.0,116.0)
+            let faded=std.f32.min(116.0,py+60.0*(1.0/v[2]-1.0)*time/t60*104.0/90.0)
+            g.line(x,y,px,py,g.faint,1.0)
+            g.bar(px-1.0,faded,px+1.0,116.0,g.ink)
+            x=px; y=py
+        }
+        g.status="${retake.mixer.plugin_at(10+g.mode).label()} · T30 ≈ ${number1(t60)} s"
+        g.line(end,30.0,end,116.0,g.ink)
+        g.handle(end,106.0,2,0,1.0/(scale*t60*0.75),0.0)
+        return
+    }
+    let frozen=g.mode==22 && v[14]>0.5
+    let indices:Vec<u64>=match g.mode { 2=>[1,2],21=>[2,3,4],22=>[7],_=>[1] }
+    for i in 0..indices.len() {
+        let c=indices[i]
+        let x=if frozen {g.x(1.0)} else {g.x((offset+v[c])/g.span)}
+        let y=if frozen {64.0f32} else {110.0f32-16.0*i.to_f32()}
+        let top=24.0f32
+        if g.mode==22 { top=if frozen {y} else {48.0} }
+        let ink=ui.Color.scale_alpha(g.ink,1.0-0.18*i.to_f32())
+        if i==0 { quad(mut g.shapes,start,top,116.0,x,y,116.0,ui.Color.scale_alpha(ink,0.10)) }
+        g.line(start,top,x,y,ink,1.8)
+        if !frozen {
+            let spec=g.c(c).spec()
+            g.handle(x,y,c,0,1.0/(scale*(spec.max-spec.min)),0.0)
+        } else { g.status="Frozen" }
+        if indices.len()>1 {
+            let name=if i==0 {"Low"} else if c==3 {"Mid"} else {"High"}
+            g.tag(if x>g.width-24.0 { x-35.0 } else { x+9.0 },y-6.0,name)
+        }
+        if g.mode==3 {
+            for j in 0..v[5].to_u64() {
+                for k in 0..24u64 {
+                    let t=(k.to_f32()+j.to_f32()*0.32)/24.0
+                    let px=start+(x-start)*t
+                    let base=112.0-12.0*j.to_f32()
+                    g.line(px,base,px,base-10.0*(1.0-t),g.faint)
+                }
+            }
+        }
+        if g.mode==22 {
+            for j in 1..3u64 {
+                if j==2 && v[4]<=0.0 { continue }
+                let lift=24.0+v[j]*0.8
+                let t=if j==1 {0.50f32} else {0.77f32}
+                let py=top+(y-top)*t-lift
+                let px=start+(x-start)*t
+                g.line(start,top-lift,x,y-lift,g.faint)
+                g.handle(px,py,0,j,0.0,-1.0/38.4)
+                g.tag(px+9.0,py-15.0,g.c(j).spec().format(v[j]))
+            }
+        }
+    }
+    if g.mode==21 && v[13]>0.0 {
+        let end=g.x((offset+v[14])/g.span)
+        for i in 0..24u64 {
+            let t=i.to_f32()/24.0
+            let x=start+(end-start)*t
+            let y=108.0-75.0*v[13]*(1.0-t)
+            g.line(x,y,x+2.0,y+1.0,g.faint)
+        }
+    }
+}
+
+fn FxSketch.gate(mut g:FxSketch,m:retake.mixer.RackMeters) {
+    let v=g.values
+    let scale=g.width/3000.0
+    let y=12.0-v[4]*104.0/60.0
+    for i in 0..90u64 {
+        let x=g.x(i.to_f32()/90.0)
+        let top=12.0-std.f32.clamp(m.input_history[i],-60.0,0.0)*104.0/60.0
+        if top<116.0 { g.bar(x,top,x+g.width/90.0-1.0,116.0,g.live) }
+    }
+    let start=g.x(0.45)+scale*v[1]
+    let hold=start+scale*v[5]
+    let end=hold+scale*v[6]
+    let a=match v[3].to_u64() { 1=>104.0f32,2=>12.0,_=>26.0 }
+    let b=if v[3]>1.5 { 62.0f32 } else { 26.0f32 }
+    g.line(12.0,y,g.x(1.0),y,g.faint)
+    g.line(start,116.0,start,a,g.ink)
+    g.line(start,a,hold,b,g.ink)
+    g.line(hold,b,end,116.0,g.ink)
+    g.handle(g.x(0.18),y,0,4,0.0,-1.0/104.0)
+    g.handle(hold,b,5,0,1.0/(scale*980.0),0.0,true)
+    g.handle(end,116.0,6,0,1.0/(scale*398.0),0.0,true)
+    g.axis=["−3 s","−2.25","−1.5","−0.75","Now"]
+    g.status="Gate model"
+}
+
+fn FxSketch.history(mut g:FxSketch,m:retake.mixer.RackMeters,display:retake.mixer.ProcessorDisplay,still:bool) {
+    let v=g.values
+    g.axis=["−3 s","−2.25","−1.5","−0.75","Now"]
+    let center=if g.mode==18 {64.0f32} else {12.0f32}
+    let cut=if g.mode==18 {center+v[3]*52.0/18.0} else {center+v[2]*104.0/24.0}
+    let top=if g.mode==18 {center-v[2]*52.0/18.0} else {center}
+    g.bar(12.0,top,g.x(1.0),cut,ui.Color.scale_alpha(g.ink,0.08))
+    g.line(12.0,center,g.x(1.0),center,g.faint)
+    g.line(12.0,cut,g.x(1.0),cut,g.ink)
+    for i in 0..90u64 {
+        if still && i<89 { continue }
+        let amount=if g.mode==18 { -m.gain_history[i]*52.0/18.0 } else { m.reduction_history[i]*104.0/24.0 }
+        if amount.abs()<0.01 { continue }
+        let y=std.f32.clamp(center+amount,12.0,116.0)
+        let x=g.x(i.to_f32()/90.0)
+        g.bar(x,std.f32.min(center,y),x+g.width/90.0-0.8,std.f32.max(center,y),g.live)
+    }
+    g.status="Cut history"
+    g.tag(16.0,center+2.0,"0 dB")
+    if g.mode==18 {
+        g.line(12.0,top,g.x(1.0),top,g.ink)
+        g.handle(g.x(0.25),top,0,2,0.0,-1.0/52.0)
+        g.handle(g.x(0.75),cut,0,3,0.0,1.0/52.0)
+        g.status="Gain history"
+        if display is .Leveler {gain,gated} {
+            g.status=if gated {"Gated"} else if gain>0.0 {"+${number1(gain)} dB"} else {"${number1(gain)} dB"}
+        }
+    } else { g.handle(g.x(0.5),cut,0,2,0.0,1.0/104.0) }
+}

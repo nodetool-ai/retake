@@ -1,0 +1,135 @@
+namespace retake.app
+
+priv fn socket(mut d:Instrument, x:f32, y:f32, on:bool, color:u32) {
+    d.disc(x+1.0,y+3.0,13.4,0x080808)
+    for i in 0..6u64 {
+        let a = i.to_f32()*1.04719755
+        let b = a+1.04719755
+        d.stroke(x+12.6*a.cos(),y+12.6*a.sin(),x+12.6*b.cos(),y+12.6*b.sin(),2.3,
+            if i < 3 { 0x756f61 } else { 0xe9e5d7 })
+    }
+    d.disc(x,y,12.4,0xbfb8a4)
+    d.disc(x,y+0.9,11.3,0x817a6b)
+    d.disc(x,y,9.0,0xeee7d6)
+    d.disc(x,y+0.6,7.3,0x383330)
+    d.disc(x,y,6.1,0x0b0c0c)
+    if on {
+        d.disc(x,y,8.0,0x101112)
+        d.disc(x,y-0.8,6.7,color)
+        d.disc(x,y,4.4,0x141719)
+        d.disc(x-1.0,y-1.0,3.8,color)
+    }
+}
+
+/// Each pair switches a modulation path already present in the voice. The
+/// adjacent controls set depth. No arbitrary signal routing is implied.
+priv fn path_pair(mut d:Instrument, x:f32, y:f32, source:str, dest:str, key:str, color:u32) {
+    let v = d.value(key)
+    let on = v.abs() > 0.00001
+    let amount = if d.control(key) is .Some(i) { d.voices[d.selected].controls[i].factory } else { 0.0 }
+    let next = if on { 0.0f64 } else if amount != 0.0 { amount } else { 1.0 }
+    d.outline(x-24.0,y-39.0,48.0,15.0,d.ink,1.0,0.9,0.86)
+    d.outline(x+37.0,y-39.0,48.0,15.0,d.ink,1.0,0.9,0.86)
+    d.legend(x,y-31.0,source,8.6)
+    d.legend(x+61.0,y-31.0,dest,8.6)
+    d.box(x-0.6,y-24.0,1.1,20.0,d.ink)
+    d.box(x+60.4,y-24.0,1.1,20.0,d.ink)
+    d.box(x+24.0,y-32.0,12.0,1.1,d.ink)
+    d.stroke(x+30.0,y-35.0,x+35.0,y-31.5,1.2,d.ink)
+    d.stroke(x+30.0,y-28.0,x+35.0,y-31.5,1.2,d.ink)
+    socket(mut d,x,y,on,color)
+    socket(mut d,x+61.0,y,on,color)
+    if on {
+        for shadow in [true,false] {
+            for j in 0..16u64 {
+                let a = j.to_f32()/16.0
+                let b = (j+1).to_f32()/16.0
+                let u = 4.0*a*(1.0-a)
+                let v2 = 4.0*b*(1.0-b)
+                if shadow { d.stroke(x+61.0*a,y+2.0+21.0*u,x+61.0*b,y+2.0+21.0*v2,5.5,0x0c0b09,0.86) }
+                else { d.stroke(x+61.0*a,y+20.0*u,x+61.0*b,y+20.0*v2,3.6,color) }
+            }
+        }
+    }
+    d.bind_at(key,x-18.0,y-18.0,97.0,38.0,.Some(next))
+}
+
+fn panel_ms20(mut d:Instrument) {
+    d.width = 1200.0
+    d.height = 628.0
+    let board = 0x222321u32
+    let white = 0xe9e6d6u32
+    d.metal_edges(board,0x161715,13.0)
+    d.ink = white
+    d.accent = 0xe79d56u32
+    d.box(13.0,11.0,1174.0,5.0,0x9c9b95)
+    d.box(13.0,12.0,1174.0,1.5,0xfaf7f0)
+    d.shade(14.0,19.0,1172.0,400.0,0x292a28,0x1d1e1e)
+    let columns = ["VCO  1","VCO  2","MIXER","HIGH PASS","LOW PASS","MG","EG  1","EG  2"]
+    d.box(26.0,31.0,692.0,1.0,white)
+    d.box(26.0,403.0,692.0,1.0,white)
+    for i in 0..columns.len() {
+        let x = 26.0+86.5*i.to_f32()
+        d.box(x,31.0,0.9,373.0,white,0.0,0.74)
+        d.print(x+43.2,46.0,85.0,columns[i],10.0,white)
+    }
+    d.box(718.0,31.0,1.1,373.0,white)
+    let ids = [
+        "vco1_wave vco1_pw vco1_octave glide vintage",
+        "vco2_wave vco2_pitch_semi vco2_octave vco2_fine pan",
+        "vco1_level vco2_level drive output_gain",
+        "hpf_cutoff_hz hpf_peak hpf_mg_amt hpf_eg2_amt hpf_kbd",
+        "lpf_cutoff_hz lpf_peak lpf_mg_amt lpf_eg2_amt lpf_kbd",
+        "mg_rate_hz mg_pitch_amt",
+        "eg1_delay eg1_attack eg1_release eg1_pitch_amt eg1_hpf_amt",
+        "eg2_hold eg2_attack eg2_decay eg2_sustain eg2_release",
+    ]
+    let legends = [
+        "WAVE|PW|SCALE|PORTA|AGE","WAVE|PITCH|SCALE|FINE|PAN","VCO 1|VCO 2|DRIVE|VOLUME",
+        "CUTOFF|PEAK|MG|EG 2|KBD","CUTOFF|PEAK|MG|EG 2|KBD","FREQUENCY|PITCH",
+        "DELAY|ATTACK|RELEASE|PITCH|HPF","HOLD|ATTACK|DECAY|SUSTAIN|RELEASE",
+    ]
+    for i in 0..ids.len() {
+        let x = 69.25+i.to_f32()*86.5
+        let params = ids[i].split(" ")
+        let names = legends[i].split("|")
+        for j in 0..params.len() {
+            let y = 87.0+j.to_f32()*68.5
+            let large = (i == 3 || i == 4) && j == 0
+            let switched = i < 2 && (j == 0 || j == 2)
+            d.knob(x,y,if large { 20.0 } else { 15.0 },params[j],if switched { "" } else { names[j] },.Black,if switched { 4 } else { 11 },false)
+            if switched {
+                let v = d.value(params[j])
+                let choice = if j == 2 { ["32′","16′","8′","4′","2′"][(v+2.0).to_u64()] }
+                    else if i == 0 { ["TRI","SAW","PULSE","NOISE"][v.to_u64()] }
+                    else { ["SAW","SQR","PULSE","RING"][v.to_u64()] }
+                d.print(x,y+27.0,85.0,"${names[j]}  ${choice}",8.3,white)
+            }
+        }
+    }
+    d.cap(218.0,342.0,27.0,21.0,0x161617,!d.listen)
+    d.lamp(260.0,352.0,d.listen,4.0)
+    d.spot(212.0,334.0,60.0,38.0,"Toggle audition",.Monitor)
+    d.legend(242.0,382.0,"POWER",9.0)
+    d.lamp(502.0,217.0,d.pressed != 128,4.0)
+    d.legend(502.0,236.0,"TRIG",9.0)
+    d.legend(502.0,273.0,"VCF REV",9.0)
+    d.selector(466.0,290.0,"revision",["35","OTA"],38.0,0xb2b1a6)
+    d.octaves(502.0,373.0,30.0)
+    d.box(729.0,43.0,78.0,1.1,white)
+    d.box(1091.0,43.0,75.0,1.1,white)
+    d.legend(949.0,44.0,"V O L T A G E    C O N T R O L    P A T C H   B A Y",10.0,275.0)
+    let paths = ["mg_pitch_amt","hpf_mg_amt","lpf_mg_amt","eg1_pitch_amt","eg1_hpf_amt","hpf_eg2_amt","lpf_eg2_amt","hpf_kbd","lpf_kbd"]
+    let sources = ["MG","MG","MG","EG 1","EG 1","EG 2","EG 2","KBD","KBD"]
+    let targets = ["VCO","HPF","LPF","VCO","HPF","HPF","LPF","HPF","LPF"]
+    for i in 0..9u64 {
+        let ink = [0xe29d3eu32,0xc6583f,0x78b5c3][i/3]
+        path_pair(mut d,773.0+(i%3).to_f32()*142.0,111.0+(i/3).to_f32()*83.0,sources[i],targets[i],paths[i],ink)
+    }
+    d.box(728.0,313.0,439.0,1.0,white)
+    d.legend(852.0,334.0,"PROGRAM",9.0)
+    d.memories(737.0,361.0,30.0,22.0,0x3e403f,white)
+    d.print(1149.0,354.0,167.0,"MS-20",32.0,white,ui.FACE_BOLD,.Right)
+    d.print(1149.0,382.0,167.0,"SYNTHESIZER",12.0,white,ui.FACE_BOLD,.Right)
+    d.piano(31.0,429.0,1138.0,187.0,22,36)
+}

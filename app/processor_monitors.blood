@@ -1,0 +1,20 @@
+namespace retake.app
+
+// Only spectrum panels need paired stereo sample rings. Other open panels
+// still get per-block peaks, including dry levels while bypassed.
+fn sync_processor_monitors(s: State, controls: retake.mixer.Controls) {
+    let open: [u64;33] = [0u64;33]
+    let fft: [u64;33] = [0u64;33]
+    for w in s.windows {
+        if w.target.instrument { continue }
+        let .Processor { mode } = w.target.slot.kind else { continue }
+        let .Some(lane) = w.target.lane(s) else { continue }
+        if lane > MASTER || mode >= retake.mixer.FX_COUNT { continue }
+        let bit = 1u64 << mode
+        open[lane] = open[lane] | bit
+        if fx_picture_kind(mode) == .Spectrum {
+            fft[lane] = fft[lane] | bit
+        }
+    }
+    for i in 0..MASTER+1 { controls.monitor_processors(i,open[i],fft[i]) }
+}

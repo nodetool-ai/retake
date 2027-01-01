@@ -1,0 +1,692 @@
+namespace retake.app
+
+/// Remember which sound is being edited while the editor's Panel lives in
+/// its own window. Closing the window naturally drops the reservation.
+priv fn track_draft(mut s:State, lane:u64, d:Instrument) {
+    let id = lane_id(s,lane)
+    for w in mut s.windows {
+        if !w.target.instrument || w.target.id != id { continue }
+        w.draft_source = if d.saving || d.dirty() { d.source.clone() } else { "" }
+        return
+    }
+}
+
+fn draft_source(s:State, id:str) -> Option<str> {
+    for w in s.windows {
+        if w.target.instrument && w.target.id == id && !w.draft_source.is_empty() {
+            return .Some(w.draft_source.clone())
+        }
+    }
+    if s.kept_instruments.get_view(id) is .Some(d) && (d.saving || d.dirty()) {
+        return .Some(d.source.clone())
+    }
+    .None
+}
+
+/// Surface input can arrive while a different window is editing the song.
+/// Protect that edit while leaving audition, local controls and undo usable.
+fn instrument_edit_blocked(mut s:State, mut d:Instrument) -> bool {
+    if s.history.busy || s.history.opening != 0 { s.notice = "Wait for the take to finish loading." }
+    else if s.energy.take != 0 { s.notice = "Apply or cancel the curve first." }
+    else { return false }
+    d.readout = s.notice.clone()
+    true
+}
+
+fn has_instrument(s:State, lane:u64) -> bool {
+    let .Some(t) = s.cur else { return false }
+    if lane >= t.lane_ids.len() || lane >= t.lane_sounds.len() || bus_lane(t,lane) || audio_lane(t,lane) { return false }
+    retake.instruments.has_panel(chosen_sound(s,lane))
+}
+
+/// An existing editor keeps its identity until the take changes. While a new
+/// preset is previewing, never open a fresh editor for the outgoing sound.
+fn can_open_instrument(s:State, lane:u64) -> bool {
+    if s.cur is .Some(t) && voice_preview(s,t,lane).is_some() { return false }
+    has_instrument(s,lane)
+}
+
+fn open_instrument(mut s:State, lane:u64) {
+    if !can_open_instrument(s,lane) { open_voice_picker(mut s,lane,false); return }
+    open_target(mut s,Target { id:lane_id(s,lane),slot:retake.mixer.Slot { kind:.Unavailable },instrument:true })
+}
+
+fn load_instrument(s:State, lane:u64) -> Instrument {
+    let .Some(t) = s.cur else { return Instrument {} }
+    let patches:Vec<retake.song.SoundPatch> = if lane < t.lane_patches.len() { t.lane_patches[lane].clone() } else { [] }
+    let d = Instrument.load(chosen_sound(s,lane),t.take,t.tempo,patches)
+    d.gen = t.gen
+    if lane < t.lane_sounds.len() { d.slots = t.lane_sounds[lane].clone() }
+    d
+}
+
+/// Restores a still-pending closed instrument draft if the user reopens its window before the take lands.
+fn open_kept_instrument(mut s:State, lane:u64) -> Instrument {
+    let next = load_instrument(s,lane)
+    let id = lane_id(s,lane)
+    if !id.is_empty() && s.kept_instruments.remove(id) is .Some(kept) {
+        if kept.take != next.take || kept.gen != next.gen || kept.source != next.source {
+            refresh_instrument(mut next,move kept)
+            next.rebuild()
+            return next
+        }
+        return kept
+    }
+    next
+}
+
+fn apply_instrument(mut s:State, lane:u64, mut d:Instrument) {
+    if !d.dirty() || d.saving || instrument_edit_blocked(mut s,mut d) { return }
+    let source = d.replacement_source()
+    let target = if d.replaces() { d.voices[d.selected].id.clone() } else { source.clone() }
+    let pick = VoicePickerState { take:d.take,lane,id:lane_id(s,lane),source,family:d.family.clone() }
+    let before = s.seq
+    change_voice(mut s,pick,target,d.patch_edits())
+    d.saving = before != s.seq
+    if d.saving { d.saved_from_take = d.take }
+    d.readout = if d.saving { "" } else { s.notice.clone() }
+}
+
+/// Auto-applies dirty edits when an instrument window closes and keeps the draft alive
+/// so realtime audio continues seamlessly until the saved take renders.
+fn keep_instrument_on_close(mut s:State, lane:u64, move d:Instrument) {
+    let id = lane_id(s,lane)
+    if id.is_empty() { return }
+    if !d.dirty() {
+        let _ = s.kept_instruments.remove(id)
+        return
+    }
+    if !d.saving { apply_instrument(mut s,lane,mut d) }
+    s.kept_instruments.insert(id,move d)
+}
+
+/// Refreshes kept closed drafts against incoming takes and submits queued saves once ready.
+fn flush_kept_instruments(mut s:State) -> bool {
+    if s.kept_instruments.is_empty() { return false }
+    let .Some(t) = s.cur else { s.kept_instruments = Map.new(); return true }
+    let changed = false
+    let ids:Vec<str> = []
+    for id in t.lane_ids { if s.kept_instruments.contains(id) { ids.push(id.clone()) } }
+    if ids.len() != s.kept_instruments.len() { changed = true }
+    let next_kept:Map<str, Instrument> = Map.new()
+    for id in ids {
+        let .Some(d) = s.kept_instruments.remove(id) else { continue }
+        let lane_opt:Option<u64> = .None
+        for i in 0..t.lane_ids.len() { if t.lane_ids[i] == id { lane_opt = .Some(i); break } }
+        let .Some(lane) = lane_opt else { changed = true; continue }
+        if d.take != t.take || d.gen != t.gen || d.source != chosen_sound(s,lane) {
+            let refreshed = load_instrument(s,lane)
+            refresh_instrument(mut refreshed,move d)
+            d = move refreshed
+            changed = true
+        }
+        if d.saving && s.track_pending.is_empty() {
+            d.saving = false
+            changed = true
+        }
+        if !d.dirty() { changed = true; continue }
+        if !d.saving && d.saved_from_take != t.take && s.track_pending.is_empty() && s.recording.is_none() &&
+            s.viewing == 0 && !s.b_on && !s.history.busy && s.history.opening == 0 && s.energy.take == 0 {
+            let before = s.seq
+            apply_instrument(mut s,lane,mut d)
+            if s.seq != before { changed = true }
+        }
+        next_kept.insert(id.clone(),move d)
+    }
+    s.kept_instruments = move next_kept
+    changed
+}
+
+/// A new generation can arrive from an unrelated edit before our own render.
+/// Clear the undo history only when the new take contains the submitted edit.
+priv fn installed_draft(next:Instrument, before:Instrument) -> bool {
+    if before.replaces() && (!next.slots.contains(before.voices[before.selected].id) ||
+        next.slots.contains(before.replacement_source())) { return false }
+    for patch in before.patch_edits() {
+        let .Some(i) = next.find(patch.sound) else { return false }
+        if !next.slots.contains(patch.sound) || next.voices[i].saved != patch.params { return false }
+    }
+    true
+}
+
+/// Keep local work on unchanged sounds. A conflicting patch in the
+/// incoming take wins, including over any older local undo entries.
+priv fn refresh_instrument(mut next:Instrument, move before:Instrument) {
+    if before.family != next.family || before.voices.len() != next.voices.len() { return }
+    next.octave = before.octave
+    next.page = before.page
+    next.matrix = before.matrix
+    next.acoustic_more = before.acoustic_more
+    next.acoustic_page = before.acoustic_page
+    next.scale = before.scale
+    next.listen = before.listen
+    if before.saving && installed_draft(next,before) {
+        next.select(before.selected)
+        return
+    }
+    next.saving = before.saving
+    next.saved_from_take = before.saved_from_take
+    let unchanged:Vec<bool> = []
+    for i in 0..next.voices.len() {
+        let p = before.voices[i]
+        let keep = p.saved == next.voices[i].saved && p.id == next.voices[i].id &&
+            before.slots.contains(p.id) == next.slots.contains(p.id)
+        unchanged.push(keep)
+        if keep {
+            if p.saved != p.draft { next.voices[i].draft = p.draft.clone() }
+            if next.source == before.source && i == before.selected { next.select(i) }
+        }
+    }
+    for edit in move before.changes {
+        if unchanged[edit.voice] { next.changes.push(move edit) }
+    }
+}
+
+priv fn map_cc_to_voice_param(p:PanelVoice, cc:u64) -> Option<str> {
+    let acoustic = match cc {
+        1 => "gesture.place", 2 => "gesture.pressure", 11 => "gesture.expression",
+        74 => "gesture.bright", 64 => "gesture.sustain", 66 => "gesture.sostenuto",
+        67 => "gesture.soft", _ => "",
+    }
+    for c in p.controls { if c.name == acoustic { return .Some(c.name.clone()) } }
+    let want:Vec<str> = match cc {
+        74 => ["cutoff","vcf_freq","filter_cutoff","lpf_cutoff"],
+        71 => ["resonance","vcf_res","filter_res","filter_emphasis"],
+        7 => ["output_gain","level","vca_level","gain"],
+        10 => ["pan"],
+        _ => [],
+    }
+    for name in want {
+        for c in p.controls { if c.name == name { return .Some(name.clone()) } }
+    }
+    .None
+}
+
+priv fn active_notes_at(s:State, t:TakeView, lane:u64, d:Instrument) -> (u64, u64, u64) {
+    let lo = 0u64
+    let hi = 0u64
+    let voices = 0u64
+    if s.armed == .Some(lane) {
+        lo = lo | s.live_midi_lo
+        hi = hi | s.live_midi_hi
+    }
+    if !s.playing || lane >= t.blocks.len() { return (lo,hi,voices) }
+    let blocks = t.blocks[lane]
+    let pos = s.pos
+    let (vlo,vhi) = visible(blocks,Span { t0:pos,dur:0.001 })
+    for i in vlo..vhi {
+        let b = blocks[i]
+        if b.start > pos + 0.0005 { continue }
+        let drum = retake.engine.factory_hit(b.sound)
+        let dur = if drum {
+            std.f32.clamp(b.len * 0.72, 0.065, 0.16)
+        } else if b.len > 0.06 {
+            b.len - 0.018
+        } else {
+            std.f32.max(b.len, 0.045)
+        }
+        if pos >= b.start + dur { continue }
+        if d.find(b.sound) is .Some(vi) && vi < 64 { voices = voices | (1u64 << vi) }
+        if drum { continue }
+        let got_pitch = false
+        if b.note != NO_NOTE && b.note < t.notes.len() {
+            let note_v = value_of(s,t,b.note)
+            if note_v.off == .Some(true) { continue }
+            if note_v.pitch is .Some(text) {
+                for one in text.split(" ") {
+                    if retake.song.parse_pitch(one) is .Some(m) {
+                        let midi = std.num.clamp(m.round().to_i64(),0i64,127i64).to_u64()
+                        if midi < 64 { lo = lo | (1u64 << midi) } else { hi = hi | (1u64 << (midi - 64)) }
+                        got_pitch = true
+                    }
+                }
+            }
+        }
+        if !got_pitch {
+            for line in b.lines {
+                if line.name != "pitch" { continue }
+                let hz = value_at(line,pos - b.start).to_f64()
+                if hz > 10.0 {
+                    let m = 69.0 + 12.0 * std.f64.log2(hz / 440.0)
+                    let midi = std.num.clamp(m.round().to_i64(),0i64,127i64).to_u64()
+                    if midi < 64 { lo = lo | (1u64 << midi) } else { hi = hi | (1u64 << (midi - 64)) }
+                }
+            }
+        }
+    }
+    (lo,hi,voices)
+}
+
+priv fn auto_state_at(s:State, t:TakeView, lane:u64, d:Instrument) -> (Map<str, f64>, Set<str>) {
+    let vals:Map<str, f64> = Map.new()
+    let params:Set<str> = Set.new()
+    if lane >= t.lane_ids.len() { return (vals,params) }
+    let lid = t.lane_ids[lane]
+    let cur_clip = clip_local_beat(t,lane,s.pos)
+    // Collect automated parameter keys across all patterns & open inline lanes on this track.
+    for al in s.auto_lanes {
+        if al.lane_id != lid { continue }
+        let _ = params.insert(al.ctrl_name.clone())
+        if cur_clip is .Some((pat,local_b)) && pat == al.pattern {
+            if effective_controller(s,t,pat,al.ctrl_name,al.cc) is .Some(ctrl) {
+                if retake.song.sample_controller(ctrl,local_b) is .Some(v) {
+                    vals.insert(al.ctrl_name.clone(),std.f64.clamp(v,0.0,1.0))
+                }
+            }
+        }
+    }
+    for p in t.patterns {
+        if p.lane != lid { continue }
+        let on_pat = cur_clip is .Some((pat,_)) && pat == p.name
+        let local_b = match cur_clip { .Some((_,lb)) => lb, .None => 0.0 }
+        for c in p.controllers {
+            let eff = effective_controller(s,t,p.name,c.name,c.cc)
+            let .Some(ctrl) = eff else { continue }
+            if ctrl.cc.is_none() && retake.song.is_param_controller(ctrl.name) {
+                let _ = params.insert(ctrl.name.clone())
+                if on_pat && !vals.contains(ctrl.name) {
+                    if retake.song.sample_controller(ctrl,local_b) is .Some(v) {
+                        vals.insert(ctrl.name.clone(),std.f64.clamp(v,0.0,1.0))
+                    }
+                }
+            } else {
+                let cc_num = ctrl.cc ?? (if ctrl.name == "cutoff" { 74u64 } else if ctrl.name == "resonance" { 71u64 } else if ctrl.name == "volume" { 7u64 } else if ctrl.name == "pan" { 10u64 } else { 255u64 })
+                if cc_num == 255u64 { continue }
+                for v in d.voices {
+                    if !d.slots.contains(v.id) { continue }
+                    if map_cc_to_voice_param(v,cc_num) is .Some(pname) {
+                        let full = "${v.id}.${pname}"
+                        let _ = params.insert(full.clone())
+                        if on_pat && !vals.contains(full) {
+                            if retake.song.sample_controller(ctrl,local_b) is .Some(val) {
+                                vals.insert(full,std.f64.clamp(val,0.0,1.0))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (vals,params)
+}
+
+priv fn same_auto_values(a:Map<str, f64>, b:Map<str, f64>, keys:Set<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in keys.items_view() {
+        match (a.lookup(k), b.lookup(k)) {
+            (.Some(x), .Some(y)) => if (x - y).abs() > 0.0015 { return false },
+            (.None, .None) => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn same_auto_params(a:Set<str>, b:Set<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.items_view() { if !b.contains(k) { return false } }
+    true
+}
+
+/// No idle redraws. Refresh a panel when its track, step light, pressed keys or automated knobs change.
+fn sync_instrument(mut s:State, lane:u64) -> bool {
+    let .Some(t) = s.cur else { return false }
+    let .Some(d) = s.panel.instrument.take() else { return false }
+    let changed = false
+    if d.take != t.take || d.gen != t.gen || d.source != chosen_sound(s,lane) {
+        let next = load_instrument(s,lane)
+        refresh_instrument(mut next,move d)
+        d = move next
+        changed = true
+    }
+    if d.saving && s.track_pending.is_empty() {
+        d.saving = false
+        d.readout = s.notice.clone()
+        changed = true
+    }
+    let step = if s.playing && (retake.engine.factory_hit(d.source) || d.family == "TB-303") {
+        let rate = [4.0f32,3.0,6.0,8.0][d.scale]
+        std.f32.max(0.0,s.pos*t.tempo*rate/60.0).to_u64()%16
+    } else { 16u64 }
+    if d.family == "DR-110" && d.update_pattern(t,lane,s.pos) { changed = true }
+    if d.pressed != 128 && s.clock >= d.lamp_until { d.pressed = 128; changed = true }
+    if d.step != step { d.step = step; changed = true }
+    let (klo,khi,pvoices) = active_notes_at(s,t,lane,d)
+    if d.playing_keys_lo != klo || d.playing_keys_hi != khi || d.playing_voices != pvoices {
+        d.playing_keys_lo = klo
+        d.playing_keys_hi = khi
+        d.playing_voices = pvoices
+        changed = true
+    }
+    let (next_vals,next_params) = auto_state_at(s,t,lane,d)
+    if !same_auto_params(d.auto_params,next_params) || !same_auto_values(d.auto_values,next_vals,next_params) {
+        d.auto_values = move next_vals
+        d.auto_params = move next_params
+        changed = true
+    }
+    if d.family == "Orchestra" && sync_performance(s,t,lane,mut d) { changed = true }
+    if changed { d.rebuild(); track_draft(mut s,lane,d) }
+    s.panel.instrument = .Some(move d)
+    changed
+}
+
+fn default_key(d:Instrument) -> u64 {
+    if d.family == "Orchestra" || d.family == "Studio Synths" { return retake.instruments.blood_sound.probe_midi_of(d.voices[d.selected].id) }
+    if retake.engine.factory_hit(d.voices[d.selected].id) { return 36 }
+    match d.family { "TB-303" | "BL-303" | "808 Bass" | "MOOGX" | "SH-101" => 40, _ => 60 }
+}
+
+/// Pass the actual previous pitch (including octave and wheel) only for
+/// overlapping previews on a patch that enables a slide or portamento.
+priv fn PanelVoice.glides(p:PanelVoice) -> bool {
+    for c in p.controls {
+        match c.name {
+            "slide_on" | "glide_on" => return p.value(c) > 0.5,
+            "portamento" | "glide" | "slide_time" => return p.value(c) > 0.002,
+            _ => {},
+        }
+    }
+    false
+}
+
+fn audition(mut s:State, mut d:Instrument, midi:u64, strength:f64) {
+    if !d.listen { d.readout = "Audition off"; return }
+    let p = d.voices[d.selected]
+    let hit = retake.engine.factory_hit(p.id)
+    let pitch = std.f64.clamp(midi.to_f64()+12.0*d.octave.to_f64()+d.bend.to_f64()*2.0,12.0,119.0)
+    let target = if hit { 0.0 } else { retake.song.pitch_hz(pitch) }
+    let from_hz = if !hit && s.clock < d.lamp_until && d.last_hz != target && p.glides() { d.last_hz } else { 0.0 }
+    d.last_hz = target
+    let hz:Vec<f64> = if hit { [] } else { [target] }
+    d.pressed = midi
+    d.last_key = midi
+    d.lamp_until = s.clock + if hit { 0.16 } else { 0.4 }
+    s.audition = .Some(retake.engine.Trigger {
+        sound:p.id.clone(),settings:p.draft.clone(),gate:if hit { 0.25 } else { 0.4 },hz,
+        from_hz,gain:0.75*strength,vowel:"",seed:retake.engine.seed_of(p.id),
+        beat:60.0/std.f64.max(1.0,d.tempo.to_f64()),max_frames:if d.family == "Studio Synths" { 0 } else { 96000 },
+    })
+}
+
+priv fn number_on_face(n:f64) -> str {
+    let a = (n.abs()*1000.0).round().to_u64()
+    let prefix = if n < 0.0 { "−" } else { "" }
+    if a%1000 == 0 { return "${prefix}${a/1000}" }
+    let places = if a%10 != 0 { "${a/100%10}${a/10%10}${a%10}" } else { "${a/100%10}${a/10%10}" }
+    "${prefix}${a/1000}.${places}"
+}
+
+fn printed_value(family:str, c:retake.instruments.Parameter, n:f64) -> str {
+    let key = c.name
+    let i = std.f64.max(0.0,n).to_u64()
+    if key.starts_with("mod_") && key.ends_with("_source") { return retake.instruments.modulation_source(i) }
+    if key.starts_with("mod_") && key.ends_with("_target") { return retake.instruments.modulation_destination(i) }
+    if key == "mod_sine_hz" || key == "mod_triangle_hz" { return "${number_on_face(n)} Hz" }
+    if family == "TB-303" && key == "wave" { return if i == 0 { "Saw" } else { "Square" } }
+    if family == "MOOGX" && key.starts_with("osc") {
+        if key.ends_with("_range") { return ["LO","32′","16′","8′","4′","2′"][i].clone() }
+        if key.ends_with("_wave") { return ["Triangle","Shark","Saw","Square","Wide pulse","Narrow pulse"][i].clone() }
+    }
+    if family == "JUNO-X" {
+        match key {
+            "dco_range" => return ["16′","8′","4′"][i].clone(),
+            "dco_pwm_mode" => return ["LFO","Manual","Envelope"][i].clone(),
+            "vcf_env_pol" => return ["Normal","Inverted"][i].clone(),
+            "vca_mode" => return ["Envelope","Gate"][i].clone(),
+            "chorus_mode" => return ["Off","I","II","I + II"][i].clone(),
+            _ => {},
+        }
+    }
+    if family == "Sampler" {
+        if key == "filter_mode" { return ["Bypass","Low-pass","Band-pass","High-pass","Notch"][i].clone() }
+        if key == "loop_mode" { return ["One shot","Forward","Ping-pong","Micro loop"][i].clone() }
+    }
+    if c.step == 1.0 && c.low == 0.0 && c.high == 1.0 { return if n > 0.5 { "On" } else { "Off" } }
+    if key == "pan" {
+        if n.abs() < 0.005 { return "Center" }
+        return "${(n.abs()*100.0).round().to_u64()} ${if n < 0.0 { "L" } else { "R" }}"
+    }
+    if family == "Orchestra" || family == "Studio Synths" {
+        if key.ends_with("_ms") { return "${number_on_face(n)} ms" }
+        if key.ends_with("_db") { return "${number_on_face(n)} dB" }
+        if key.ends_with("_s") { return "${number_on_face(n)} s" }
+        if key.ends_with("_hz") { return "${number_on_face(n)} Hz" }
+    }
+    if key == "hz" || key.ends_with("_hz") || (key.ends_with("cutoff") && c.high >= 1000.0) {
+        return "${number_on_face(n.round())} Hz"
+    }
+    if key.ends_with("_cents") { return "${number_on_face(n)} ct" }
+    if key == "transpose" || key == "tuning" || (key == "tune" && c.low == -12.0) {
+        return "${number_on_face(n)} st"
+    }
+    if key == "slide_tau" || (family == "Sampler" && (key == "attack" || key == "decay" || key == "release")) {
+        if n < 1.0 { return "${number_on_face(n*1000.0)} ms" }
+        return "${number_on_face(n)} s"
+    }
+    number_on_face(n)
+}
+
+fn Instrument.remember(mut d:Instrument, voice:u64, move before:Vec<retake.song.Setting>) {
+    if d.changes.len() >= 128 { try { let _ = d.changes.remove(0)? } catch { _ => {} } }
+    d.changes.push(KnobEdit { voice,before })
+}
+
+priv fn Instrument.adjust(mut d:Instrument, voice:u64, index:u64, ev:SliderEv, choice:Option<f64>, flip:bool) -> bool {
+    if voice >= d.voices.len() || index >= d.voices[voice].controls.len() { return false }
+    let c = d.voices[voice].controls[index].clone()
+    let old = d.voices[voice].value(c)
+    let value = old
+    let record = true
+    match ev {
+        .Grab { x } => {
+            d.select(voice)
+            if choice is .Some(v) { value = v }
+            else {
+                d.drag = .Some(DialDrag { voice,index,last:x,position:c.position(old),before:d.voices[voice].draft.clone() })
+                record = false
+            }
+        },
+        .Drag { x, fine, travel } => {
+            let .Some(g) = d.drag.take() else { return false }
+            if g.voice != voice || g.index != index { d.drag = .Some(move g); return false }
+            // Integrate pointer deltas so engaging Shift halfway through a
+            // gesture does not jump back towards the starting value.
+            let delta = ((x-g.last)/std.f32.max(1.0,travel)).to_f64()
+            g.position = std.f64.clamp(g.position+delta*(if fine { 0.1 } else { 1.0 })*(if flip { -1.0 } else { 1.0 }),0.0,1.0)
+            g.last = x
+            value = c.at(g.position)
+            d.drag = .Some(move g)
+            record = false
+        },
+        .Drop => {
+            let .Some(g) = d.drag.take() else { return false }
+            if g.voice == voice && g.index == index && d.voices[voice].draft != g.before { d.remember(voice,move g.before) }
+            return false
+        },
+        .Release => { d.select(voice); value = c.factory },
+        .Accept => { d.select(voice); value = choice ?? c.factory },
+        .Step { dir,fine } => {
+            d.select(voice)
+            value = if c.step != 0.0 { c.limit(old+dir.to_f64()*c.step) }
+                else { c.at(c.position(old)+dir.to_f64()*(if fine { 0.001 } else { 0.01 })) }
+        },
+    }
+    if record && value != old { d.remember(voice,d.voices[voice].draft.clone()) }
+    d.voices[voice].set(c,value)
+    let label = if c.name.ends_with("_hz") { c.name[0..c.name.len()-3].clone() } else { c.name.clone() }
+    let shown = printed_value(d.family,c,c.limit(value))
+    d.readout = "${title(label.replace("_"," "))}  ${shown}"
+    true
+}
+
+fn instrument_action(mut s:State, action:SurfaceAction) {
+    let .Some(d) = s.panel.instrument.take() else { return }
+    let lane = s.panel.lane
+    defer { track_draft(mut s,lane,d); s.panel.instrument = .Some(move d) }
+    if action is .Escape {
+        if d.context.is_some() { d.context = .None }
+        else if d.browser { d.browser = false }
+        else { s.panel.close = true }
+        return
+    }
+    if action is .DismissMenu { d.context = .None; return }
+    if action is .ContextMenu { voice,index,second,x,y } {
+        d.browser = false
+        d.drag = .None
+        d.vowel_drag = false
+        d.context = .Some(KnobMenu { voice,index,second,x,y })
+        return
+    }
+    if action is .AddAutomation { voice,index } {
+        d.context = .None
+        if voice < d.voices.len() && index < d.voices[voice].controls.len() {
+            let p = d.voices[voice]
+            let param = p.controls[index].clone()
+            let norm = param.position(p.value(param))
+            add_param_automation_lane(mut s,lane,p.id,param,norm)
+            if s.cur is .Some(t) {
+                let (nv,np) = auto_state_at(s,t,lane,d)
+                d.auto_values = move nv
+                d.auto_params = move np
+                d.rebuild()
+            }
+        }
+        return
+    }
+    if action is .RemoveAutomation { voice,index } {
+        d.context = .None
+        if voice < d.voices.len() && index < d.voices[voice].controls.len() {
+            let p = d.voices[voice]
+            remove_param_automation_lane(mut s,lane,p.id,p.controls[index].name)
+            if s.cur is .Some(t) {
+                let (nv,np) = auto_state_at(s,t,lane,d)
+                d.auto_values = move nv
+                d.auto_params = move np
+                d.rebuild()
+            }
+        }
+        return
+    }
+    if d.context.is_some() { d.context = .None }
+    if d.voices.is_empty() || d.saving { return }
+    match action {
+        .AcousticMore => { d.acoustic_more = !d.acoustic_more; d.acoustic_page = 0 },
+        .AcousticPage { next } => {
+            let pages = std.num.max(1u64,acoustic_page_count(d))
+            d.acoustic_page = (d.acoustic_page+if next { 1u64 } else { pages-1 })%pages
+        },
+        .Technique { index } => {
+            let choices = acoustic_techniques(d.voices[d.selected].id)
+            if index < choices.len() && d.find(choices[index].1) is .Some(i) {
+                d.select(i)
+                audition(mut s,mut d,default_key(d),1.0)
+            }
+        },
+        .Phrase => {
+            if !d.listen { return }
+            audition(mut s,mut d,default_key(d),1.0)
+            if s.audition.take() is .Some(t) {
+                t.preview_phrase = true
+                s.audition = .Some(move t)
+            }
+        },
+        .Gesture { x,y,begin,finish,reset } => gesture_action(mut s,lane,mut d,x,y,begin,finish,reset),
+        .Play => { update(mut s,Msg.TogglePlay); return },
+        .Rewind => { update(mut s,Msg.Rewind); return },
+        .Scale { index } => {
+            d.scale = if index < 4 { index } else { (d.scale+1)%4 }
+            d.readout = ["1/16","1/8 triplet","1/16 triplet","1/32"][d.scale].clone()
+        },
+        .Monitor => {
+            d.listen = !d.listen
+            d.last_hz = 0.0
+            d.readout = if d.listen { "Audition on" } else { "Audition off" }
+        },
+        .Browser => { d.browser = !d.browser; return },
+        .Matrix => { d.matrix = !d.matrix; d.drag = .None; d.browser = false; d.readout = "" },
+        .Slot => {
+            if instrument_edit_blocked(mut s,mut d) { return }
+            if s.recording.is_some() { return }
+            if d.dirty() { d.readout = "Apply or revert first"; return }
+            for i in 0..d.slots.len() {
+                if d.slots[i] != d.source { continue }
+                for j in 1..d.slots.len() {
+                    let id = d.slots[(i+j)%d.slots.len()].clone()
+                    if !retake.instruments.has_panel(id) { continue }
+                    if s.armed == .Some(lane) { choose_armed_sound(mut s,id) }
+                    else { s.armed_sound.insert(lane_id(s,lane),id) }
+                    return
+                }
+            }
+            return
+        },
+        .Audition { midi,strength } => audition(mut s,mut d,midi,strength),
+        .Octave { up } => d.octave = std.num.clamp(d.octave+if up { 1i64 } else { -1 },-2i64,2i64),
+        .Bend { amount,begin,finish,cancel } => {
+            if begin { d.bending = true }
+            if !d.bending { return }
+            if finish {
+                if !cancel {
+                    let midi = if d.last_key == 128 { default_key(d) } else { d.last_key }
+                    audition(mut s,mut d,midi,1.0)
+                }
+                d.bending = false
+                d.bend = 0.0
+            } else {
+                d.bend = std.f32.clamp(amount,-1.0,1.0)
+                d.readout = "Preview pitch   ${number_on_face(d.bend.to_f64()*2.0)} st"
+            }
+        },
+        .Select { index,strength } => {
+            d.select(index)
+            audition(mut s,mut d,default_key(d),strength)
+        },
+        .Step { next } => {
+            d.next(next)
+            audition(mut s,mut d,default_key(d),1.0)
+        },
+        .Parameter { index } => { d.page = index; d.readout = "" },
+        .Factory => {
+            if !d.voices[d.selected].draft.is_empty() {
+                d.remember(d.selected,d.voices[d.selected].draft.clone())
+                d.voices[d.selected].draft = []
+            }
+            d.readout = ""
+        },
+        .Revert => {
+            d.select(d.find(d.source) ?? 0)
+            for p in mut d.voices { p.draft = p.saved.clone() }
+            d.changes.clear()
+        },
+        .Control { voice,index,ev,choice,flip } => {
+            if !d.adjust(voice,index,ev,choice,flip) { return }
+        },
+        .Vowel { x,y,begin,finish,reset } => {
+            if finish { d.vowel_drag = false; return }
+            let .Some(a) = d.control("vowel_x") else { return }
+            let .Some(b) = d.control("vowel_y") else { return }
+            if begin {
+                d.remember(d.selected,d.voices[d.selected].draft.clone())
+                d.vowel_drag = !reset
+            } else if !d.vowel_drag { return }
+            let left = d.voices[d.selected].controls[a].clone()
+            let up = d.voices[d.selected].controls[b].clone()
+            d.voices[d.selected].set(left,if reset { left.factory } else { x })
+            d.voices[d.selected].set(up,if reset { up.factory } else { y })
+            d.readout = "Vowel   ${number_on_face(d.value("vowel_x"))}  /  ${number_on_face(d.value("vowel_y"))}"
+        },
+        .Undo => {
+            if (try d.changes.pop()) is .Ok(edit) {
+                d.select(edit.voice)
+                d.voices[edit.voice].draft = move edit.before
+            } else if d.dirty() { d.select(d.find(d.source) ?? 0) }
+            else {
+                if !instrument_edit_blocked(mut s,mut d) { update(mut s,Msg.Undo) }
+                return
+            }
+        },
+        .Apply => apply_instrument(mut s,lane,mut d),
+        .Escape | .DismissMenu | .ContextMenu { .. } | .AddAutomation { .. } | .RemoveAutomation { .. } => {},
+    }
+    d.rebuild()
+}

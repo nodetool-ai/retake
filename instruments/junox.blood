@@ -675,9 +675,17 @@ pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
     (left.to_f32(), right.to_f32())
 }
 
+priv fn release_seconds(p: Patch) -> f64 {
+    if p.vca_mode == 1 { 0.04 } else { std.f64.min(slider_to_decay_sec(p.env_r), 3.0) }
+}
+
+pub fn tail_frames(p: Patch) -> u64 {
+    ((release_seconds(p) + 0.02) * retake.instruments.RATE).round().to_u64()
+}
+
 /// Renders one note (or chord) through the JUNO-X 60 engine.
 pub fn play(t: retake.engine.Trigger, p: Patch) -> retake.engine.Sound {
-    let rel_sec = if p.vca_mode == 1 { 0.04 } else { std.f64.min(slider_to_decay_sec(p.env_r), 3.0) }
+    let rel_sec = release_seconds(p)
     let out = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
     let pitches = retake.instruments.trigger_pitches(t, 261.625565)
     let n_voices = pitches.len()
@@ -1279,7 +1287,7 @@ pub fn render_model_with_bbd(
     use_explicit_bbd: bool,
     chorus_lfo_phase: f64 = 0.0,
 ) -> retake.instruments.circuit.CircuitOutput {
-    let rel_sec = if p.vca_mode == 1 { 0.04 } else { std.f64.min(slider_to_decay_sec(p.env_r), 3.0) }
+    let rel_sec = release_seconds(p)
     let raw = retake.engine.Sound.new_capped(t.gate + rel_sec + 0.02, t.max_frames)
     let pitches = retake.instruments.trigger_pitches(t, 261.625565)
     let n_voices = pitches.len()

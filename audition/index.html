@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retake · Synth audition</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;padding:5vh 4vw;max-width:1160px;background:#151617;color:#eeeae2;font:15px system-ui}
+header,.toolbar,summary{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{justify-content:space-between;border-bottom:1px solid #494846;padding-bottom:24px}
+h1{font-size:clamp(28px,4vw,48px);letter-spacing:-.05em;margin:4px 0}
+small,output,td,th{font:13px ui-monospace,monospace;color:#c0beb9}
+small{letter-spacing:.14em;color:#e9ad6a}
+button,select{cursor:pointer;background:#2c2d30;color:inherit;border:1px solid #545557;border-radius:6px;padding:11px 15px;font:inherit}
+button:hover,select:hover{border-color:white}
+button[aria-pressed=true],#play{background:#ffbc74;color:#241e19;border-color:#ffbc74;font-weight:650}
+#play{min-width:100px}
+.toolbar{margin:24px 0}
+input{accent-color:#ffbc74}
+main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+article{border:1px solid #414244;background:#202123;border-radius:10px;padding:18px}
+article.active{border-color:#ffbc74}
+article div{display:flex;gap:10px}article select{min-width:0;flex:1}
+canvas{display:block;width:100%;height:166px;background:#111;margin:18px 0 12px}
+.pair{width:100%;margin-top:14px;text-align:left;background:transparent;padding:9px 10px;font-size:13px;color:#dfded8}
+article output{display:block;line-height:1.75}
+.flag{color:#ffbc74}
+a{color:#c4d9d4;font-size:13px}
+progress{width:100%;height:5px;accent-color:#ffbc74;margin:16px 0}
+summary{cursor:pointer;font-weight:600;padding:14px 0}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:right;width:30%;padding:7px;border-bottom:1px solid #373839}
+th:first-child,td:first-child{text-align:left;width:40%}
+tr.diff td{color:#fac98f}
+@media(max-width:680px){main{grid-template-columns:1fr}canvas{height:88px}td{font-size:11px}}
+</style>
+<header><div><small>RETAKE &nbsp; / &nbsp; 48 KHZ</small><h1>Synth audition</h1></div><div><output id="count"></output> · <a href="analysis.json" download>Analysis ↓</a></div></header>
+<div class="toolbar">
+<button id="play">▶ Play</button>
+<select id="test" aria-label="Performance"></select>
+<label><input id="match" type="checkbox" checked> Match loudness</label>
+<label><input id="beat" type="checkbox"> Kick &amp; hat</label>
+<output id="status"></output>
+</div>
+<main></main>
+<progress max="1" value="0"></progress>
+<output>Space to play or stop · A / B to switch · Spectra show relative energy from 23 Hz to 20 kHz</output>
+<details open><summary>Measurements and factory settings</summary><table></table></details>
+<script>
+const bank = /*BANK*/;
+const $ = s=>document.querySelector(s), names=Object.keys(bank), tests=Object.keys(bank[names[0]].clips)
+const test=$('#test'), play=$('#play'), match=$('#match'), beat=$('#beat'), statusText=$('#status')
+$('#count').textContent=names.length+' presets / '+tests.length+' performances'
+for(const label of tests) test.add(new Option(label))
+const sides=['A','B'].map((letter,i)=>{
+  const panel=document.createElement('article')
+  panel.innerHTML='<div><button>'+letter+'</button><select aria-label="Preset '+letter+'"></select></div><canvas></canvas><output></output><output class="checks"></output><button class="pair"></button>'
+  $('main').append(panel)
+  const select=panel.querySelector('select')
+  for(const name of names) select.add(new Option(name.slice(3).replaceAll('_',' '),name))
+  select.value=names.includes(i?'rt_moog_rubber_bass':'rt_moog_bass')?(i?'rt_moog_rubber_bass':'rt_moog_bass'):names[i%names.length]
+  select.onchange=()=>{choose(i);refresh()}
+  panel.querySelector('button').onclick=()=>choose(i)
+  return {panel,select}
+})
+let ctx,active=0,playing=false,version=0,startTime=0,duration=0,nodes=[]
+function clip(key,data){document.currentScript.receive(data)}
+function load(key){
+  return new Promise((resolve,reject)=>{
+    const script=document.createElement('script')
+    script.receive=resolve
+    script.src=key+'.js'
+    script.onerror=()=>reject(Error('Missing clip '+key))
+    script.onload=()=>script.remove()
+    document.head.append(script)
+  })
+}
+function draw(canvas,c){
+  const pixels=atob(c.image), w=canvas.width=c.width,h=canvas.height=pixels.length/w
+  const g=canvas.getContext('2d'),img=g.createImageData(w,h)
+  for(let i=0;i<pixels.length;i++){
+    const v=pixels.charCodeAt(i)/255
+    img.data.set([15+290*v,19+184*v*v,27+92*v,255],4*i)
+  }
+  g.putImageData(img,0,0)
+}
+function choose(i){
+  active=i
+  sides.forEach(({panel,gain},j)=>{
+    panel.classList.toggle('active',i===j)
+    panel.querySelector('button').setAttribute('aria-pressed',i===j)
+    if(gain) gain.gain.setTargetAtTime(i===j?1:0,ctx.currentTime,.004)
+  })
+}
+function refresh(){
+  const patches=sides.map(s=>bank[s.select.value])
+  sides.forEach(({panel},i)=>{
+    const c=patches[i].clips[test.value]
+    draw(panel.querySelector('canvas'),c)
+    const q=c.qa
+    panel.querySelector('output').textContent=c.lufs+' LUFS · '+q.true_peak_dbtp+' dBTP · '+q.stereo_correlation.toFixed(2)+' correlation'
+    const checks=panel.querySelector('.checks')
+    checks.classList.toggle('flag',!q.passed)
+    checks.textContent=q.passed?'Within check limits':'Review '+q.failed_checks.map(x=>x.replaceAll('_',' ')).join(', ')
+    const pair=panel.querySelector('.pair'), neighbor=patches[i].neighbor
+    pair.hidden=!neighbor
+    if(neighbor){
+      pair.textContent='Compare closest hold → '+neighbor.slice(3).replaceAll('_',' ')
+      pair.onclick=()=>{
+        sides[1-i].select.value=neighbor
+        test.value='Hold'
+        choose(i)
+        refresh()
+      }
+    }
+  })
+  const table=$('table')
+  table.innerHTML='<tr><th>Parameter</th><th>A</th><th>B</th></tr>'
+  for(const [key,title] of Object.entries({peak_dbfs:'Sample peak · dBFS',crest_factor_db:'Crest · dB',dc_offset:'DC offset',click_count:'Clicks',clipped_samples:'Clipped samples'})){
+    const row=table.insertRow()
+    row.insertCell().textContent=title
+    patches.forEach(p=>row.insertCell().textContent=p.clips[test.value].qa[key])
+  }
+  for(const key of new Set(patches.flatMap(p=>Object.keys(p.params)))){
+    const row=table.insertRow(),[a,b]=patches.map(p=>p.params[key]??'–')
+    if(a!==b) row.className='diff'
+    for(const text of [key,a,b]) row.insertCell().textContent=text
+  }
+  if(playing) start()
+}
+function stop(){
+  version++
+  playing=false
+  for(const node of nodes) node.stop()
+  nodes=[]
+  play.textContent='▶ Play'
+  $('progress').value=0
+  statusText.textContent=''
+}
+function source(buffer,level){
+  const node=ctx.createBufferSource(), gain=ctx.createGain()
+  gain.gain.value=level
+  node.buffer=buffer
+  node.loop=true
+  node.connect(gain).connect(ctx.destination)
+  nodes.push(node)
+  return gain
+}
+async function start(){
+  stop()
+  const token=version
+  playing=true
+  play.textContent='■ Stop'
+  ctx??=new AudioContext()
+  await ctx.resume()
+  if(token!==version)return
+  const clips=sides.map(s=>bank[s.select.value].clips[test.value])
+  const target=Math.min(-22,...clips.map(c=>c.lufs-c.qa.true_peak_dbtp-3))
+  const keys=sides.map(s=>s.select.value+'-'+test.selectedIndex)
+  try {
+    const data=await Promise.all(keys[0]===keys[1]?[load(keys[0])]:keys.map(load))
+    if(token!==version)return
+    sides.forEach((s,i)=>{
+      const raw=atob(data[i]??data[0]), bytes=Uint8Array.from(raw,ch=>ch.charCodeAt(0))
+      const pcm=new Int16Array(bytes.buffer), buffer=ctx.createBuffer(2,pcm.length/2,48000)
+      const c=clips[i],factor=(match.checked?10**((target-c.lufs)/20):1)/(32767*c.scale)
+      for(let j=0;j<2;j++){
+        const channel=buffer.getChannelData(j)
+        for(let k=0;k<channel.length;k++)channel[k]=pcm[2*k+j]*factor
+      }
+      duration=buffer.duration
+      s.gain=source(buffer,i===active?1:0)
+    })
+    if(beat.checked){
+      const period=['Lead line','Velocity'].includes(test.value)?30720:24000
+      const drum=ctx.createBuffer(1,Math.round(duration*48000),48000),x=drum.getChannelData(0)
+      let seed=5
+      for(let i=0;i<x.length;i++){
+        const t=i%period/48000,offbeat=period/96000
+        seed=seed*16807%2147483647
+        x[i]=.21*Math.sin(2*Math.PI*(53*t+1.6*(1-Math.exp(-45*t))))*Math.exp(-16*t)
+        if(t>=offbeat)x[i]+=.09*(seed/1073741824-1)*Math.exp(-90*(t-offbeat))
+        x[i]*=Math.min(1,(x.length-i)/480)
+      }
+      source(drum,1)
+    }
+    startTime=ctx.currentTime+.03
+    for(const n of nodes)n.start(startTime)
+    statusText.textContent=match.checked?'Target '+target.toFixed(1)+' LUFS':'Factory gain'
+    function frame(){
+      if(token!==version)return
+      $('progress').value=Math.max(0,ctx.currentTime-startTime)%duration/duration
+      requestAnimationFrame(frame)
+    }
+    frame()
+  }catch(e){if(token===version){stop();statusText.textContent=e.message}}
+}
+play.onclick=()=>playing?stop():start()
+test.onchange=match.onchange=beat.onchange=refresh
+document.onkeydown=e=>{
+  if(e.target.tagName==='SELECT'||e.metaKey||e.ctrlKey||e.altKey)return
+  if(e.code==='Space'){e.preventDefault();if(!e.repeat)play.click()}
+  if(e.code==='KeyA'||e.code==='KeyB')choose(e.code==='KeyA'?0:1)
+}
+choose(0)
+refresh()
+</script>
+</html>

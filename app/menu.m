@@ -113,7 +113,7 @@ uint64_t retake_menu_next(void) {
     return c;
 }
 
-// `on`: a song is open. A wide window always shows the side panel, so the entry is hidden there.
+// `on`: a song is open. The mixer has no side panel, so the entry is hidden there.
 void retake_menu_state(uint64_t on, uint64_t can_panel, uint64_t panel_open) {
     export_song.enabled = on != 0;
     panel.hidden = can_panel == 0;

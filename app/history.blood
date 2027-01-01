@@ -106,7 +106,7 @@ fn history_done(mut s: State, error: str) {
     let i: u64 = 0
     while i < s.undo.len() {
         match s.undo[i] {
-            .Mix { .. } | .Band { .. } | .Chain { .. } => i += 1,
+            .Mix { .. } | .Picture { .. } | .Band { .. } | .Chain { .. } => i += 1,
             _ => if (try s.undo.remove(i)).is_err() { s.undo = [] },
         }
     }

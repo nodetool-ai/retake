@@ -8,6 +8,9 @@ pub struct TrackEdit {
     pub add: bool,
     pub lane: Lane,
     pub index: u64 = 0,
+    /// When present, add applies a voice substitution and its inverse restores the saved source.
+    @std.Json(omit_empty)
+    pub voice: Option<VoiceChange> = .None,
     @std.Json(omit_empty)
     pub patterns: Vec<Pattern> = [],
     @std.Json(omit_empty)
@@ -16,8 +19,16 @@ pub struct TrackEdit {
     pub restore: Option<str> = .None,
 }
 
+@derive(std.Json)
+pub struct VoiceChange {
+    pub source: str, pub target: str,
+    /// Settings for each edited voice on this lane. Empty params restore its factory sound.
+    @std.Json(omit_empty)
+    pub patches: Vec<SoundPatch> = [],
+}
+
 pub fn lane_copy(l: Lane) -> Lane {
-    Lane { id: l.id.clone(), name: l.name.clone(), sounds: [s.clone() for s in l.sounds], bus: l.bus, group: l.group.clone() }
+    l.clone()
 }
 
 pub fn track_edit_copy(e: TrackEdit) -> TrackEdit {
@@ -25,6 +36,7 @@ pub fn track_edit_copy(e: TrackEdit) -> TrackEdit {
         add: e.add,
         lane: lane_copy(e.lane),
         index: e.index,
+        voice: e.voice.clone(),
         patterns: [pattern_copy(p) for p in e.patterns],
         clips: [clip_copy(c) for c in e.clips],
         restore: e.restore.clone(),
@@ -36,6 +48,7 @@ priv fn lane_text(l: Lane) -> str {
     let extra = ""
     if l.is_bus() { extra = "${extra}, \"bus\": true" }
     if l.group is .Some(g) { extra = "${extra}, \"group\": ${std.json.encode(g)}" }
+    if !l.patches.is_empty() { extra = "${extra}, \"patches\": ${std.json.encode(l.patches)}" }
     "{\"id\": ${std.json.encode(l.id)}, \"name\": ${std.json.encode(l.name)}, \"sounds\": [${std.text.join(snds, ", ")}]${extra}}"
 }
 
@@ -144,6 +157,14 @@ priv fn extract_lane_clips(text: str, lane_id: str) -> Vec<ClipPlace> {
 }
 
 fn apply_track_with(text: str, e: TrackEdit, allow_restore: bool, fallback: Option<str>) -> Applied fails { SongError } {
+    if e.voice is .Some(change) {
+        if e.add { return Applied { text: replace_voice(text, e.lane.id, change)?, old: text.clone() } }
+        // Only restore a snapshot if applying this exact substitution accounts for every byte.
+        if e.restore is .Some(before) && replace_voice(before, e.lane.id, change)? == text {
+            return Applied { text: before.clone(), old: text.clone() }
+        }
+        fail problem("song.json", "lanes", "the track changed since selecting this preset")
+    }
     let old = text.clone()
     let song = decode_json<Song>("song.json", text)?
     if allow_restore && e.restore is .Some(kept) {
@@ -242,5 +263,72 @@ pub fn merge_track(working: str, e: TrackEdit) -> str fails { SongError } {
 
 /// Human-readable take note for an add-track or delete-track edit.
 pub fn track_words(e: TrackEdit) -> str {
+    if e.voice is .Some(c) {
+        return "${e.lane.name} preset · ${if e.add { c.target } else { c.source }}"
+    }
     if e.add { "added track ${e.lane.name}" } else { "deleted track ${e.lane.name}" }
+}
+
+/// Change only the selected sound slot and explicit references to it on this lane.
+/// Splice original UTF-8 ranges in one pass so envelopes, note data and other tracks survive.
+priv fn replace_voice(text: str, id: str, c: VoiceChange) -> str fails { SongError } {
+    let song = decode_json<Song>("song.json", text)?
+    let .Some(li) = song.lane_index(id) else { fail problem("song.json","lanes","track no longer exists") }
+    let lane = song.lanes[li]
+    if lane.is_bus() || lane.sounds.contains("rt_audio") || !lane.sounds.contains(c.source)
+        || c.target.is_empty() || c.target == "rt_audio" || (c.source == c.target && c.patches.is_empty()) {
+        fail problem("song.json","lanes","choose a different instrument preset on a note track")
+    }
+    let b: [u8] = text
+    let root = skip_blank(b,0)
+    let .Some(ls) = member(text,root,"lanes") else { fail problem("song.json","lanes","missing lanes") }
+    let start_lane = items(b,ls)[li]
+    let .Some(slot) = member(text,start_lane,"sounds") else { fail problem("song.json","sounds","missing sounds") }
+    let sounds: Vec<str> = []
+    for sound in lane.sounds {
+        let next = if sound == c.source { c.target.clone() } else { sound.clone() }
+        if !sounds.contains(next) { sounds.push(next) }
+    }
+    let ranges: Vec<(u64,u64,str)> = []
+    if c.source != c.target { ranges.push((slot,value_end(b,slot),std.json.encode(sounds))) }
+    let updated: Set<str> = Set.new()
+    for p in c.patches {
+        if !sounds.contains(p.sound) || !updated.insert(p.sound.clone()) {
+            fail problem("song.json","patches","edit each sound on this track only once")
+        }
+    }
+    let patches = [p.clone() for p in lane.patches if sounds.contains(p.sound) && !updated.contains(p.sound)]
+    for p in c.patches { if !p.params.is_empty() { patches.push(p.clone()) } }
+    if patches != lane.patches {
+        if member(text,start_lane,"patches") is .Some(at) {
+            ranges.push((at,value_end(b,at),std.json.encode(patches)))
+        } else {
+            let at = value_end(b,start_lane)-1
+            ranges.push((at,at,", \"patches\": ${std.json.encode(patches)}"))
+        }
+    }
+    if c.source != c.target && member(text,root,"patterns") is .Some(ps) {
+        let pats = items(b,ps)
+        for i in 0..song.patterns.len() {
+            if song.patterns[i].lane != id { continue }
+            let .Some(ns) = member(text,pats[i],"notes") else { continue }
+            let notes = items(b,ns)
+            for j in 0..notes.len() {
+                let note = song.patterns[i].notes[j]
+                if note.sound != .Some(c.source.clone()) { continue }
+                let .Some(key) = member(text,notes[j],"sound") else { continue }
+                ranges.push((key,value_end(b,key),std.json.encode(c.target)))
+            }
+        }
+    }
+    ranges.sort_by { a,b => a.0.cmp(b.0) }
+    let pieces: Vec<str> = []
+    let start = 0u64
+    for r in ranges {
+        pieces.push(text[start..r.0].clone())
+        pieces.push(r.2.clone())
+        start = r.1
+    }
+    pieces.push(text[start..text.len()].clone())
+    std.text.join(pieces,"")
 }

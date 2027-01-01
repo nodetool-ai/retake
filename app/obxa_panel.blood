@@ -1,0 +1,58 @@
+namespace retake.app
+
+fn panel_obxa(mut d:Instrument) {
+    let board = 0x14191eu32
+    let white = 0xf2f1e8u32
+    let line = 0x306392u32
+    let black = 0x282b30u32
+    d.cheeks(1250.0,598.0,19.0,board)
+    d.ink = white
+    d.accent = 0x79a7cfu32
+    d.shade(25.0,4.0,1201.0,350.0,0x15191e,0x171f2c)
+    d.box(25.0,13.0,1200.0,1.3,line)
+    d.box(25.0,19.0,1200.0,1.3,line)
+    d.print(71.0,56.0,256.0,"OB-Xa",57.0,white,ui.FACE_MEDIUM,.Left)
+    for i in 0..28u64 { d.box(25.0,95.0+i.to_f32()*9.3,1200.0,1.15,line) }
+    let xs = [28.0f32,177.0,255.0,464.0,767.0,973.0,1221.0]
+    for i in 0..6u64 {
+        let w = xs[i+1]-xs[i]
+        let label = ["MANUAL","CONTROL","MODULATION","OSCILLATORS","FILTER","ENVELOPES"][i]
+        let x = xs[i]
+        d.strip(x+2.0,101.0,w-4.0,label,board,white)
+        if i > 0 { d.box(x-1.6,98.0,3.2,if i > 3 { 167.0 } else { 249.0 },board) }
+    }
+    d.dials(68.0,177.0,69.0,18.0,"output_gain voice_pan_spread","VOLUME|STEREO")
+    d.dials(68.0,283.0,69.0,18.0,"vintage glide","VINTAGE|GLIDE")
+    d.knob(216.0,177.0,18.0,"lfo_rate","RATE")
+    d.knob(216.0,283.0,18.0,"lfo_depth","DEPTH")
+    d.dials(296.0,177.0,65.0,17.0,"osc2_fine xmod fenv_to_osc2","DETUNE|X-MOD|ENV 2")
+    d.toggles(296.0,237.0,65.0,"lfo_to_freq1 lfo_to_freq2 lfo_to_filter","FREQ 1|FREQ 2|FILTER",black,25.0,23.0)
+    d.toggles(296.0,304.0,65.0,"lfo_to_pw1 lfo_to_pw2 xmod_to_filter","PW 1|PW 2|X-FILT",black,25.0,23.0)
+
+    d.dials(494.0,177.0,59.0,17.0,"osc1_semi osc1_pw osc2_semi osc2_pw noise_level","FREQ 1|PW 1|FREQ 2|PW 2|NOISE")
+    d.toggles(494.0,234.0,59.0,"osc1_saw osc1_pulse osc2_saw osc2_pulse osc2_sync","SAW 1|PULSE 1|SAW 2|PULSE 2|SYNC",black,25.0,21.0)
+    d.dials(806.0,177.0,64.0,17.0,"filter_cutoff filter_res filter_env_amt","FREQ|RES|ENV")
+    d.dials(795.0,233.0,49.0,12.5,"osc1_level osc2_level filter_kbd filter_poles","OSC 1|OSC 2|KBD|POLES",.Black,7,false)
+    d.dials(1006.0,166.0,60.0,14.5,"filter_attack filter_decay filter_sustain filter_release","ATTACK|DECAY|SUSTAIN|RELEASE")
+    d.dials(1006.0,236.0,60.0,14.5,"amp_attack amp_decay amp_sustain amp_release","ATTACK|DECAY|SUSTAIN|RELEASE")
+    d.strip(470.0,270.0,224.0,"FILTER  MODE",board,white,17.0)
+    for i in 0..2u64 {
+        let x = 485.0+i.to_f32()*98.0
+        let n = 2+2*i
+        let on = d.value("filter_poles") == n.to_f64()
+        d.cap(x,302.0,88.0,27.0,black,on)
+        d.print(x+44.0,315.0,84.0,"${n} POLE",10.0,if on { 0xff997f } else { white })
+        d.bind_at("filter_poles",x-3.0,298.0,94.0,35.0,.Some(n.to_f64()))
+    }
+    d.strip(702.0,270.0,512.0,"P R O G R A M M E R",board,white,17.0)
+    d.memories(735.0,306.0,50.0,23.0,black,white)
+    d.cap(1100.0,306.0,76.0,23.0,0x292d32)
+    d.print(1138.0,317.0,74.0,"MANUAL",9.0,white)
+    d.spot(1096.0,301.0,84.0,33.0,"Browse patches",.Browser)
+    d.box(23.0,351.0,1204.0,44.0,0x252629)
+    d.print(1191.0,374.0,482.0,"POLYPHONIC  SYNTHESIZER       •       R E T A K E",13.0,white,ui.FACE_BOLD,.Right)
+    for j in 0..17u64 { d.box(24.0,405.0+j.to_f32()*10.5,145.0,1.1,line) }
+    d.octaves(96.0,448.0,37.0)
+    d.wheels(67.0,483.0,77.0,"lfo_depth")
+    d.piano(177.0,400.0,1045.0,190.0,36,36)
+}

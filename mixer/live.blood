@@ -16,6 +16,14 @@ pub struct LaneSet {
     pub buses: Vec<bool> = []
 }
 
+/// Dry live-rendered stereo override for one lane on a specific take slot.
+/// `start` is the song frame where `samples[0]` begins.
+pub struct LiveLane {
+    pub slot: u32 = 0
+    pub start: u64 = 0
+    pub samples: Vec<f32> = []
+}
+
 /// Maps lane `group` ids onto 1-based bus indices (0 = Master).
 pub fn resolve_routes(lane_ids: [str], buses: [bool], groups: [Option<str>]) -> Vec<u32> {
     let n = std.num.min(lane_ids.len(), MAX_LANES)
@@ -54,6 +62,7 @@ const PARAMS: u64 = MASTER_AT + CONTROL_COUNT - LANE_CONTROL_COUNT
 /// Everything shared between the threads. f32 values travel as bits in u32 atomics.
 /// Share one instance (for example in `std.sync.Shared`).
 pub struct Controls {
+    processor_taps: Vec<ProcessorTaps>
     monitors: Vec<Monitor>
     chains: Vec<std.sync.Atomic<u64>>
     params: Vec<std.sync.Atomic<u32>>
@@ -88,20 +97,25 @@ fn param_index(lane: u64, control: Control, inst: u64) -> u64 {
     else { std.num.min(lane, MAX_LANES - 1) * LANE_CONTROL_COUNT + i }
 }
 
-pub fn Controls.new() -> Controls {
+pub fn Controls.new(processor_windows: bool = false) -> Controls {
+    let processor_taps: Vec<ProcessorTaps> = []
+    if processor_windows {
+        for _ in 0..MAX_LANES+1 { processor_taps.push(ProcessorTaps.new()) }
+    }
     let params: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(PARAMS*INSTANCES)
+    let defaults:Vec<u32> = Vec.with_capacity(CONTROL_COUNT)
+    for k in 0..CONTROL_COUNT { defaults.push(control_at(k).spec().default.to_bits()) }
     for at in 0..PARAMS*INSTANCES {
         let i = at % PARAMS
-        let c = if i >= MASTER_AT { control_at(i - MASTER_AT + LANE_CONTROL_COUNT) }
-            else { control_at(i % LANE_CONTROL_COUNT) }
-        params.push(std.sync.Atomic.new(c.spec().default.to_bits()))
+        let k = if i >= MASTER_AT { i - MASTER_AT + LANE_CONTROL_COUNT } else { i % LANE_CONTROL_COUNT }
+        params.push(std.sync.Atomic.new(defaults[k]))
     }
     let peaks: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(MAX_LANES + 1)
     for _ in 0..MAX_LANES + 1 { peaks.push(std.sync.Atomic.new(0u32)) }
     let monitors: Vec<Monitor> = Vec.with_capacity((MAX_LANES+1)*INSTANCES)
     let chains: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(MAX_LANES+1)
     for _ in 0..MAX_LANES+1 {
-        chains.push(std.sync.Atomic.new(0x110d090501u64))
+        chains.push(std.sync.Atomic.new(IMPLICIT_CHAIN))
         for _ in 0..INSTANCES { monitors.push(Monitor.new()) }
     }
     let routes: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(MAX_LANES)
@@ -111,7 +125,7 @@ pub fn Controls.new() -> Controls {
         buses.push(std.sync.Atomic.new(false))
     }
     Controls {
-        monitors, chains,
+        processor_taps, monitors, chains,
         params,
         routes,
         buses,
@@ -199,6 +213,13 @@ pub fn Controls.set_loop(c: Controls, start: u64, end: u64) {
 
 pub fn Controls.clear_loop(c: Controls) { c.loop_end.store(0u64, std.sync.Ordering.Release) }
 
+/// Active loop bounds `(start, end)` in frames (`end == 0` when loop is off).
+pub fn Controls.loop_range(c: Controls) -> (u64, u64) {
+    let end = c.loop_end.load(std.sync.Ordering.Acquire)
+    let start = c.loop_start.load(std.sync.Ordering.Relaxed)
+    (start, end)
+}
+
 /// A/B: 0 or 1. Crossfades at the same position.
 pub fn Controls.select_set(c: Controls, slot: u32) { c.slot.store(slot, std.sync.Ordering.Release) }
 
@@ -214,7 +235,7 @@ pub fn Controls.integrated_lufs(c: Controls) -> f32 { take(c.integrated) }
 pub fn Controls.limiter_gain(c: Controls) -> f32 { take(c.reduction) }
 
 struct Strip {
-    fx: ChainDsp = ChainDsp.new()
+    fx: ChainDsp
     low_cut: HighPass
     tilt: Tilt
     punch: Punch
@@ -234,8 +255,9 @@ struct Strip {
     peak: f32
 }
 
-fn Strip.new() -> Strip {
+fn Strip.new(prepare_fx: bool) -> Strip {
     Strip {
+        fx: ChainDsp.new(prepare_fx),
         low_cut: HighPass.new(),
         tilt: Tilt.new(),
         punch: Punch.new(),
@@ -258,6 +280,13 @@ pub struct Mixer {
     set_a: LaneSet
     set_b: LaneSet
     strips: Vec<Strip>
+    // Per-lane realtime instrument draft overrides (O(1) swap, 10 ms crossfade, zero RT allocs).
+    live_cur: Vec<LiveLane>
+    live_prev: Vec<LiveLane>
+    live_fade: [u64; 32] = [0u64; 32]
+    live_from_base: [bool; 32] = [false; 32]
+    live_pending_clear: [u32; 32] = [255u32; 32]
+    live_active: u64 = 0
     // Transport.
     pos: u64
     old_pos: u64
@@ -277,7 +306,7 @@ pub struct Mixer {
     bus_accum: Vec<f32>
     last_lanes: u64 = 0
     last_live_lane: u64 = MAX_LANES
-    fx: ChainDsp = ChainDsp.new()
+    fx: ChainDsp
     plate: PlateTank
     // Master.
     reverb: Reverb
@@ -306,12 +335,27 @@ pub struct Mixer {
 }
 
 pub fn Mixer.new(move lanes: LaneSet) -> Mixer {
+    Mixer.prepared(move lanes,std.u64.MAX)
+}
+
+/// A live mixer can receive FX edits on any strip. Offline graphs have a
+/// frozen control snapshot and need storage only on strips that use FX.
+fn Mixer.prepared(move lanes: LaneSet, fx_mask: u64) -> Mixer {
     let strips: Vec<Strip> = Vec.with_capacity(MAX_LANES)
-    for _ in 0..MAX_LANES { strips.push(Strip.new()) }
+    let live_cur: Vec<LiveLane> = Vec.with_capacity(MAX_LANES)
+    let live_prev: Vec<LiveLane> = Vec.with_capacity(MAX_LANES)
+    for i in 0..MAX_LANES {
+        strips.push(Strip.new((fx_mask & (1u64 << i)) != 0))
+        live_cur.push(LiveLane {})
+        live_prev.push(LiveLane {})
+    }
     Mixer {
+        fx: ChainDsp.new((fx_mask & (1u64 << MAX_LANES)) != 0),
         set_a: lanes,
         set_b: LaneSet.empty(),
         strips,
+        live_cur,
+        live_prev,
         keys: Vec.filled((MAX_LANES + 1) * MAX_BLOCK_FRAMES * 2, 0.0f32),
         bus_accum: Vec.filled(MAX_LANES * MAX_BLOCK_FRAMES * 2, 0.0f32),
         plate: PlateTank.new(),
@@ -356,6 +400,97 @@ pub fn Mixer.put_set(mut m: Mixer, slot: u32, move lanes: LaneSet) -> LaneSet {
     if slot == 0 { std.mem.replace(mut m.set_a, lanes) } else { std.mem.replace(mut m.set_b, lanes) }
 }
 
+/// Installs a live-rendered dry override for one lane and returns the displaced buffer
+/// so it can be freed off the audio thread. `crossfade = false` seamlessly expands a window
+/// of the same parameter revision without restarting the fade.
+pub fn Mixer.put_live_lane(mut m: Mixer, lane: u64, move next: LiveLane, crossfade: bool = true) -> Vec<f32> {
+    if lane >= MAX_LANES { return move next.samples }
+    if next.samples.is_empty() { return m.clear_live_lane(lane, crossfade, .None) }
+    m.live_pending_clear[lane] = 255u32
+    if !crossfade && !m.live_cur[lane].samples.is_empty() && m.live_cur[lane].slot == next.slot {
+        let displaced = std.mem.replace(mut m.live_cur[lane], move next)
+        m.live_active = m.live_active | (1u64 << lane)
+        return move displaced.samples
+    }
+    let was_empty = m.live_cur[lane].samples.is_empty()
+    let prev = std.mem.replace(mut m.live_cur[lane], move next)
+    let retired = std.mem.replace(mut m.live_prev[lane], move prev)
+    m.live_from_base[lane] = was_empty
+    m.live_fade[lane] = if crossfade { CROSSFADE_FRAMES } else { 0u64 }
+    m.live_active = m.live_active | (1u64 << lane)
+    move retired.samples
+}
+
+/// Clears a lane's live override (smoothly crossfading back to the saved stem when `smooth` is true).
+/// When `only_slot` is set and that slot is still active or crossfading out, defers clearing until
+/// the slot crossfade finishes so live preview hands off seamlessly to the newly saved take.
+pub fn Mixer.clear_live_lane(mut m: Mixer, lane: u64, smooth: bool = true, only_slot: Option<u32> = .None) -> Vec<f32> {
+    if lane >= MAX_LANES { return [] }
+    if only_slot is .Some(want) {
+        if m.live_cur[lane].samples.is_empty() || m.live_cur[lane].slot != want { return [] }
+        if !smooth && (m.slot == want || (m.fade > 0 && m.old_slot == want)) {
+            m.live_pending_clear[lane] = want
+            return []
+        }
+    }
+    if m.live_cur[lane].samples.is_empty() { return [] }
+    m.live_pending_clear[lane] = 255u32
+    let prev = std.mem.replace(mut m.live_cur[lane], LiveLane {})
+    if !smooth {
+        m.live_fade[lane] = 0u64
+        m.live_from_base[lane] = false
+        m.live_active = m.live_active & ~(1u64 << lane)
+        return move prev.samples
+    }
+    let retired = std.mem.replace(mut m.live_prev[lane], move prev)
+    m.live_from_base[lane] = false
+    m.live_fade[lane] = CROSSFADE_FRAMES
+    m.live_active = m.live_active | (1u64 << lane)
+    move retired.samples
+}
+
+/// Drops one live buffer tied to `slot` before `put_set(slot, ...)` replaces that slot's `LaneSet`.
+pub fn Mixer.retire_live_for_slot(mut m: Mixer, slot: u32) -> Vec<f32> {
+    for lane in 0..MAX_LANES {
+        if !m.live_cur[lane].samples.is_empty() && m.live_cur[lane].slot == slot {
+            m.live_pending_clear[lane] = 255u32
+            m.live_fade[lane] = 0u64
+            m.live_from_base[lane] = false
+            m.live_active = m.live_active & ~(1u64 << lane)
+            let old = std.mem.replace(mut m.live_cur[lane], LiveLane {})
+            return move old.samples
+        }
+        if !m.live_prev[lane].samples.is_empty() && m.live_prev[lane].slot == slot {
+            m.live_fade[lane] = 0u64
+            let old = std.mem.replace(mut m.live_prev[lane], LiveLane {})
+            return move old.samples
+        }
+    }
+    []
+}
+
+/// Hands back one finished crossfade or deferred-clear buffer so the caller can drop it off the RT thread.
+pub fn Mixer.take_retired_live(mut m: Mixer) -> Vec<f32> {
+    for lane in 0..MAX_LANES {
+        let pending = m.live_pending_clear[lane]
+        if pending != 255u32 && m.fade == 0 && m.slot != pending {
+            m.live_pending_clear[lane] = 255u32
+            if !m.live_cur[lane].samples.is_empty() && m.live_cur[lane].slot == pending {
+                m.live_fade[lane] = 0u64
+                m.live_from_base[lane] = false
+                m.live_active = m.live_active & ~(1u64 << lane)
+                let old = std.mem.replace(mut m.live_cur[lane], LiveLane {})
+                return move old.samples
+            }
+        }
+        if m.live_fade[lane] == 0 && !m.live_prev[lane].samples.is_empty() {
+            let old = std.mem.replace(mut m.live_prev[lane], LiveLane {})
+            return move old.samples
+        }
+    }
+    []
+}
+
 pub fn Mixer.latency_frames(m: Mixer) -> u64 { LIMITER_LATENCY }
 
 fn slot_frames(frames_a: u64, frames_b: u64, slot: u32) -> u64 { if slot == 0 { frames_a } else { frames_b } }
@@ -368,7 +503,7 @@ fn gain_of(c: Controls, lane: u64, control: Control) -> f32 {
 fn read_params(mut m: Mixer, c: Controls, frames_a: u64, frames_b: u64) {
     let count = c.lane_count.load(std.sync.Ordering.Acquire).to_u64()
     let any_solo = false
-    let child_solo: [bool; 16] = [false; 16]
+    let child_solo: [bool; 32] = [false; 32]
     for i in 0..count {
         if c.get(i, .Solo) >= 0.5 {
             any_solo = true
@@ -572,6 +707,61 @@ fn capture(data_a: [f32], data_b: [f32], trim_a: f32, trim_b: f32,
     }
 }
 
+@inline
+priv fn live_sample(samples: [f32], ov_slot: u32, start: u64, slot: u32, frame: u64, ch: u64, trim: f32, fallback: f32) -> f32 {
+    if samples.is_empty() || ov_slot != slot || frame < start { return fallback }
+    let idx = (frame - start) * 2 + ch
+    if idx < samples.len() { samples[idx] * trim } else { fallback }
+}
+
+/// Capture one lane that has an active realtime instrument override or fade in progress.
+fn capture_live(data_a: [f32], data_b: [f32], trim_a: f32, trim_b: f32,
+    cur_live: [f32], cur_live_slot: u32, cur_live_start: u64,
+    prev_live: [f32], prev_live_slot: u32, prev_live_start: u64,
+    fade_in: u64, from_base: bool,
+    cur: [u64], old: [u64], cur_slot: [u32], old_slot: [u32], mix_old: [f32], amp: [f32], n: u64, mut buf: [f32],
+) -> u64 {
+    let fade = fade_in
+    for i in 0..n {
+        let f_cur = cur[i]
+        let at = f_cur * 2
+        let s_cur = cur_slot[i]
+        let use_a = s_cur == 0
+        let tr_cur = if use_a { trim_a } else { trim_b }
+        let f_old = old[i]
+        let from = f_old * 2
+        let s_old = old_slot[i]
+        let old_use_a = s_old == 0
+        let tr_old = if old_use_a { trim_a } else { trim_b }
+        let alpha = if fade > 0 { fade.to_f32() / CROSSFADE_FRAMES.to_f32() } else { 0.0f32 }
+        for ch in 0..2u64 {
+            let base_cur = if use_a {
+                if at + ch < data_a.len() { data_a[at + ch] * trim_a } else { 0.0f32 }
+            } else {
+                if at + ch < data_b.len() { data_b[at + ch] * trim_b } else { 0.0f32 }
+            }
+            let target = live_sample(cur_live, cur_live_slot, cur_live_start, s_cur, f_cur, ch, tr_cur, base_cur)
+            let x = target
+            if alpha > 0.0 {
+                let prev = if from_base { base_cur } else { live_sample(prev_live, prev_live_slot, prev_live_start, s_cur, f_cur, ch, tr_cur, base_cur) }
+                x = target + alpha * (prev - target)
+            }
+            if mix_old[i] > 0.0 {
+                let base_old = if old_use_a {
+                    if from + ch < data_a.len() { data_a[from + ch] * trim_a } else { 0.0f32 }
+                } else {
+                    if from + ch < data_b.len() { data_b[from + ch] * trim_b } else { 0.0f32 }
+                }
+                let y = live_sample(cur_live, cur_live_slot, cur_live_start, s_old, f_old, ch, tr_old, base_old)
+                x += mix_old[i] * (y - x)
+            }
+            buf[i * 2 + ch] = x * amp[i]
+        }
+        if fade > 0 { fade = fade - 1 }
+    }
+    fade
+}
+
 fn run_strip(mut s: Strip, c: Controls, keys: [f32], lane: u64, duck: [f32], frame: u64, n: u64,
     mut dry: [f32], mut space: [f32], mut echo: [f32],
 ) {
@@ -657,9 +847,22 @@ fn run_chunk_sets(mut m: Mixer, c: Controls, set_a: LaneSet, frames_a: u64, set_
         }
         let data_a: [f32] = if lane < set_a.lanes.len() { set_a.lanes[lane].view_of() } else { none.view_of() }
         let data_b: [f32] = if lane < set_b.lanes.len() { set_b.lanes[lane].view_of() } else { none.view_of() }
-        capture(data_a, data_b, trim_a, trim_b, m.cur.view_of(), m.old.view_of(),
-            m.cur_slot.view_of(), m.old_slot_buf.view_of(), m.mix_old.view_of(),
-            m.amp.view_of(), n, mut m.keys.items.slice_mut(base, base + n * 2))
+        if (m.live_active & (1u64 << lane)) != 0 {
+            let next_fade = capture_live(data_a, data_b, trim_a, trim_b,
+                m.live_cur[lane].samples.view_of(), m.live_cur[lane].slot, m.live_cur[lane].start,
+                m.live_prev[lane].samples.view_of(), m.live_prev[lane].slot, m.live_prev[lane].start,
+                m.live_fade[lane], m.live_from_base[lane],
+                m.cur.view_of(), m.old.view_of(), m.cur_slot.view_of(), m.old_slot_buf.view_of(),
+                m.mix_old.view_of(), m.amp.view_of(), n, mut m.keys.items.slice_mut(base, base + n * 2))
+            m.live_fade[lane] = next_fade
+            if next_fade == 0 && m.live_cur[lane].samples.is_empty() {
+                m.live_active = m.live_active & ~(1u64 << lane)
+            }
+        } else {
+            capture(data_a, data_b, trim_a, trim_b, m.cur.view_of(), m.old.view_of(),
+                m.cur_slot.view_of(), m.old_slot_buf.view_of(), m.mix_old.view_of(),
+                m.amp.view_of(), n, mut m.keys.items.slice_mut(base, base + n * 2))
+        }
         if live_lane == .Some(lane) && live.len() >= n * 2 {
             for i in 0..n * 2 { m.keys[base + i] = m.keys[base + i] + live[i] }
         }
@@ -755,6 +958,7 @@ fn run_chunk_sets(mut m: Mixer, c: Controls, set_a: LaneSet, frames_a: u64, set_
         let (ol, or) = m.limiter.step(ml, mr, m.ceiling.next())
         if m.monitoring {
             m.block.limiter_in = std.f32.max(m.block.limiter_in, std.f32.max(ml.abs(),mr.abs()))
+            m.block.limiter_out = std.f32.max(m.block.limiter_out, std.f32.max(ol.abs(),or.abs()))
             m.block.send = std.f32.max(m.block.send, std.f32.max(sl.abs(),sr.abs()))
             m.block.wet = std.f32.max(m.block.wet, std.f32.max(vl.abs(),vr.abs()))
         }

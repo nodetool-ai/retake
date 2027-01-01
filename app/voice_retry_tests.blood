@@ -1,0 +1,253 @@
+namespace retake.app
+
+priv fn picked_synth() -> State {
+    let s = loaded()
+    let .Some(t) = s.cur.take() else { return s }
+    t.lane_sounds = [["rt_wt_lead"], ["rt_808_bd"]]
+    t.blocks[0][0].sound = "rt_wt_lead"
+    s.cur = .Some(move t)
+    update(mut s, .VoicePicker { lane: 0, instruments: true })
+    update(mut s, .VoiceApply { target: "rt_wt_ice_pluck" })
+    assert s.track_pending.len() == 1 && s.notice.starts_with("Rendering ")
+    assert s.out.len() == 1 && s.out[0] is .Io { cmd: .Track { .. } }
+    s.out = []
+    s
+}
+
+priv fn refused_synth() -> State {
+    let s = picked_synth()
+    apply_event(mut s, .HandDone { upto: s.seq, error: "this song holds code that is not trusted; ask the user" })
+    assert s.track_menu && s.track_pending.is_empty() && s.pending_voices.is_empty()
+    assert s.undo.is_empty() && s.out.is_empty()
+    s
+}
+
+test "Change Sound retries only after explicit folder approval and a successful result" {
+    let s = refused_synth()
+    let original = s.seq
+    let w = ui.Scene.open<Msg>(64, 860.0, 600.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    s.win_w = 860.0
+    s.win_h = 600.0
+    step(mut w, mut sh, s)
+    let sheet = ui.key("root").child("body").child("track_at").child("tracks")
+    let .Some(button) = w.rect_of(sheet.child("actions").child("trust")) else { assert false; return }
+    assert button.y > 0.0 && button.y + button.h < 600.0
+    update(mut s, .VoiceApply { target: "rt_prophet_brass" })
+    update(mut s, .TrustForVoice { seq: original + 1 })
+    assert s.out.is_empty()
+    click(mut w, mut s, button.x + button.w * 0.5, button.y + button.h * 0.5)
+    update(mut s, .TrustForVoice { seq: original })
+    assert s.out.len() == 1 && s.out[0] is .Io { cmd: .TrustForVoice { seq } } && seq == original
+    s.out = []
+    apply_event(mut s, .VoiceTrustDone { seq: original + 1, ok: true })
+    assert s.out.is_empty()
+    apply_event(mut s, .VoiceTrustDone { seq: original, ok: true })
+    assert s.out.len() == 1 && !s.track_menu && s.undo.len() == 1
+    let .Io { cmd: .Track { hand } } = s.out[0] else { assert false; return }
+    assert hand.seq > original && hand.edit.lane.id == "bass"
+    assert hand.edit.voice is .Some(v) && v.source == "rt_wt_lead" && v.target == "rt_wt_ice_pluck"
+    apply_event(mut s, .HandDone { upto: s.seq, error: "" })
+    assert s.track_pending.is_empty() && s.pending_voices.is_empty() && s.notice.starts_with("Selected ")
+    update(mut s, .Undo)
+    assert s.notice.is_empty()
+    assert s.out[s.out.len() - 1] is .Io { cmd: .Track { hand: reverse } } && !reverse.edit.add
+}
+
+test "Change Sound cancel, failed approval and stale picks preserve playback" {
+    let s = refused_synth()
+    update(mut s, .OpenSongFolder)
+    assert s.out.len() == 1 && s.out[0] is .Io { cmd: .OpenSongFolder }
+    s.out = []
+    update(mut s, .Close)
+    assert !s.track_menu && s.voice_picker.is_none()
+    update(mut s, .TrustForVoice { seq: s.seq })
+    apply_event(mut s, .VoiceTrustDone { seq: s.seq, ok: true })
+    assert s.out.is_empty()
+
+    let failed = refused_synth()
+    update(mut failed, .TrustForVoice { seq: failed.seq })
+    failed.out = []
+    apply_event(mut failed, .VoiceTrustDone { seq: failed.seq, ok: false })
+    assert failed.out.is_empty() && failed.track_menu && failed.undo.is_empty()
+    assert failed.voice_picker is .Some(p) && p.retry is .Some(r) && r.failed && !r.busy
+    let .Some(t) = failed.cur.take() else { assert false; return }
+    t.take += 1
+    failed.cur = .Some(move t)
+    update(mut failed, .TrustForVoice { seq: failed.seq })
+    assert failed.out.is_empty()
+}
+
+test "Change Sound ignores unrelated edits and does not ask for trust after render failures" {
+    let s = picked_synth()
+    apply_event(mut s, .HandDone { upto: s.seq - 1, error: "" })
+    assert !s.pending_voices.is_empty() && s.track_pending.len() == 1
+    apply_event(mut s, .HandDone { upto: s.seq, error: "unknown preset" })
+    assert !s.track_menu && s.notice.contains("unknown preset") && s.out.is_empty()
+    assert s.pending_voices.is_empty() && s.undo.is_empty()
+    let stale = refused_synth()
+    update(mut stale, .TrustForVoice { seq: stale.seq })
+    stale.out = []
+    let .Some(t) = stale.cur.take() else { assert false; return }
+    t.take += 1
+    stale.cur = .Some(move t)
+    apply_event(mut stale, .VoiceTrustDone { seq: stale.seq, ok: true })
+    assert stale.out.is_empty() && stale.undo.is_empty() && !stale.track_menu
+}
+
+test "Change Sound never revives a selection undone before the render finishes" {
+    let s = picked_synth()
+    update(mut s, .Undo)
+    s.out = []
+    apply_event(mut s, .HandDone { upto: s.seq, error: "this song holds code that is not trusted" })
+    assert s.pending_voices.is_empty() && !s.track_menu && s.out.is_empty()
+}
+
+priv fn arrive_synth(mut s: State, sound: str) {
+    let .Some(old) = s.cur else { assert false; return }
+    let t = old.clone()
+    t.take += 1
+    t.gen += 1
+    t.slot = 1u32 - t.slot
+    t.blocks[0][0].sound = sound.clone()
+    t.lane_sounds[0] = [sound.clone()]
+    apply_event(mut s, .Takes { cur: .Some(move t), offer: .None, viewing: 0 })
+}
+
+test "Change Sound plays a stopped preview and follows live playback through two rapid selections" {
+    let s = picked_synth()
+    let first = s.seq
+    assert s.audition.take() is .Some(note) && note.sound == "rt_wt_ice_pluck"
+    assert chosen_sound(s,0) == "rt_wt_lead" && displayed_sound(s,0) == "rt_wt_ice_pluck"
+    assert sound_caption(s,0,displayed_sound(s,0)) == "WT-1 Ice pluck"
+    let .Some(old) = s.cur else { assert false; return }
+    let .Some(a) = track_live_spec(s,old,0) else { assert false; return }
+    assert a.replace_from == "rt_wt_lead" && a.replace_to == "rt_wt_ice_pluck"
+    assert track_live_spec(s,old,1).is_none()
+    s.playing = true
+    update(mut s, .VoicePicker { lane:0, instruments:true })
+    update(mut s, .VoiceApply { target:"rt_prophet_sync" })
+    assert s.audition.is_none() && s.pending_voices.len() == 2 && s.undo.len() == 2
+    let .Io { cmd:.Track { hand } } = s.out[0] else { assert false; return }
+    assert hand.edit.voice is .Some(v) && v.source == "rt_wt_ice_pluck" && v.target == "rt_prophet_sync"
+    assert displayed_sound(s,0) == "rt_prophet_sync" && !can_open_instrument(s,0)
+    assert sound_caption(s,0,displayed_sound(s,0)) == "Prophet sync" && lane_name(s,0) == "Bass"
+    let .Some(view) = s.cur else { assert false; return }
+    let .Some(b) = track_live_spec(s,view,0) else { assert false; return }
+    assert b.hash != a.hash && b.replace_from == "rt_wt_lead" && b.replace_to == "rt_prophet_sync"
+    update(mut s, .VoicePicker { lane:0, instruments:false })
+    assert s.voice_picker is .Some(menu) && menu.family == "PROPHET-X"
+    arrive_synth(mut s,"rt_wt_ice_pluck")
+    apply_event(mut s,.HandDone { upto:first, error:"" })
+    assert s.voice_picker is .Some(menu) && menu.take == 2 && menu.source == "rt_wt_ice_pluck"
+    let .Some(middle) = s.cur else { assert false; return }
+    let .Some(c) = track_live_spec(s,middle,0) else { assert false; return }
+    assert c.slot != a.slot && c.replace_from == "rt_wt_ice_pluck" && c.replace_to == "rt_prophet_sync"
+    arrive_synth(mut s,"rt_prophet_sync")
+    apply_event(mut s,.HandDone { upto:s.seq, error:"" })
+    let .Some(last) = s.cur else { assert false; return }
+    assert track_live_spec(s,last,0).is_none() && displayed_sound(s,0) == "rt_prophet_sync"
+    assert s.voice_picker is .Some(menu) && menu.take == 3 && menu.source == "rt_prophet_sync"
+    assert can_open_instrument(s,0) && s.pending_voices.is_empty() && s.track_pending.is_empty()
+    update(mut s,.VoiceApply { target:"rt_prophet_brass" })
+    assert s.pending_voices.len() == 1 && s.pending_voices[0].source == "rt_prophet_sync"
+}
+
+test "Change Sound drops live previews on undo, failure or unrelated takes" {
+    let s = picked_synth()
+    update(mut s,.Undo)
+    assert displayed_sound(s,0) == "rt_wt_lead" && s.pending_voices.is_empty()
+    update(mut s,.VoicePicker { lane:0, instruments:false })
+    assert !s.track_menu
+    let bad = picked_synth()
+    apply_event(mut bad,.HandDone { upto:bad.seq, error:"render failed" })
+    assert displayed_sound(bad,0) == "rt_wt_lead" && bad.undo.is_empty()
+    let stale = picked_synth()
+    update(mut stale,.VoicePicker { lane:0, instruments:true })
+    arrive_synth(mut stale,"rt_juno_strings")
+    assert displayed_sound(stale,0) == "rt_juno_strings"
+    assert stale.voice_picker is .Some(menu) && menu.take == 1
+    update(mut stale,.VoiceApply { target:"rt_prophet_sync" })
+    assert stale.pending_voices.len() == 1 && stale.notice.starts_with("The track changed")
+}
+
+test "Change Sound sends one live update per preset and clears the old slot when the take arrives" {
+    let s = picked_synth()
+    let tracker = LiveTracker {}
+    let cmds = std.sync.Channel<LiveRenderCmd>.new(0)
+    sync_live_editors(mut tracker, [], s, cmds)
+    assert cmds.try_recv() is .Ok(.Patch { spec }) && spec.lane_idx == 0 && spec.slot == 0
+    sync_live_editors(mut tracker, [], s, cmds)
+    assert !(cmds.try_recv() is .Ok(_))
+    arrive_synth(mut s,"rt_wt_ice_pluck")
+    sync_live_editors(mut tracker, [], s, cmds)
+    assert cmds.try_recv() is .Ok(.Clear { lane, smooth, only_slot }) && lane == 0 && !smooth && only_slot == .Some(0u32)
+    std.sync.Channel.close_drain(move cmds) { move item => let _ = item }
+}
+
+test "Change Sound preview of shifted notes matches the saved synth sample for sample" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp()
+        defer drop_dir(dir)
+        let source = "{\"format\":1,\"name\":\"Preview\",\"engine_version\":\"0.1.0\",\"tempo\":120,\"beats_per_bar\":4,\"sections\":[{\"name\":\"A\",\"bars\":1}],\"lanes\":[{\"id\":\"synth\",\"name\":\"Keys\",\"sounds\":[\"rt_wt_lead\"]}],\"patterns\":[{\"name\":\"p\",\"lane\":\"synth\",\"bars\":1,\"notes\":[{\"at\":\"1.1.1\",\"len\":2,\"shift\":0.1,\"pitch\":\"C4\"},{\"at\":\"1.2.1\",\"len\":1,\"shift\":-0.07,\"pitch\":\"E4\"}]}],\"arrangement\":[{\"pattern\":\"p\",\"bar\":1}]}"
+        try { retake.song.atomic_write_text(retake.song.song_path(dir),source)? } catch { _ => { assert false; return } }
+        let spec = LivePatchSpec { take:1, gen:1, slot:0, lane_idx:0, lane_id:"synth",
+            replace_from:"rt_wt_lead", replace_to:"rt_prophet_sync" }
+        let preview = render_live_lane_for_test(dir,spec,0,48000)
+        let text = source.replace("rt_wt_lead","rt_prophet_sync")
+        let score = try { retake.song.parse_song("song.json",text)? } catch { _ => { assert false; return } }
+        let infos = retake.instruments.builtin_sounds()
+        let files = Vec.filled<str>(infos.len(),"")
+        let hits = try { retake.engine.plan(score,infos,files)? } catch { _ => { assert false; return } }
+        let saved = retake.engine.render_lane_rings(LiveKit {},hits,"synth",score.song.length().frames()+retake.engine.TAIL_FRAMES,false)
+        assert preview.len() == 96000 && saved.audio.len() >= preview.len()
+        let heard = false
+        for i in 0..preview.len() {
+            if preview[i].abs() > 0.0001 { heard = true }
+            assert preview[i] == saved.audio[i]
+        }
+        assert heard
+    }
+}
+
+test "Change Sound publishes a complete violin replacement across preview and batch boundaries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp()
+        defer drop_dir(dir)
+        let source = "{\"format\":1,\"name\":\"Swap\",\"engine_version\":\"0.1.0\",\"tempo\":120,\"beats_per_bar\":4,\"sections\":[{\"name\":\"A\",\"bars\":3}],\"lanes\":[{\"id\":\"strings\",\"name\":\"Strings\",\"sounds\":[\"rt_bs_section_violins\"]}],\"patterns\":[{\"name\":\"p\",\"lane\":\"strings\",\"bars\":1,\"notes\":[{\"at\":\"1.1.1\",\"len\":2,\"pitch\":\"A4\"},{\"at\":\"1.2.1\",\"len\":2,\"pitch\":\"A4\"},{\"at\":\"1.3.1\",\"len\":2,\"pitch\":\"A4\"},{\"at\":\"1.4.1\",\"len\":2,\"pitch\":\"A4\"}]}],\"arrangement\":[{\"pattern\":\"p\",\"bar\":1},{\"pattern\":\"p\",\"bar\":2},{\"pattern\":\"p\",\"bar\":3}]}"
+        try { retake.song.atomic_write_text(retake.song.song_path(dir),source)? } catch { _ => { assert false; return } }
+        let spec = LivePatchSpec { take:1, gen:1, slot:0, lane_idx:0, lane_id:"strings",
+            replace_from:"rt_bs_section_violins", replace_to:"rt_violin" }
+        let frames = 6*48000u64 + retake.engine.TAIL_FRAMES
+        let expected = render_live_lane_for_test(dir,spec,0,frames)
+        assert expected.len() == frames*2
+        let controls = retake.mixer.Controls.new()
+        controls.play()
+        let cmds = std.sync.Channel<LiveRenderCmd>.new(0)
+        let audio = std.sync.Channel<LiveLaneMsg>.new(0)
+        let actual:Vec<f32> = []
+        scope {
+            let worker = fork { live_instrument_worker(dir, controls, cmds, audio) }
+            let _ = cmds.try_send(.Patch { spec })
+            for _ in 0..500u64 {
+                if audio.try_recv() is .Ok(.Update { data, .. }) {
+                    actual = move data.samples
+                    break
+                }
+                try { std.tasks.sleep(std.time.millis(10))? } catch { _ => {} }
+            }
+            let _ = cmds.try_send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move cmds) { move item => let _ = item }
+        std.sync.Channel.close_drain(move audio) { move item => let _ = item }
+        assert actual.len() == expected.len()
+        let audible = false
+        for i in 0..expected.len() {
+            assert actual[i] == expected[i]
+            if i > 5*96000 && actual[i].abs() > 0.0001 { audible = true }
+        }
+        assert audible
+    }
+}

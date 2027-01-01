@@ -1,0 +1,105 @@
+/// Shared displays in the native FableSynth instruments. Only engine data
+/// used by a visible scope is cached, and only until its window is closed.
+namespace retake.app
+
+fn Instrument.display(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, ink:u32, ground:u32 = 0x11161b) {
+    d.box(x-1.0,y-1.0,w+2.0,h+2.0,0x0b0c0d,3.0)
+    d.box(x,y,w,h,ground,2.0)
+    for i in 1..8u64 { d.box(x+w*i.to_f32()/8.0,y,0.8,h,ink,0.0,0.13) }
+    for i in 1..4u64 { d.box(x,y+h*i.to_f32()/4.0,w,0.8,ink,0.0,0.13) }
+}
+
+fn Instrument.pager(mut d:Instrument, x:f32, y:f32, w:f32, key:str, names:[str], ink:u32 = 0xe7eaee) {
+    let .Some(index) = d.control(key) else { return }
+    let low = d.voices[d.current].controls[index].low
+    let i = std.num.min((d.value(key)-low).round().to_u64(),names.len()-1)
+    d.box(x,y,w,21.0,0x191d22,2.0)
+    d.print(x+11.0,y+9.0,18.0,"‹",16.5,ink)
+    d.print(x+w-11.0,y+9.0,18.0,"›",16.5,ink)
+    d.print(x+w*0.5,y+10.0,w-32.0,names[i],10.0,ink,ui.FACE_SEMIBOLD)
+    d.bind_at(key,x,y-1.0,23.0,23.0,.Some(low+((i+names.len()-1)%names.len()).to_f64()))
+    d.bind_at(key,x+23.0,y-1.0,w-23.0,23.0,.Some(low+((i+1)%names.len()).to_f64()))
+}
+
+fn Instrument.table_picker(mut d:Instrument, x:f32, y:f32, w:f32, key:str) {
+    d.pager(x,y,w,key,["Prime","Bloom","Pulse","Vox","Chime","Glitch"])
+}
+
+/// Downsample only the display copy. The audio path retains the full table
+/// and selects band-limited mip levels according to the played pitch.
+priv fn Instrument.wavetable_data(mut d:Instrument, id:u64) -> u64 {
+    for i in 0..d.scopes.len() { if d.scopes[i].id == id { return i } }
+    let tab = retake.instruments.fablesynth.build_table_subset(id.to_i64(),0,15,0,0)
+    let data:Vec<f32> = []
+    for frame in 0..16u64 {
+        for j in 0..128u64 {
+            data.push(tab.data[frame*tab.size+(j*tab.size/128)])
+        }
+    }
+    d.scopes.push(ScopeData { id,data })
+    d.scopes.len()-1
+}
+
+fn Instrument.wave_scope(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, key:str, table:str, ink:u32) {
+    let index = d.wavetable_data(d.value(table).to_u64())
+    let pos = d.position(key)*15.0
+    let frame = std.num.min(pos.to_u64(),15u64)
+    let blend = pos-frame.to_f32()
+    d.display(x,y,w,h,ink)
+    let prev = 0.0f32
+    for j in 0..129u64 {
+        let v = d.scopes[index].data[frame*128+j%128]
+        let u = d.scopes[index].data[std.num.min(frame+1,15u64)*128+j%128]
+        let sample = v+(u-v)*blend
+        let now = y+h*(0.5-0.44*sample)
+        let a = x+2.0+j.to_f32()*(w-4.0)/128.0
+        if j != 0 { d.stroke(a-(w-4.0)/128.0,prev,a,now,1.8,ink) }
+        prev = now
+    }
+    d.box(x,y+h-2.0,w*d.position(key),2.0,ink)
+    d.bind_at(key,x,y,w,h,.None,false,.Horizontal { travel:w })
+}
+
+/// Timing is displayed on the same logarithmic scales as the knobs.
+fn Instrument.envelope(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, keys:str, ink:u32) {
+    let ids = keys.split(" ")
+    let a = d.position(ids[0])
+    let decay = d.position(ids[1])
+    let sustain = d.position(ids[2])
+    let release = d.position(ids[3])
+    d.display(x,y,w,h,ink)
+    let top = y+6.0
+    let floor = y+h-6.0
+    let mid = floor-(h-12.0)*sustain
+    let ax = x+7.0+a*(w-14.0)*0.27
+    let dx = ax+4.0+decay*(w-14.0)*0.26
+    let rx = x+w-11.0-release*(w-14.0)*0.31
+    let xs = [x+3.0,ax,dx,rx,x+w-4.0]
+    let ys = [floor,top,mid,mid,floor]
+    for i in 0..4u64 {
+        d.stroke(xs[i],ys[i],xs[i+1],ys[i+1],1.6,ink)
+        d.disc(xs[i+1],ys[i+1],2.7,ink)
+        for j in 0..21u64 {
+            let t = (j.to_f32()+0.5)/21.0
+            let u = xs[i]+(xs[i+1]-xs[i])*t
+            let v = ys[i]+(ys[i+1]-ys[i])*t
+            let width = (xs[i+1]-xs[i])/21.0
+            d.box(u-width*0.5,v,width+0.3,std.f32.max(floor-v,0.2),ink,0.0,0.14)
+        }
+    }
+}
+
+fn Instrument.module(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, label:str, key:str = "", bg:u32 = 0x31373f) {
+    d.box(x,y,w,h,bg,4.0)
+    d.outline(x,y,w,h,0xa6b2be,4.0,1.0,0.19)
+    d.box(x+3.0,y+2.0,w-6.0,21.0,0x070b0f,2.5,0.36)
+    let left = x+10.0
+    if !key.is_empty() {
+        let on = d.value(key) > 0.5
+        d.box(x+8.0,y+7.0,11.0,11.0,0x12161a,2.0)
+        d.box(x+9.0,y+8.0,9.0,9.0,if on { d.accent } else { 0x596068 },1.0)
+        left += 16.0
+        d.bind_at(key,x+2.0,y+1.0,w-4.0,22.0,.Some(if on { 0.0 } else { 1.0 }))
+    }
+    d.print(left,y+12.0,w-25.0,label,10.5,d.ink,ui.FACE_BOLD,.Left)
+}

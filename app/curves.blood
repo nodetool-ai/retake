@@ -500,7 +500,7 @@ pub fn joined(xs: Vec<f32>, top: Vec<f32>, low: Vec<f32>, shades: Vec<f32>, most
                 let u = (xs[i] - xs[from]) / std.num.max(xs[next] - xs[from], 0.0001)
                 if (top[from] + (top[next] - top[from]) * u - top[i]).abs() > most { fits = false }
                 if (low[from] + (low[next] - low[from]) * u - low[i]).abs() > most { fits = false }
-                if (shades[from] + (shades[next] - shades[from]) * u - shades[i]).abs() > 0.2 { fits = false }
+                if !shades.is_empty() && (shades[from] + (shades[next] - shades[from]) * u - shades[i]).abs() > 0.2 { fits = false }
                 if !fits { break }
             }
             if !fits { break }
@@ -636,7 +636,7 @@ pub fn curve_row_range(blocks: Vec<Block>, lo: u64, hi: u64, param: Param, span:
                 ys.push(curve_y(scaled(param, value_at_cursor(mut cur, c, t))))
             }
             if join > 0.0 {
-                let kept = joined(xs, ys, ys, ys, join)
+                let kept = joined(xs, ys, ys, [], join)
                 xs = [xs[i] for i in kept]
                 ys = [ys[i] for i in kept]
             }

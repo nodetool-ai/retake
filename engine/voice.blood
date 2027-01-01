@@ -127,6 +127,7 @@ pub fn ControlCursor.sample(mut cur: ControlCursor, c: ControlLane, t_s: f64) ->
 @derive(std.Json)
 pub struct Trigger {
     pub sound: str,
+    pub settings: Vec<retake.song.Setting> = [],
     /// Seconds until the note is released. The tail may be longer.
     pub gate: f64,
     /// One frequency per note of a chord; empty for drums without a pitch.
@@ -149,6 +150,7 @@ pub struct Trigger {
     /// Optional hard cap on frames the caller will keep (`0` = uncapped).
     /// Instruments keep musical `gate` and release envelopes identical while capping
     /// buffer allocation and synthesis to `min(natural_frames, max_frames)`.
+    pub preview_phrase: bool = false,
     pub max_frames: u64 = 0,
 }
 

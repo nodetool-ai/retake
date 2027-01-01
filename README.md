@@ -29,7 +29,7 @@ irm https://nodetool-ai.github.io/retake/install.ps1 | iex        # Windows, in 
 | Linux, x86-64 or arm64 | Clang 19 or newer, a Vulkan driver, `wgpu-native`, desktop development packages. The script says what is missing and how to get it |
 | Windows 10 or 11, x86-64 (experimental: the window sometimes stops when a computer has no graphics card) | Git, Clang, Visual Studio Build Tools for x64 and the Windows SDK |
 
-The script ([macOS and Linux](docs/install.sh), [Windows](docs/install.ps1)) puts the source in `~/retake` and builds it there. It installs the [Blood](https://blood-lang.org) compiler 0.0.25 in `~/.blood` if you do not have it, and links the skill for your agent. Run it again to update.
+The script ([macOS and Linux](docs/install.sh), [Windows](docs/install.ps1)) puts the source in `~/retake` and builds it there. It installs the [Blood](https://blood-lang.org) compiler 0.0.29 in `~/.blood` if you do not have it, fetches dependencies (including `blood-sound`), and links the skill for your agent. Run it again to update.
 
 This is the first release: playback, mixer, lanes and marks. There is no account, server or built-in AI. We build and test it with Claude Code.
 
@@ -46,7 +46,7 @@ The installer and later song builds look there automatically. This leaves your s
 
 ### Build it by hand
 
-With Blood 0.0.25 on macOS (on Linux and Windows, use the script):
+With Blood 0.0.29 on macOS (on Linux and Windows, use the script):
 
 ```sh
 blood pkg fetch
@@ -112,9 +112,11 @@ The timeline starts with the entire song in view. **Song** beside **Sections** s
 
 ## Instruments
 
-Retake includes nine synth and drum engines with more than 80 presets, 17 CHIMERAX models and three Cremona bowed strings. All synthesize sound without plugins or recordings. The grand piano and four brass instruments use the [Blood port of the CHIMERAX models](physical/README.md) for both live MIDI and song rendering.
+Choose **+ Track → Synths** or **+ Track → Drum machines** to open an instrument in its own window. On an existing track, click the instrument name marked **↗**. Play the keys or pads, drag a control and click **Apply** to save. The [instrument windows guide](references/instrument-panels.md) covers all 30 panels, their controls and the hardware references.
 
-Hear all 29 instruments in [the listening room](https://nodetool.ai/retake/instruments.html), or choose a solo clip below. Retake rendered every performance. The previews add a little room reverb and use matched playback levels.
+Retake also includes 17 CHIMERAX models and three Cremona bowed strings. The grand piano and four brass instruments use the [Blood port of the CHIMERAX models](physical/README.md) for both live MIDI and song rendering.
+
+Hear 29 instruments in [the listening room](https://nodetool.ai/retake/instruments.html), or choose a solo clip below. Retake rendered every performance. The previews add a little room reverb and use matched playback levels.
 
 Choose **+ Track** to play an instrument. The [preset guide](references/preset-guide.md) pairs kicks, backbeats, hats, bass and synths for 12 genres. Eight [WT-1 sounds](references/preset-guide.md#wt-1-by-style) have individual tracks with suggested playing ranges. Click an instrument name below to read the source, or see the [instrument guide](references/instrument-guide.md) for presets and sound IDs.
 
@@ -185,6 +187,22 @@ At **50%** the sixteenths are straight. **60%** delays the second sixteenth of e
 
 Shuffle moves note and audio slice starts on all tracks. It preserves manual offsets and leaves the timing inside recorded audio intact. Pattern swing adds to the global delay up to a combined half-sixteenth. To match a recording with a variable groove, cut the hits individually and use their shifts for the remaining timing differences.
 
+## Change a track’s sound
+
+BL-303 is the FableSynth bass instrument with 22 presets. Its saved IDs still begin with `rt_bl1_` for compatibility. TB-303 is a separate instrument with seven presets.
+
+Click a track name to open the channel below the timeline. Choose **Instrument** to browse instrument families, then select a preset. **Preset** opens the current family directly. In the mixer, use the arrow beside the sound under the track name.
+
+During playback, Retake previews supported built-in presets on the track while **Saving…** is visible. With playback stopped, selecting a built-in preset plays a short note. On a single-sound track you can pick another preset while the first one saves. The track keeps its name and the preset appears in the channel. Use **Cmd+Z** on Mac or **Ctrl+Z** elsewhere to undo each change.
+
+On a track with several sounds, **Next sound** cycles through the voices you can replace. The top line shows which voice will change. Wait for the save to finish before changing another voice on that track. Audio clips and buses have no instrument selector.
+
+If the song opens for playback only, the picker keeps your choice. **Show folder** lets you review the instrument code. Choose **Trust folder and apply** only if you trust that code. Retake will remember your approval and retry the switch. **Cancel** leaves the sound and trust settings unchanged.
+
+## Metronome
+
+Click **Click** beside **Loop** or press **C** to toggle the metronome. The first beat of each bar has a higher, louder tick. Playback starts with the click off each time you open the app. During MIDI recording the same button controls the separate Recording click preference. The click stays out of exports.
+
 ## Loop playback
 
 Drag across the numbered bar ruler to set a loop. The orange band snaps to the visible grid. Drag either edge to resize it, or drag the middle to move it. Hold Shift to draw a new range over an existing loop. Hold Command while starting a drag to bypass snapping. Escape cancels a drag.
@@ -248,7 +266,7 @@ Replay works locally. New musical edits use your existing agent running `build/r
 
 ## Mix with effects
 
-Open **Mixer** in the transport, press `F3`, or choose **View → Mixer** on macOS. Use the same command to return to the timeline. Page through tracks with **‹** and **›**. The master stays on the right. Hold Shift for fine changes to a fader or knob. Double-click to return to the song default and release the hold.
+Choose **Tracks** or **Mixer** at the right end of the transport, press `F3`, or choose **View → Mixer** on macOS. Both views share the selected track. Click a name in the mixer to select its track. Double-click a track name in either view to show that track in the other view. Page through tracks with **‹** and **›**. The master stays on the right. Hold Shift for fine changes to a fader or knob. Double-click to return to the song default and release the hold.
 
 Each track and the master have eight insert slots. You can use up to four of each plugin.
 
@@ -292,7 +310,7 @@ The card of a mark shows how your agent understood it, and the scope of the chan
 
 ## See your marks
 
-Each of the 16 tracks has its own hue. Muted tracks and tracks excluded by solo dim. When the rows no longer fit, scroll vertically or use the arrows beside the visible track range near Mix. The channel strip stays below the tracks.
+A song can have up to 32 tracks, and each has its own hue. Muted tracks and tracks excluded by solo dim. When the rows no longer fit, scroll vertically or use the arrows beside the visible track range near Mix. The channel strip stays below the tracks.
 
 - A mark stays on its object as an orange box: on the notes, on the curve of a parameter, or on the clip. Its badge shows the state: number (waits), `...` (the agent works on it), `?`, `!` or a check mark (done).
 - The box moves with light while the agent works on it. Completed marks fade until you hover, focus or open them.
@@ -300,7 +318,7 @@ Each of the 16 tracks has its own hue. Muted tracks and tracks excluded by solo 
 
 ## Move, trim and edit clips
 
-- Drag the name bar of a clip to move it. It moves by whole bars. The pointer is a hand. Hold `Option` (or `Alt`) while dragging to copy the clip instead of moving it.
+- Drag a clip’s name bar up or down to move it to another track. Drag sideways to change its start by whole bars. Instrument clips use the destination track’s sounds. Audio clips move between audio tracks. The preview shows which parts of existing clips the drop will replace. Hold `Option` (or `Alt`) while dragging to copy the clip instead of moving it.
 - Drag the left or right edge of a clip to trim it. The pointer is a left-right arrow.
 - If you make a clip longer than its pattern, the pattern repeats.
 - A clip that you put on another clip cuts the part below it. `Cmd+Z` gives it back.
@@ -328,7 +346,7 @@ On macOS, the menu bar has these commands. On Linux and Windows, they are button
 - **Retake → Settings** (`Cmd+,`)
 - [**File → Export Song…**](#export-a-wav) (`Shift+Cmd+E`)
 - **Take:** hear an older take, go back, or make the older take current. A check mark shows the take that plays.
-- **View → Side Panel** (`Shift+Cmd+P`), when the window is too narrow to show the panel at all times
+- **View → Side Panel** (`Shift+Cmd+P`) opens or closes the side panel. In a wide window, **Panel** in the transport does the same. The panel opens by itself when the song has marks
 
 ## Add and delete tracks
 
@@ -401,7 +419,7 @@ Press `Cmd+Z` to take back the newest change.
 
 ## Trust
 
-A song folder contains code that runs on your computer. Retake builds only the example song and the songs you trust with `build/retake trust SONG`. An untrusted song with a finished render opens for playback only.
+A song folder contains code that runs on your computer. Retake builds only the example song and folders you explicitly trust in [the sound picker](#change-a-tracks-sound) or with `build/retake trust SONG`. An untrusted song with a finished render opens for playback only.
 
 ## Limits
 

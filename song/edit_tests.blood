@@ -399,3 +399,33 @@ test "clearing a controller restores its order and exact formatting without reve
     let song = parse_song("song.json",merged)?.song
     assert song.patterns[0].controllers[0].name == "pan" && song.patterns[0].controllers[1].name == "volume"
 }
+
+test "instrument parameter automation controllers apply, validate and undo cleanly" {
+    let source = song_text()
+    let cut = Controller {
+        name: "rt_tb303_acid_squelch.cutoff",
+        cc: .None,
+        points: [ControlPoint { beat: 0.0, value: 0.15 }, ControlPoint { beat: 4.0, value: 0.9 }],
+    }
+    let add = AutomationEdit {
+        pattern: "d", lane: "drums", beats: 4, cc: 0,
+        param: .Some("rt_tb303_acid_squelch.cutoff"),
+        before: .None, after: .Some(cut.clone()),
+    }
+    let next_text = apply_automation(source, add)?.text
+    let parsed_song = parse_song("song.json", next_text)?.song
+    assert validate_song(parsed_song).is_empty()
+    assert parsed_song.patterns[0].controllers.len() == 1
+    assert parsed_song.patterns[0].controllers[0].name == "rt_tb303_acid_squelch.cutoff"
+    assert parsed_song.patterns[0].controllers[0].cc.is_none()
+
+    // Removing via reverse edit restores the clean pattern.
+    let remove = AutomationEdit {
+        pattern: "d", lane: "drums", beats: 4, cc: 0,
+        param: .Some("rt_tb303_acid_squelch.cutoff"),
+        before: .Some(cut), after: .None,
+    }
+    let undone = apply_automation(next_text, remove)?.text
+    let restored = parse_song("song.json", undone)?.song
+    assert restored.patterns[0].controllers.is_empty()
+}

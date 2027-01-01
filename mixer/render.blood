@@ -1,6 +1,24 @@
 /// Offline "render the mix" on the same graph, and WAV output.
 namespace retake.mixer
 
+priv fn offline_mixer(c: Controls) -> Mixer {
+    let mask = 0u64
+    for lane in 0..MAX_LANES+1 {
+        let word = c.chains[lane].load(std.sync.Ordering.Acquire)
+        for k in 0..SLOTS {
+            if ((word >> (8*k)) & 255) >= 26 { mask = mask | (1u64 << lane) }
+        }
+        if setting(c,lane,.FxOn,0) > 0.5 { mask = mask | (1u64 << lane) }
+    }
+    let m = Mixer.prepared(LaneSet.empty(),mask)
+    let pipe = InsertPipe.new()
+    let publisher = InsertPublisher {}
+    publisher.publish(pipe,c)
+    m.install_inserts(pipe)
+    InsertPipe.close(move pipe)
+    move m
+}
+
 /// The mix of `lanes` with `state`: `frames + tail` stereo frames, limiter delay removed.
 pub fn render_mix(lanes: LaneSet, state: MixerState, lane_ids: [str], tempo: f32, tail: u64) -> Vec<f32> {
     let total = lanes.frames + tail
@@ -9,7 +27,7 @@ pub fn render_mix(lanes: LaneSet, state: MixerState, lane_ids: [str], tempo: f32
     controls.apply(state, lane_ids)
     controls.set_routing(lanes.buses.view_of(), lanes.routes.view_of())
     controls.set_tempo(tempo)
-    let mixer = Mixer.new(LaneSet.empty())
+    let mixer = offline_mixer(controls)
     controls.play()
     mixer.start_at(controls, 0)
     prime_borrowed(mut mixer, controls, total)
@@ -41,7 +59,7 @@ priv fn measure_mix_stream_inner(
     controls.apply(state, lane_ids)
     controls.set_routing(lanes.buses.view_of(), lanes.routes.view_of())
     controls.set_tempo(tempo)
-    let mixer = Mixer.new(LaneSet.empty())
+    let mixer = offline_mixer(controls)
     controls.play()
     mixer.start_at(controls, 0)
     prime_borrowed(mut mixer, controls, total)

@@ -22,7 +22,8 @@ Unknown keys are errors.
 | `tempo` | BPM, 40 to 240 |
 | `beats_per_bar` | 1 to 12 |
 | `sections[]` | `{name, bars}`. They follow each other from bar 1. Their sum is the song length |
-| `lanes[]` | `{id, name, sounds[]}`. `id` uses `a-z 0-9 _ -`. The first sound is the default |
+| `lanes[]` | `{id, name, sounds[], patches?}`. `id` uses `a-z 0-9 _ -`. The first sound is the default |
+| `lanes[].patches[]` | Optional [instrument window](instrument-panels.md) settings. Each `{sound, params[]}` applies to one declared sound on this lane. Each parameter is a unique `{name, value}` pair with a finite numeric value. Omitted controls use their factory values. |
 | `patterns[]` | `{name, lane, bars, swing?, notes[]}` |
 | `arrangement[]` | `{pattern, bar, times?}`. `bar` counts from 1. The pattern repeats `times` times. A trimmed clip is `{pattern, bar, skip?, bars}` |
 

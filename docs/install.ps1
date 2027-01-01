@@ -3,7 +3,7 @@
 #   irm https://nodetool-ai.github.io/retake/install.ps1 | iex
 #
 # It does four things and needs no administrator:
-#   1. Installs the Blood compiler for your user, only if version 0.0.25 is missing.
+#   1. Installs the Blood compiler for your user, only if version 0.0.29 is missing.
 #   2. Puts the source in ~\retake (set RETAKE_DIR for another folder).
 #   3. Builds two programs in ~\retake\build.
 #   4. Links the skill for your agent in ~\.agents\skills and ~\.claude\skills.
@@ -11,7 +11,7 @@
 param([switch]$Rebuild)
 & {
     $ErrorActionPreference = 'Stop'
-    $version = '0.0.25'
+    $version = '0.0.29'
     $repo = if ($env:RETAKE_REPO) { $env:RETAKE_REPO } else { 'https://github.com/nodetool-ai/retake.git' }
 
     function Run([string]$what, [scriptblock]$command) {

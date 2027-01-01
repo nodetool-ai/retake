@@ -1,0 +1,30 @@
+namespace retake.app
+
+/// A shared control surface for the Studio synth engines. Each patch supplies
+/// its native control order, units and ranges through the catalog adapter.
+fn panel_studio_synth(mut d:Instrument) {
+    d.width = 1000.0
+    d.height = 366.0
+    d.ink = 0xedeee9u32
+    d.accent = 0x83e2c5u32
+    let p = d.voices[d.selected]
+    let labels = retake.instruments.blood_sound.panel_labels(p.id)
+    let engine = retake.instruments.blood_sound.panel_engine(p.id)
+    d.metal_edges(0x1d2426,0x101516,9.0)
+    d.shade(10.0,5.0,980.0,60.0,0x343e41,0x242c2f)
+    d.print(31.0,34.0,230.0,"STUDIO",23.0,d.ink,ui.FACE_BOLD,.Left)
+    d.print(138.0,34.0,120.0,"S Y N T H S",12.0,d.accent,ui.FACE_SEMIBOLD,.Left)
+    d.print(500.0,34.0,390.0,p.label,19.0,d.ink,ui.FACE_MEDIUM)
+    d.print(969.0,34.0,268.0,engine,12.0,d.accent,ui.FACE_SEMIBOLD,.Right)
+    d.box(10.0,65.0,980.0,2.0,d.accent)
+    let width = 952.0f32/p.controls.len().to_f32()
+    for i in 0..p.controls.len() {
+        let c = p.controls[i]
+        let x = 24.0+(i.to_f32()+0.5)*width
+        if i > 0 { d.box(x-width*0.5,91.0,1.0,112.0,0x3c4749) }
+        d.knob(x,145.0,30.0,c.name,labels[i],.Black,13)
+        d.box(x-48.0,188.0,96.0,25.0,0x0d1516,3.0)
+        d.print(x,200.0,93.0,printed_value(d.family,c,d.value(c.name)),12.0,d.accent,ui.FACE_MONO)
+    }
+    d.piano(25.0,236.0,950.0,117.0,36,36)
+}

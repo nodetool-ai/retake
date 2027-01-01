@@ -6,11 +6,22 @@ namespace retake.song
 @derive(std.Json)
 pub struct ClipPlace { pub pattern: str, pub bar: u64, pub skip: u64, pub bars: u64 }
 
+/// A placement moved to another lane needs its own pattern. Resolve the
+/// source at edit time so pending note and controller edits travel with it.
+@derive(std.Json)
+pub struct ClipTransfer {
+    pub source:str, pub name:str, pub lane:str, pub bars:u64,
+}
+
 /// The person moved or trimmed clips: the lines `removed` make room for the lines `added`.
 @derive(std.Json)
 pub struct ClipEdit {
     pub removed: Vec<ClipPlace>,
     pub added: Vec<ClipPlace>,
+    @std.Json(omit_empty)
+    pub transfers: Vec<ClipTransfer> = [],
+    @std.Json(omit_empty)
+    pub undo_transfers: Option<bool> = .None,
     /// The exact text of `arrangement` to put back. An undo uses it.
     @std.Json(omit_empty)
     pub restore: Option<str> = .None,
@@ -104,6 +115,45 @@ priv fn read_clips(s: Song, text: str) -> Option<Vec<ClipPlace>> {
 /// The edit on a file that holds the removed lines. Only the text of `arrangement` changes.
 /// `old` is that text before the edit.
 pub fn apply_clips(text: str, e: ClipEdit) -> Applied fails { SongError } {
+    if e.transfers.is_empty() { return apply_places(text,e)? }
+    let source = decode_json<Song>("song.json",text)?
+    let updated = text.clone()
+    if e.undo_transfers != .Some(true) {
+        for tr in e.transfers {
+            let .Some(i) = source.pattern_index(tr.source) else { fail problem("song.json","patterns","the source pattern changed") }
+            let .Some(j) = source.lane_index(tr.lane) else { fail problem("song.json","lanes","the destination track changed") }
+            let lane = source.lanes[j]
+            if lane.is_bus() || lane.sounds.is_empty() || source.pattern_index(tr.name).is_some() || source.patterns[i].bars != tr.bars {
+                fail problem("song.json","patterns","cannot place this pattern on the destination track")
+            }
+            let pattern = pattern_copy(source.patterns[i])
+            pattern.name = tr.name.clone()
+            pattern.lane = tr.lane.clone()
+            for n in mut pattern.notes {
+                if n.audio.is_some() {
+                    if !lane.sounds.contains("rt_audio") { fail problem("song.json","patterns","audio clips need an audio track") }
+                    n.sound = .Some("rt_audio")
+                } else if n.sound is .Some(sound) && !lane.sounds.contains(sound) {
+                    n.sound = .None
+                }
+            }
+            updated = add_pattern_text(updated,pattern)?
+        }
+    }
+    let result = apply_places(updated,e)?
+    if e.undo_transfers == .Some(true) {
+        for tr in e.transfers {
+            if source.pattern_index(tr.name) is .Some(i) && source.patterns[i].lane == tr.lane {
+                result.text = remove_pattern_text(result.text,tr.name)?
+            }
+        }
+    }
+    let checked = decode_json<Song>("song.json",result.text)?
+    if !validate_song(checked).is_empty() { fail problem("song.json","patterns","the destination track cannot play this clip") }
+    result
+}
+
+priv fn apply_places(text: str, e: ClipEdit) -> Applied fails { SongError } {
     let song = decode_json<Song>("song.json", text)?
     let now = clips_of(song)
     let .Some(next) = rearrange(now, e) else { fail problem("song.json", "arrangement", "the clip changed meanwhile") }
@@ -151,6 +201,8 @@ priv fn loop_of(s: Song, pattern: str) -> u64 { if s.pattern_index(pattern) is .
 /// the tracks of the edit.
 pub fn merge_clips(working: str, after: str, e: ClipEdit) -> str fails { SongError } {
     try { return apply_clips(working, e)?.text } catch { _ => {} }
+    // Never merge placements without their matching destination patterns.
+    if !e.transfers.is_empty() { return apply_clips(working,e)?.text }
     let song = decode_json<Song>("song.json", working)?
     let own = decode_json<Song>("song.json", after)?
     let lanes: Set<str> = Set.new()

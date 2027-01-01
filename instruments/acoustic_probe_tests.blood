@@ -1,0 +1,60 @@
+/// Run with RETAKE_ACOUSTIC_PROBE set to an existing scratch directory and
+/// BLOOD_NO_VERDICT_CACHE=1 blood test --release --timeout 1200 instruments
+/// -k "probe acoustic parameters". The report lists each candidate alongside
+/// the actual response of the dry catalog engine. Never mutate the song here.
+namespace retake.instruments.blood_sound
+
+priv fn acoustic_trial(id:str,key:str,value:f32) -> Vec<f32> {
+    let tl = sounds.Timeline.new()
+    if key.starts_with("gesture.") {
+        gesture_event(mut tl,key,if key == "gesture.sostenuto" { 0.06 } else { 0.0 },0.0,value)
+    } else if !key.is_empty() { tl.ramp_key(0.0,key,value,0.0) }
+    tl.note(0.0,0.24,sounds.catalog_probe_midi(id),if key == "gesture.velocity" { value } else { 0.77 })
+    let spec = sounds.CatalogRenderSpec { rate:sounds.SampleRate.studio(),dry:true,seed:42,bpm:120.0 }
+    let buf = try { sounds.catalog_render(id,tl,0.41,spec)? } catch { _ => return [] }
+    buf.samples.clone()
+}
+
+fn audible_difference(a:[f32],b:[f32]) -> bool {
+    if a.len() != b.len() || a.is_empty() { return false }
+    let power = 0.0
+    let diff = 0.0
+    for i in 0..a.len() {
+        let v = a[i].to_f64()
+        let d = v-b[i].to_f64()
+        power += v*v
+        diff += d*d
+    }
+    power > 0.00001 && diff.is_finite() && diff > power*0.000001
+}
+
+priv fn scan_acoustic(dir:str,id:str) needs { std.sys.Fs } {
+    let rows = ""
+    let params = try { sounds.catalog_params_for(id,true)? } catch { _ => return }
+    let base = acoustic_trial(id,"",0.0)
+    rows.push("\nid ${id} ${params.len()} ${base.len()}")
+    for p in params {
+        let x = if p.to_norm(p.nominal).raw() > 0.5 { 0.08f32 } else { 0.92f32 }
+        let ok = audible_difference(base.view_of(),acoustic_trial(id,p.key,x).view_of())
+        rows.push("\n${ok} ${id} ${p.key} ${p.lo} ${p.nominal} ${p.hi} ${p.label}")
+    }
+    for k in ["gesture.velocity","gesture.speed","gesture.place","gesture.bright","gesture.pressure","gesture.pitch_bend","gesture.sustain","gesture.soft","gesture.sostenuto"] {
+        let ok = audible_difference(acoustic_trial(id,k,0.15).view_of(),acoustic_trial(id,k,1.0).view_of())
+        rows.push("\n${ok} ${id} ${k}")
+    }
+    try { retake.song.atomic_write_text("${dir}/${id}.txt",rows)? } catch { _ => { assert false } }
+}
+
+test "probe acoustic parameters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(dir) = std.sys.Env.var("RETAKE_ACOUSTIC_PROBE") else { return }
+        for id in ["solo_violin","french_horn","close_grand"] { scan_acoustic(dir,id) }
+        let ids:Vec<str> = []
+        for item in catalog_items() {
+            if item.family == "Studio Synths" || item.id.starts_with("section_") { continue }
+            if (item.id == "solo_violin" || item.id == "french_horn" || item.id == "close_grand") { continue }
+            ids.push(item.id.clone())
+        }
+        let _ = std.tasks.par_map(ids,{ id => scan_acoustic(dir,id); true })
+    }
+}

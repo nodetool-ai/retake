@@ -4,14 +4,14 @@
 #   curl -fsSL https://nodetool-ai.github.io/retake/install.sh | sh
 #
 # It does four things and needs no password:
-#   1. Installs the Blood compiler to ~/.blood, only if version 0.0.25 is missing.
+#   1. Installs the Blood compiler to ~/.blood, only if version 0.0.29 is missing.
 #   2. Puts the source in ~/retake (set RETAKE_DIR for another folder).
 #   3. Builds two programs in ~/retake/build.
 #   4. Links the skill for your agent in ~/.agents/skills and ~/.claude/skills.
 # Run it again to update.
 set -eu
 
-BLOOD_VERSION=0.0.25
+BLOOD_VERSION=0.0.29
 WGPU_VERSION=v29.0.1.1
 LINUX_PACKAGES="git curl unzip clang-19 lld-19 pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-inter fonts-dejavu-core zenity"
 REPO=${RETAKE_REPO:-https://github.com/nodetool-ai/retake.git}

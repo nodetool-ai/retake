@@ -1,20 +1,20 @@
 /// The order read by the audio thread is one acquire load. During a transition
-/// both outgoing and incoming processors can be present (20 distinct ids).
+/// both outgoing and incoming processors can be present (up to 57 distinct ids).
 namespace retake.mixer
 
-const MAX_PLUGIN_IDS: u64 = INSERT_PLUGINS * INSTANCES
+const MAX_PLUGIN_IDS: u64 = 25 + FX_COUNT
 
 fn has_instance(word: u64, inst: u64) -> bool {
     for k in 0..SLOTS {
         let code = (word >> (8*k)) & 255
-        if code != 0 && (code-1)%INSTANCES == inst { return true }
+        if code != 0 && code <= 24 && (code-1)%INSTANCES == inst { return true }
     }
     false
 }
 
 @derive(Copy)
 struct Order {
-    ids: [u8;20] = [0u8;20]
+    ids: [u8;57] = [0u8;57]
     len: u64 = 0
 }
 
@@ -34,8 +34,11 @@ fn Order.insert(mut o: Order, at: u64, id: u64) {
 }
 
 struct ChainDsp {
+    capture: ProcessorCapture = ProcessorCapture {}
+    legacy: Vec<StudioFx> = []
+    studio: Vec<StudioFx>
     banks: Vec<Inserts>
-    wet: [Ramp;20] = [Ramp.at(0.0);20]
+    wet: [Ramp;57] = [Ramp.at(0.0);57]
     order: Order = Order {}
     next: Order = Order {}
     gain: Ramp = Ramp.at(1.0)
@@ -43,10 +46,12 @@ struct ChainDsp {
     settle: u64 = 0
 }
 
-fn ChainDsp.new() -> ChainDsp {
+fn ChainDsp.new(prepare_fx: bool) -> ChainDsp {
     let banks: Vec<Inserts> = Vec.with_capacity(INSTANCES)
     for _ in 0..INSTANCES { banks.push(Inserts {}) }
-    ChainDsp { banks }
+    let studio: Vec<StudioFx> = []
+    if prepare_fx { studio.push(StudioFx.new()) }
+    ChainDsp { banks, studio }
 }
 
 fn Inserts.wake(mut b: Inserts, kind: Plugin) {
@@ -56,6 +61,7 @@ fn Inserts.wake(mut b: Inserts, kind: Plugin) {
         .Ott => b.ott = Ott {},
         .Finish => b.finish = Finishing {},
         .Sat => b.sat = Saturator {},
+        .Amp => b.amp = BassAmp {},
         _ => {},
     }
 }
@@ -66,6 +72,7 @@ fn ChainDsp.tune(mut d: ChainDsp, c: Controls, lane: u64, first: bool, count: u6
         let tap = lane*INSTANCES+inst
         d.banks[inst].begin(c.monitors[tap])
     }
+    d.capture.begin(c,lane,word)
     let wanted = Order {}
     let previous = 0u64
     let reorder = false
@@ -75,19 +82,30 @@ fn ChainDsp.tune(mut d: ChainDsp, c: Controls, lane: u64, first: bool, count: u6
         if code == 0 || code > MAX_PLUGIN_IDS { continue }
         let id = code-1
         if wanted.index(id) < wanted.len { continue }
-        let inst = id%INSTANCES
-        let kind = plugin_at(id/INSTANCES)
+        let inst = if id >= 25 { 0u64 } else { id%INSTANCES }
+        let kind = if id >= 25 { plugin_at(id-15) } else { plugin_at(id/INSTANCES) }
         let on = c.get(lane,kind.power(lane == MAX_LANES),inst) > 0.5
         // Bypassed windows still meter their dry signal.
-        if on || (kind == .Eq && d.banks[inst].fft) || ((kind == .Finish || kind == .Comp || kind == .Sat) && d.banks[inst].monitor) {
+        if on || (id >= 25 && d.capture.watching(id-25)) || (id < 25 && d.banks[inst].monitor) {
             wanted.insert(wanted.len,id)
         }
         if !on { continue }
         active = active | (1u64 << id)
         let wake = d.wet[id].cur == 0.0 && d.wet[id].target == 0.0
         if wake { d.banks[inst].wake(kind) }
-        if kind == .Finish { d.banks[inst].finish.tune(c,first || wake,lane,inst) }
+        if id >= 25 { d.studio[0].tune_insert(c,lane,id-25,first,wake) }
+        else if kind == .Fx {
+            if d.legacy.is_empty() {
+                d.studio[0].tune(c,lane,first || wake)
+                if wake && !first { d.studio[0].start_feed() }
+            } else {
+                d.legacy[0].tune(c,lane,first || wake)
+                if wake && !first { d.legacy[0].start_feed() }
+            }
+        }
+        else if kind == .Finish { d.banks[inst].finish.tune(c,first || wake,lane,inst) }
         else if kind == .Sat { d.banks[inst].sat.tune(c,first || wake,lane,inst) }
+        else if kind == .Amp { d.banks[inst].amp.tune(c,first || wake,lane,inst) }
         else { d.banks[inst].tune(c,lane,first || wake,count,inst,kind) }
         let old = d.order.index(id)
         if old < d.order.len && d.wet[id].cur > 0.0 {
@@ -143,7 +161,8 @@ fn Inserts.run(mut b: Inserts, kind: u64, l: f32, r: f32, keys: [f32], i: u64) -
             b.comp.step(l,r,keys[k],keys[k+1],keys[old],keys[old+1])
         },
         3 => b.finish.step(l,r),
-        _ => b.sat.step(l,r),
+        4 => b.sat.step(l,r),
+        _ => b.amp.step(l,r),
     }
 }
 
@@ -152,14 +171,21 @@ fn ChainDsp.step(mut d: ChainDsp, l: f32, r: f32, keys: [f32], i: u64, c: Contro
     let y = r
     for j in 0..d.order.len {
         let id = d.order.ids[j].to_u64()
-        let inst = id%INSTANCES
+        let inst = if id >= 25 { 0u64 } else { id%INSTANCES }
         let kind = id/INSTANCES
         let wet = d.wet[id].next()
-        let (a,b) = if wet > 0.0 { d.banks[inst].run(kind,x,y,keys,i) } else { (x,y) }
+        let (a,b) = if wet > 0.0 && id >= 25 { d.studio[0].step_insert(id-25,x,y,keys,i) }
+            else if wet > 0.0 && kind == Plugin.Fx.index() { if d.legacy.is_empty() { d.studio[0].step(x,y) } else { d.legacy[0].step(x,y) } }
+            else if wet > 0.0 { d.banks[inst].run(kind,x,y,keys,i) } else { (x,y) }
         let u = if wet == 1.0 { a } else { x+wet*(a-x) }
         let v = if wet == 1.0 { b } else { y+wet*(b-y) }
-        if d.banks[inst].monitor {
+        if id < 25 && d.banks[inst].monitor {
             d.banks[inst].measure(c.monitors[lane*INSTANCES+inst],kind,x,y,u,v,wet)
+        }
+        if id >= 25 && d.capture.watching(id-25) {
+            let mode = id-25
+            let cut = if wet > 0.0 && mode >= 15 && mode <= 18 { d.studio[0].cut_db } else { 0.0f32 }
+            d.capture.record(c.processor_taps[lane],mode,cut,x,y,u,v)
         }
         x = u
         y = v

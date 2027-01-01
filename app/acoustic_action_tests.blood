@@ -1,0 +1,66 @@
+namespace retake.app
+
+test "acoustic gesture edits one draft and techniques await Apply" {
+    let s = instrument_state("rt_bs_solo_violin")
+    update(mut s,.Surface { action:.Gesture { x:0.21,y:0.79,begin:true } })
+    update(mut s,.Surface { action:.Gesture { x:0.3,y:0.75 } })
+    update(mut s,.Surface { action:.Gesture { finish:true } })
+    assert s.panel.instrument is .Some(d) && d.dirty()
+    update(mut s,.Surface { action:.Undo })
+    assert s.panel.instrument is .Some(u) && !u.dirty()
+    update(mut s,.Surface { action:.Phrase })
+    assert s.audition is .Some(p) && p.preview_phrase && !audition_samples(p).is_empty()
+    update(mut s,.Surface { action:.Technique { index:3 } })
+    assert s.panel.instrument is .Some(v) && v.replaces() && v.voices[v.selected].id == "rt_bs_pizzicato_strings"
+    assert s.cur is .Some(t) && t.lane_sounds[0][0] == "rt_bs_solo_violin"
+}
+
+test "acoustic gesture records both full parameter keys during playback" {
+    let s = instrument_state("rt_bs_solo_violin")
+    if s.cur.take() is .Some(t) {
+        t.patterns = [PatternInfo { name:"bow",lane:"bass",bars:1,controllers:[] }]
+        t.clips = [[ClipView { start: 0.0, end: 2.0, pattern: "bow", bar: 1, bars: 1, skip: 0, loop_bars: 1 }], []]
+        s.cur = .Some(move t)
+    }
+    s.playing = true
+    s.pos = 0.1
+    update(mut s,.Surface { action:.Gesture { x:0.21,y:0.79,begin:true } })
+    s.pos = 0.2
+    update(mut s,.Surface { action:.Gesture { x:0.3,y:0.75 } })
+    update(mut s,.Surface { action:.Gesture { finish:true } })
+    assert s.auto_pending_saves.len() == 2
+    for save in s.auto_pending_saves { assert save.after is .Some(c) && c.points.len() == 2 }
+    let a = acoustic_layout("rt_bs_solo_violin")
+    for key in [a.x_key,a.y_key] {
+        let name = "rt_bs_solo_violin.${key}"
+        assert split_param_ctrl(name) is .Some(pair) && pair.1 == key
+        let found = false
+        for lane in s.auto_lanes { if lane.ctrl_name == name { found = true } }
+        assert found
+    }
+}
+
+test "acoustic MIDI feedback follows only the armed instrument" {
+    let s = instrument_state("rt_bs_close_grand")
+    s.armed = .Some(0)
+    s.performance_lane = .Some(0)
+    s.performance_bend = -0.5
+    for cc in [1u64,2,11,64,66,67,74] { s.performance_cc[cc] = 0.75 }
+    let _ = sync_instrument(mut s,0)
+    assert s.panel.instrument is .Some(d) && d.live_cc == s.performance_cc && d.live_bend == -0.5
+    s.armed = .Some(1)
+    let _ = sync_instrument(mut s,0)
+    assert s.panel.instrument is .Some(u) && u.live_cc[64] < 0.0 && u.live_bend == 0.0
+}
+
+test "acoustic instruments all have selectable track presets" {
+    let seen:Set<str> = Set.new()
+    for tpl in builtin_templates() {
+        for id in tpl.sounds { let _ = seen.insert(id.clone()) }
+    }
+    let missing:Vec<str> = []
+    for info in retake.instruments.builtin_sounds() {
+        if is_acoustic_panel(info.sound) && !seen.contains(info.sound) { missing.push(info.sound.clone()) }
+    }
+    assert missing == []
+}

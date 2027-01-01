@@ -101,18 +101,51 @@ fn has_load_band(band: str) -> bool {
     false
 }
 
-fn program(ns: str, concert: bool = false, loads_band: bool = false) -> str {
-    let renderer = if concert { "retake.physical" } else { "retake.engine" }
+/// Extracts only the `sounds` lock entry from the workspace `package.lock` so isolated
+/// song render workspaces depend on `blood-sound` without pulling desktop `ui` entries.
+pub fn sounds_lock(root_lock: str) -> str {
+    let lines = root_lock.split("\n")
+    let out: Vec<str> = []
+    let capturing = false
+    for line in lines {
+        if !capturing && line == "    LockedDep {" {
+            out = [line.clone()]
+            capturing = true
+        } else if capturing {
+            out.push(line.clone())
+            if line == "    }" {
+                let block = std.text.join(out, "\n")
+                if block.contains("name: \"sounds\"") {
+                    return "Lock {\n  deps: [\n${block}\n  ]\n}\n"
+                }
+                capturing = false
+                out = []
+            }
+        }
+    }
+    ""
+}
+
+fn program(ns: str, concert: bool = false, loads_band: bool = false, has_bs: bool = false) -> str {
+    let renderer = if concert && has_bs { "both" }
+        else if concert { "retake.physical" }
+        else if has_bs { "retake.instruments.blood_sound" }
+        else { "retake.engine" }
     let band_prep = if loads_band { "load_band(args[1])?" } else { "Band {}" }
     let band_render = if loads_band { "load_band(if args.len() >= 3 { args[2] } else { args[0] })?" } else { "Band {}" }
     let top = "namespace ${ns}\n\npub fn main() -> u8 {\n    provide { std.sys.Host, std.tasks.PoolTasks } {\n        let args = std.os.args()\n        try {\n"
-    let prep = "            if args.len() >= 5 && args[0] == \"--prepare\" {\n                let keys: Vec<u64> = []\n                for i in 5..args.len() { try { keys.push(std.num.parse_u64(args[i])?) } catch { _ => {} } }\n                let needed = retake.engine.prepare_needed_sounds(args[1], args[2], args[3], args[4], keys)\n                let kit = retake.instruments.WithBuiltins.for_sounds(${band_prep}, needed.view_of())\n                let _ = retake.engine.prepare_sound(kit, args[1], args[2], args[3], args[4], keys)?\n                return 0\n            }\n"
-    // Stateful concert patches, custom sample banks and imported audio have
-    // inputs outside the score and compiled source fingerprint.
-    let reuse = if concert || loads_band { "" } else {
-        ", if args.len() == 5 && !lane_sounds.contains(\"rt_audio\") { args[3] } else { \"\" }, if args.len() == 5 { args[4] } else { \"\" }"
+    let prep = "            if args.len() >= 5 && args[0] == \"--prepare\" {\n                let keys: Vec<u64> = []\n                for i in 5..args.len() { try { keys.push(std.num.parse_u64(args[i])?) } catch { _ => {} } }\n                let needed = retake.engine.prepare_needed_sounds(args[1], args[2], args[3], args[4], keys)\n                let kit = retake.instruments.WithBuiltins.for_sounds(${band_prep}, needed.view_of())\n                kit.tropical_bank = retake.instruments.tropical.load(needed.view_of())?\n                kit.neurofunk_bank = retake.instruments.neurofunk.load(needed.view_of())?\n                kit.study_bank = retake.instruments.collection.load(needed.view_of())?\n                let _ = retake.engine.prepare_sound(kit, args[1], args[2], args[3], args[4], keys)?\n                return 0\n            }\n"
+    // Stateful concert patches, blood-sound whole-lane renders, custom sample banks and
+    // imported audio have inputs outside the score and compiled source fingerprint.
+    let reuse = if concert || has_bs || loads_band { "" } else {
+        ", if args.len() == 5 && kit.tropical_bank.is_none() && kit.neurofunk_bank.is_none() && kit.study_bank.is_none() && !lane_sounds.contains(\"rt_audio\") { args[3] } else { \"\" }, if args.len() == 5 { args[4] } else { \"\" }"
     }
-    let call = "            if args.len() != 2 && args.len() != 3 && args.len() != 5 { return 2 }\n            let lane_sounds = retake.engine.song_lane_sounds(args[0])\n            let kit = retake.instruments.WithBuiltins.for_sounds(${band_render}, lane_sounds.view_of())\n            if lane_sounds.contains(\"rt_audio\") { kit.load_audio(args[0], if args.len() >= 3 { args[2] } else { args[0] })? }\n            let _ = ${renderer}.render_song(kit, args[0], args[1]${reuse})?\n"
+    let render_call = if renderer == "both" {
+        "            let (loaded, infos, hits) = retake.engine.begin_render(kit, args[0], args[1])?\n            retake.instruments.blood_sound.tag_whole_lane_hits(infos, mut hits)\n            let frames = loaded.song.length().frames() + retake.engine.TAIL_FRAMES\n            let bpm = loaded.song.tempo.to_f32()\n            let ids: Vec<str> = [l.id.clone() for l in loaded.song.lanes]\n            let done = std.tasks.par_map(ids, { id =>\n                let lane = retake.engine.render_lane_rings(kit, hits, id, frames, true)\n                retake.instruments.blood_sound.mix_lane_all(hits, id, mut lane, bpm)\n                lane\n            })\n            for i in 0..ids.len() {\n                let patches: Vec<u64> = []\n                for h in hits {\n                    if h.model != 0 && h.model != retake.instruments.blood_sound.WHOLE_LANE_MODEL && h.event.lane == ids[i] && !patches.contains(h.model) { patches.push(h.model) }\n                }\n                for patch in patches {\n                    let .Some(player) = retake.physical.Player.open(patch.to_i32()) else { fail retake.song.problem(args[0], ids[i], \"cannot open concert instrument\") }\n                    retake.physical.mix_player(mut player, patch, hits, ids[i], mut done[i])\n                }\n                if !patches.is_empty() { done[i].notes.sort_by { a, b => a.hit.cmp(b.hit) } }\n            }\n            let _ = retake.engine.save_lanes(loaded, infos, move hits, move done, args[0], args[1])?\n"
+    } else {
+        "            let _ = ${renderer}.render_song(kit, args[0], args[1]${reuse})?\n"
+    }
+    let call = "            if args.len() != 2 && args.len() != 3 && args.len() != 5 { return 2 }\n            let lane_sounds = retake.engine.song_lane_sounds(args[0])\n            let kit = retake.instruments.WithBuiltins.for_sounds(${band_render}, lane_sounds.view_of())\n            kit.tropical_bank = retake.instruments.tropical.load(lane_sounds.view_of())?\n            kit.neurofunk_bank = retake.instruments.neurofunk.load(lane_sounds.view_of())?\n            kit.study_bank = retake.instruments.collection.load(lane_sounds.view_of())?\n            if lane_sounds.contains(\"rt_audio\") { kit.load_audio(args[0], if args.len() >= 3 { args[2] } else { args[0] })? }\n${render_call}"
     let end = "            0\n        } catch { e => {\n            std.sys.Stdio.eprintln(e.message())\n            1\n        } }\n    }\n}\n"
     "${top}${prep}${call}${end}"
 }
@@ -120,12 +153,22 @@ fn program(ns: str, concert: bool = false, loads_band: bool = false) -> str {
 priv fn sources(root: str, song: str) -> Vec<Source> needs { std.sys.Fs } fails { Stop } {
     let out: Vec<Source> = []
     let concert = false
+    let has_bs = false
     for name in retake.engine.song_lane_sounds(song) {
-        if retake.engine.concert_patch(name) != 0 { concert = true; break }
+        if retake.engine.concert_patch(name) != 0 { concert = true }
+        if name.starts_with("rt_bs_") && !name.starts_with("rt_bs_drum_") && !name.starts_with("rt_bs_sfx_") { has_bs = true }
     }
     let member = if concert { "\"physical\", " } else { "" }
     let dep = if concert { ", Dep { name: \"retake.physical\" }" } else { "" }
-    out.push(Source { name: "workspace.blood", text: "Workspace { members: [\"song\", \"engine\", \"instruments\", ${member}\"s\"], toolchain: \"0.0.25\" }\n" })
+    let sounds_dep = ", Dep { name: \"sounds\", source: .Git { url: \"https://github.com/anomalyco/blood-sound.git\", branch: \"main\", path: \"pkg/sounds\" } }"
+    out.push(Source { name: "workspace.blood", text: "Workspace { members: [\"song\", \"engine\", \"instruments\", ${member}\"s\"], toolchain: \"0.0.29\" }\n" })
+    let lock_path = std.path.join(root, "package.lock")
+    if retake.song.file_exists(lock_path) {
+        let lock_subset = sounds_lock(read(lock_path)?)
+        if !lock_subset.is_empty() {
+            out.push(Source { name: "package.lock", text: lock_subset })
+        }
+    }
     for package in ["song", "engine", "instruments", "physical"] {
         if package == "physical" && !concert { continue }
         let folder = std.path.join(root, package)
@@ -141,9 +184,9 @@ priv fn sources(root: str, song: str) -> Vec<Source> needs { std.sys.Fs } fails 
     let loads_band = has_load_band(band_text)
     out.push(Source {
         name: "s/package.blood",
-        text: "Package {\n    name: \"${ns}\"\n    deps: [Dep { name: \"retake.song\" }, Dep { name: \"retake.engine\" }, Dep { name: \"retake.instruments\" }${dep}]\n}\n",
+        text: "Package {\n    name: \"${ns}\"\n    deps: [Dep { name: \"retake.song\" }, Dep { name: \"retake.engine\" }, Dep { name: \"retake.instruments\" }${sounds_dep}${dep}]\n}\n",
     })
-    out.push(Source { name: "s/main.blood", text: program(ns, concert, loads_band) })
+    out.push(Source { name: "s/main.blood", text: program(ns, concert, loads_band, has_bs) })
     for name in names(folder)? {
         if name == "package.blood" { fail stop("instruments/package.blood is not allowed") }
         out.push(Source { name: "s/instruments/${name}", text: read(std.path.join(folder, name))? })
@@ -215,7 +258,7 @@ priv fn run_blood(args: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Pr
                 std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? "", "Programs/Blood/bin/blood.exe")
             } else { std.path.join(user_home() ?? "", ".blood/bin/blood") }
             try { command(place, args, cwd, 300, env)? } catch {
-                e => { fail stop("cannot run `blood` (${e.kind}); install Blood 0.0.25, see SKILL.md") }
+                e => { fail stop("cannot run `blood` (${e.kind}); install Blood 0.0.29, see SKILL.md") }
             }
         }
     }
@@ -249,7 +292,7 @@ pub fn build_song(root: str, song: str) -> Built needs { std.sys.Fs, std.sys.Pro
     if retake.song.file_exists(program) && retake.song.file_exists(mark) && read(mark)? == fingerprint {
         return Built { program, fingerprint, fresh: false }
     }
-    for part in ["song", "engine", "instruments", "physical", "s", "fingerprint"] {
+    for part in ["song", "engine", "instruments", "physical", "s", "fingerprint", "package.lock"] {
         try { std.sys.Fs.remove_tree(std.path.join(work, part))? } catch {
             e => { fail stop("cannot clear the build folder (${e.kind})") }
         }

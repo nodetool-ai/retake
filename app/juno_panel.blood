@@ -1,0 +1,76 @@
+namespace retake.app
+
+/// JUNO-60. The blue program bank sits to the right of the chorus. Its
+/// display and keys follow the actual Retake patch bank.
+fn panel_juno(mut d:Instrument) {
+    d.cheeks(1230.0,480.0,24.0,0x1e2022)
+    d.shade(28.0,4.0,1174.0,258.0,0x333538,0x212327)
+    let paper = 0xf3edceu32
+    let orange = 0xffae3bu32
+    let red = 0xc84434u32
+    let blue = 0x286aadu32
+    let metal = 0x222326u32
+    d.ink = paper
+    d.accent = orange
+    d.vent(65.0,9.0,1099.0,19.0,4.6)
+    d.brand(54.0,55.0,25.0,paper)
+    d.print(1178.0,52.0,363.0,"JUNO-X",44.0,paper,ui.FACE_BOLD,.Right)
+    for x in [40.0f32,1190.0] { for y in [33.0f32,244.0] { d.screw(x,y) } }
+    let edges = [28.0f32,94.0,171.0,246.0,535.0,579.0,762.0,832.0,951.0,1071.0,1202.0]
+    let caps = ["VOLUME","KEY TRANS","LFO","DCO","HPF","VCF","VCA","ENV","CHORUS","MEMORY"]
+    for i in 0..caps.len() {
+        let x = edges[i]
+        let tint = if i == 0 { paper } else if i == 1 || i == 9 { blue } else { red }
+        d.strip(x,80.0,edges[i+1]-x-1.0,caps[i],tint,if i == 0 { metal } else { paper })
+        d.box(x,99.0,0.9,122.0,paper,0.0,0.60)
+    }
+    d.fader(61.0,138.0,63.0,"output_gain","LEVEL")
+    d.octaves(132.0,162.0,30.0,0xffd350)
+    for i in 0..5u64 { d.lamp(110.0+11.0*i.to_f32(),192.0,i.to_i64() == d.octave+2,2.4) }
+    d.slides(190.0,138.0,36.0,63.0,"lfo_rate lfo_delay","RATE|DELAY")
+    d.slides(264.0,138.0,30.0,63.0,"dco_lfo dco_pwm","LFO|PWM")
+    d.legend(355.0,119.0,"RANGE",9.5)
+    d.selector(311.0,131.0,"dco_range",["16′","8′","4′"],31.0,paper)
+    d.legend(355.0,171.0,"PWM MODE",9.5)
+    d.selector(311.0,183.0,"dco_pwm_mode",["LFO","MAN","ENV"],31.0,paper)
+    d.switch_at(432.0,135.0,"dco_pulse","PULSE",paper,27.0,18.0)
+    d.switch_at(432.0,187.0,"dco_saw","SAW",paper,27.0,18.0)
+    d.slides(476.0,138.0,38.0,63.0,"dco_sub dco_noise","SUB|NOISE")
+    d.fader(557.0,138.0,63.0,"hpf_mode","FREQ")
+    d.slides(597.0,138.0,29.0,63.0,"vcf_freq vcf_res","FREQ|RES")
+    d.switch_at(656.0,167.0,"vcf_env_pol","INV",0xd16b4b,21.0,19.0)
+    d.slides(686.0,138.0,29.0,63.0,"vcf_env vcf_lfo vcf_kybd","ENV|LFO|KYBD")
+    d.switch_at(780.0,167.0,"vca_mode","GATE",paper,20.0,19.0)
+    d.fader(813.0,138.0,63.0,"vca_level","LEVEL")
+    d.slides(849.0,138.0,28.5,63.0,"env_a env_d env_s env_r","A|D|S|R")
+    for i in 0..4u64 {
+        let on = d.value("chorus_mode").to_u64() == i
+        let a = 957.0+i.to_f32()*28.0
+        d.lamp(a+12.0,143.0,on,3.0)
+        d.cap(a,156.0,24.0,25.0,[paper,0xffdc50u32,orange,0xff9a32u32][i],on)
+        d.legend(a+12.0,198.0,["OFF","I","II","I+II"][i],9.5)
+        d.bind_at("chorus_mode",a-1.5,147.0,27.0,39.0,.Some(i.to_f64()))
+    }
+    d.timer(1084.0,119.0,42.0,25.0,if d.selected < 9 { "0${d.selected+1}" } else { "${d.selected+1}" })
+    d.cap(1139.0,120.0,49.0,23.0,0xffd350,d.browser)
+    d.print(1163.5,131.5,49.0,"BANK",9.5,metal)
+    d.spot(1133.0,113.0,61.0,37.0,"Preset bank",.Browser)
+    d.memories(1082.0,180.0,28.5,22.0,paper,metal,4)
+    d.box(28.0,221.0,1174.0,4.0,red)
+    d.box(28.0,225.0,1174.0,2.0,blue)
+    d.print(1177.0,244.0,330.0,"PROGRAMMABLE POLYPHONIC SYNTHESIZER",12.5,paper,ui.FACE_BOLD,.Right)
+    d.box(28.0,263.0,1174.0,5.0,0x101112)
+    d.piano(175.0,271.0,1025.0,201.0,36,36)
+    d.dials(69.0,329.0,62.0,16.0,"portamento analog_age","PORTA|AGE")
+    d.cap(49.0,376.0,36.0,19.0,0x343536,!d.listen)
+    d.lamp(67.0,367.0,d.listen,2.6)
+    d.legend(67.0,406.0,"POWER",9.0)
+    d.spot(44.0,362.0,46.0,39.0,"Toggle audition",.Monitor)
+    d.cap(111.0,376.0,36.0,19.0,paper,d.pressed != 128)
+    d.legend(129.0,406.0,"TRIGGER",9.0)
+    d.spot(106.0,368.0,46.0,33.0,"Manual trigger",.Audition { midi:default_key(d) })
+    d.box(47.0,427.0,23.0,1.0,paper)
+    d.box(127.0,427.0,23.0,1.0,paper)
+    d.legend(98.5,427.0,"BENDER",9.0)
+    d.bender(47.0,451.0,103.0,22.0)
+}

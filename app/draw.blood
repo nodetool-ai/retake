@@ -196,15 +196,18 @@ pub fn hidden(s: State, lane: u64, master: bool) -> (bool, bool, str) {
 }
 
 /// A name that opens a strip: a clear button with the full label, under the visible text and marks.
-pub fn opener(mut v: ui.View<Msg>, key: str, name: str, extra: str, note: str, w: f32, held: bool, suggested: bool, p: Palette, move m: Msg, row: Option<u64> = .None, rows: u64 = 0) {
-    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 24.0 } }) { mut v =>
+pub fn opener(mut v: ui.View<Msg>, key: str, name: str, extra: str, note: str, w: f32, held: bool, suggested: bool, p: Palette, move m: Msg, row: Option<u64> = .None, rows: u64 = 0, instrument:bool = false) {
+    let subtitle = row.is_some() && !extra.is_empty()
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: if subtitle { 28.0 } else { 24.0 } } }) { mut v =>
         let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.fill), color: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8), radius: 4.0, focus_for: v.scope_id().child("hit") })
         v.button_box("hit", if note.is_empty() { name.clone() } else { "${name}, ${note}" }, .Fill, .Fill, hit, m)
         // A lane name also takes Shift + press, and Up and Down between lanes.
         if row is .Some(lane) {
             v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                 match e.kind {
-                    .Down { button: _, clicks: _ } => .Send(Msg.ClickLane { lane, shift: e.mods.shift }),
+                    .Down { button: _, clicks } => if clicks >= 2 && !e.mods.shift {
+                        .Send(Msg.ShowStrip { lane })
+                    } else { .Send(Msg.ClickLane { lane, shift: e.mods.shift }) },
                     .Wheel { dx: _, dy, precise } => .Send(Msg.ScrollLanes { dy, precise }),
                     .Key { key: k, repeat: _ } => match k {
                         .Up => .Send(Msg.FocusLane { lane: if lane == 0 { 0u64 } else { lane - 1 } }),
@@ -217,9 +220,30 @@ pub fn opener(mut v: ui.View<Msg>, key: str, name: str, extra: str, note: str, w
         }
         v.row("look", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
             v.decorative()
+            if subtitle {
+                v.col("labels", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.row("t", ui.Box { w: .Fill, h: .Fixed { pt: 15.0 }, gap: 4.0, align: .Center }) { mut v =>
+                        v.text_box("name", name, .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.text) }))
+                        state_marks(mut v, held, suggested, p)
+                    }
+                    v.row("instrument", ui.Box { w: .Fill, h: .Fixed { pt: 13.0 } }) { mut v =>
+                        let ink = if instrument { p.accent } else { p.muted }
+                        v.text_box("sound", extra.clone(), .Fill, .Fill, text_st(mut v, 10.5, ink))
+                        if instrument { v.text_box("arrow", "↗", .Fixed { pt: 11.0 }, .Fill, text_st(mut v, 10.5, ink)) }
+                    }
+                }
+                return
+            }
             v.text("t", name, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) }))
             if !extra.is_empty() { v.text("x", extra, text_st(mut v, 13.0, p.muted)) }
             state_marks(mut v, held, suggested, p)
+        }
+        if instrument && row is .Some(lane) {
+            v.col("device",ui.Box { w:.Fill,h:.Fill,pad:ui.Insets { left:0.0,top:15.0,right:0.0,bottom:0.0 } }) { mut v =>
+                let button = v.style(ui.Style { bg:.Some(ui.Color.clear()),hover_bg:.Some(ui.Color.scale_alpha(p.accent,0.12)),
+                    color:.Some(ui.Color.clear()),pad:ui.Insets.zero(),font:ui.Font.sized(0.0,0u8),radius:3.0,focus_for:v.scope_id().child("open") })
+                v.button_box("open","Open ${extra}",.Fill,.Fill,button,Msg.OpenInstrument { lane })
+            }
         }
     }
 }
@@ -248,22 +272,43 @@ priv fn mixer_row(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, lane: 
     let look = v.style(ui.Style { bg: .Some(if open { p.fill } else { p.panel }), pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } })
     v.row_ix(lane, ui.Box { h: .Fixed { pt: lay.row_h - 1.0 }, gap: 2.0, align: .Center, style: look }) { mut v =>
         v.rect("bar", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: fill_st(mut v, lane_hue(ink, lane)) })
-        v.text_box("number", "${lane + 1}", .Fixed { pt: 16.0 }, .Hug, v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(10.0, 0u8) }, color: .Some(p.muted), text_align: .Some(ui.TextAlign.Center) }))
+        let curves = auto_lane_total(s, lane)
+        v.col("index", ui.Box { w: .Fixed { pt: 16.0 }, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text_box("number", "${lane + 1}", .Fixed { pt: 16.0 }, .Hug, v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(10.0, 0u8) }, color: .Some(p.muted), text_align: .Some(ui.TextAlign.Center) }))
+            // The number of automation rows. A filled key keeps them open.
+            if curves > 0 {
+                let pinned = s.auto_open.contains(lane_id(s, lane))
+                let st = v.style(ui.Style {
+                    font: ui.Font { tabular_digits: true, ..ui.Font.sized(10.0, ui.FACE_MEDIUM) }
+                    color: .Some(if pinned { p.text } else { p.muted })
+                    bg: .Some(if pinned { p.track } else { ui.Color.clear() }), hover_bg: .Some(p.track)
+                    text_align: .Some(ui.TextAlign.Center), radius: 4.0, pad: ui.Insets.zero()
+                    focus_for: v.scope_id().child("curves")
+                })
+                v.button_box("curves", "${if auto_lane_count(s, lane) > 0 { "▾" } else { "▸" }}${curves}", .Fixed { pt: 16.0 }, .Fixed { pt: 14.0 }, st, Msg.PinAutomation { lane })
+                v.describe(0u8, if pinned { "Let automation follow the selection" } else { "Keep automation open" })
+            }
+        }
         let (held, suggested, note) = hidden(s, lane, false)
         let name = lane_name(s, lane)
         let is_armed = s.armed == .Some(lane)
-        let show_sound = is_armed && lay.row_h >= 54.0 && !chosen_sound(s, lane).is_empty()
+        let sound = displayed_sound(s, lane)
+        let label = instrument_label(s, lane, sound)
+        let preset = if s.cur is .Some(t) { current_preset(t,sound) } else { "" }
+        let detail = if sound.is_empty() || label.is_empty() { note.clone() }
+            else if note.is_empty() { "${label} · ${preset} · ${sound}" } else { "${label} · ${preset} · ${sound} · ${note}" }
+        let show_sound = is_armed && lay.row_h >= 54.0 && !sound.is_empty()
         v.stack("name", ui.Box { w: .Fixed { pt: NAME_W }, h: .Fixed { pt: if show_sound { 52.0 } else { 32.0 } } }) { mut v =>
-            // 4 pt above the name balance the meter below it, so the name is level with the keys.
-            let level = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } })
+            // Keep the meter inside even the smallest 32 pt track.
+            let level = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: if label.is_empty() { 4.0 } else { 0.0 }, right: 0.0, bottom: 0.0 } })
             v.col("body", ui.Box { w: .Fixed { pt: NAME_W }, gap: 2.0, style: level }) { mut v =>
-                opener(mut v, "n", name, "", note, NAME_W, held, suggested, ink, Msg.OpenLane { lane }, .Some(lane), lane_count(s))
+                opener(mut v, "n", name, sound_caption(s,lane,sound), detail, NAME_W, held, suggested, ink, Msg.OpenLane { lane }, .Some(lane), lane_count(s),can_open_instrument(s,lane))
                 // No track: a silent lane shows no meter.
                 v.row("meter", ui.Box { w: .Fixed { pt: NAME_W }, h: .Fixed { pt: 2.0 }, style: fill_st(mut v, lane_hue(p, lane)) }) { mut v =>
                     let _ = v.live_box((1 + lane).to_u32())
                 }
                 if show_sound {
-                    let snd = chosen_sound(s, lane)
+                    let snd = sound_display(sound)
                     let st = v.style(ui.Style {
                         font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
                         color: .Some(p.muted)
@@ -278,12 +323,12 @@ priv fn mixer_row(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, lane: 
                 }
             }
             // Hover says which control the dot means. An overlay, so nothing moves.
-            if !note.is_empty() && v.is_hovered(lane_button_id(lane)) {
+            if !detail.is_empty() && v.is_hovered(lane_button_id(lane)) {
                 let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: 0.0 } })
                 v.col("tip", ui.Box { w: .Fixed { pt: NAME_W }, style: layer }) { mut v =>
                     v.decorative()
                     let st = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(p.text), bg: .Some(p.panel) })
-                    v.text_box("t", note.clone(), .Fixed { pt: 320.0 }, .Hug, st)
+                    v.text_box("t", detail.clone(), .Fixed { pt: 320.0 }, .Hug, st)
                 }
             }
         }
@@ -291,11 +336,11 @@ priv fn mixer_row(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, lane: 
         if s.cur is .Some(view) && bus_lane(view, lane) {
             let badge = v.style(ui.Style {
                 font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD),
-                color: .Some(p.bg),
+                color: .Some(p.muted),
                 bg: .Some(lane_hue(ink, lane)),
                 radius: 4.0,
                 text_align: .Some(ui.TextAlign.Center),
-                pad: ui.Insets { left: 3.0, top: 2.0, right: 3.0, bottom: 2.0 },
+                pad: ui.Insets { left: 1.0, top: 2.0, right: 1.0, bottom: 2.0 },
             })
             v.text_box("bus", "BUS", .Fixed { pt: 24.0 }, .Hug, badge)
         } else if s.cur is .Some(view) && audio_lane(view, lane) {
@@ -465,14 +510,41 @@ pub fn slider_cell(mut v: ui.View<Msg>, s: State, p: Palette, lane: u64, control
 pub fn channel(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
     let .Some(lane) = strip_lane(s) else { return }
     let wide = strip_width(lay, s.drawer)
-    let cell = std.f32.min(196.0, std.f32.floor((wide - 32.0 - 104.0 - 64.0) / 5.0))
+    let who = std.f32.clamp(wide - 720.0, 136.0, 224.0)
+    let cell = std.f32.min(196.0, std.f32.floor((wide - 32.0 - who - 64.0) / 5.0))
     let inset = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 0.0 } })
     v.col("channel", ui.Box { w: .Fill, h: .Fixed { pt: 112.0 } }) { mut v =>
         v.row_ix(lane, ui.Box { h: .Fixed { pt: 111.0 }, style: inset }) { mut v =>
-            v.col("who_col", ui.Box { w: .Fixed { pt: 104.0 }, h: .Fill, gap: 6.0 }) { mut v =>
-                v.row("who", ui.Box { w: .Fixed { pt: 104.0 }, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.col("who_col", ui.Box { w: .Fixed { pt: who }, h: .Fill, gap: 1.0 }) { mut v =>
+                v.row("who", ui.Box { w: .Fixed { pt: who - 12.0 }, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
                     v.rect("hue", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 16.0 }, style: fill_st(mut v, lane_hue(p, lane)) })
-                    v.text("n", lane_name(s, lane), text_st(mut v, 13.0, p.text))
+                    v.text_box("n",lane_name(s,lane),.Fill,.Hug,text_st(mut v,13.0,p.text))
+                    if s.cur is .Some(t) && voice_preview(s,t,lane).is_some() {
+                        v.text("saving","Saving…",text_st(mut v,11.0,p.muted))
+                    } else if has_instrument(s,lane) { text_button(mut v,"open","Open ↗",49.0,p.accent,p,Msg.OpenInstrument { lane }) }
+                }
+                if s.cur is .Some(t) && !bus_lane(t,lane) && !audio_lane(t,lane) {
+                    let sound = displayed_sound(s,lane)
+                    let family = if sound.is_empty() { "Choose instrument" } else { voice_family(sound) }
+                    let preset = current_preset(t,sound)
+                    for (key,caption,value,first) in [("instrument","Instrument",family,true),("preset","Preset",preset,false)] {
+                        let width = who - 12.0
+                        v.stack(key,ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 24.0 } }) { mut v =>
+                            let st = v.style(ui.Style { font: ui.Font.sized(0.0,0u8),color: .Some(ui.Color.clear()),
+                                radius: 5.0,bg: .Some(p.fill),hover_bg: .Some(p.line),pad: ui.Insets.zero(),
+                                focus_for: v.scope_id().child("hit") })
+                            v.button_box("hit","${caption} · ${value}",.Fill,.Fill,st,Msg.VoicePicker { lane,instruments: first })
+                            v.row("face",ui.Box { w: .Fill,h: .Fill,align: .Center,gap: 4.0 }) { mut v =>
+                                v.decorative()
+                                v.spacer("left",.Fixed { pt: 3.0 },.Hug)
+                                if width >= 176.0 {
+                                    v.text_box("caption",caption,.Fixed { pt: 62.0 },.Hug,text_st(mut v,10.5,p.muted))
+                                }
+                                v.text_box("value",value,.Fill,.Hug,v.style(ui.Style { font: ui.Font.sized(12.0,ui.FACE_MEDIUM),color: .Some(p.accent) }))
+                                v.text_box("arrow","▾",.Fixed { pt: 14.0 },.Hug,text_st(mut v,12.0,p.muted))
+                            }
+                        }
+                    }
                 }
                 if lane_count(s) > 1 {
                     let del_st = v.style(ui.Style {
@@ -635,17 +707,24 @@ pub fn upper(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
             timeline_with_shown(mut v, s, p, lay, gaps, shown)
         }
         for lane in lay.first_lane..lay.after_lane {
-            if !s.open[lane] { continue }
+            let auto_n = auto_lane_count(s, lane)
+            if !s.open[lane] && auto_n == 0 { continue }
             let top = lane_top(lay, gaps, lane) + lay.row_h
             let at = v.style(ui.Style { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } })
             v.col_ix(lane, ui.Box { w: .Fixed { pt: lay.main_w }, style: at }) { mut v =>
-                let rows = curve_rows(s, lane)
+                let rows = if s.open[lane] { curve_rows(s, lane) } else { 0u64 }
                 let wide = strip_width(lay, s.drawer)
-                v.col("strip", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: rows.to_f32() * 44.0 } }) { mut v =>
-                    if lane < shown.len() {
-                        curve_list(mut v, s, lane_palette(s, p, lane), lay, lane, rows, wide, shown[lane])
-                    } else {
-                        curve_list(mut v, s, lane_palette(s, p, lane), lay, lane, rows, wide, .None)
+                let total_h = rows.to_f32() * 44.0 + auto_n.to_f32() * AUTO_LANE_H
+                v.col("strip", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: total_h } }) { mut v =>
+                    if rows > 0 {
+                        if lane < shown.len() {
+                            curve_list(mut v, s, lane_palette(s, p, lane), lay, lane, rows, wide, shown[lane])
+                        } else {
+                            curve_list(mut v, s, lane_palette(s, p, lane), lay, lane, rows, wide, .None)
+                        }
+                    }
+                    if auto_n > 0 && s.cur is .Some(tv) {
+                        auto_lanes_view(mut v, s, lane_palette(s, p, lane), lay, tv, lane, wide)
                     }
                 }
             }

@@ -154,8 +154,10 @@ priv fn Player.slot(s: Player, key: i32) -> u64 {
 
 priv fn Player.strike(mut s: Player, key: i32, velocity: f64) {
     let i = s.slot(key)
+    let held_hz = 0.0
     if s.solo {
         for j in 0..s.notes.len() {
+            if s.notes[j].down { held_hz = s.notes[j].hz }
             if s.notes[j].key < 0 || i == j { continue }
             s.notes[j].down = false
             s.notes[j].caught = false
@@ -169,7 +171,7 @@ priv fn Player.strike(mut s: Player, key: i32, velocity: f64) {
     let seed = retake.instruments.mix_seed(key.to_u64()+1,1)
     s.notes[i] = Note { key, down: true, hz }
     if s.model is .Synth {
-        s.synth.start(i,hz,velocity,key.to_u64()+1)
+        s.synth.start(i,hz,velocity,key.to_u64()+1,held_hz)
         return
     }
     if s.model is .Keys {

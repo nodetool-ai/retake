@@ -1,0 +1,67 @@
+namespace retake.mixer
+
+fn many_ids(n: u64) -> Vec<str> { ["p${i}" for i in 0..n] }
+
+/// Silence everywhere but in the last lane.
+fn last_of(n: u64, samples: Vec<f32>) -> LaneSet {
+    let lanes: Vec<Vec<f32>> = []
+    for i in 0..n { lanes.push(if i+1 == n { samples.clone() } else { Vec.filled(samples.len(),0.0f32) }) }
+    LaneSet { frames: samples.len()/2, lanes, kicks: [], trim_db: 0.0 }
+}
+
+test "lane arrays have room for every lane and the master" {
+    let m = Mixer.prepared(LaneSet.empty(),0)
+    assert m.strips.len() == MAX_LANES && m.live_fade.len() == MAX_LANES
+    assert m.live_from_base.len() == MAX_LANES && m.live_pending_clear.len() == MAX_LANES
+    let p = InsertPublisher {}
+    assert p.legacy.len() == MAX_LANES+1 && p.plate_seed.len() == MAX_LANES+1
+    assert p.chamber_seed.len() == MAX_LANES+1 && p.decay.len() == (MAX_LANES+1)*4
+    assert MAX_LANES < 64
+}
+
+test "the seventeenth and the last lane sound and obey mute, solo and level like the first" {
+    let dry = noise(4096,0.2,11)
+    let first = render_mix(one_lane(dry.clone()),default_state(lane_ids().view_of()),lane_ids().view_of(),120.0,0)
+    assert first == dry
+    for n in [17u64,MAX_LANES] {
+        let ids = many_ids(n)
+        let last = ids[n-1].clone()
+        let set = last_of(n,dry)
+        let s = default_state(ids.view_of())
+        assert render_mix(set,s,ids.view_of(),120.0,0) == first
+        s.set_by_hand(last,.Level,-12.0)
+        let quiet = render_mix(set,s,ids.view_of(),120.0,0)
+        assert (quiet[4000]-dry[4000]*db_to_gain(-12.0)).abs() < 0.0001
+        s.set_by_hand(last,.Level,0.0)
+        s.set_by_hand(last,.Mute,1.0)
+        for v in render_mix(set,s,ids.view_of(),120.0,0) { assert v == 0.0 }
+        s.set_by_hand(last,.Mute,0.0)
+        s.set_by_hand(ids[0],.Solo,1.0)
+        for v in render_mix(set,s,ids.view_of(),120.0,0) { assert v == 0.0 }
+        s.set_by_hand(last,.Solo,1.0)
+        assert render_mix(set,s,ids.view_of(),120.0,0) == first
+    }
+}
+
+test "the last lane can key a compressor" {
+    let ids = many_ids(MAX_LANES)
+    let set = last_of(MAX_LANES,sine(16384,220.0,0.9))
+    set.lanes[0] = sine(16384,440.0,0.25)
+    let s = default_state(ids.view_of())
+    s.set_by_hand(ids[MAX_LANES-1],.Mute,1.0)
+    for (c,v) in [(Control.CompOn,1.0f32),(.Threshold,-30.0),(.Ratio,10.0),(.Attack,0.5),(.Key,MAX_LANES.to_f32())] { s.set_by_hand(ids[0],c,v) }
+    assert s.value(ids[0],.Key) == MAX_LANES.to_f32()
+    let out = render_mix(set,s,ids.view_of(),120.0,0)
+    let peak: f32 = 0.0
+    for i in 8192..16384u64 { peak = std.f32.max(peak,out[i*2].abs()) }
+    assert peak < 0.08
+}
+
+test "no two lanes start on the same place of the stage" {
+    let s = default_state([])
+    for i in 0..MAX_LANES { for j in 0..i {
+        let a = s.seat("x",i)
+        let b = s.seat("x",j)
+        assert a.x != b.x || a.depth != b.depth
+    } }
+}

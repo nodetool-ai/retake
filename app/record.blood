@@ -57,16 +57,45 @@ pub fn chosen_sound(s: State, lane: u64) -> str {
     let .Some(t) = s.cur else { return "" }
     if lane >= t.lane_ids.len() { return "" }
     let id = t.lane_ids[lane]
-    let sounds: Vec<str> = if lane < t.lane_sounds.len() { t.lane_sounds[lane].clone() } else { [] }
+    let declared = lane < t.lane_sounds.len() && !t.lane_sounds[lane].is_empty()
     if s.armed_sound.lookup(id) is .Some(picked) {
-        if sounds.is_empty() || sounds.contains(picked) { return picked }
+        if !declared || t.lane_sounds[lane].contains(picked) { return picked }
+    }
+    // A note edit can change the first block while the previous sound is
+    // still assigned. Keep its active editor on the sound being edited.
+    if declared && draft_source(s,id) is .Some(picked) && t.lane_sounds[lane].contains(picked) {
+        return picked
     }
     if lane < t.blocks.len() && !t.blocks[lane].is_empty() {
         let first = t.blocks[lane][0].sound
-        if !first.is_empty() && (sounds.is_empty() || sounds.contains(first)) { return first.clone() }
+        if !first.is_empty() && (!declared || t.lane_sounds[lane].contains(first)) { return first.clone() }
     }
-    if !sounds.is_empty() { return sounds[0].clone() }
+    if declared { return t.lane_sounds[lane][0].clone() }
     ""
+}
+
+/// Follow a replaced sound slot on the same lane, including through undo.
+/// A surviving sound wins when the lane or its sounds have been reordered.
+fn follow_sound_slots(mut s:State, old:TakeView) {
+    let .Some(now) = s.cur else { return }
+    for i in 0..now.lane_ids.len() {
+        let id = now.lane_ids[i]
+        let .Some(picked) = s.armed_sound.lookup(id) else { continue }
+        if i >= now.lane_sounds.len() || now.lane_sounds[i].contains(picked) { continue }
+        for j in 0..old.lane_ids.len() {
+            if old.lane_ids[j] != id || j >= old.lane_sounds.len() { continue }
+            let before = old.lane_sounds[j]
+            let after = now.lane_sounds[i]
+            if before.len() != after.len() { break }
+            for k in 0..before.len() {
+                if before[k] == picked && !before.contains(after[k]) {
+                    s.armed_sound.insert(id.clone(),after[k].clone())
+                    break
+                }
+            }
+            break
+        }
+    }
 }
 
 /// Emits `Action.Prepare` for the currently armed lane and sound.
@@ -85,6 +114,10 @@ pub fn choose_armed_sound(mut s: State, sound: str) {
     let .Some(lane) = s.armed else { return }
     let id = lane_id(s, lane)
     if id.is_empty() || sound.is_empty() { return }
+    if draft_source(s,id) is .Some(edited) && edited != sound {
+        s.notice = "Apply or revert the instrument edits before switching sounds."
+        return
+    }
     s.armed_sound.insert(id, sound.clone())
     s.out.push(.MidiLive { ev: .Panic })
     request_prepare(mut s)
@@ -215,8 +248,27 @@ pub fn on_midi_event_at(mut s: State, msg: MidiMsg, at_s: f32, forward_live: boo
         if ch != s.settings.midi_channel { return }
     }
     if msg.is_cc() && handle_midi_learn_cc(mut s, msg) { return }
+    if s.performance_lane != s.armed {
+        s.performance_lane = s.armed
+        s.performance_cc = [-1.0;128]
+        s.performance_bend = 0.0
+    }
+    if s.armed.is_some() {
+        if msg.is_cc() && msg.d1 < 128 { s.performance_cc[msg.d1.to_u64()] = msg.d2.to_f64()/127.0 }
+        if msg.is_pitch_bend() { s.performance_bend = pitch_bend_norm(msg) }
+    }
     if forward_live && s.armed is .Some(_) && s.settings.midi_monitor {
         s.out.push(.MidiLive { ev: .Msg { msg } })
+    }
+    if s.armed is .Some(_) {
+        let note = msg.d1.to_u64()
+        if msg.is_note_on() && note < 128 {
+            if note < 64 { s.live_midi_lo = s.live_midi_lo | (1u64 << note) }
+            else { s.live_midi_hi = s.live_midi_hi | (1u64 << (note - 64)) }
+        } else if msg.is_note_off() && note < 128 {
+            if note < 64 { s.live_midi_lo = s.live_midi_lo & ~(1u64 << note) }
+            else { s.live_midi_hi = s.live_midi_hi & ~(1u64 << (note - 64)) }
+        }
     }
     let .Some(rec) = s.recording.take() else { return }
     let t = std.f32.max(at_s, 0.0)
@@ -467,7 +519,7 @@ priv fn build_notes(
         }
         let note_snd = if drum && !drum_sounds.is_empty() {
             let k = first.pitch.to_u64()
-            let idx = if k >= 36 { (k - 36) % drum_sounds.len() } else { k % drum_sounds.len() }
+            let idx = drum_index(drum_sounds.view_of(), k)
             drum_sounds[idx].clone()
         } else {
             chosen.clone()
@@ -596,20 +648,17 @@ pub fn finish_recording(mut s: State) {
     let origin_s = (start_bar - 1).to_f32() * bar_s
     let bpb = std.num.max(t.beats_per_bar, 1)
     let total_beats = (bars * bpb).to_f64()
-    let drum = if s.prep_status is .Some(ps) && ps.lane_id == rec.lane_id {
-        !ps.pitched
-    } else {
-        rec.lane < t.info.len() && t.info[rec.lane].drum
-    }
     let chosen = chosen_sound(s, rec.lane)
     let default_sound = if rec.lane < t.lane_sounds.len() && !t.lane_sounds[rec.lane].is_empty() { t.lane_sounds[rec.lane][0].clone() } else { "" }
-    let drum_sounds: Vec<str> = if s.prep_status is .Some(ps) && ps.lane_id == rec.lane_id && !ps.pitched {
-        [x.clone() for x in ps.drum_sounds]
-    } else if drum && rec.lane < t.lane_sounds.len() {
-        [x.clone() for x in t.lane_sounds[rec.lane]]
+    let drum = if s.prep_status is .Some(ps) && ps.lane_id == rec.lane_id && ps.sound == chosen {
+        !ps.pitched
     } else {
-        []
+        retake.engine.factory_hit(chosen) || (rec.lane < t.info.len() && t.info[rec.lane].drum)
     }
+    // A previous preparation may have a different slot order after a preset edit.
+    let drum_sounds: Vec<str> = if drum && rec.lane < t.lane_sounds.len() {
+        [x.clone() for x in t.lane_sounds[rec.lane]]
+    } else { [] }
 
     let notes = build_notes(rec.done, origin_s, bar_s.to_f64(), bpb, bars, drum, t.flats, chosen, default_sound, drum_sounds)
     if notes.is_empty() && !rec.controllers.is_empty() {
@@ -670,4 +719,45 @@ pub fn record_back(mut s: State, seq: u64, e: retake.song.RecordEdit) {
     s.out.push(.Io { cmd: .Record { hand: RecordHand { seq: s.seq, restores: .Some(seq), edit: back } } })
     s.select = .None
     s.picked = .None
+}
+
+/// Live monitoring and recording must select the same voice. Only named
+/// machine hits have a GM role. Custom banks retain their sequential layout.
+fn drum_index(sounds: [str], key: u64) -> u64 {
+    for i in 0..sounds.len() {
+        let id = sounds[i]
+        if !retake.engine.machine_hit(id) { continue }
+        let hit = match key {
+            35 | 36 => id.ends_with("_bd") || id.ends_with("_bass") || id.ends_with("_bd_sub") || id.ends_with("_bd_punchy"),
+            37 => id.ends_with("_rs") || id.ends_with("_rim"),
+            38 | 40 => id.ends_with("_sd") || id.ends_with("_snare"),
+            39 => id == "rt_909_hc" || id.ends_with("_cp"),
+            42 | 44 => id.ends_with("_ch"),
+            46 => id.ends_with("_oh"),
+            41 | 43 => id.ends_with("_tom_low") || id.ends_with("_lt") || id.ends_with("_tom2"),
+            45 | 47 => id.ends_with("_tom_mid") || id.ends_with("_mt") || id.ends_with("_tom"),
+            48 | 50 => id.ends_with("_tom_high") || id.ends_with("_ht"),
+            49 | 57 => id.ends_with("_cr") || id.ends_with("_cy"),
+            51 | 59 => id.ends_with("_rd"),
+            54 => id.ends_with("_tamb"),
+            56 => id.ends_with("_cb"),
+            60 => id.ends_with("_high_bongo") || id.ends_with("_bongo"),
+            61 => id.ends_with("_low_bongo"),
+            62 => id.ends_with("_mc"),
+            63 => id == "rt_808_hc" || id.ends_with("_high_conga") || id.ends_with("_conga"),
+            64 => id.ends_with("_lc") || id.ends_with("_low_conga"),
+            69 => id.ends_with("_cabasa"),
+            70 => id.ends_with("_ma") || id.ends_with("_maracas") || id.ends_with("_shaker"),
+            73 | 74 => id.ends_with("_guiro"),
+            75 => id.ends_with("_cl") || id.ends_with("_clave"),
+            _ => false,
+        }
+        if hit { return i }
+    }
+    if key == 41 || key == 43 || key == 48 || key == 50 {
+        for i in 0..sounds.len() {
+            if retake.engine.machine_hit(sounds[i]) && sounds[i].ends_with("_tom") { return i }
+        }
+    }
+    if key >= 36 { (key - 36) % sounds.len() } else { key % sounds.len() }
 }

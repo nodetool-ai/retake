@@ -1,0 +1,191 @@
+/// Shared post-voice modulation for native synths. Never change the unpatched
+/// voice. Routing is private to one trigger, so repeated renders are identical.
+namespace retake.instruments
+
+pub fn modulation_available(sound: str) -> bool {
+    sound.starts_with("rt_moog_") || sound.starts_with("rt_juno_") ||
+    sound.starts_with("rt_prophet_") || sound.starts_with("rt_sh101_") ||
+    sound.starts_with("rt_tb303_") || sound.starts_with("rt_ms20_") ||
+    sound.starts_with("rt_obxa_") || sound.starts_with("rt_jupiter8_") ||
+    sound.starts_with("rt_odyssey_") || sound.starts_with("rt_solina_") ||
+    sound.starts_with("rt_wt_") || sound.starts_with("rt_bl1_") ||
+    sound.starts_with("rt_strata_") || sound.starts_with("rt_choir_") ||
+    sound.starts_with("rt_organ_") || sound == "rt_epiano" ||
+    sound == "rt_fm_bell" || sound == "rt_clav" || sound == "rt_keys_tape" || sound == "rt_bass_808"
+}
+
+pub fn modulation_destination(index:u64) -> str {
+    ["Tone","Weight","Attack","Drive","Focus","Width","Pan","Level"][index%8].clone()
+}
+
+pub fn modulation_source(index:u64) -> str {
+    ["Off","Macro 1","Macro 2","Macro 3","Macro 4","Macro 5","Macro 6","Macro 7","Macro 8",
+     "Sine","Triangle","Envelope","Velocity","Key track","Wheel"][index%15].clone()
+}
+
+priv fn route_source(index:u64) -> sounds.ModSource {
+    match index {
+        0 => .Off,
+        9 => .Lfo1, 10 => .Lfo2, 11 => .EnvFollow,
+        12 => .Velocity, 13 => .KeyTrack, 14 => .ModWheel,
+        _ => .Macro((index-1).to_u8()),
+    }
+}
+
+// Flat layout shared by panel, note settings and automation. First eight
+// routes have useful defaults. The others are prewired with zero depth.
+fn modulation_controls(mut params:Vec<Parameter>) {
+    for k in 1..9u64 { params.push(Parameter { name:"mod_macro_${k}",factory:0.0 }) }
+    params.push(Parameter { name:"mod_sine_hz",factory:1.0,low:0.01,high:40.0,logarithmic:true })
+    params.push(Parameter { name:"mod_triangle_hz",factory:0.25,low:0.01,high:40.0,logarithmic:true })
+    let targets = [0u64,1,2,3,4,5,6,7,6,0,3,2,4,5,0,7]
+    for i in 0..16u64 {
+        let n = i+1
+        let src = if i < 14 { n } else { 0 }
+        let depth = if i < 8 { 1.0 } else { 0.0 }
+        params.push(Parameter { name:"mod_${n}_source",factory:src.to_f64(),high:14.0,step:1.0 })
+        params.push(Parameter { name:"mod_${n}_target",factory:targets[i].to_f64(),high:7.0,step:1.0 })
+        params.push(Parameter { name:"mod_${n}_depth",factory:depth,low:-1.0 })
+    }
+}
+
+priv struct ModSide {
+    bass:f64 = 0.0
+    treble:f64 = 0.0
+    mid:f64 = 0.0
+}
+
+// Complementary bands at 160 Hz, 780 Hz and 3.2 kHz at 48 kHz.
+// A zero offset preserves the sample instead of passing through a crossover.
+priv fn ModSide.tick(mut s:ModSide,x:f64,offset:[f64],punch:f64) -> f64 {
+    s.bass += 0.020726 * (x-s.bass)
+    s.mid += 0.097062 * (x-s.mid)
+    s.treble += 0.342216 * (x-s.treble)
+    let y = (x + offset[0]*(x-s.treble) + offset[1]*s.bass +
+        offset[4]*(s.treble-s.mid)) * punch
+    let amount = offset[3]
+    if amount == 0.0 { return y }
+    // A positive drive compresses peaks and adds harmonics. Negative
+    // depths expand the signal for a leaner sound.
+    let z = y * 4.0
+    y + amount * (0.50*z/(1.0+z.abs())-y)
+}
+
+priv struct ModStereo {
+    l: ModSide = ModSide {}
+    r: ModSide = ModSide {}
+    fast:f64 = 0.0
+    slow:f64 = 0.0
+    delay:[f64; 313] = [0.0; 313]
+    offsets:[f64; 8] = [0.0; 8]
+}
+
+priv fn ModStereo.tick(mut s:ModStereo,i:u64,l:f64,r:f64,offsets:[f32]) -> (f32,f32) {
+    let active = false
+    for k in 0..8u64 {
+        let target = std.f64.clamp(offsets[k].to_f64(),-1.0,1.0)
+        s.offsets[k] += (target-s.offsets[k]) * (if i == 0 { 1.0 } else { 0.0103626 })
+        if s.offsets[k] != 0.0 { active = true }
+    }
+    let level = std.f64.max(l.abs(),r.abs())
+    s.fast += (level-s.fast)*(if level > s.fast { 0.02062 } else { 0.00173 })
+    s.slow += (level-s.slow)*0.00052
+    let onset = std.f64.max(0.0,s.fast-s.slow)/(s.fast+0.006)
+    let punch = 1.0+s.offsets[2]*onset
+    let a = s.l.tick(l,s.offsets,punch)
+    let b = s.r.tick(r,s.offsets,punch)
+    let mid = 0.5*(a+b)
+    let width = s.offsets[5]
+    // Short, opposite-polarity side tap adds space even to a mono source
+    // while leaving the folded mono signal unchanged.
+    let side = 0.5*(a-b)*(1.0+width) + 0.42*std.f64.max(0.0,width)*s.delay[i%313]
+    s.delay[i%313] = mid
+    // Keep detector and delay history warm for later automation, but an
+    // idle matrix must leave even a hot unmodulated voice bit-identical.
+    if !active { return (l.to_f32(),r.to_f32()) }
+    let pan = s.offsets[6]
+    let gain = 1.0+s.offsets[7]
+    let left = (mid+side)*gain*(1.0-std.f64.max(0.0,pan))
+    let right = (mid-side)*gain*(1.0+std.f64.min(0.0,pan))
+    (soft_knee_limit(left,0.82,0.98).to_f32(),soft_knee_limit(right,0.82,0.98).to_f32())
+}
+
+priv fn has_modulation(t:retake.engine.Trigger) -> bool {
+    if !modulation_available(t.sound) { return false }
+    for p in t.settings { if p.name.starts_with("mod_") { return true } }
+    let prefix = "${t.sound}.mod_"
+    for c in t.controls { if c.cc.is_none() && c.name.starts_with(prefix) { return true } }
+    false
+}
+
+fn apply_modulation(t:retake.engine.Trigger,mut output:retake.engine.Sound) {
+    if !has_modulation(t) || output.frames() == 0 { return }
+    let params:Vec<Parameter> = []
+    modulation_controls(mut params)
+    let values:[f64;58] = [0.0;58]
+    let lanes:Vec<(u64,u64)> = []
+    let wheel:Option<u64> = .None
+    for j in 0..t.controls.len() {
+        if t.controls[j].cc == .Some(1) { wheel = .Some(j) }
+    }
+    let matching = false
+    for k in 0..params.len() {
+        let p = params[k]
+        values[k] = p.factory
+        for st in t.settings {
+            if st.name == p.name { values[k] = p.limit(st.value); matching = true; break }
+        }
+        let name = "${t.sound}.${p.name}"
+        for j in 0..t.controls.len() {
+            if t.controls[j].cc.is_none() && t.controls[j].name == name {
+                lanes.push((k,j)); matching = true; break
+            }
+        }
+    }
+    if !matching { return }
+    let table = sounds.ParamTable.new()
+    table.prepare(sounds.SampleRate.studio())
+    let rows: Vec<sounds.ParamDesc> = []
+    let ids: Vec<sounds.ParamId> = []
+    for k in 0..8u64 {
+        let key = modulation_destination(k)
+        ids.push(sounds.ParamId.of(key))
+        rows.push(sounds.ParamDesc { key:key.clone(),label:key.clone(),lo:-1.0,hi:1.0,nominal:0.0 })
+    }
+    let _ = table.mount("",rows.view_of()) catch { _ => { return } }
+    let matrix = sounds.ModMatrix.new()
+    matrix.prepare(sounds.SampleRate.studio())
+    let offsets = Vec.filled<f32>(8,0.0)
+    let velocity = if t.velocities.is_empty() { t.gain.to_f32() } else { t.velocities[0].to_f32()/127.0 }
+    let key = if t.hz.is_empty() { 0.5f32 } else { (hz_to_midi(t.hz[0])/127.0).to_f32() }
+    let dsp = ModStereo {}
+    let frames = output.frames()
+    for i in 0..frames {
+        if i%64 == 0 {
+            let time = i.to_f64()*INV_RATE
+            let rebind = i == 0
+            for lane in lanes {
+                let k = lane.0
+                let value = params[k].at(t.controls[lane.1].at(time))
+                if k >= 10 && value != values[k] { rebind = true }
+                values[k] = value
+            }
+            if rebind {
+                for n in 0..16u64 {
+                    let k = 10+n*3
+                    matrix.set_route(n,route_source(values[k].to_u64()),ids[values[k+1].to_u64()],values[k+2].to_f32())
+                }
+                matrix.bind(table)
+            }
+            for k in 0..8u64 { matrix.set_macro(k,values[k].to_f32()) }
+            matrix.set_lfo(0,values[8].to_f32())
+            matrix.set_lfo(1,values[9].to_f32())
+            let cc = if wheel is .Some(j) { t.controls[j].at(time).to_f32() } else { 0.0f32 }
+            matrix.set_perf(velocity,key,cc)
+            matrix.eval_into((dsp.fast*4.0).to_f32(),mut offsets)
+        }
+        let (l,r) = dsp.tick(i,output.samples[i*2].to_f64(),output.samples[i*2+1].to_f64(),offsets.view_of())
+        output.samples[i*2] = l
+        output.samples[i*2+1] = r
+    }
+}

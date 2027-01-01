@@ -18,8 +18,8 @@ struct Monitor {
 fn Monitor.new() -> Monitor {
     let samples: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(RING*2)
     for _ in 0..RING*2 { samples.push(std.sync.Atomic.new(0u32)) }
-    let levels: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(15)
-    for _ in 0..15u64 { levels.push(std.sync.Atomic.new(0u32)) }
+    let levels: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(25)
+    for _ in 0..25u64 { levels.push(std.sync.Atomic.new(0u32)) }
     Monitor { fft: std.sync.Atomic.new(false), enabled: std.sync.Atomic.new(false), frames: std.sync.Atomic.new(0u64), end: std.sync.Atomic.new(0u64), samples, levels }
 }
 
@@ -44,9 +44,10 @@ fn Monitor.enable(m: Monitor, active: bool, eq: bool) {
 
 @derive(Copy)
 struct BlockLevels {
-    comp_in: f32 = 0.0, comp: f32 = 1.0, clip: f32 = 1.0, limiter_in: f32 = 0.0
-    send: f32 = 0.0, wet: f32 = 0.0, finish_in: f32 = 0.0, finish_out: f32 = 0.0
-    sat_in: f32 = 0.0, sat_out: f32 = 0.0
+    comp: f32 = 1.0, clip: f32 = 1.0
+    limiter_in: f32 = 0.0, limiter_out: f32 = 0.0
+    send: f32 = 0.0, wet: f32 = 0.0
+    peaks: [f32;14] = [0.0;14]
 }
 
 fn Inserts.measure(mut b: Inserts, tap: Monitor, kind: u64, l: f32, r: f32, x: f32, y: f32, wet: f32) {
@@ -56,22 +57,15 @@ fn Inserts.measure(mut b: Inserts, tap: Monitor, kind: u64, l: f32, r: f32, x: f
         put(tap.samples[j+1],y)
         b.cursor += 1
     }
-    if kind == 2 {
-        b.block.comp_in = std.f32.max(b.block.comp_in,std.f32.max(l.abs(),r.abs()))
-        if wet > 0.0 { b.block.comp = std.f32.min(b.block.comp,b.comp.gr) }
-    }
-    if kind == 3 {
-        if wet > 0.0 { b.block.clip = std.f32.min(b.block.clip,b.finish.gr) }
-        b.block.finish_in = std.f32.max(b.block.finish_in,std.f32.max(l.abs(),r.abs()))
-        b.block.finish_out = std.f32.max(b.block.finish_out,std.f32.max(x.abs(),y.abs()))
-    }
-    if kind == 4 {
-        b.block.sat_in = std.f32.max(b.block.sat_in,std.f32.max(l.abs(),r.abs()))
-        b.block.sat_out = std.f32.max(b.block.sat_out,std.f32.max(x.abs(),y.abs()))
-    }
+    if kind == 2 && wet > 0.0 { b.block.comp = std.f32.min(b.block.comp,b.comp.gr) }
+    if kind == 3 && wet > 0.0 { b.block.clip = std.f32.min(b.block.clip,b.finish.gr) }
+    let at = kind*2
+    b.block.peaks[at] = std.f32.max(b.block.peaks[at],std.f32.max(l.abs(),r.abs()))
+    b.block.peaks[at+1] = std.f32.max(b.block.peaks[at+1],std.f32.max(x.abs(),y.abs()))
 }
 
 fn ChainDsp.publish(d: ChainDsp, c: Controls, lane: u64, n: u64, master: BlockLevels, reduction: f32) {
+    d.capture.publish(c,lane,n,d)
     for inst in 0..INSTANCES {
         let k = lane*INSTANCES+inst
         if d.banks[inst].monitor {
@@ -98,37 +92,44 @@ fn Monitor.publish(a: Monitor, b: Inserts, master: BlockLevels, reduction: f32, 
     }
     // Hold brief reductions and peaks long enough to see between UI frames.
     let release = n.to_f32()/48000.0 * 36.0
-    let values: [f32;7] = [b.block.comp,reduction,b.block.clip,b.block.finish_in,b.block.finish_out,master.send,master.wet]
+    let values: [f32;7] = [b.block.comp,reduction,b.block.clip,master.limiter_in,master.limiter_out,master.send,master.wet]
     for i in 0..7u64 {
         let db = gain_to_db(values[i])
         let old = if end == 0 { db } else { take(a.levels[i+3]) }
         put(a.levels[i+3],if i < 3 { std.f32.min(db,old+release) } else { std.f32.max(db,old-release) })
     }
     put(a.levels[10],gain_to_db(b.comp.det.env))
-    put(a.levels[11],gain_to_db(master.limiter_in))
-    put(a.levels[12],gain_to_db(b.block.comp_in))
-    let sat_vals: [f32;2] = [b.block.sat_in, b.block.sat_out]
-    for i in 0..2u64 {
-        let db = gain_to_db(sat_vals[i])
-        let old = if end == 0 { db } else { take(a.levels[13+i]) }
-        put(a.levels[13+i], std.f32.max(db, old - release))
+    for i in 0..14u64 {
+        let db = gain_to_db(b.block.peaks[i])
+        let old = if end == 0 { db } else { take(a.levels[11+i]) }
+        put(a.levels[11+i],std.f32.max(db,old-release))
     }
     a.frames.store(end+n,std.sync.Ordering.Release)
     a.end.store(if b.fft { b.cursor } else { 0u64 },std.sync.Ordering.Release)
 }
 
 pub struct RackMeters {
+    pub processor: ProcessorDisplay = .Idle
+    pub gain_history: [f32;90] = [0.0;90]
     pub bands: [f32;3] = [0.0;3]
     pub comp: f32 = 0.0, pub limiter: f32 = 0.0, pub clip: f32 = 0.0
     pub detector: f32 = OFF_DB
     pub before: f32 = OFF_DB, pub after: f32 = OFF_DB
     pub send: f32 = OFF_DB, pub wet: f32 = OFF_DB
+    /// Positive cuts reported by the processor, oldest first.
+    pub reduction_history: [f32;90] = [0.0;90]
+    pub input_history: [f32;90] = [OFF_DB;90]
+    pub input_spectrum: [f32;120] = [OFF_DB;120]
     pub spectrum: [f32;120] = [OFF_DB;120]
 }
 
 /// Hann-windowed FFT on the UI thread only. Pack left and right as real and
 /// imaginary parts. Summing both mirror bins preserves anti-phase content.
 pub fn Controls.read_plugin(c: Controls, mut meters: RackMeters, lane: u64, slot: Slot) {
+    if slot.kind is .Processor { mode } {
+        if lane < c.processor_taps.len() { c.processor_taps[lane].read(mut meters,mode) }
+        return
+    }
     let tap = lane*INSTANCES+slot.inst
     c.monitors[tap].read(mut meters,slot)
 }
@@ -145,21 +146,25 @@ fn Monitor.read(m: Monitor, mut meters: RackMeters, slot: Slot) {
     meters.after = take(m.levels[7])
     meters.send = take(m.levels[8])
     meters.wet = take(m.levels[9])
-    if slot.kind == .Comp { meters.before = take(m.levels[12]) }
-    if slot.kind == .Sat {
-        meters.before = take(m.levels[13])
-        meters.after = take(m.levels[14])
+    let kind = slot.kind.index()
+    if kind < INSERT_PLUGINS {
+        meters.before = take(m.levels[11+kind*2])
+        meters.after = take(m.levels[12+kind*2])
     }
-    if slot.kind == .Limiter { meters.after = take(m.levels[11]) }
+    if slot.kind == .Reverb { meters.before = meters.send; meters.after = meters.wet }
     if slot.kind != .Eq || end == 0 { return }
+    spectrum_fft(m.samples,end,mut meters.spectrum)
+}
+
+fn spectrum_fft(samples: Vec<std.sync.Atomic<u32>>, end: u64, mut bins: [f32;120]) {
     let re = Vec.filled<f32>(FFT_N,0.0)
     let im = Vec.filled<f32>(FFT_N,0.0)
     let j = 0u64
     for i in 0..FFT_N {
         let k = ((end+RING-FFT_N+i)%RING)*2
         let win = if end+i < FFT_N { 0.0 } else { 0.5-0.5*std.f32.cos(2.0*std.f32.PI*i.to_f32()/FFT_N.to_f32()) }
-        re[j] = take(m.samples[k])*win
-        im[j] = take(m.samples[k+1])*win
+        re[j] = take(samples[k])*win
+        im[j] = take(samples[k+1])*win
         let bit = FFT_N/2
         while bit > 0 && j >= bit { j -= bit
             bit = bit/2 }
@@ -196,6 +201,6 @@ fn Monitor.read(m: Monitor, mut meters: RackMeters, slot: Slot) {
             power = std.f32.max(power,re[k]*re[k]+im[k]*im[k]+re[b]*re[b]+im[b]*im[b])
         }
         let db = gain_to_db(2.0*std.f32.sqrt(power)/FFT_N.to_f32())
-        meters.spectrum[i] = std.f32.max(db,meters.spectrum[i]-2.0)
+        bins[i] = std.f32.max(db,bins[i]-2.0)
     }
 }

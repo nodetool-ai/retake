@@ -392,3 +392,27 @@ test "tr808 circuit all 16 voices finite bounds determinism and provenance" {
         }
     }
 }
+
+test "tr808 circuit hosted voice balance keeps kick authoritative and tracks note level" {
+    let prof = default_profile(808, 0.0)
+    let (_, pk_bd) = sound_rms_peak(play_detailed(trig(601, 1.0), .BD, bd_classic(), prof).hosted)
+    let (_, pk_sd) = sound_rms_peak(play_detailed(trig(602, 1.0), .SD, sd_classic(), prof).hosted)
+    let (_, pk_cp) = sound_rms_peak(play_detailed(trig(603, 1.0), .CP, cp_classic(), prof).hosted)
+    let (_, pk_ch) = sound_rms_peak(play_detailed(trig(604, 1.0), .CH, ch_classic(), prof).hosted)
+
+    // Kick must lead the kit at factory defaults; clap & snare must stay out of limiter crushing.
+    assert pk_bd > pk_cp && pk_bd > pk_sd
+    assert pk_cp < 0.52 && pk_sd < 0.52
+    assert pk_ch > 0.12
+
+    // Dropping note level by -12 dB (gain = 0.25) must produce substantial attenuation across every voice
+    // (previously clap dropped only 0.6 dB and closed hat dropped only 1.0 dB).
+    let (_, pk_bd_lo) = sound_rms_peak(play_detailed(trig(601, 0.25), .BD, bd_classic(), prof).hosted)
+    let (_, pk_sd_lo) = sound_rms_peak(play_detailed(trig(602, 0.25), .SD, sd_classic(), prof).hosted)
+    let (_, pk_cp_lo) = sound_rms_peak(play_detailed(trig(603, 0.25), .CP, cp_classic(), prof).hosted)
+    let (_, pk_ch_lo) = sound_rms_peak(play_detailed(trig(604, 0.25), .CH, ch_classic(), prof).hosted)
+    assert pk_bd_lo < pk_bd * 0.35
+    assert pk_sd_lo < pk_sd * 0.35
+    assert pk_cp_lo < pk_cp * 0.35
+    assert pk_ch_lo < pk_ch * 0.35
+}

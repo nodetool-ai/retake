@@ -1,0 +1,75 @@
+namespace retake.instruments
+
+pub fn physical_panel(sound:str) -> bool {
+    match sound {
+        "rt_grand_piano" | "rt_violin" | "rt_double_bass" | "rt_cello" | "rt_trumpet"
+        | "rt_french_horn" | "rt_trombone" | "rt_tuba" | "rt_clarinet" | "rt_tenor_sax"
+        | "rt_wood_flute" | "rt_shakuhachi" | "rt_ocarina" | "rt_vocal_tract"
+        | "rt_marimba" | "rt_glockenspiel" | "rt_taiko" | "rt_gong" | "rt_singing_bowl"
+        | "rt_handpan" => true,
+        _ => false,
+    }
+}
+
+fn physical_controls(sound:str) -> Vec<Parameter> {
+    let params:Vec<Parameter> = []
+    if sound!="rt_grand_piano" { params.push(Parameter {name:"gesture.pressure",factory:1.0}) }
+    params.push(Parameter {name:"gesture.bright",factory:1.0})
+    match sound {
+        "rt_grand_piano" => {
+            params.push(Parameter {name:"gesture.sustain",factory:0.0})
+            params.push(Parameter {name:"gesture.soft",factory:0.0,step:1.0})
+            params.push(Parameter {name:"gesture.sostenuto",factory:0.0,step:1.0})
+        },
+        "rt_marimba" | "rt_glockenspiel" | "rt_taiko" | "rt_gong" | "rt_singing_bowl" | "rt_handpan" => {},
+        _ => params.push(Parameter {name:"gesture.place",factory:0.0}),
+    }
+    params.push(Parameter {name:"gesture.expression",factory:1.0})
+    move params
+}
+
+/// Resolve an automation lane once at note-on. Recorded expression and
+/// cutoff already pass through the lane renderer and are not doubled here.
+@derive(Copy)
+pub struct PhysicalAxis {
+    pub initial:f64
+    pub index:Option<u64> = .None
+}
+
+pub fn PhysicalAxis.new(t:retake.engine.Trigger,name:str,initial:f64,cc:u64=128) -> PhysicalAxis {
+    let a=PhysicalAxis {initial}
+    for p in t.settings {
+        if p.name==name && p.value.is_finite() { a.initial=std.f64.clamp(p.value,0.0,1.0); break }
+    }
+    if !t.controls.is_empty() {
+        let target="${t.sound}.${name}"
+        for i in 0..t.controls.len() {
+            if t.controls[i].point_count()==0 { continue }
+            if t.controls[i].name==target || (cc<128 && t.controls[i].cc==.Some(cc)) {
+                a.index=.Some(i)
+                break
+            }
+        }
+    }
+    a
+}
+
+pub fn PhysicalAxis.at(a:PhysicalAxis,t:retake.engine.Trigger,time:f64) -> f64 {
+    if a.index is .Some(i) {
+        let value=t.controls[i].at(time)
+        if value.is_finite() { return std.f64.clamp(value,0.0,1.0) }
+    }
+    a.initial
+}
+
+pub fn physical_value(t:retake.engine.Trigger,name:str,initial:f64) -> f64 {
+    PhysicalAxis.new(t,name,initial).at(t,0.0)
+}
+
+/// Additional vibrato is in pitch-wheel units, where 1 is two semitones.
+pub fn physical_bend(t:retake.engine.Trigger,time:f64,place:PhysicalAxis,rate:f64) -> f64 {
+    let bend=t.pitch_bend(time)
+    let wheel=place.at(t,time)
+    if wheel==0.0 { return bend }
+    bend+0.16*wheel*std.f64.min(1.0,time*18.0)*std.f64.sin(std.f64.TAU*rate*time)
+}

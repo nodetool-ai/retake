@@ -1,0 +1,23 @@
+namespace retake.audition
+
+test "audition native descriptors and scores distinguish a changed filter" {
+    let .Some(reference) = example("rt_moog_bass",[]) else { assert false; return }
+    let .Some(candidate) = example("rt_moog_bass",[
+        retake.song.Setting { name:"filter_cutoff",value:3200.0 },
+    ]) else { assert false; return }
+    assert reference.frames() == 48000
+    assert sounds.verify.ear_feature_vec(reference).len() == 62
+    let same = loss(reference,reference)
+    let changed = loss(reference,candidate)
+    assert same < changed && changed < 1.0e9
+    candidate.samples[0] = 1.1
+    assert loss(reference,candidate) >= 1.0e9
+}
+
+test "audition fitter respects panel taper and physical bounds" {
+    let p = retake.instruments.Parameter {
+        name:"filter_cutoff",factory:800.0,low:20.0,high:2000.0,logarithmic:true,
+    }
+    let patch = settings([p],[0.5f32])
+    assert patch[0].name == "filter_cutoff" && (patch[0].value-200.0).abs() < 0.001
+}

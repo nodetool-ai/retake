@@ -1,0 +1,110 @@
+namespace retake.app
+
+/// Fine off-white signal section outlines interrupted by the legend.
+fn Instrument.chapter(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, name:str, ground:u32, ink:u32) {
+    d.outline(x,y,w,h,ink,7.0,1.05,0.83)
+    let space = std.f32.min(w-12.0,17.0+name.len().to_f32()*6.6)
+    d.box(x+(w-space)*0.5,y-6.0,space,12.0,ground)
+    d.print(x+w*0.5,y,space,name,10.0,ink)
+}
+
+priv fn prophet_wave(mut d:Instrument, x:f32, y:f32, key:str, wave:str, tint:u32) {
+    d.switch_at(x,y,key,"",tint,18.0,25.0)
+    if wave == "pulse" {
+        d.box(x-10.0,y+26.0,5.0,1.3,d.ink)
+        d.box(x-6.0,y+19.0,1.4,8.0,d.ink)
+        d.box(x-6.0,y+19.0,12.0,1.3,d.ink)
+        d.box(x+5.0,y+19.0,1.4,8.0,d.ink)
+        d.box(x+5.0,y+26.0,5.0,1.3,d.ink)
+    } else {
+        let peak = if wave == "saw" { x+7.5 } else { x }
+        d.stroke(x-7.5,y+27.0,peak,y+19.0,1.4,d.ink)
+        d.stroke(peak,y+19.0,x+7.5,y+27.0,1.4,d.ink)
+    }
+}
+
+priv fn prophet_scale(mut d:Instrument, x:f32, y:f32) {
+    d.legend(x-18.0,y+19.0,"0",7.5)
+    d.legend(x,y-26.0,"5",7.5)
+    d.legend(x+18.0,y+19.0,"10",7.5)
+}
+
+fn panel_prophet(mut d:Instrument) {
+    let board = 0x262b30u32
+    let white = 0xedece0u32
+    let black = 0x35383au32
+    let khaki = 0xb9a98bu32
+    d.cheeks(1250.0,574.0,19.0,board)
+    d.ink = white
+    d.wood(19.0,0.0,1212.0,18.0)
+    d.wood(19.0,322.0,1212.0,66.0)
+    d.chapter(36.0,42.0,232.0,82.0,"POLY-MOD",board,white)
+    d.dials(68.0,81.0,54.0,16.0,"poly_filt_env poly_osc_b","FLT ENV|OSC B",.Black,11,false)
+    d.toggles(167.0,82.0,39.0,"poly_dest_freq_a poly_dest_pw_a poly_dest_filter","FREQ A|PW A|FILT",black,19.0,25.0)
+    d.chapter(103.0,139.0,165.0,82.0,"LFO",board,white)
+    d.knob(141.0,178.0,16.0,"lfo_freq","RATE",.Black,11,false)
+    // The Retake LFO is a triangle source. Show its fixed wave shape.
+    for i in 0..3u64 {
+        let x = 181.0+i.to_f32()*21.0
+        d.stroke(x,185.0,x+10.5,169.0,1.3,white)
+        d.stroke(x+10.5,169.0,x+21.0,185.0,1.3,white)
+    }
+    d.legend(212.5,206.0,"SHAPE",9.0)
+    d.chapter(36.0,235.0,256.0,74.0,"WHEEL-MOD",board,white)
+    d.knob(65.0,270.0,15.0,"wheel_amount","AMOUNT",.Black,11,false)
+    d.toggles(114.0,271.0,39.0,"wheel_dest_freq_a wheel_dest_freq_b wheel_dest_pw_a wheel_dest_pw_b wheel_dest_filter","FREQ A|FREQ B|PW A|PW B|FILT",black,18.0,23.0)
+    d.knob(335.0,270.0,15.0,"glide","GLIDE",.Black,11,false)
+    d.octaves(414.0,275.0,32.0,khaki)
+
+    d.chapter(280.0,42.0,240.0,82.0,"OSCILLATOR A",board,white)
+    d.knob(315.0,81.0,16.0,"osc_a_freq","FREQUENCY",.Black,11,false)
+    prophet_wave(mut d,361.0,82.0,"osc_a_saw","saw",black)
+    prophet_wave(mut d,395.0,82.0,"osc_a_pulse","pulse",black)
+    d.knob(442.0,81.0,16.0,"osc_a_pw","WIDTH",.Black,11,false)
+    d.switch_at(495.0,82.0,"osc_a_sync","SYNC",black,19.0,25.0)
+    d.chapter(533.0,42.0,167.0,82.0,"MIXER",board,white)
+    d.dials(562.0,81.0,55.0,16.0,"mix_osc_a mix_osc_b mix_noise","OSC A|OSC B|NOISE",.Black,11,false)
+    d.chapter(280.0,139.0,420.0,82.0,"OSCILLATOR B",board,white)
+    d.dials(315.0,178.0,65.0,16.0,"osc_b_freq osc_b_fine","FREQUENCY|FINE",.Black,11,false)
+    prophet_wave(mut d,430.0,179.0,"osc_b_saw","saw",black)
+    prophet_wave(mut d,468.0,179.0,"osc_b_tri","tri",black)
+    prophet_wave(mut d,506.0,179.0,"osc_b_pulse","pulse",black)
+    d.knob(559.0,178.0,16.0,"osc_b_pw","WIDTH",.Black,11,false)
+    d.toggles(614.0,179.0,47.0,"osc_b_lo_freq osc_b_kbd","LO FREQ|KEYBD",black,19.0,25.0)
+
+    d.chapter(714.0,42.0,248.0,179.0,"FILTER",board,white)
+    d.dials(746.0,81.0,61.0,16.0,"filter_cutoff filter_res filter_env_amt","CUTOFF|RES|ENV AMT",.Black,11,false)
+    d.knob(929.0,81.0,16.0,"filter_kbd","KEYBD",.Black,3,false)
+    d.legend(929.0,55.0,["OFF","HALF","FULL"][d.value("filter_kbd").to_u64()],7.5)
+    d.dials(746.0,178.0,61.0,16.0,"filter_attack filter_decay filter_sustain filter_release","ATTACK|DECAY|SUSTAIN|RELEASE",.Black,11,false)
+    d.chapter(976.0,139.0,238.0,82.0,"AMPLIFIER",board,white)
+    d.dials(1007.0,178.0,59.0,16.0,"amp_attack amp_decay amp_sustain amp_release","ATTACK|DECAY|SUSTAIN|RELEASE",.Black,11,false)
+    d.knob(1018.0,81.0,20.0,"vintage","VINTAGE",.Cream,11,false)
+    d.chapter(1071.0,42.0,143.0,82.0,"FILTER REV",board,white)
+    d.selector(1085.0,71.0,"filter_rev",["REV 2","REV 3"],59.0,khaki)
+    d.legend(1141.0,108.0,"SSM              CEM",9.0)
+
+    d.chapter(469.0,235.0,493.0,74.0,"PROGRAMMER",board,white)
+    d.cap(490.0,260.0,25.0,28.0,khaki)
+    d.spot(483.0,251.0,40.0,43.0,"Select preset",.Browser)
+    d.legend(502.0,299.0,"BANK",8.5)
+    d.cap(544.0,260.0,25.0,28.0,0xd95634,d.pressed != 128)
+    d.spot(537.0,251.0,40.0,43.0,"Audition",.Audition { midi:60 })
+    d.legend(556.0,299.0,"TEST",8.5)
+    d.timer(599.0,258.0,52.0,31.0,"1${d.selected+1}")
+    d.memories(681.0,262.0,38.0,27.0,khaki)
+    d.print(777.0,274.0,169.0,d.voices[d.selected].label,13.0,white,ui.FACE_MEDIUM,.Left)
+    d.knob(1100.0,270.0,17.0,"output_gain","VOLUME",.Cream,11,false)
+    d.cap(1007.0,260.0,21.0,24.0,black,!d.listen)
+    d.lamp(1017.5,252.0,d.listen,2.4)
+    d.spot(1001.0,245.0,33.0,45.0,"Toggle audition",.Monitor)
+    d.legend(1017.5,298.0,"POWER",8.5)
+    for x in [68.0f32,122.0,442.0,562.0,617.0,672.0,746.0,807.0,868.0] { prophet_scale(mut d,x,81.0) }
+    for x in [141.0f32,559.0,746.0,807.0,868.0,929.0,1007.0,1066.0,1125.0,1184.0] { prophet_scale(mut d,x,178.0) }
+    d.box(977.0,335.0,214.0,39.0,0xf2eee4,4.0)
+    d.print(1084.0,354.0,208.0,"P R O P H E T - X",21.0,0x151617)
+    d.box(25.0,391.0,105.0,175.0,0x1c2023,6.0)
+    d.outline(28.0,394.0,99.0,169.0,white,5.0,1.0,0.82)
+    d.wheels(49.0,432.0,94.0,"wheel_amount")
+    d.piano(135.0,393.0,1091.0,172.0,36,36)
+}

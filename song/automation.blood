@@ -24,12 +24,37 @@ pub fn matches_target(c: Controller, cc: u64) -> bool {
     c.cc == .Some(cc) || c.name == controller_name(cc)
 }
 
+/// True when `name` addresses a built-in instrument parameter (`"<sound>.<param>"`).
+pub fn is_param_controller(name: str) -> bool {
+    if !name.starts_with("rt_") { return false }
+    let parts = name.split(".")
+    if parts.len() < 2 { return false }
+    for part in parts { if part.is_empty() { return false } }
+    true
+}
+
+pub fn matches_edit(c: Controller, edit: AutomationEdit) -> bool {
+    match edit.param {
+        .Some(name) => c.cc.is_none() && c.name == name,
+        .None => matches_target(c, edit.cc),
+    }
+}
+
+pub fn edit_target_name(edit: AutomationEdit) -> str {
+    match edit.param {
+        .Some(name) => name.clone(),
+        .None => controller_name(edit.cc),
+    }
+}
+
 @derive(std.Json)
 pub struct AutomationEdit {
     pub pattern: str
     pub lane: str
     pub beats: u64
     pub cc: u64
+    @std.Json(omit_empty)
+    pub param: Option<str> = .None
     pub before: Option<Controller>
     pub after: Option<Controller>
     @std.Json(omit_empty)

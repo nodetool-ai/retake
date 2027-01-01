@@ -1,0 +1,106 @@
+namespace retake.mixer
+
+test "observed processors match pinned samples and meter bits across split blocks" {
+    let stream=sounds.StreamSpec {seed:163}
+    let f=StudioFx.new()
+    let chorus=sounds.SpatialChorus.new(sounds.SpatialChorusSpec {})
+    let pan=sounds.AutoPan.new(sounds.AutoPanSpec {})
+    let vocoder=sounds.LiveVocoder.new(sounds.LiveVocoderSpec {})
+    let wind=sounds.LiveDeWind.new(sounds.LiveDeWindSpec {})
+    let level=sounds.LiveLeveler.new(sounds.LiveLevelerSpec {})
+    let orbit=sounds.DopplerPanner.new(sounds.DopplerPannerSpec.orbit())
+    let flyby=sounds.DopplerPanner.new(sounds.DopplerPannerSpec.flyby())
+    f.space.motion.set_spec(sounds.DopplerPannerSpec.orbit())
+    f.space.flyby.set_spec(sounds.DopplerPannerSpec.flyby())
+    f.space.motion.prepare(stream)
+    f.space.flyby.prepare(stream)
+    chorus.prepare(stream)
+    pan.prepare(stream)
+    vocoder.prepare(stream)
+    wind.prepare(stream)
+    level.prepare(stream)
+    orbit.prepare(stream)
+    flyby.prepare(stream)
+    let signal=noise(32768,0.65,1201)
+    let key=sounds.StereoBlock {}
+    let tap=ProcessorTelemetry.new()
+    for mode in [1u64,8,12,17,18,26,27] {
+        for q in 0..512u64 {
+            let a=sounds.StereoBlock {}
+            let b=sounds.StereoBlock {}
+            let ma=sounds.Meter {}
+            let mb=sounds.Meter {}
+            for i in 0..64u64 {
+                let j=64*q+i
+                a.l[i]=signal[2*j]+0.3*std.f32.sin(j.to_f32()*0.008)
+                a.r[i]=signal[2*j+1]
+                b.l[i]=a.l[i]
+                b.r[i]=a.r[i]
+            }
+            for lo in [0u64,1,25] {
+                let ctx=sounds.ProcessContext {frame:64*q,lo,hi:if lo==0 {1} else if lo==1 {25} else {64}}
+                match mode {
+                    1 => { chorus.process(ctx,key,mut a,mut ma); f.spatial_chorus.process(ctx,key,mut b,mut mb) },
+                    8 => { pan.process(ctx,key,mut a,mut ma); f.auto_pan.process(ctx,key,mut b,mut mb) },
+                    12 => { vocoder.process(ctx,key,mut a,mut ma); f.live_vocoder.process(ctx,key,mut b,mut mb) },
+                    17 => { wind.process(ctx,key,mut a,mut ma); f.live_de_wind.process(ctx,key,mut b,mut mb) },
+                    18 => { level.process(ctx,key,mut a,mut ma); f.live_leveler.process(ctx,key,mut b,mut mb) },
+                    26 => { orbit.process(ctx,key,mut a,mut ma); f.space.motion.process(ctx,key,mut b,mut mb) },
+                    _ => { flyby.process(ctx,key,mut a,mut ma); f.space.flyby.process(ctx,key,mut b,mut mb) },
+                }
+                assert tap.measure(f,mode)
+            }
+            for i in 0..64u64 {
+                assert a.l[i].to_bits()==b.l[i].to_bits()
+                assert a.r[i].to_bits()==b.r[i].to_bits()
+            }
+            for i in 0..4u64 { assert ma.gr_db[i].to_bits()==mb.gr_db[i].to_bits() }
+        }
+    }
+}
+
+test "live processor displays follow active slots and stop on bypass without callback allocations" {
+    let c=Controls.new(true)
+    let s=default_state(lane_ids().view_of())
+    let modes=[1u64,8,17,18,12,26,27]
+    let mask=0u64
+    for mode in modes {
+        mask=mask | (1u64 << mode)
+        s.set_by_hand("a",plugin_at(10+mode).power(false),1.0)
+    }
+    let .Some(count)=find_control(.Lane,"vocoder_bands") else { assert false; return }
+    s.set_by_hand("a",count,21.0)
+    c.apply(s,lane_ids().view_of())
+    c.monitor_processors(0,mask,0)
+    let m=Mixer.new(one_lane(noise(49152,0.12,57)))
+    let out=Vec.filled<f32>(2048,0.0)
+    c.play()
+    for _ in 0..24u64 { budgeted(mut m,c,mut out.items.slice_mut(0,2048)) }
+    for mode in modes {
+        let meters=RackMeters {}
+        c.read_plugin(mut meters,0,Slot {kind:plugin_at(mode+10)})
+        match meters.processor {
+            .Idle => { assert false },
+            .Pan {phase,pan} => { assert mode==8 && phase>0.0 && phase<=1.0 && pan.abs()>0.0 && pan.abs()<=1.0 },
+            .Chorus {phase} => { assert mode==1 && phase>0.0 && phase<=1.0 },
+            .Wind {hz} => { assert mode==17 && hz>=20.0 && hz<=320.0 },
+            .Motion {right,front,distance} => {
+                assert (mode==26 || mode==27) && distance>0.0 && right.abs()>0.0 && front.is_finite()
+            },
+            .Leveler {gain,gated} => { assert mode==18 && !gated && gain==meters.gain_history[89] },
+            .Vocoder {count:n,levels} => {
+                assert mode==12 && n==24
+                let peak=0.0f32
+                for level in levels { peak=std.f32.max(level,peak) }
+                assert peak>0.0
+            },
+        }
+        c.set(0,plugin_at(mode+10).power(false),0.0)
+    }
+    for _ in 0..4u64 { budgeted(mut m,c,mut out.items.slice_mut(0,2048)) }
+    for mode in modes {
+        let meters=RackMeters {}
+        c.read_plugin(mut meters,0,Slot {kind:plugin_at(mode+10)})
+        assert meters.processor is .Idle
+    }
+}

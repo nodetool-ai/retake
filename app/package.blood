@@ -5,9 +5,11 @@ Package {
     deps: [
         Dep { name: "retake.song" },
         Dep { name: "retake.engine" },
+        Dep { name: "retake.instruments" },
         Dep { name: "retake.physical" },
         Dep { name: "retake.mixer" },
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.tokens", source: .Blood },
     ]
     ffi: .Some { value: Ffi {
         symbols: ["rt_audio_*", "rt_midi_*", "retake_bg_*", "retake_gesture_*", "retake_menu_*"]

@@ -1,0 +1,116 @@
+namespace retake.app
+
+/// Each function has its own cap color. The lamps show the active choice.
+priv fn jupiter_keys(mut d:Instrument, x:f32, w:f32, name:str, key:str, options:[str], tint:u32) {
+    let active = d.value(key).round().to_u64()
+    let width = w*options.len().to_f32()
+    d.legend(x+width*0.5,235.0,name,9.0,width)
+    for i in 0..options.len() {
+        let a = x+w*i.to_f32()
+        let on = i == active
+        d.lamp(a+w*0.5,252.0,on,2.7)
+        d.cap(a+2.5,260.0,w-5.0,27.0,tint,on)
+        d.print(a+w*0.5,273.0,w-5.0,options[i],9.5,0x211e15)
+        d.bind_at(key,a,249.0,w-0.5,43.0,.Some(i.to_f64()))
+    }
+}
+
+fn panel_jupiter(mut d:Instrument) {
+    d.width = 1296.0
+    d.height = 544.0
+    let scarlet = 0xe84d26u32
+    let paper = 0xece9d3u32
+    let black = 0x292a2bu32
+    let gold = 0xffc936u32
+    let green = 0x8cce4cu32
+    let sea = 0x49b29au32
+    let orange = 0xff8939u32
+    d.metal_edges(black,0x353639,19.0)
+    d.shade(20.0,4.0,1255.0,326.0,0x404141,0x27282a)
+    d.ink = paper
+    d.accent = gold
+    d.vent(65.0,10.0,1166.0,28.0)
+    d.brand(42.0,71.0,20.0,paper)
+    d.print(1250.0,60.0,267.0,"JUPITER-8",38.0,paper,ui.FACE_BOLD,.Right)
+    d.box(25.0,88.0,1246.0,1.3,paper)
+    d.box(25.0,217.0,1246.0,1.3,paper)
+    let headings = ["MASTER","LFO","VCO MODULATOR","VCO-1","VCO-2","MIX","HPF","VCF","VCA","ENV-1","ENV-2"]
+    let xs = [28.0f32,139.0,264.0,410.0,546.0,704.0,757.0,801.0,973.0,1017.0,1143.0,1269.0]
+    for i in 0..headings.len() {
+        let x = xs[i]
+        let w = xs[i+1]-x
+        let width = std.f32.min(w-4.0,headings[i].len().to_f32()*6.8+10.0)
+        d.box(x+2.0,95.0,w-4.0,19.0,if i == 0 { black } else { scarlet })
+        d.box(x+(w-width)*0.5,98.0,width,13.0,black,1.3)
+        d.print(x+w*0.5,104.5,w,headings[i],10.0,paper)
+        if i > 0 { d.box(x-0.6,116.0,0.8,100.0,paper,0.0,0.48) }
+    }
+    d.dials(57.0,166.0,53.0,16.0,"output_gain stereo_spread","LEVEL|WIDTH")
+    d.slides(159.0,150.0,34.0,47.0,"lfo_rate lfo_delay","RATE|DELAY")
+    d.knob(237.0,166.0,15.0,"lfo_wave","WAVE",.Black,4)
+    d.slides(285.0,150.0,34.0,47.0,"vco_lfo_amt vco_env1_amt pw pwm_depth","LFO|ENV-1|PW|PWM")
+    d.fader(430.0,150.0,47.0,"vco1_xmod","XMOD")
+    d.knob(474.0,165.0,15.0,"vco1_range","RANGE",.Black,4)
+    d.knob(521.0,165.0,15.0,"vco1_wave","WAVE",.Black,4)
+    d.dials(573.0,165.0,52.0,15.0,"vco2_range_semi vco2_fine_cents vco2_wave","RANGE|FINE|WAVE")
+    d.legend(237.0,199.0,["TRI","SIN","SAW","S&H"][d.value("lfo_wave").to_u64()],8.5)
+    d.legend(474.0,199.0,["16′","8′","4′","2′"][d.value("vco1_range").to_u64()],9.0)
+    d.legend(521.0,199.0,["TRI","SAW","PWM","SQR"][d.value("vco1_wave").to_u64()],8.5)
+    d.legend(677.0,199.0,["SIN","SAW","PWM","NOISE"][d.value("vco2_wave").to_u64()],8.5)
+    d.knob(730.0,165.0,14.0,"vco_mix","1 • 2")
+    d.fader(779.0,150.0,47.0,"hpf_freq","FREQ")
+    d.slides(821.0,150.0,33.0,47.0,"vcf_freq vcf_res vcf_env_amt vcf_lfo_amt vcf_kybd","FREQ|RES|ENV|LFO|KEY")
+    d.fader(995.0,150.0,47.0,"vca_level","LVL")
+    d.slides(1035.0,150.0,30.0,47.0,"env1_a env1_d env1_s env1_r","A|D|S|R")
+    d.slides(1161.0,150.0,30.0,47.0,"env2_a env2_d env2_s env2_r","A|D|S|R")
+    d.dials(56.0,267.0,65.0,16.0,"analog_spread vcf_drive","DRIFT|DRIVE")
+    d.box(153.0,219.0,0.9,82.0,paper)
+    jupiter_keys(mut d,166.0,35.0,"PITCH ENV","vco_env1_dest",["1+2","1","2"],orange)
+    jupiter_keys(mut d,283.0,37.0,"PWM SRC","pwm_source",["MAN","LFO","ENV"],gold)
+    for i in 0..3u64 {
+        let x = 427.0+54.0*i.to_f32()
+        let key = ["vco2_sync","vco2_kybd","env1_pol"][i]
+        let on = d.value(key) > 0.5
+        d.legend(x+13.0,235.0,["SYNC","KYBD","ENV INV"][i],9.0,54.0)
+        d.lamp(x+13.0,252.0,on,2.7)
+        d.cap(x,260.0,26.0,27.0,if i == 2 { sea } else { green },on)
+        d.bind_at(key,x-3.0,249.0,32.0,43.0,.Some(if on { 0.0 } else { 1.0 }))
+    }
+    d.outline(595.0,232.0,110.0,58.0,0xb6b8b9,3.0,2.0)
+    d.timer(609.0,242.0,82.0,38.0,"0${d.selected+1}")
+    d.screw(601.0,238.0,true)
+    d.screw(699.0,284.0,true)
+    d.legend(851.0,235.0,"P A T C H   N U M B E R",9.0,168.0)
+    for i in 0..d.voices.len() {
+        let x = 739.0+i.to_f32()*33.0
+        let on = i == d.selected
+        d.lamp(x+13.0,252.0,on,2.8)
+        d.cap(x,260.0,26.0,27.0,paper,on)
+        d.print(x+13.0,273.0,22.0,"${i+1}",11.0,black)
+        d.spot(x-2.0,250.0,31.0,41.0,d.voices[i].label,.Select { index:i })
+    }
+    jupiter_keys(mut d,989.0,44.0,"VCF SLOPE","vcf_slope",["24 dB","12 dB"],gold)
+    jupiter_keys(mut d,1086.0,44.0,"VCF MOD","vcf_env_source",["ENV 1","ENV 2"],orange)
+    d.legend(1220.0,235.0,"PATCH",9.0)
+    for i in 0..2u64 {
+        let x = 1189.0+i.to_f32()*34.0
+        d.cap(x,260.0,27.0,27.0,sea)
+        d.print(x+13.5,272.0,27.0,if i == 0 { "‹" } else { "›" },17.0,black)
+        d.spot(x-2.0,251.0,31.0,41.0,if i == 0 { "Previous patch" } else { "Next patch" },.Step { next:i == 1 })
+    }
+    for x in [407.0f32,581.0,722.0,978.0,1180.0] { d.box(x,218.0,1.0,83.0,paper,0.0,0.45) }
+    d.box(25.0,301.0,1246.0,1.3,paper)
+    d.box(24.0,328.0,1247.0,9.0,0x0f1011)
+    d.knob(69.0,390.0,17.0,"portamento","PORTA")
+    d.octaves(155.0,389.0,31.0)
+    d.cap(48.0,441.0,51.0,21.0,gold,d.pressed != 128)
+    d.legend(73.5,429.0,"TRIGGER",8.5)
+    d.spot(43.0,434.0,61.0,34.0,"Manual trigger",.Audition { midi:default_key(d) })
+    d.cap(130.0,443.0,34.0,17.0,0x171719,!d.listen)
+    d.lamp(174.0,451.0,d.listen,2.8)
+    d.legend(147.0,429.0,"POWER",8.5)
+    d.spot(122.0,434.0,60.0,34.0,"Toggle audition",.Monitor)
+    d.bender(51.0,499.0,120.0,28.0)
+    d.legend(111.0,521.0,"B E N D E R",9.0)
+    d.piano(202.0,340.0,1064.0,195.0,36,36)
+}

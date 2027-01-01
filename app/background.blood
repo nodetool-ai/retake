@@ -1,9 +1,8 @@
-/// Native window ordering and test-only background mode.
+/// Native window ordering for interactive sessions.
 namespace retake.app
 
 pub extern service Background {
-    fn wanted() -> u64 = "retake_bg_wanted";
+    fn plugin_room(title: [u8]) -> u64 = "retake_bg_plugin_room";
     fn front_plugin(title: [u8]) = "retake_bg_front_plugin";
     fn order_front() = "retake_bg_order_front";
-    fn order_back() = "retake_bg_order_back";
 }

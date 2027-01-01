@@ -4,8 +4,7 @@ window, and playback in real time.
 
     python3 tests/smoke.py OUT_FOLDER [--no-play | --play] [--buffer-frames N] [--pulse]
 
-The window stays in the background, and no sound is heard.
-On Linux run under xvfb-run -a with xdotool and ImageMagick installed.
+All studio and editor surfaces render offscreen. Audio output is silent and MIDI input is simulated.
 Add --pulse to also record the output of a private PulseAudio server.
 """
 import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, time
@@ -26,20 +25,12 @@ def check(cond, what):
     print("ok   " + what, flush=True)
 
 
-def run(command, env, seconds, linux_shot=None):
+def run(command, env, seconds):
     """Runs a program to its end. The output goes to a file: a helper process that lives longer
     than the program would keep a pipe open. A program that hangs still shows what it printed."""
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
         p = subprocess.Popen(command, env=env, stdout=log, stderr=log)
         try:
-            if linux_shot:
-                # Blood's Linux screenshot API supports headless surfaces only.
-                # Read this process's visible window during the six-second playback.
-                window = subprocess.check_output(["xdotool", "search", "--sync", "--onlyvisible",
-                                                  "--pid", str(p.pid)], timeout=15).splitlines()[0]
-                time.sleep(5)
-                subprocess.run(["import", "-silent", "-window", window.decode(), linux_shot],
-                               timeout=15, check=True)
             p.wait(seconds)
         except subprocess.TimeoutExpired as exc:
             log.seek(0)
@@ -75,8 +66,12 @@ def main():
         (home / "trusted").write_bytes((song + "\n").encode())
         env = dict(os.environ, RETAKE_BACKGROUND="1", RETAKE_AUDIO="null",
                    RETAKE_MIDI="null", RETAKE_HOME=str(home))
+        code, text = run([APP, "--probe-instruments"], env, 60)
+        check(code == 0 and "Instrument windows passed" in text,
+              "two offscreen instruments open, reuse, audition and close independently")
         first_start(song, env)
         if not args.play:
+            instrument_pictures(Path(out, "instruments"), env)
             pictures(out, song, env)
             if args.no_play:
                 automation(Path(song), env)
@@ -101,6 +96,9 @@ def first_start(song, env):
         check(os.path.exists(rendered), f"the first start rendered the song in {time.time() - start:.0f} s")
         time.sleep(8)
         check(first.poll() is None, "the window stays open")
+        home = Path(env["RETAKE_HOME"])
+        check(any((home / "headless-windows").glob("*.lock")) and not (home / "windows").exists(),
+              "startup uses a separate offscreen window registry")
         code, text = run([RETAKE, "open", song], env, 30)
         check(code == 0 and "existing window" in text and first.poll() is None,
               "reopening the same song hands it to the existing window")
@@ -205,6 +203,21 @@ def automation(song, env):
           "a conflict left agent work, history and current take intact")
 
 
+def instrument_pictures(folder, env):
+    folder.mkdir(exist_ok=True)
+    code, text = run([APP, "--instrument-shots", str(folder)], env, 180)
+    rows = [s for s in text.splitlines() if s.startswith("true ") and s.endswith(" triangles")]
+    check(code == 0 and len(rows) == 30, "rendered all 30 instrument families offscreen")
+    hashes = set()
+    for row in rows:
+        path, _, count, _ = row[5:].rsplit(" ", 3)
+        data = Path(path).read_bytes()
+        if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 20000 or int(count) > 4096:
+            sys.exit("FAIL instrument render " + row)
+        hashes.add(hashlib.sha256(data).digest())
+    check(len(hashes) == len(rows), "instrument pictures are distinct and fit the Windows triangle limit")
+
+
 def pictures(out, song, env):
     shots = os.path.join(out, "shots")
     os.makedirs(shots, exist_ok=True)
@@ -215,7 +228,7 @@ def pictures(out, song, env):
         # The UI library loses every triangle over this number.
         most = max(int(x.split()[1]) for x in text.splitlines() if x.startswith("triangles "))
         check(most <= 4096, f"no picture needs more than 4096 triangles ({most})")
-    for name in ("delete-track", "takes-sidebar", "memory-dark", "memory-light", "energy", "automation",
+    for name in ("add-synths", "add-drums", "delete-track", "takes-sidebar", "memory-dark", "memory-light", "energy", "automation",
                  "default", "zoom", "zoom-lane", "zoom-code", "zoom-range", "zoom-range-field",
                  "light", "lane", "takes", "scope-dark", "scope-menu-dark", "marks-dark",
                  "drag-pitch-dark", "clip-move-dark", "locked-selected-dark",
@@ -224,7 +237,8 @@ def pictures(out, song, env):
         image = Path(shots, name + ".png")
         check("shot true " + str(image).replace(os.sep, "/") in text.replace(chr(92), "/")
               and image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), "rendered " + name)
-    for a, b in [("default", "delete-track"), ("default", "takes-sidebar"),
+    for a, b in [("default", "add-synths"), ("add-synths", "add-drums"),
+                 ("default", "delete-track"), ("default", "takes-sidebar"),
                  ("default", "energy"), ("memory-dark", "memory-light"),
                  ("mixer", "mixer-light"), ("mixer", "mixer-small"),
                  ("mixer-small", "mixer-drag"), ("mixer-small", "mixer-menu"), ("default", "light"), ("default", "zoom"), ("zoom", "zoom-lane"),
@@ -238,19 +252,12 @@ def pictures(out, song, env):
 def play(out, song, env):
     capture = os.path.join(env["RETAKE_HOME"], "device.f32")
     shot = os.path.join(out, "playing.png")
-    linux = sys.platform.startswith("linux")
-    command = [APP, song, "--probe", "6", "--trace", "--probe-capture", capture]
-    if not linux:
-        command.extend(["--probe-shot", shot])
-    code, text = run(command, env, 90, linux_shot=shot if linux else None)
+    command = [APP, song, "--probe", "6", "--trace", "--probe-capture", capture, "--probe-shot", shot]
+    code, text = run(command, env, 90)
     print(text)
     Path(out, "playback.log").write_text(text, encoding="utf-8")
     check(code == 0 and "no sound device" not in text, "the audio probe completed with a device")
-    if linux:
-        colors = subprocess.check_output(["identify", "-format", "%k", shot], timeout=15)
-        check(int(colors) > 100, "captured the playing window")
-    else:
-        check("shot true " in text and os.path.getsize(shot) > 60000, "captured the playing window")
+    check("shot true " in text and os.path.getsize(shot) > 60000, "captured playback offscreen")
     audio_checks.playback(text, capture)
     print("ok   stereo callback audio, uninterrupted transport and zero underruns")
 
@@ -313,6 +320,8 @@ def pulse(out, song, env):
 def interact(out, song, env):
     """Drive the running window while the normal audio and file workers are active."""
     home = Path(env["RETAKE_HOME"])
+    mixer = Path(song, "mixer.json")
+    previous_master = json.loads(mixer.read_bytes())["master"]
     # Simulate a launch after unplugging a previously selected interface.
     (home / "settings.json").write_text(json.dumps({
         "audio_device": "Unplugged audio interface", "midi_device": "Unplugged controller"
@@ -327,11 +336,18 @@ def interact(out, song, env):
     print(text)
     Path(out, "interactions.log").write_text(text, encoding="utf-8")
     check(code == 0 and "UI completed: Exported " in text, "the running window completed the interaction script")
-    check("UI step 18 passed" in text, "two native COMP windows, cross-strip drag, Space, Escape and removal")
-    saved = json.loads(Path(song, "mixer.json").read_bytes())
-    check(saved["master_chain"] == ["comp"] and saved["master"]["comp_on"]["held"]
+    check("Instrument audition reached device" in text, "unarmed instrument preview through the output callback")
+    check("UI step 18 passed" in text, "two offscreen COMP windows, cross-strip drag, Space, Escape and removal")
+    saved = json.loads(mixer.read_bytes())
+    prefix = "UI master before drag "
+    before = json.loads(next(line[len(prefix):] for line in text.splitlines() if line.startswith(prefix)))
+    free = next(slot for slot in ("comp", "comp@2", "comp@3", "comp@4") if slot not in before)
+    check(saved["master_chain"] == before[:1] + [free] + before[1:]
+          and saved["master"][free.replace("comp", "comp_on")]["held"]
           and saved["lane_chains"]["bass"] == [] and saved["lanes"]["bass"]["comp_on@2"]["value"] == 0,
           "saved plugin move and held powers")
+    if "comp" in before and "comp_on" in previous_master:
+        check(saved["master"]["comp_on"] == previous_master["comp_on"], "existing master compressor preserved")
     settings = json.loads((home / "settings.json").read_bytes())
     check(not settings.get("audio_device") and not settings.get("midi_device"),
           "disconnected devices replaced by system output and all MIDI inputs")

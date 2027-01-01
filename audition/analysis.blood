@@ -1,0 +1,73 @@
+namespace retake.audition
+
+/// Reports refer to the untrimmed source, before A/B compensation.
+fn inspect(buf: sounds.AudioBuffer, features: bool) -> str {
+    let report = sounds.verify.analyze_qa(buf,-22.0,6.0,-1.0)
+    let values: Vec<f64> = []
+    if features { values = sounds.verify.ear_feature_vec(buf) }
+    "{\"qa\":${report.to_json()},\"features\":${std.json.encode(values)}}"
+}
+
+fn read_clip(path: str) -> Option<sounds.AudioBuffer> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => { return .None } }
+    let buf = try { sounds.decode_wav(bytes.view_of())? } catch { _ => { return .None } }
+    if buf.frames() == 0 { return .None }
+    .Some(move buf)
+}
+
+fn analyze_files(mode: str, paths: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..paths.len() {
+        let path = paths[i]
+        if move read_clip(path) is .Some(buf) {
+            let row = inspect(buf,mode == "describe" || (mode == "analyze-bank" && i == 2))
+            try { std.sys.Stdio.write_out(std.bytes.of_str("${row}\n"))? } catch { _ => { return 1 } }
+        } else {
+            std.sys.Stdio.eprintln("Unable to decode ${path}")
+            return 1
+        }
+    }
+    0
+}
+
+/// Check individual errors alongside the optimizer's aggregate distance.
+/// A closer timbre may still have a worse attack or a damaged output stage.
+fn card(ref_buf: sounds.AudioBuffer, buf: sounds.AudioBuffer) -> sounds.verify.ScoreCard {
+    let report = sounds.verify.ear_score_mode(ref_buf,buf,.Pitched)
+    let result = sounds.verify.ScoreCard.new("C3",.Train)
+    if !report.valid { return move result }
+    let qa = sounds.verify.analyze_qa(buf,-22.0,6.0,-1.0)
+    result.health = sounds.verify.Health {
+        nans:qa.non_finite_samples, clicks:qa.click_count,
+        dc_abs:qa.dc_offset.abs(), true_peak_dbtp:qa.true_peak_dbtp,
+    }
+    let clip = result.add_clip("C3")
+    result.push(clip,.Mid,.SpectralEnv,report.erb_l1_db.to_f32())
+    result.push(clip,.Mid,.Tonality,report.flat_l1_db.to_f32())
+    result.push(clip,.Mid,.Onset20ms,report.atk_env_20_db.to_f32())
+    if report.hnr_coverage > 0.0 { result.push(clip,.Mid,.Hnr,report.hnr_err_db.to_f32()) }
+    move result
+}
+
+fn compare(a: str, b: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(reference) = read_clip(a) else { std.sys.Stdio.eprintln("Cannot decode ${a}"); return 1 }
+    let .Some(candidate) = read_clip(b) else { std.sys.Stdio.eprintln("Cannot decode ${b}"); return 1 }
+    let m = sounds.verify.ear_score_mode(reference,candidate,.Phrase)
+    let .Some(distance) = m.total else { std.sys.Stdio.eprintln(m.reason); return 1 }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_f64("distance",distance)
+    w.field_bool("provisional",m.provisional_calib)
+    w.field_bool("truncated",m.truncated)
+    w.field_f64("level_delta_db",m.raw_level_delta_db)
+    w.field_f64("erb_error_db",m.erb_l1_db)
+    w.field_u64("onsets",m.onset_count)
+    w.field_f64("attack_error_db",m.atk_env_20_db)
+    w.field_u64("transitions",m.transitions)
+    w.field_f64("transition_error",m.transition_err)
+    w.field_f64("hnr_coverage",m.hnr_coverage)
+    if m.hnr_coverage > 0.0 { w.field_f64("hnr_error_db",m.hnr_err_db) }
+    w.end_object()
+    let row = w.finish()
+    try { std.sys.Stdio.write_out(std.bytes.of_str("${row}\n"))? } catch { _ => { return 1 } }
+    0
+}

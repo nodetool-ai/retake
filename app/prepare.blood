@@ -29,7 +29,7 @@ priv fn hash_wav_bytes(bytes: [u8]) -> u64 {
 
 /// Fast fingerprint of `instruments/*.blood`, song tempo, and WAVs in `samples/` and `audio/`
 /// (with `take` fallback) so edits auto-refresh the prepared audio cache.
-pub fn instrument_print(song: str, take: u64) -> str needs { std.sys.Fs } {
+pub fn instrument_print(song: str, take: u64, lane_id: str = "") -> str needs { std.sys.Fs } {
     let folder = std.path.join(song, "instruments")
     let names: Vec<str> = []
     try {
@@ -49,6 +49,14 @@ pub fn instrument_print(song: str, take: u64) -> str needs { std.sys.Fs } {
     try {
         let loaded = retake.song.load_song(song)?
         all.push_str("tempo:${loaded.song.tempo.to_bits()}\n")
+        if loaded.song.lane_index(lane_id) is .Some(li) {
+            let patches = loaded.song.lanes[li].patches
+            if !patches.is_empty() { all.push_str("patches:${std.json.encode(patches)}\n") }
+            let slots = loaded.song.lanes[li].sounds
+            if slots.len() > 1 || (!slots.is_empty() && retake.engine.factory_hit(slots[0])) {
+                for slot in slots { all.push_str("drum-slot:${slot}\n") }
+            }
+        }
     } catch { _ => {} }
     for folder_name in ["samples", "audio"] {
         let samples = std.path.join(song, folder_name)
@@ -125,7 +133,7 @@ priv fn drain_prep_cmds(mut st: PrepState, cmds: std.sync.Channel<PrepCmd>) -> b
                 st.total_keys = 0
             },
             .Arm { song, lane_id, sound, take } => {
-                let print = instrument_print(song, take)
+                let print = instrument_print(song, take, lane_id)
                 // Keep the other instruments' prepared banks when replacing the bowed model.
                 let version = if retake.engine.concert_patch(sound) != 0 { "concert1" } else if sound == "rt_violin" || sound == "rt_cello" || sound == "rt_double_bass" { "cremona1" } else { "v4" }
                 let dir = std.path.join(
@@ -194,7 +202,7 @@ pub fn prep_task(
         if st.meta_opt is .None {
             let meta_path = std.path.join(st.out_dir, "meta.json")
             if !retake.song.file_exists(meta_path) {
-                let first_key: Vec<u64> = [retake.engine.pitched_keys(sound)[0]]
+                let first_key: Vec<u64> = [if retake.engine.factory_hit(sound) { 36u64 } else { retake.engine.pitched_keys(sound)[0] }]
                 let ok = run_prepare_batch(song, lane_id, sound, st.out_dir, first_key)
                 if drain_prep_cmds(mut st, cmds) { continue }
                 if !ok {

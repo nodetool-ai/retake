@@ -106,3 +106,23 @@ test "clip_repeats and clip_place do not underflow or overflow on edge values" {
     let placed = clip_place(huge, 4)
     assert placed.bars == 18446744073709551615
 }
+
+test "cross track clip move keeps the other repeat and undoes the destination pattern" {
+    let text = two_lanes(LINES)
+    let e = ClipEdit {
+        removed:[clip("b",1,0,2),clip("d",1,0,4)],
+        added:[clip("b drums",1,0,2),clip("d",3,0,2)],
+        transfers:[ClipTransfer { source:"b",name:"b drums",lane:"drums",bars:2 }],
+    }
+    let wire = decode_json<ClipEdit>("hand.json",std.json.encode(e))?
+    let done = apply_clips(text,wire)?
+    let song = decode_json<Song>("song.json",done.text)?
+    assert song.patterns.len() == 3 && song.patterns[1].lane == "bass"
+    assert song.patterns[2].lane == "drums" && song.patterns[2].notes[0].pitch == .Some("F1")
+    assert validate_song(song).is_empty()
+    let back = ClipEdit {
+        removed:e.added.clone(),added:e.removed.clone(),transfers:e.transfers.clone(),
+        undo_transfers:.Some(true),restore:.Some(done.old.clone()),
+    }
+    assert apply_clips(done.text,back)?.text == text
+}

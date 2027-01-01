@@ -1,0 +1,114 @@
+/// Build convolution kernels and legacy banks on the control thread.
+/// The producer only swaps prepared storage and hands the old kernel back.
+namespace retake.mixer
+
+enum PreparedInsert {
+    Plate { lane:u64, plate:sounds.SteelPlate }
+    Chamber { lane:u64, chamber:sounds.TileChamber }
+    Room { lane:u64, i:u64, room:sounds.IrReverb }
+    Legacy { lane:u64, bank:Vec<StudioFx> }
+}
+
+pub struct InsertPipe {
+    ready:std.sync.Channel<PreparedInsert>
+    retired:std.sync.Channel<PreparedInsert>
+}
+
+pub struct InsertPublisher {
+    legacy:[bool;33] = [false;33]
+    plate_seed:[u32;33] = [1301u32;33]
+    chamber_seed:[u32;33] = [1401u32;33]
+    decay:[f32;132] = [1.0f32;132]
+}
+
+pub fn InsertPipe.new() -> InsertPipe {
+    InsertPipe {
+        ready:std.sync.Channel<PreparedInsert>.new(0),
+        retired:std.sync.Channel<PreparedInsert>.new(128),
+    }
+}
+
+pub fn InsertPipe.close(move pipe:InsertPipe) {
+    std.sync.Channel.release(move pipe.ready)
+    std.sync.Channel.release(move pipe.retired)
+}
+
+pub fn InsertPublisher.publish(mut state:InsertPublisher,pipe:InsertPipe,c:Controls) {
+    while pipe.retired.try_recv() is .Ok(_) {}
+    for lane in 0..MAX_LANES+1 {
+        let master = lane == MAX_LANES
+        if !state.legacy[lane] && setting(c,lane,.FxOn,0) > 0.5 {
+            let _ = pipe.ready.try_send(.Legacy { lane,bank:[StudioFx.new()] })
+            state.legacy[lane] = true
+        }
+        let stream = sounds.StreamSpec { rate:sounds.SampleRate.studio(),seed:163 }
+        let a = c.get(lane,parameter(first_param(2)+15,master)).to_u32()
+        if a != state.plate_seed[lane] && c.get(lane,parameter(first_param(2),master)) > 0.5 {
+            let plate = sounds.SteelPlate.new(sounds.SteelPlateSpec { seed:a })
+            plate.prepare(stream)
+            let _ = pipe.ready.try_send(.Plate { lane,plate:move plate })
+            state.plate_seed[lane] = a
+        }
+        let b = c.get(lane,parameter(first_param(21)+12,master)).to_u32()
+        if b != state.chamber_seed[lane] && c.get(lane,parameter(first_param(21),master)) > 0.5 {
+            let chamber = sounds.TileChamber.new(sounds.TileChamberSpec { seed:b })
+            chamber.prepare(stream)
+            let _ = pipe.ready.try_send(.Chamber { lane,chamber:move chamber })
+            state.chamber_seed[lane] = b
+        }
+        for i in 0..4u64 {
+            let decay = c.get(lane,parameter(first_param(28+i)+2,master))
+            if decay == state.decay[lane*4+i] || c.get(lane,parameter(first_param(28+i),master)) < 0.5 { continue }
+            let room = sounds.IrReverb.new(sounds.IrReverbSpec {
+                ir:sounds.MeasuredIr.all()[i], decay_scale:decay, mix:1.0,
+            })
+            room.prepare(stream)
+            let _ = pipe.ready.try_send(.Room { lane,i,room:move room })
+            state.decay[lane*4+i] = decay
+        }
+    }
+}
+
+fn ChainDsp.swap_room(mut d:ChainDsp,pipe:InsertPipe,i:u64,move room:sounds.IrReverb) {
+    if d.studio.is_empty() { return }
+    let old = std.mem.replace(mut d.studio[0].space.rooms[i],move room)
+    d.studio[0].voices[28+i].values[1] = -1.0
+    let _ = pipe.retired.try_send(.Room { lane:0,i,room:move old })
+}
+
+fn ChainDsp.swap_plate(mut d:ChainDsp,pipe:InsertPipe,move plate:sounds.SteelPlate) {
+    if d.studio.is_empty() { return }
+    let old = std.mem.replace(mut d.studio[0].steel_plate,move plate)
+    d.studio[0].voices[2].values[14] = -1.0
+    let _ = pipe.retired.try_send(.Plate { lane:0,plate:move old })
+}
+
+fn ChainDsp.swap_chamber(mut d:ChainDsp,pipe:InsertPipe,move chamber:sounds.TileChamber) {
+    if d.studio.is_empty() { return }
+    let old = std.mem.replace(mut d.studio[0].space.chamber,move chamber)
+    d.studio[0].voices[21].values[11] = -1.0
+    let _ = pipe.retired.try_send(.Chamber { lane:0,chamber:move old })
+}
+
+pub fn Mixer.install_inserts(mut m:Mixer,pipe:InsertPipe) {
+    while pipe.ready.try_recv() is .Ok(item) {
+        match move item {
+            .Plate { lane,plate } => {
+                if lane == MAX_LANES { m.fx.swap_plate(pipe,move plate) }
+                else { m.strips[lane].fx.swap_plate(pipe,move plate) }
+            },
+            .Chamber { lane,chamber } => {
+                if lane == MAX_LANES { m.fx.swap_chamber(pipe,move chamber) }
+                else { m.strips[lane].fx.swap_chamber(pipe,move chamber) }
+            },
+            .Room { lane,i,room } => {
+                if lane == MAX_LANES { m.fx.swap_room(pipe,i,move room) }
+                else { m.strips[lane].fx.swap_room(pipe,i,move room) }
+            },
+            .Legacy { lane,bank } => {
+                if lane == MAX_LANES { m.fx.legacy = move bank }
+                else { m.strips[lane].fx.legacy = move bank }
+            },
+        }
+    }
+}

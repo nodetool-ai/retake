@@ -1,0 +1,172 @@
+namespace retake.app
+
+/// A choice in the sound picker, tied to the exact edit the person submitted.
+pub struct VoiceRetry {
+    seq: u64
+    target: str
+    busy: bool = false
+    failed: bool = false
+}
+
+fn rendering_voice(target: str) -> str { "Rendering ${sound_display(target)}…" }
+
+/// Follow the same slot through pending A → B → C edits. The renderer applies
+/// them in order even if the currently displayed take still contains A.
+fn requested_sound(s: State, id: str, source: str) -> str {
+    let sound = source.clone()
+    for edit in s.pending_voices {
+        if edit.id == id && edit.source == sound && edit.retry is .Some(change) {
+            sound = change.target.clone()
+        }
+    }
+    sound
+}
+
+/// Never guess a slot after a structural edit, an undo or a merge of kit sounds.
+fn can_queue_voice(s: State, t: TakeView, lane: u64) -> bool {
+    if s.track_pending.is_empty() { return true }
+    if s.track_pending.len() != s.pending_voices.len() { return false }
+    if t.lane_sounds[lane].len() == 1 { return true }
+    for edit in s.pending_voices { if edit.id == t.lane_ids[lane] { return false } }
+    true
+}
+
+/// Resolve the preview against the take that's actually playing. An intermediate
+/// take can already contain B while C is still rendering.
+fn voice_preview(s: State, t: TakeView, lane: u64) -> Option<(str, str)> {
+    if s.pending_voices.is_empty() || lane >= t.lane_ids.len() || lane >= t.lane_sounds.len() { return .None }
+    let id = t.lane_ids[lane]
+    for pick in s.pending_voices {
+        if pick.id != id || pick.lane != lane || !t.lane_sounds[lane].contains(pick.source) { continue }
+        let target = requested_sound(s, id, pick.source)
+        if target != pick.source { return .Some((pick.source.clone(), target)) }
+    }
+    .None
+}
+
+fn displayed_sound(s: State, lane: u64) -> str {
+    if s.cur is .Some(t) && voice_preview(s,t,lane) is .Some(change) { return change.1.clone() }
+    chosen_sound(s,lane)
+}
+
+/// Keep an open second picker usable if its own first selection just landed.
+/// A different take or a changed lane must still invalidate the picker.
+fn follow_voice_picker(mut s: State, old: TakeView) {
+    let .Some(pick) = s.voice_picker else { return }
+    let .Some(t) = s.cur else { return }
+    let i = pick.lane
+    if pick.retry.is_some() || pick.take != old.take || t.take == old.take ||
+        i >= t.lane_ids.len() || t.lane_ids[i] != pick.id || i >= t.lane_sounds.len() ||
+        i >= old.lane_sounds.len() || t.lane_sounds[i].len() != 1 || old.lane_sounds[i].len() != 1 { return }
+    let before = pick.source.clone()
+    for edit in s.pending_voices {
+        if edit.id != pick.id || edit.source != before { continue }
+        let .Some(r) = edit.retry else { continue }
+        before = r.target.clone()
+        if t.lane_sounds[i][0] != before { continue }
+        let next = pick.clone()
+        next.take = t.take
+        next.source = before
+        s.voice_picker = .Some(move next)
+        return
+    }
+}
+
+/// The ordinary hand-edit path owns undo, including rollback on a refused edit.
+/// Only put the picker back if the person is still on the same take and track.
+fn finish_voice_pick(mut s: State, upto: u64, error: str) {
+    let finished: Option<VoicePickerState> = .None
+    while !s.pending_voices.is_empty() {
+        if s.pending_voices[0].retry is .Some(r) && r.seq > upto { break }
+        finished = try s.pending_voices.remove(0)
+    }
+    let .Some(pick) = move finished else { return }
+    let .Some(retry) = pick.retry else { return }
+    // Undo or a newer edit supersedes an outstanding instrument request.
+    if retry.seq != s.seq {
+        if s.notice == rendering_voice(retry.target) { s.notice = "" }
+        return
+    }
+    if error.is_empty() {
+        if s.notice == rendering_voice(retry.target) {
+            s.notice = "Selected ${sound_display(retry.target)}"
+        }
+        return
+    }
+    if !error.starts_with("this song holds code that is not trusted") { return }
+    s.notice = "Playback only. The sound is unchanged."
+    if s.track_menu || s.take_menu || s.settings_open || s.history.busy || s.energy.take != 0 ||
+        s.roll.is_some() || s.replay.id != 0 || !voice_pick_current(s, pick) { return }
+    toggle_track_sheet(mut s, false)
+    s.focus = .None
+    s.voice_picker = .Some(move pick)
+}
+
+fn voice_trust_view(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState, retry: VoiceRetry) {
+    if !voice_pick_current(s, pick) {
+        v.text("stale", "The track changed. Reopen its preset list.", text_st(mut v, 13.0, p.muted))
+        return
+    }
+    let .Some(t) = s.cur else { return }
+    v.text("question", "Trust this folder to change the sound?", text_st(mut v, 15.0, p.text))
+    let choice = "${t.lane_names[pick.lane]} · ${sound_display(pick.source)} → ${sound_display(retry.target)}"
+    v.text_box("choice", choice, .Fill, .Hug, text_st(mut v, 13.0, p.accent))
+    v.text_box("folder", folder_label(s.dir, 56), .Fill, .Hug, text_st(mut v, 12.0, p.muted))
+    v.text("reason", "This song is open for playback only.", text_st(mut v, 13.0, p.text))
+    v.text("scope", "Trust lets Retake run code from this folder now and in future.", text_st(mut v, 13.0, p.text))
+    if retry.failed {
+        v.text("failure", "Could not trust this folder. The sound is unchanged.", text_st(mut v, 13.0, p.accent))
+    }
+    v.row("actions", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+        text_button(mut v, "show", "Show folder", 104.0, p.text, p, Msg.OpenSongFolder)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if retry.busy {
+            v.text("waiting", "Waiting for Retake…", text_st(mut v, 13.0, p.muted))
+        } else {
+            text_button(mut v, "trust", "Trust folder and apply", 174.0, p.accent, p, Msg.TrustForVoice { seq: retry.seq })
+        }
+    }
+}
+
+/// Only an explicit click on this request may ask the CLI to trust the folder.
+fn confirm_voice_trust(mut s: State, seq: u64) {
+    let .Some(pick) = s.voice_picker else { return }
+    let .Some(retry) = pick.retry else { return }
+    if !s.track_menu || retry.seq != seq || retry.busy || !voice_pick_current(s, pick) { return }
+    let next = pick.clone()
+    next.retry = .Some(VoiceRetry { seq, target: retry.target.clone(), busy: true })
+    s.voice_picker = .Some(move next)
+    s.out.push(.Io { cmd: .TrustForVoice { seq } })
+}
+
+/// Never replay the on-disk hand file. Resubmit only the selected sound, with
+/// the same guard against stale picks and dirty drafts as any other choice.
+fn finish_voice_trust(mut s: State, seq: u64, ok: bool) {
+    let .Some(pick) = s.voice_picker else { return }
+    let .Some(retry) = pick.retry else { return }
+    if !s.track_menu || retry.seq != seq || !retry.busy { return }
+    if !ok {
+        let next = pick.clone()
+        next.retry = .Some(VoiceRetry { seq, target: retry.target.clone(), failed: true })
+        s.voice_picker = .Some(move next)
+        return
+    }
+    let target = retry.target.clone()
+    apply_voice(mut s, target)
+}
+
+/// Use the same CLI and resolved song directory as the edit worker. A folder
+/// replaced by a link since opening must not redirect the person's approval.
+fn trust_voice_folder(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let program = retake_program()
+    if !retake.song.file_exists(program) { return false }
+    try {
+        let resolved = std.sys.Fs.resolve(dir)?
+        if resolved != dir && !(std.os.target() is .Windows && resolved == "\\\\?\\${dir}") { return false }
+        let cmd = std.sys.command(program)
+        cmd.args = ["trust", dir.clone()]
+        cmd.timeout_ns = 5000000000
+        let done = std.sys.Process.run_status(cmd)?
+        done.status is .Code { code: 0 }
+    } catch { _ => false }
+}

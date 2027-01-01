@@ -24,6 +24,7 @@ pub enum Change {
     Automation { seq: u64, edit: retake.song.AutomationEdit }
     Shuffle { seq: u64, before: u64 }
     Chain { patches: Vec<retake.mixer.StripPatch>, follow: Option<Relocate> }
+    Picture { lane_id: str, inst: u64, entries: Vec<(retake.mixer.Control,retake.mixer.Entry)> }
     Band { lane_id: str, inst: u64 = 0, band: u64, hz: retake.mixer.Entry, db: retake.mixer.Entry }
     Mix { lane_id: str, inst: u64 = 0, control: retake.mixer.Control, entry: retake.mixer.Entry }
     /// The edits of one gesture, in the order they were made.
@@ -366,7 +367,7 @@ priv fn apply_overrides(t: TakeView, base: Vec<Block>, over: Vec<(u64, retake.so
 /// edited note move together. `.None` when the take already shows everything.
 pub fn shown_blocks(s: State, t: TakeView, lane: u64) -> Option<Vec<Block>> {
     let over = overrides(s, t, lane)
-    let placed: Option<Vec<Block>> = if shown_clips(s, t, lane) is .Some(clips) { .Some(laid_out(t, lane, clips)) } else { .None }
+    let placed: Option<Vec<Block>> = if shown_clips(s, t, lane) is .Some(clips) { .Some(preview_clips(s,t,lane,clips)) } else { .None }
     if over.is_empty() { return move placed }
     match placed {
         .Some(list) => .Some(apply_overrides(t, list, over)),

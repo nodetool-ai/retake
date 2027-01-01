@@ -1,0 +1,85 @@
+namespace retake.audition
+
+// Each record is a frame count followed by interleaved stereo float32 samples.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 4 && args[0] == "repair" { return repair(args[1],args[2],args[3]) }
+        if args.len() == 3 && args[0] == "compare" { return compare(args[1],args[2]) }
+        if args.len() >= 6 && args[0] == "fit" {
+            return fit(args[1],args[2],args[3],args[4],args[5..args.len()])
+        }
+        if args.len() == 3 && args[0] == "example" {
+            if move example(args[1],[]) is .Some(buf) {
+                if write_example(args[2],"reference.wav",buf) { return 0 }
+            }
+            return 1
+        }
+        if args.len() >= 2 && (args[0] == "analyze" || args[0] == "describe" || args[0] == "analyze-bank") {
+            return analyze_files(args[0],args[1..args.len()])
+        }
+        if args.len() != 2 || !args[0].starts_with("rt_") {
+            std.sys.Stdio.eprintln("Usage: audition-render rt_FAMILY_ DIR | analyze WAV... | describe WAV... | compare REF WAV | example ID DIR | fit ID REF DIR de|cma CONTROL... | repair MODE INPUT OUTPUT")
+            return 2
+        }
+        try {
+            for info in retake.instruments.builtin_sounds() {
+                let id = info.sound
+                if !id.starts_with(args[0]) { continue }
+                let params = retake.instruments.panel_controls(id)
+                if params.is_empty() { continue }
+                let data = std.bytes.Bytes.with_capacity(4800000)
+                let meta = ""
+                for p in params { meta = "${meta}${p.name} ${p.factory}\n" }
+                std.sys.write_text(std.path.join(args[1], "${id}.txt"),meta)?
+                // Six registers, four gains, two phrases, chord, hold, retrigger, eight cutoff steps.
+                for i in 0..29 {
+                    let key = if i < 6 { 24 + i*12 }
+                        else if i >= 10 && i < 18 { [36u64,43,48,39,60,67,72,63][i-10] }
+                        else { 48 }
+                    // Map the upper phrase to playable kit keys rather than silent C4–C5.
+                    if id == "rt_bs_analog_drum_kit" && i >= 14 && i < 18 { key = [36u64,38,42,46][i-14] }
+                    let pitch = retake.instruments.midi_to_hz(key.to_f64())
+                    let t = retake.engine.Trigger {
+                        sound:id.clone(), hz:[pitch], gate:0.55, gain:0.8,
+                        from_hz:0.0, vowel:"", seed:39, beat:0.5,
+                    }
+                    if i >= 6 && i < 10 {
+                        t.gate = 0.12
+                        t.velocities.push([32u64,64,96,120][i-6])
+                        t.gain = 0.25 * (i-5).to_f64()
+                    }
+                    if i >= 10 && i < 18 {
+                        t.gate = 0.22
+                        if i == 12 || i == 16 { t.velocities.push(116) }
+                        if i == 11 || i == 15 { t.from_hz = pitch * 0.667 }
+                    }
+                    if i == 18 {
+                        t.hz = [pitch,pitch*1.189207,pitch*1.498307,pitch*1.781797]
+                        t.gate = 1.0
+                    }
+                    if i == 19 { t.gate = 2.0 }
+                    if i >= 21 {
+                        t.gate = 0.16
+                        for p in params {
+                            if p.name == "tone" || p.name == "tilt_db" || p.name == "fold_depth" ||
+                                (id == "rt_bs_braam" && p.name == "grit") ||
+                                (id == "rt_bs_analog_drum_kit" && p.name == "drive") ||
+                                p.name == "cutoff_hz" || p.name == "tone_hz" || p.name == "bright" || p.name == "vcf_freq" || p.name == "filter_cutoff" || p.name == "cutoff" || p.name == "vcf_cutoff_hz" || p.name == "lpf_cutoff_hz" {
+                                t.settings.push(retake.song.Setting { name:p.name.clone(), value:p.at(0.12 + (i-21).to_f64()*0.1) })
+                                break
+                            }
+                        }
+                    }
+                    if i == 20 { t.gate = 0.065 }
+                    if move retake.instruments.play_builtin(t) is .Some(s) {
+                        data.push_u32_le(s.frames().to_u32())
+                        for x in s.samples { data.push_u32_le(x.to_bits()) }
+                    } else { return 1 }
+                }
+                std.sys.Fs.write(std.path.join(args[1], "${id}.bin"),std.bytes.Bytes.into_vec(move data))?
+            }
+            0
+        } catch { e => { std.sys.Stdio.eprintln("Unable to write audition files"); 1 } }
+    }
+}

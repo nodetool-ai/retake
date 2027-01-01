@@ -37,7 +37,7 @@ This section wins over the sections below where they differ.
 - **Track header:** panel color, 4 pt color bar, track number, name with meter, then the keys (Arm or `+`, Mute, Solo). A key at rest has a quiet face and no outline. The name is level with the keys. The open track is brighter.
 - **Clips:** a rounded box in the lane hue with a 15 pt name bar. The name loses the lane name. Notes stay below the name bar. A row under 44 pt has no name bar.
 - **Grid:** bars and beats behind the notes. The step follows the zoom: at least 18 pt between lines.
-- **Automation lanes:** the curves of an open track stand directly below it, 44 pt each, with a faint fill. The timeline and the playhead run through them.
+- **Automation lanes:** the curves of an open track stand directly below it, 44 pt each, with a faint fill. Editable automation rows also show only for the open track. The small key under the track number shows their count and pins them open. The timeline and the playhead run through them.
 - **Piano roll:** a double click on a clip, `P`, or Notes beside Mark. It uses the full width, shows one clip and never edits. The keys stand in the track column and the bar ruler keeps the song's bar numbers. An edit key says that the roll is read-only. A command for the timeline or the side panel closes the roll first.
 - **Channel strip:** the sliders of the open track stand below all tracks. They are still hidden by default, and they never cut the timeline in two.
 - **Transport:** to the start, play, Loop, then one field with bar.beat, time, tempo and meter. Zoom keys at the right.
@@ -131,6 +131,8 @@ This section wins over "Select first, then mark" for a drag on a note.
 - Give Moment a line for the title and code only when there is a selection. Leave the remaining space to the tracks.
 
 ## Side panel, bars
+- In a wide window, show the side panel only when the song has marks or the person opens it. Otherwise the timeline takes the full width.
+- Keep **Tracks** and **Mixer** last in the transport, so the keys stay at the same place in both views. Both views share the selected track.
 - Keep Marks, Takes, Rules and Code in one row, including in the narrow drawer. In Takes, keep playback and restore controls above the scrolling list. Label the current take and the preview separately. Selecting a take only previews it. Require a separate confirmation to restore the song or one named track.
 - Active tab in text color, the others muted. No tab boxes.
 - A mark card is words plus one state line. Buttons show only on the open card. Only the card that needs a decision gets a tint.

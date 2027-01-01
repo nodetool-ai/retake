@@ -55,6 +55,44 @@ priv fn render(song: str, lane: str) -> Vec<f32> fails { retake.song.SongError }
     render_lane(kit, hits, lane, 192000)
 }
 
+test "Instrument panel settings are scoped to one lane and one sound in the render plan" {
+    let loaded = retake.song.parse_song("song.json",text())?
+    let bright = retake.song.Setting { name:"tone",value:0.91 }
+    let short = retake.song.Setting { name:"decay",value:0.12 }
+    loaded.song.lanes[0].patches = [retake.song.SoundPatch { sound:"hat",params:[bright.clone()] }]
+    loaded.song.lanes[1].patches = [retake.song.SoundPatch { sound:"sub",params:[short.clone()] }]
+    let hits = plan(loaded,Kit.sounds(Probe {}),["a","b","c"])?
+    assert hits.len() > 5
+    for h in hits {
+        match h.trigger.sound {
+            "hat" => assert h.trigger.settings == [bright.clone()],
+            "sub" => assert h.trigger.settings == [short.clone()],
+            _ => assert h.trigger.settings.is_empty(),
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PatchedHit {}
+
+impl Kit for PatchedHit {
+    fn sounds(kit: PatchedHit) -> Vec<SoundInfo> { [] }
+    fn play(kit: PatchedHit, t: Trigger) -> Sound {
+        let out = Sound.new(0.01)
+        if t.settings.len() == 1 { out.set(0,t.settings[0].value,0.0) }
+        out
+    }
+}
+
+test "Instrument panel live MIDI cache renders each prepared hit with its own settings" {
+    let lane = retake.song.Lane { id:"drums",name:"Drums",sounds:["rt_808_bd","rt_808_sd"],
+        patches:[retake.song.SoundPatch { sound:"rt_808_sd",params:[retake.song.Setting { name:"tone",value:0.43 }] }] }
+    let meta = probe_sound(PatchedHit {},lane,"rt_808_bd",0.5)
+    let bd = prepare_key(PatchedHit {},meta,36,0.5)
+    let sd = prepare_key(PatchedHit {},meta,37,0.5)
+    assert bd[0] == 0.0 && (sd[0]-0.43).abs() < 0.00001
+}
+
 priv fn same_bits(a: Vec<f32>, b: Vec<f32>, from: u64, to: u64) -> bool {
     for i in from * 2..to * 2 {
         if a[i].to_bits() != b[i].to_bits() { return false }

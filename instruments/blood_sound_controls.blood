@@ -1,0 +1,172 @@
+namespace retake.instruments.blood_sound
+
+/// The panel uses physical units. Automations store a normalized position under
+/// "rt_bs_<preset>.<name>". For acoustic instruments <name> is the complete
+/// path, including every chain index, e.g. "fx.1.comp.attack_ms".
+priv fn descriptors(id:str) -> Vec<sounds.ParamDesc> {
+    if sounds.catalog_is_modern_synth(id) { return sounds.modern_synth_param_descs(id) }
+    let keep = acoustic_keys(id).0
+    if keep.is_empty() && !sounds.catalog_is_poly_synth(id) { return [] }
+    let params = try { sounds.catalog_params_for(id,true)? } catch { _ => return [] }
+    if sounds.catalog_is_poly_synth(id) { return move params }
+    let keys = keep.split(" ")
+    let out:Vec<sounds.ParamDesc> = []
+    for p in move params { if keys.contains(p.key) { out.push(move p) } }
+    move out
+}
+
+priv fn knob_name(id:str,key:str) -> str {
+    // Preserve the short names of existing synth patches. Acoustic chains may
+    // have independent controls such as exc.gain_db and body.gain_db.
+    if !sounds.catalog_is_poly_synth(id) && !sounds.catalog_is_modern_synth(id) { return key.clone() }
+    let parts = key.split(".")
+    parts[parts.len()-1].clone()
+}
+
+priv fn panel_parameter(id:str,p:sounds.ParamDesc) -> retake.instruments.Parameter {
+    retake.instruments.Parameter {
+        name:knob_name(id,p.key), low:p.lo.to_f64(), high:p.hi.to_f64(),
+        factory:p.nominal.to_f64(), logarithmic:p.scale is .Log && p.lo > 0.0,
+        step:if p.is_stepped() { 1.0 } else { 0.0 },
+    }
+}
+
+priv fn automation_value(id:str,p:sounds.ParamDesc,v:f64) -> f32 {
+    if p.scale is .Skew(_) && !acoustic_keys(id).0.is_empty() {
+        return p.to_norm(panel_parameter(id,p).at(v).to_f32()).raw()
+    }
+    v.to_f32()
+}
+
+pub fn has_panel(sound:str) -> bool {
+    let .Some(id) = catalog_id(sound) else { return false }
+    is_acoustic(sound) || sounds.catalog_is_modern_synth(id) || sounds.catalog_is_poly_synth(id) || uses_score(id)
+}
+
+pub fn panel_controls(sound:str) -> Vec<retake.instruments.Parameter> {
+    let .Some(id) = catalog_id(sound) else { return [] }
+    if section_info(id).is_some() { return section_controls(id) }
+    let out = gesture_controls(id)
+    for p in descriptors(id) {
+        out.push(panel_parameter(id,p))
+    }
+    if !out.is_empty() || !uses_score(id) { return move out }
+    // Score macros differ by voice. Expose only paths that the engine reads.
+    if id != "cinema_boom" && id != "braam" && !id.starts_with("modal_") {
+        out.push(retake.instruments.Parameter { name:"warm", factory:0.65 })
+    }
+    if id != "swell" && !id.starts_with("modal_") {
+        out.push(retake.instruments.Parameter { name:"grit", factory:0.25 })
+    }
+    if id != "braam" { out.push(retake.instruments.Parameter { name:"bright", factory:0.55 }) }
+    out.push(retake.instruments.Parameter { name:"tune_cents", low:-200.0, high:200.0, factory:0.0 })
+    out.push(retake.instruments.Parameter { name:"gain_db", low:-36.0, high:6.0, factory:0.0 })
+    move out
+}
+
+pub fn panel_labels(sound:str) -> Vec<str> {
+    let .Some(id) = catalog_id(sound) else { return [] }
+    let out:Vec<str> = []
+    if section_info(id).is_some() {
+        for p in section_controls(id) { out.push(acoustic_label(p.name)) }
+        return move out
+    }
+    for p in gesture_controls(id) { out.push(acoustic_label(p.name)) }
+    for p in descriptors(id) {
+        // The same names recur in a single chain (Mix, Attack, Release).
+        if p.key.starts_with("fx.") && p.key.contains(".eq.") { out.push("EQ ${p.label}") }
+        else if p.key.starts_with("fx.") && p.key.contains(".comp.") { out.push("Comp ${p.label}") }
+        else if p.key.starts_with("fx.") && p.key.contains(".limit.") { out.push("Limiter ${p.label}") }
+        else { out.push(p.label.clone()) }
+    }
+    if out.is_empty() {
+        for p in panel_controls(sound) {
+            out.push(match p.name {
+                "warm" => "Warmth", "grit" => "Grit", "bright" => "Brightness",
+                "tune_cents" => "Fine Tune", _ => "Output Gain",
+            })
+        }
+    }
+    move out
+}
+
+pub fn panel_engine(sound:str) -> str {
+    if catalog_id(sound) is .Some(id) && lookup_entry(id) is .Some(e) { return e.cell.clone() }
+    ""
+}
+
+/// Schedule native parameter ramps, including partial curves at the note edges.
+/// Use seconds relative to the hit, even when the timeline spans an entire lane.
+priv fn push_patch(mut tl:sounds.Timeline, id:str, t:retake.engine.Trigger, start:f64, gate:f64, first:bool) {
+    if t.settings.is_empty() && t.controls.is_empty() { return }
+    acoustic_gestures(mut tl,id,t,start,gate)
+    if !first && t.controls.is_empty() { return }
+    for p in descriptors(id) {
+        let name = knob_name(id,p.key)
+        if first {
+            for setting in t.settings {
+                if setting.name == name {
+                    tl.ramp_key(0.0,p.key,p.to_norm(setting.value.to_f32()).raw(),0.0)
+                    break
+                }
+            }
+        }
+        let target = "${t.sound}.${name}"
+        for c in t.controls {
+            if c.cc.is_some() || c.name != target || c.point_count() == 0 { continue }
+            tl.ramp_key(start,p.key,automation_value(id,p,c.at(0.0)),0.0)
+            let last = 0.0
+            for i in 0..c.point_count() {
+                let (at,_) = c.point_at(i)
+                let end = std.f64.min(at,gate)
+                if end <= last { continue }
+                tl.ramp_key(start+last,p.key,automation_value(id,p,c.at(end)),((end-last)*1000.0).to_f32())
+                last = end
+                if end >= gate { break }
+            }
+        }
+    }
+}
+
+/// Score renders one set of macros per bounce. Changing a macro between notes
+/// routes those triggers through the normal per-note path, retaining their tails.
+priv fn score_value(t:retake.engine.Trigger, key:str, init:f64, lo:f64 = 0.0, hi:f64 = 1.0) -> f32 {
+    if t.control("${t.sound}.${key}",0.0) is .Some(v) {
+        return (lo + (hi-lo)*std.f64.clamp(v,0.0,1.0)).to_f32()
+    }
+    for s in t.settings {
+        if s.name == key { return std.f64.clamp(s.value,lo,hi).to_f32() }
+    }
+    init.to_f32()
+}
+
+priv fn score_automation(t:retake.engine.Trigger) -> bool {
+    if t.controls.is_empty() { return false }
+    let prefix = "${t.sound}."
+    for c in t.controls {
+        if c.cc.is_none() && c.name.starts_with(prefix) {
+            if catalog_id(t.sound) is .Some(id) { return uses_score(id) }
+        }
+    }
+    false
+}
+
+
+/// Respect the envelope at key-up, including a saved release or its automation.
+/// Allow 80 ms for the longest dry filter/chorus flush after the release.
+priv fn synth_tail(id:str, t:retake.engine.Trigger, gate:f64, fallback:f64) -> f64 {
+    for p in descriptors(id) {
+        let name = knob_name(id,p.key)
+        if name != "release_s" && name != "lpg_decay_s" && name != "kick_decay_s" { continue }
+        let seconds = p.nominal
+        for setting in t.settings {
+            if setting.name == name { seconds = p.clamp_physical(setting.value.to_f32()) }
+        }
+        if t.control("${t.sound}.${name}",gate) is .Some(pos) {
+            seconds = p.to_physical(sounds.Norm.of(pos.to_f32()))
+        }
+        let decay = seconds.to_f64() * if name == "lpg_decay_s" { 1.8 } else { 1.0 }
+        return std.f64.max(fallback,decay + 0.08)
+    }
+    fallback
+}

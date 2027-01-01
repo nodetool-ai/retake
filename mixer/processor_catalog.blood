@@ -1,0 +1,1246 @@
+/// Independent insert addresses. Keep each processor's power first and mix last.
+namespace retake.mixer
+
+const PARAM_COUNT: u64 = 328
+
+fn parameter(at:u64, master:bool) -> Control {
+    .Parameter { at,master }
+}
+
+fn first_param(mode:u64) -> u64 {
+    let offsets: [u64;33] = [0, 12, 17, 34, 49, 62, 70, 79, 88, 95, 104, 122, 132, 144, 154, 163, 173, 180, 189, 197, 205, 214, 231, 248, 259, 270, 278, 287, 296, 304, 312, 320, 328]
+    offsets[mode]
+}
+
+fn processor_key(mode:u64) -> str {
+    let keys: [str;32] = ["tape_echo", "chorus", "steel_plate", "spring", "grains", "spectral_blur", "pitch", "phaser", "auto_pan", "bitcrusher", "formant", "resonator", "vocoder", "talkbox", "de_hum", "de_harsh", "de_plosive", "de_wind", "leveler", "room", "hall", "tile_chamber", "shimmer", "gated_verb", "reverse_bloom", "binaural", "orbit", "flyby", "maida_vale", "st_margarets", "guildhall", "heslington"]
+    keys[mode].clone()
+}
+
+fn parameter_spec(c:Control, scope:Scope, at:u64) -> Spec {
+    match at {
+        0 => row(c,"tape_echo_on","Tape Echo",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        1 => row(c,"tape_echo_time_ms","Time",scope,.Millis,40.0,900.0,.None,240.0,10.0,0.1,false),
+        2 => row(c,"tape_echo_feedback","Feedback",scope,.Scalar,0.0,1.15,.None,0.45,0.05,0.01,false),
+        3 => row(c,"tape_echo_wow_flutter","Wow & flutter",scope,.Scalar,0.0,1.0,.None,0.25,0.05,0.01,false),
+        4 => row(c,"tape_echo_wear","Wear",scope,.Scalar,0.0,1.0,.None,0.2,0.05,0.01,false),
+        5 => row(c,"tape_echo_bass_db","Bass",scope,.Db,-12.0,12.0,.None,0.0,1.0,0.01,false),
+        6 => row(c,"tape_echo_treble_db","Treble",scope,.Db,-12.0,12.0,.None,-1.5,1.0,0.01,false),
+        7 => row(c,"tape_echo_stereo_spread","Spread",scope,.Scalar,0.0,1.0,.None,0.6,0.05,0.01,false),
+        8 => row(c,"tape_echo_reverb_mix","Spring",scope,.Scalar,0.0,1.0,.None,0.15,0.05,0.01,false),
+        9 => row(c,"tape_echo_head_mask","Heads",scope,.Scalar,1.0,7.0,.None,5.0,1.0,1.0,false),
+        10 => row(c,"tape_echo_spacing","Spacing",scope,.Scalar,0.0,2.0,.None,0.0,1.0,1.0,false),
+        11 => row(c,"tape_echo_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        12 => row(c,"chorus_on","Chorus",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        13 => row(c,"chorus_depth","Depth",scope,.Scalar,0.0,1.0,.None,1.0,0.05,0.01,false),
+        14 => row(c,"chorus_width","Width",scope,.Scalar,0.0,1.5,.None,1.0,0.05,0.01,false),
+        15 => row(c,"chorus_mode_mask","Modes",scope,.Scalar,0.0,15.0,.None,2.0,1.0,1.0,false),
+        16 => row(c,"chorus_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        17 => row(c,"steel_plate_on","Steel Plate",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        18 => row(c,"steel_plate_t60_low_s","Low decay",scope,.Seconds,0.1,12.0,.None,1.65,1.0,0.01,false),
+        19 => row(c,"steel_plate_t60_high_s","High decay",scope,.Seconds,0.1,12.0,.None,1.05,1.0,0.01,false),
+        20 => row(c,"steel_plate_damp_hz","Damp",scope,.Hertz,250.0,20000.0,.None,4200.0,10.0,1.0,false),
+        21 => row(c,"steel_plate_predelay_ms","Predelay",scope,.Millis,0.0,200.0,.None,22.0,1.0,0.1,false),
+        22 => row(c,"steel_plate_hp_hz","Low cut",scope,.Hertz,40.0,800.0,.None,190.0,10.0,0.1,false),
+        23 => row(c,"steel_plate_lp_hz","High cut",scope,.Hertz,250.0,20000.0,.None,10500.0,10.0,1.0,false),
+        24 => row(c,"steel_plate_dispersion","Dispersion",scope,.Scalar,0.0,1.0,.None,0.72,0.05,0.01,false),
+        25 => row(c,"steel_plate_size","Size",scope,.Scalar,0.25,2.0,.None,1.0,0.05,0.01,false),
+        26 => row(c,"steel_plate_mod_depth","Motion",scope,.Scalar,0.0,1.0,.None,0.22,0.05,0.01,false),
+        27 => row(c,"steel_plate_mod_rate_hz","Motion rate",scope,.Scalar,0.05,2.0,.None,0.41,0.05,0.01,false),
+        28 => row(c,"steel_plate_side_hp_hz","Side low cut",scope,.Hertz,40.0,350.0,.None,165.0,1.0,0.1,false),
+        29 => row(c,"steel_plate_coherence","Coherence",scope,.Scalar,0.0,0.85,.None,0.3,0.05,0.01,false),
+        30 => row(c,"steel_plate_width","Width",scope,.Scalar,0.0,1.5,.None,0.96,0.05,0.01,false),
+        31 => row(c,"steel_plate_gain_db","Output",scope,.Db,-36.0,24.0,.None,0.0,1.0,0.1,false),
+        32 => row(c,"steel_plate_seed","Variation",scope,.Scalar,1.0,65535.0,.None,1301.0,1.0,1.0,false),
+        33 => row(c,"steel_plate_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        34 => row(c,"spring_on","Spring",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        35 => row(c,"spring_t60_s","Decay",scope,.Seconds,0.1,12.0,.None,1.85,1.0,0.01,false),
+        36 => row(c,"spring_damp","Damp",scope,.Scalar,0.0,1.0,.None,0.52,0.05,0.01,false),
+        37 => row(c,"spring_chirp_hz","Chirp",scope,.Hertz,500.0,8000.0,.None,3100.0,10.0,1.0,false),
+        38 => row(c,"spring_drip","Drip",scope,.Scalar,0.0,1.0,.None,0.62,0.05,0.01,false),
+        39 => row(c,"spring_springs","Springs",scope,.Scalar,1.0,3.0,.None,3.0,1.0,1.0,false),
+        40 => row(c,"spring_coupling","Coupling",scope,.Scalar,0.0,0.45,.None,0.18,0.05,0.01,false),
+        41 => row(c,"spring_predelay_ms","Predelay",scope,.Millis,0.0,80.0,.None,4.0,1.0,0.1,false),
+        42 => row(c,"spring_hp_hz","Low cut",scope,.Hertz,60.0,500.0,.None,135.0,10.0,0.1,false),
+        43 => row(c,"spring_lp_hz","High cut",scope,.Hertz,250.0,20000.0,.None,5200.0,10.0,1.0,false),
+        44 => row(c,"spring_mod_depth","Motion",scope,.Scalar,0.0,1.0,.None,0.14,0.05,0.01,false),
+        45 => row(c,"spring_side_hp_hz","Side low cut",scope,.Hertz,60.0,350.0,.None,165.0,1.0,0.1,false),
+        46 => row(c,"spring_width","Width",scope,.Scalar,0.0,1.3,.None,0.78,0.05,0.01,false),
+        47 => row(c,"spring_gain_db","Output",scope,.Db,-36.0,24.0,.None,0.0,1.0,0.1,false),
+        48 => row(c,"spring_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        49 => row(c,"grains_on","Grains",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        50 => row(c,"grains_delay_ms","Delay",scope,.Millis,10.0,1200.0,.None,250.0,10.0,1.0,false),
+        51 => row(c,"grains_grain_ms","Grain",scope,.Millis,15.0,350.0,.None,90.0,1.0,0.1,false),
+        52 => row(c,"grains_density_hz","Density",scope,.Hertz,2.0,50.0,.None,14.0,1.0,0.1,false),
+        53 => row(c,"grains_pitch_st","Pitch",scope,.Scalar,-24.0,24.0,.None,0.0,1.0,0.1,false),
+        54 => row(c,"grains_pitch_jitter_st","Pitch scatter",scope,.Scalar,0.0,12.0,.None,0.0,1.0,0.01,false),
+        55 => row(c,"grains_pos_jitter_ms","Scatter",scope,.Millis,0.0,400.0,.None,30.0,1.0,0.1,false),
+        56 => row(c,"grains_reverse_prob","Reverse",scope,.Scalar,0.0,1.0,.None,0.0,0.05,0.01,false),
+        57 => row(c,"grains_feedback","Feedback",scope,.Scalar,0.0,0.92,.None,0.35,0.05,0.01,false),
+        58 => row(c,"grains_damp_hz","Damp",scope,.Hertz,500.0,18000.0,.None,8000.0,10.0,1.0,false),
+        59 => row(c,"grains_stereo_spread","Spread",scope,.Scalar,0.0,1.0,.None,0.7,0.05,0.01,false),
+        60 => row(c,"grains_freeze","Freeze",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        61 => row(c,"grains_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        62 => row(c,"spectral_blur_on","Spectral Blur",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        63 => row(c,"spectral_blur_blur","Blur",scope,.Scalar,0.0,1.0,.None,0.65,0.05,0.01,false),
+        64 => row(c,"spectral_blur_decay_s","Decay",scope,.Seconds,0.05,10.0,.None,1.5,0.05,0.01,false),
+        65 => row(c,"spectral_blur_phase_scatter","Phase",scope,.Scalar,0.0,1.0,.None,0.5,0.05,0.01,false),
+        66 => row(c,"spectral_blur_tilt_db","Tilt",scope,.Db,-12.0,12.0,.None,0.0,1.0,0.01,false),
+        67 => row(c,"spectral_blur_gate_db","Gate",scope,.Db,-96.0,0.0,.None,-80.0,0.05,0.01,false),
+        68 => row(c,"spectral_blur_freeze","Freeze",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        69 => row(c,"spectral_blur_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        70 => row(c,"pitch_on","Pitch",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        71 => row(c,"pitch_mode","Mode",scope,.Scalar,0.0,2.0,.None,2.0,1.0,1.0,false),
+        72 => row(c,"pitch_semitones","Semitones",scope,.Scalar,-24.0,24.0,.None,0.0,1.0,0.1,false),
+        73 => row(c,"pitch_cents","Cents",scope,.Scalar,-100.0,100.0,.None,0.0,1.0,0.1,false),
+        74 => row(c,"pitch_detune_cents","Detune",scope,.Scalar,0.0,50.0,.None,14.0,1.0,0.1,false),
+        75 => row(c,"pitch_window_ms","Window",scope,.Millis,10.0,100.0,.None,40.0,1.0,0.1,false),
+        76 => row(c,"pitch_feedback","Feedback",scope,.Scalar,0.0,0.85,.None,0.0,0.05,0.01,false),
+        77 => row(c,"pitch_damp_hz","Damp",scope,.Hertz,400.0,20000.0,.None,14000.0,10.0,1.0,false),
+        78 => row(c,"pitch_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        79 => row(c,"phaser_on","Phaser",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        80 => row(c,"phaser_stages","Stages",scope,.Scalar,0.0,4.0,.None,0.0,1.0,1.0,false),
+        81 => row(c,"phaser_rate_hz","Rate",scope,.Scalar,0.0,12.0,.None,0.5,1.0,0.01,false),
+        82 => row(c,"phaser_depth","Depth",scope,.Scalar,0.0,1.0,.None,0.75,0.05,0.01,false),
+        83 => row(c,"phaser_center_hz","Center",scope,.Hertz,80.0,6000.0,.None,850.0,10.0,1.0,false),
+        84 => row(c,"phaser_spread_oct","Spread",scope,.Scalar,0.0,5.0,.None,2.5,0.05,0.01,false),
+        85 => row(c,"phaser_feedback","Feedback",scope,.Scalar,-0.95,0.95,.None,0.45,0.05,0.01,false),
+        86 => row(c,"phaser_stereo_phase_deg","Stereo phase",scope,.Scalar,0.0,180.0,.None,90.0,1.0,0.1,false),
+        87 => row(c,"phaser_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        88 => row(c,"auto_pan_on","Auto Pan",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        89 => row(c,"auto_pan_shape","Shape",scope,.Scalar,0.0,5.0,.None,0.0,1.0,1.0,false),
+        90 => row(c,"auto_pan_rate_hz","Rate",scope,.Scalar,0.02,20.0,.None,1.5,1.0,0.1,false),
+        91 => row(c,"auto_pan_depth","Depth",scope,.Scalar,0.0,1.0,.None,0.8,0.05,0.01,false),
+        92 => row(c,"auto_pan_width","Width",scope,.Scalar,0.0,1.0,.None,1.0,0.05,0.01,false),
+        93 => row(c,"auto_pan_phase_deg","Phase",scope,.Scalar,0.0,360.0,.None,0.0,1.0,0.1,false),
+        94 => row(c,"auto_pan_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        95 => row(c,"bitcrusher_on","Bitcrusher",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        96 => row(c,"bitcrusher_bits","Bits",scope,.Scalar,1.0,24.0,.None,8.0,1.0,0.1,false),
+        97 => row(c,"bitcrusher_downsample","Downsample",scope,.Scalar,1.0,64.0,.None,4.0,1.0,0.1,false),
+        98 => row(c,"bitcrusher_anti_alias","Anti-alias",scope,.Scalar,0.0,1.0,.None,0.8,0.05,0.01,false),
+        99 => row(c,"bitcrusher_jitter","Jitter",scope,.Scalar,0.0,1.0,.None,0.0,0.05,0.01,false),
+        100 => row(c,"bitcrusher_dither","Dither",scope,.Scalar,0.0,1.0,.None,0.0,0.05,0.01,false),
+        101 => row(c,"bitcrusher_output_db","Output",scope,.Db,-24.0,12.0,.None,0.0,1.0,0.01,false),
+        102 => row(c,"bitcrusher_dc_block","DC block",scope,.Toggle,0.0,1.0,.None,1.0,1.0,1.0,false),
+        103 => row(c,"bitcrusher_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        104 => row(c,"formant_on","Formant",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        105 => row(c,"formant_vowel","Vowel",scope,.Scalar,0.0,4.0,.None,0.0,0.05,0.01,false),
+        106 => row(c,"formant_shift_st","Shift",scope,.Scalar,-12.0,12.0,.None,0.0,1.0,0.01,false),
+        107 => row(c,"formant_resonance","Resonance",scope,.Scalar,0.0,1.0,.None,0.6,0.05,0.01,false),
+        108 => row(c,"formant_drive","Drive",scope,.Scalar,0.0,1.0,.None,0.0,0.05,0.01,false),
+        109 => row(c,"formant_env_amount","Amount",scope,.Scalar,-1.0,1.0,.None,0.0,0.05,0.01,false),
+        110 => row(c,"formant_attack_ms","Attack",scope,.Millis,0.1,200.0,.None,8.0,1.0,0.1,false),
+        111 => row(c,"formant_release_ms","Release",scope,.Millis,1.0,2000.0,.None,140.0,10.0,1.0,false),
+        112 => row(c,"formant_lfo_hz","LFO rate",scope,.Scalar,0.0,20.0,.None,0.5,1.0,0.1,false),
+        113 => row(c,"formant_lfo_amount","LFO amount",scope,.Scalar,0.0,1.0,.None,0.0,0.05,0.01,false),
+        114 => row(c,"formant_bpm","Tempo",scope,.Scalar,0.0,300.0,.None,0.0,1.0,0.1,false),
+        115 => row(c,"formant_stereo_phase_deg","Stereo phase",scope,.Scalar,0.0,360.0,.None,0.0,1.0,0.1,false),
+        116 => row(c,"formant_tempo_sync","Sync",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        117 => row(c,"formant_div","LFO division",scope,.Scalar,0.0,17.0,.None,1.0,1.0,1.0,false),
+        118 => row(c,"formant_lfo_shape","LFO shape",scope,.Scalar,0.0,5.0,.None,0.0,1.0,1.0,false),
+        119 => row(c,"formant_key","Key",scope,.Scalar,0.0,1.0,.None,0.0,1.0,1.0,false),
+        120 => row(c,"formant_source_lane","Source",scope,.Source,0.0,MAX_LANES.to_f32(),.None,0.0,1.0,1.0,false),
+        121 => row(c,"formant_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        122 => row(c,"resonator_on","Resonator",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        123 => row(c,"resonator_kind","Kind",scope,.Scalar,0.0,1.0,.None,0.0,1.0,1.0,false),
+        124 => row(c,"resonator_chord","Chord",scope,.Scalar,0.0,7.0,.None,2.0,1.0,1.0,false),
+        125 => row(c,"resonator_root_hz","Root",scope,.Hertz,32.0,2000.0,.None,146.83,10.0,1.0,false),
+        126 => row(c,"resonator_decay_s","Decay",scope,.Seconds,0.03,6.0,.None,0.8,0.05,0.01,false),
+        127 => row(c,"resonator_damp_hz","Damp",scope,.Hertz,300.0,18000.0,.None,5200.0,10.0,1.0,false),
+        128 => row(c,"resonator_spread","Spread",scope,.Scalar,0.0,1.0,.None,0.8,0.05,0.01,false),
+        129 => row(c,"resonator_brightness","Brightness",scope,.Scalar,0.0,1.0,.None,0.5,0.05,0.01,false),
+        130 => row(c,"resonator_output_db","Output",scope,.Db,-24.0,12.0,.None,0.0,1.0,0.01,false),
+        131 => row(c,"resonator_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        132 => row(c,"vocoder_on","Vocoder",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        133 => row(c,"vocoder_carrier_hz","Pitch",scope,.Hertz,20.0,2000.0,.None,110.0,10.0,1.0,false),
+        134 => row(c,"vocoder_formant_shift_st","Formant",scope,.Scalar,-12.0,12.0,.None,0.0,1.0,0.01,false),
+        135 => row(c,"vocoder_unvoiced_mix","Unvoiced",scope,.Scalar,0.0,1.0,.None,0.35,0.05,0.01,false),
+        136 => row(c,"vocoder_attack_ms","Attack",scope,.Millis,0.2,100.0,.None,3.0,1.0,0.1,false),
+        137 => row(c,"vocoder_release_ms","Release",scope,.Millis,2.0,500.0,.None,25.0,10.0,0.1,false),
+        138 => row(c,"vocoder_bandwidth_q","Band Q",scope,.Scalar,1.0,20.0,.None,6.0,1.0,0.1,false),
+        139 => row(c,"vocoder_stereo_spread","Spread",scope,.Scalar,0.0,1.0,.None,0.35,0.05,0.01,false),
+        140 => row(c,"vocoder_carrier","Carrier",scope,.Scalar,0.0,6.0,.None,0.0,1.0,1.0,false),
+        141 => row(c,"vocoder_bands","Bands",scope,.Scalar,8.0,24.0,.None,16.0,1.0,1.0,false),
+        142 => row(c,"vocoder_source_lane","Source",scope,.Source,0.0,MAX_LANES.to_f32(),.None,0.0,1.0,1.0,false),
+        143 => row(c,"vocoder_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        144 => row(c,"talkbox_on","Talkbox",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        145 => row(c,"talkbox_carrier_hz","Pitch",scope,.Hertz,30.0,1000.0,.None,110.0,10.0,1.0,false),
+        146 => row(c,"talkbox_resonance","Resonance",scope,.Scalar,0.0,1.0,.None,0.75,0.05,0.01,false),
+        147 => row(c,"talkbox_brightness","Brightness",scope,.Scalar,0.0,1.0,.None,0.65,0.05,0.01,false),
+        148 => row(c,"talkbox_unvoiced_mix","Unvoiced",scope,.Scalar,0.0,1.0,.None,0.25,0.05,0.01,false),
+        149 => row(c,"talkbox_env_follow","Envelope follow",scope,.Scalar,0.0,1.0,.None,0.9,0.05,0.01,false),
+        150 => row(c,"talkbox_carrier","Carrier",scope,.Scalar,0.0,4.0,.None,0.0,1.0,1.0,false),
+        151 => row(c,"talkbox_order","Order",scope,.Scalar,8.0,16.0,.None,14.0,1.0,1.0,false),
+        152 => row(c,"talkbox_source_lane","Source",scope,.Source,0.0,MAX_LANES.to_f32(),.None,0.0,1.0,1.0,false),
+        153 => row(c,"talkbox_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        154 => row(c,"de_hum_on","De-hum",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        155 => row(c,"de_hum_base_hz","Base",scope,.Hertz,40.0,80.0,.None,60.0,1.0,0.1,false),
+        156 => row(c,"de_hum_q","Q",scope,.Scalar,8.0,60.0,.None,16.0,1.0,0.1,false),
+        157 => row(c,"de_hum_wind_hz","Wind frequency",scope,.Hertz,20.0,200.0,.None,85.0,1.0,0.1,false),
+        158 => row(c,"de_hum_wind_amount","Wind amount",scope,.Scalar,0.0,1.0,.None,0.0,0.05,0.01,false),
+        159 => row(c,"de_hum_harmonics","Harmonics",scope,.Scalar,1.0,8.0,.None,4.0,1.0,1.0,false),
+        160 => row(c,"de_hum_odd_only","Odd only",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        161 => row(c,"de_hum_dc_block","DC block",scope,.Toggle,0.0,1.0,.None,1.0,1.0,1.0,false),
+        162 => row(c,"de_hum_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        163 => row(c,"de_harsh_on","De-harsh",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        164 => row(c,"de_harsh_depth","Depth",scope,.Scalar,0.0,1.0,.None,0.6,0.05,0.01,false),
+        165 => row(c,"de_harsh_sharpness","Sharpness",scope,.Scalar,0.0,1.0,.None,0.5,0.05,0.01,false),
+        166 => row(c,"de_harsh_selectivity","Selectivity",scope,.Scalar,0.0,1.0,.None,0.5,0.05,0.01,false),
+        167 => row(c,"de_harsh_lo_hz","From",scope,.Hertz,200.0,8000.0,.None,1000.0,10.0,1.0,false),
+        168 => row(c,"de_harsh_hi_hz","To",scope,.Hertz,1000.0,20000.0,.None,12000.0,10.0,1.0,false),
+        169 => row(c,"de_harsh_attack_ms","Attack",scope,.Millis,0.2,50.0,.None,3.0,1.0,0.1,false),
+        170 => row(c,"de_harsh_release_ms","Release",scope,.Millis,5.0,400.0,.None,45.0,1.0,0.1,false),
+        171 => row(c,"de_harsh_delta","Listen to removed",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        172 => row(c,"de_harsh_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        173 => row(c,"de_plosive_on","De-plosive",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        174 => row(c,"de_plosive_cutoff_hz","Cutoff",scope,.Hertz,20.0,300.0,.None,130.0,1.0,0.1,false),
+        175 => row(c,"de_plosive_max_reduction_db","Max cut",scope,.Db,0.0,24.0,.None,15.0,1.0,0.1,false),
+        176 => row(c,"de_plosive_sensitivity","Sensitivity",scope,.Scalar,0.0,1.0,.None,0.6,0.05,0.01,false),
+        177 => row(c,"de_plosive_release_ms","Release",scope,.Millis,15.0,400.0,.None,80.0,1.0,0.1,false),
+        178 => row(c,"de_plosive_delta","Listen to removed",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        179 => row(c,"de_plosive_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        180 => row(c,"de_wind_on","De-wind",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        181 => row(c,"de_wind_sensitivity","Sensitivity",scope,.Scalar,0.0,1.0,.None,0.65,0.05,0.01,false),
+        182 => row(c,"de_wind_reduction_db","Reduction",scope,.Db,0.0,30.0,.None,20.0,1.0,0.1,false),
+        183 => row(c,"de_wind_min_hz","Min",scope,.Hertz,20.0,60.0,.None,25.0,1.0,0.1,false),
+        184 => row(c,"de_wind_max_hz","Max",scope,.Hertz,80.0,320.0,.None,200.0,1.0,0.1,false),
+        185 => row(c,"de_wind_attack_ms","Attack",scope,.Millis,1.0,100.0,.None,8.0,1.0,0.1,false),
+        186 => row(c,"de_wind_release_ms","Release",scope,.Millis,20.0,600.0,.None,120.0,10.0,0.1,false),
+        187 => row(c,"de_wind_delta","Listen to removed",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        188 => row(c,"de_wind_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        189 => row(c,"leveler_on","Leveler",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        190 => row(c,"leveler_target_lufs","Target",scope,.Scalar,-30.0,-10.0,.None,-16.0,0.05,0.01,false),
+        191 => row(c,"leveler_max_boost_db","Max boost",scope,.Db,0.0,18.0,.None,12.0,1.0,0.01,false),
+        192 => row(c,"leveler_max_cut_db","Max cut",scope,.Db,0.0,18.0,.None,12.0,1.0,0.01,false),
+        193 => row(c,"leveler_gate_db","Gate",scope,.Db,-60.0,-20.0,.None,-42.0,0.05,0.01,false),
+        194 => row(c,"leveler_speed","Speed",scope,.Scalar,0.0,1.0,.None,0.5,0.05,0.01,false),
+        195 => row(c,"leveler_ceiling_db","Ceiling",scope,.Db,-12.0,-0.5,.None,-1.0,0.05,0.01,false),
+        196 => row(c,"leveler_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        197 => row(c,"room_on","Room",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        198 => row(c,"room_t60_s","Decay",scope,.Seconds,0.1,20.0,.None,0.8,1.0,0.1,false),
+        199 => row(c,"room_predelay_ms","Predelay",scope,.Millis,0.0,100.0,.None,8.0,1.0,0.1,false),
+        200 => row(c,"room_damp","Damp",scope,.Scalar,0.0,1.0,.None,0.5,0.05,0.01,false),
+        201 => row(c,"room_size","Size",scope,.Scalar,0.35,1.8,.None,0.65,0.05,0.01,false),
+        202 => row(c,"room_width","Width",scope,.Scalar,0.0,1.5,.None,0.9,0.05,0.01,false),
+        203 => row(c,"room_hp_hz","Low cut",scope,.Hertz,10.0,2000.0,.None,90.0,10.0,1.0,false),
+        204 => row(c,"room_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        205 => row(c,"hall_on","Hall",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        206 => row(c,"hall_t60_s","Decay",scope,.Seconds,0.1,20.0,.None,2.4,1.0,0.1,false),
+        207 => row(c,"hall_predelay_ms","Predelay",scope,.Millis,0.0,100.0,.None,22.0,1.0,0.1,false),
+        208 => row(c,"hall_damp","Damp",scope,.Scalar,0.0,1.0,.None,0.42,0.05,0.01,false),
+        209 => row(c,"hall_size","Size",scope,.Scalar,0.35,1.8,.None,1.25,0.05,0.01,false),
+        210 => row(c,"hall_width","Width",scope,.Scalar,0.0,1.5,.None,1.0,0.05,0.01,false),
+        211 => row(c,"hall_mod_depth","Motion",scope,.Scalar,0.0,1.0,.None,0.35,0.05,0.01,false),
+        212 => row(c,"hall_hp_hz","Low cut",scope,.Hertz,10.0,2000.0,.None,75.0,10.0,1.0,false),
+        213 => row(c,"hall_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        214 => row(c,"tile_chamber_on","Tile Chamber",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        215 => row(c,"tile_chamber_predelay_ms","Predelay",scope,.Millis,0.0,100.0,.None,26.0,1.0,0.1,false),
+        216 => row(c,"tile_chamber_t60_low_s","Low decay",scope,.Seconds,0.1,12.0,.None,1.95,1.0,0.01,false),
+        217 => row(c,"tile_chamber_t60_mid_s","Decay",scope,.Seconds,0.1,12.0,.None,1.9,1.0,0.01,false),
+        218 => row(c,"tile_chamber_t60_high_s","High decay",scope,.Seconds,0.1,12.0,.None,0.92,1.0,0.01,false),
+        219 => row(c,"tile_chamber_spk_hp_hz","Low cut",scope,.Hertz,80.0,500.0,.None,145.0,10.0,0.1,false),
+        220 => row(c,"tile_chamber_spk_lp_hz","High cut",scope,.Hertz,250.0,20000.0,.None,7400.0,10.0,1.0,false),
+        221 => row(c,"tile_chamber_warmth","Warmth",scope,.Scalar,0.0,1.0,.None,0.16,0.05,0.01,false),
+        222 => row(c,"tile_chamber_size","Size",scope,.Scalar,0.55,1.5,.None,0.96,0.05,0.01,false),
+        223 => row(c,"tile_chamber_coherence","Coherence",scope,.Scalar,0.0,1.0,.None,0.34,0.05,0.01,false),
+        224 => row(c,"tile_chamber_width","Width",scope,.Scalar,0.0,2.0,.None,0.96,0.05,0.01,false),
+        225 => row(c,"tile_chamber_gain_db","Output",scope,.Db,-24.0,12.0,.None,0.0,1.0,0.01,false),
+        226 => row(c,"tile_chamber_seed","Variation",scope,.Scalar,1.0,65535.0,.None,1401.0,1.0,1.0,false),
+        227 => row(c,"tile_chamber_shell_gain","Shell level",scope,.Scalar,0.0,1.0,.None,0.0,0.05,0.01,false),
+        228 => row(c,"tile_chamber_shell_t60_s","Shell decay",scope,.Seconds,0.05,2.0,.None,0.32,0.05,0.01,false),
+        229 => row(c,"tile_chamber_shell_couple","Shell coupling",scope,.Scalar,0.0,1.0,.None,0.0,0.05,0.01,false),
+        230 => row(c,"tile_chamber_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        231 => row(c,"shimmer_on","Shimmer",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        232 => row(c,"shimmer_shift_st","Shift",scope,.Scalar,-24.0,24.0,.None,12.0,1.0,0.1,false),
+        233 => row(c,"shimmer_shift2_st","Shift 2",scope,.Scalar,-24.0,24.0,.None,0.0,1.0,0.1,false),
+        234 => row(c,"shimmer_shift2_mix","Shift 2 level",scope,.Scalar,0.0,1.0,.None,0.0,0.05,0.01,false),
+        235 => row(c,"shimmer_shimmer_mix","Shimmer",scope,.Scalar,0.0,1.0,.None,0.45,0.05,0.01,false),
+        236 => row(c,"shimmer_shimmer_in_loop","In loop",scope,.Toggle,0.0,1.0,.None,1.0,1.0,1.0,false),
+        237 => row(c,"shimmer_pre_delay_ms","Predelay",scope,.Millis,0.0,240.0,.None,24.0,1.0,0.1,false),
+        238 => row(c,"shimmer_decay_s","Decay",scope,.Seconds,0.2,30.0,.None,4.2,1.0,0.1,false),
+        239 => row(c,"shimmer_size","Size",scope,.Scalar,0.4,1.8,.None,1.0,0.05,0.01,false),
+        240 => row(c,"shimmer_damp_hz","Damp",scope,.Hertz,400.0,16000.0,.None,6200.0,10.0,1.0,false),
+        241 => row(c,"shimmer_low_cut_hz","Low cut",scope,.Hertz,20.0,2000.0,.None,120.0,10.0,1.0,false),
+        242 => row(c,"shimmer_mod_depth","Motion",scope,.Scalar,0.0,1.0,.None,0.45,0.05,0.01,false),
+        243 => row(c,"shimmer_mod_hz","Motion rate",scope,.Scalar,0.02,4.0,.None,0.35,0.05,0.01,false),
+        244 => row(c,"shimmer_diffusion","Diffusion",scope,.Scalar,0.0,1.0,.None,0.72,0.05,0.01,false),
+        245 => row(c,"shimmer_freeze","Freeze",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        246 => row(c,"shimmer_width","Width",scope,.Scalar,0.0,1.5,.None,1.0,0.05,0.01,false),
+        247 => row(c,"shimmer_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        248 => row(c,"gated_verb_on","Gated Verb",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        249 => row(c,"gated_verb_pre_delay_ms","Predelay",scope,.Millis,0.0,200.0,.None,12.0,1.0,0.1,false),
+        250 => row(c,"gated_verb_density","Density",scope,.Scalar,0.0,1.0,.None,0.8,0.05,0.01,false),
+        251 => row(c,"gated_verb_shape","Shape",scope,.Scalar,0.0,2.0,.None,2.0,1.0,1.0,false),
+        252 => row(c,"gated_verb_thresh_db","Threshold",scope,.Db,-60.0,0.0,.None,-32.0,0.05,0.01,false),
+        253 => row(c,"gated_verb_hold_ms","Hold",scope,.Millis,20.0,1000.0,.None,180.0,10.0,1.0,false),
+        254 => row(c,"gated_verb_gate_release_ms","Release",scope,.Millis,2.0,400.0,.None,25.0,1.0,0.1,false),
+        255 => row(c,"gated_verb_damp_hz","Damp",scope,.Hertz,250.0,20000.0,.None,7500.0,10.0,1.0,false),
+        256 => row(c,"gated_verb_low_cut_hz","Low cut",scope,.Hertz,20.0,2000.0,.None,110.0,10.0,1.0,false),
+        257 => row(c,"gated_verb_width","Width",scope,.Scalar,0.0,2.0,.None,1.0,0.05,0.01,false),
+        258 => row(c,"gated_verb_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        259 => row(c,"reverse_bloom_on","Reverse Bloom",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        260 => row(c,"reverse_bloom_pre_delay_ms","Predelay",scope,.Millis,0.0,200.0,.None,12.0,1.0,0.1,false),
+        261 => row(c,"reverse_bloom_density","Density",scope,.Scalar,0.0,1.0,.None,0.8,0.05,0.01,false),
+        262 => row(c,"reverse_bloom_shape","Shape",scope,.Scalar,0.0,2.0,.None,1.0,1.0,1.0,false),
+        263 => row(c,"reverse_bloom_thresh_db","Threshold",scope,.Db,-60.0,0.0,.None,-32.0,0.05,0.01,false),
+        264 => row(c,"reverse_bloom_hold_ms","Hold",scope,.Millis,20.0,1000.0,.None,180.0,10.0,1.0,false),
+        265 => row(c,"reverse_bloom_gate_release_ms","Release",scope,.Millis,2.0,400.0,.None,25.0,1.0,0.1,false),
+        266 => row(c,"reverse_bloom_damp_hz","Damp",scope,.Hertz,250.0,20000.0,.None,7500.0,10.0,1.0,false),
+        267 => row(c,"reverse_bloom_low_cut_hz","Low cut",scope,.Hertz,20.0,2000.0,.None,110.0,10.0,1.0,false),
+        268 => row(c,"reverse_bloom_width","Width",scope,.Scalar,0.0,2.0,.None,1.0,0.05,0.01,false),
+        269 => row(c,"reverse_bloom_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        270 => row(c,"binaural_on","Binaural",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        271 => row(c,"binaural_azimuth_deg","Azimuth",scope,.Scalar,-180.0,180.0,.None,45.0,1.0,0.1,false),
+        272 => row(c,"binaural_elevation_deg","Elevation",scope,.Scalar,-45.0,90.0,.None,0.0,1.0,0.1,false),
+        273 => row(c,"binaural_distance_m","Distance",scope,.Scalar,0.5,30.0,.None,1.5,1.0,0.1,false),
+        274 => row(c,"binaural_head_radius_cm","Head size",scope,.Scalar,7.0,10.5,.None,8.75,0.05,0.01,false),
+        275 => row(c,"binaural_pinna","Ear shape",scope,.Scalar,0.0,1.0,.None,0.85,0.05,0.01,false),
+        276 => row(c,"binaural_room_mix","Room",scope,.Scalar,0.0,1.0,.None,0.15,0.05,0.01,false),
+        277 => row(c,"binaural_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        278 => row(c,"orbit_on","Orbit",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        279 => row(c,"orbit_azimuth_deg","Azimuth",scope,.Scalar,-180.0,180.0,.None,0.0,1.0,0.1,false),
+        280 => row(c,"orbit_distance_m","Distance",scope,.Scalar,0.5,80.0,.None,4.0,1.0,0.1,false),
+        281 => row(c,"orbit_doppler","Doppler",scope,.Scalar,0.0,1.0,.None,1.0,0.05,0.01,false),
+        282 => row(c,"orbit_dist_atten","Distance fade",scope,.Scalar,0.0,1.0,.None,0.7,0.05,0.01,false),
+        283 => row(c,"orbit_motion_hz","Rate",scope,.Scalar,0.01,8.0,.None,0.25,0.05,0.01,false),
+        284 => row(c,"orbit_span_m","Span",scope,.Scalar,0.5,75.0,.None,20.0,1.0,0.1,false),
+        285 => row(c,"orbit_motion","Motion",scope,.Scalar,0.0,3.0,.None,1.0,1.0,1.0,false),
+        286 => row(c,"orbit_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        287 => row(c,"flyby_on","Flyby",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        288 => row(c,"flyby_azimuth_deg","Azimuth",scope,.Scalar,-180.0,180.0,.None,0.0,1.0,0.1,false),
+        289 => row(c,"flyby_distance_m","Distance",scope,.Scalar,0.5,80.0,.None,4.0,1.0,0.1,false),
+        290 => row(c,"flyby_doppler","Doppler",scope,.Scalar,0.0,1.0,.None,1.0,0.05,0.01,false),
+        291 => row(c,"flyby_dist_atten","Distance fade",scope,.Scalar,0.0,1.0,.None,0.7,0.05,0.01,false),
+        292 => row(c,"flyby_motion_hz","Rate",scope,.Scalar,0.01,8.0,.None,0.25,0.05,0.01,false),
+        293 => row(c,"flyby_span_m","Span",scope,.Scalar,0.5,75.0,.None,20.0,1.0,0.1,false),
+        294 => row(c,"flyby_motion","Motion",scope,.Scalar,0.0,3.0,.None,2.0,1.0,1.0,false),
+        295 => row(c,"flyby_mix","Mix",scope,.Percent,0.0,100.0,.None,100.0,1.0,0.1,false),
+        296 => row(c,"maida_vale_on","Maida Vale",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        297 => row(c,"maida_vale_predelay_ms","Predelay",scope,.Millis,0.0,200.0,.None,0.0,1.0,0.1,false),
+        298 => row(c,"maida_vale_decay_scale","Length",scope,.Scalar,0.25,1.0,.None,1.0,0.05,0.01,false),
+        299 => row(c,"maida_vale_low_cut_hz","Low cut",scope,.Hertz,0.0,1000.0,.None,80.0,10.0,1.0,false),
+        300 => row(c,"maida_vale_high_cut_hz","High cut",scope,.Hertz,0.0,22000.0,.None,14000.0,10.0,1.0,false),
+        301 => row(c,"maida_vale_width","Width",scope,.Scalar,0.0,2.0,.None,1.0,0.05,0.01,false),
+        302 => row(c,"maida_vale_gain_db","Output",scope,.Db,-24.0,12.0,.None,0.0,1.0,0.01,false),
+        303 => row(c,"maida_vale_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        304 => row(c,"st_margarets_on","St Margaret’s",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        305 => row(c,"st_margarets_predelay_ms","Predelay",scope,.Millis,0.0,200.0,.None,0.0,1.0,0.1,false),
+        306 => row(c,"st_margarets_decay_scale","Length",scope,.Scalar,0.25,1.0,.None,1.0,0.05,0.01,false),
+        307 => row(c,"st_margarets_low_cut_hz","Low cut",scope,.Hertz,0.0,1000.0,.None,80.0,10.0,1.0,false),
+        308 => row(c,"st_margarets_high_cut_hz","High cut",scope,.Hertz,0.0,22000.0,.None,14000.0,10.0,1.0,false),
+        309 => row(c,"st_margarets_width","Width",scope,.Scalar,0.0,2.0,.None,1.0,0.05,0.01,false),
+        310 => row(c,"st_margarets_gain_db","Output",scope,.Db,-24.0,12.0,.None,0.0,1.0,0.01,false),
+        311 => row(c,"st_margarets_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        312 => row(c,"guildhall_on","Guildhall",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        313 => row(c,"guildhall_predelay_ms","Predelay",scope,.Millis,0.0,200.0,.None,0.0,1.0,0.1,false),
+        314 => row(c,"guildhall_decay_scale","Length",scope,.Scalar,0.25,1.0,.None,1.0,0.05,0.01,false),
+        315 => row(c,"guildhall_low_cut_hz","Low cut",scope,.Hertz,0.0,1000.0,.None,80.0,10.0,1.0,false),
+        316 => row(c,"guildhall_high_cut_hz","High cut",scope,.Hertz,0.0,22000.0,.None,14000.0,10.0,1.0,false),
+        317 => row(c,"guildhall_width","Width",scope,.Scalar,0.0,2.0,.None,1.0,0.05,0.01,false),
+        318 => row(c,"guildhall_gain_db","Output",scope,.Db,-24.0,12.0,.None,0.0,1.0,0.01,false),
+        319 => row(c,"guildhall_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        320 => row(c,"heslington_on","Heslington",scope,.Toggle,0.0,1.0,.None,0.0,1.0,1.0,false),
+        321 => row(c,"heslington_predelay_ms","Predelay",scope,.Millis,0.0,200.0,.None,0.0,1.0,0.1,false),
+        322 => row(c,"heslington_decay_scale","Length",scope,.Scalar,0.25,1.0,.None,1.0,0.05,0.01,false),
+        323 => row(c,"heslington_low_cut_hz","Low cut",scope,.Hertz,0.0,1000.0,.None,80.0,10.0,1.0,false),
+        324 => row(c,"heslington_high_cut_hz","High cut",scope,.Hertz,0.0,22000.0,.None,14000.0,10.0,1.0,false),
+        325 => row(c,"heslington_width","Width",scope,.Scalar,0.0,2.0,.None,1.0,0.05,0.01,false),
+        326 => row(c,"heslington_gain_db","Output",scope,.Db,-24.0,12.0,.None,0.0,1.0,0.01,false),
+        327 => row(c,"heslington_mix","Mix",scope,.Percent,0.0,100.0,.None,35.0,1.0,0.1,false),
+        _ => Control.FxMix.spec(),
+    }
+}
+
+fn find_parameter(key:str) -> Option<Control> {
+    if key == "tape_echo_on" { return .Some(parameter(0,false)) }
+    if key == "tape_echo_time_ms" { return .Some(parameter(1,false)) }
+    if key == "tape_echo_feedback" { return .Some(parameter(2,false)) }
+    if key == "tape_echo_wow_flutter" { return .Some(parameter(3,false)) }
+    if key == "tape_echo_wear" { return .Some(parameter(4,false)) }
+    if key == "tape_echo_bass_db" { return .Some(parameter(5,false)) }
+    if key == "tape_echo_treble_db" { return .Some(parameter(6,false)) }
+    if key == "tape_echo_stereo_spread" { return .Some(parameter(7,false)) }
+    if key == "tape_echo_reverb_mix" { return .Some(parameter(8,false)) }
+    if key == "tape_echo_head_mask" { return .Some(parameter(9,false)) }
+    if key == "tape_echo_spacing" { return .Some(parameter(10,false)) }
+    if key == "tape_echo_mix" { return .Some(parameter(11,false)) }
+    if key == "chorus_on" { return .Some(parameter(12,false)) }
+    if key == "chorus_depth" { return .Some(parameter(13,false)) }
+    if key == "chorus_width" { return .Some(parameter(14,false)) }
+    if key == "chorus_mode_mask" { return .Some(parameter(15,false)) }
+    if key == "chorus_mix" { return .Some(parameter(16,false)) }
+    if key == "steel_plate_on" { return .Some(parameter(17,false)) }
+    if key == "steel_plate_t60_low_s" { return .Some(parameter(18,false)) }
+    if key == "steel_plate_t60_high_s" { return .Some(parameter(19,false)) }
+    if key == "steel_plate_damp_hz" { return .Some(parameter(20,false)) }
+    if key == "steel_plate_predelay_ms" { return .Some(parameter(21,false)) }
+    if key == "steel_plate_hp_hz" { return .Some(parameter(22,false)) }
+    if key == "steel_plate_lp_hz" { return .Some(parameter(23,false)) }
+    if key == "steel_plate_dispersion" { return .Some(parameter(24,false)) }
+    if key == "steel_plate_size" { return .Some(parameter(25,false)) }
+    if key == "steel_plate_mod_depth" { return .Some(parameter(26,false)) }
+    if key == "steel_plate_mod_rate_hz" { return .Some(parameter(27,false)) }
+    if key == "steel_plate_side_hp_hz" { return .Some(parameter(28,false)) }
+    if key == "steel_plate_coherence" { return .Some(parameter(29,false)) }
+    if key == "steel_plate_width" { return .Some(parameter(30,false)) }
+    if key == "steel_plate_gain_db" { return .Some(parameter(31,false)) }
+    if key == "steel_plate_seed" { return .Some(parameter(32,false)) }
+    if key == "steel_plate_mix" { return .Some(parameter(33,false)) }
+    if key == "spring_on" { return .Some(parameter(34,false)) }
+    if key == "spring_t60_s" { return .Some(parameter(35,false)) }
+    if key == "spring_damp" { return .Some(parameter(36,false)) }
+    if key == "spring_chirp_hz" { return .Some(parameter(37,false)) }
+    if key == "spring_drip" { return .Some(parameter(38,false)) }
+    if key == "spring_springs" { return .Some(parameter(39,false)) }
+    if key == "spring_coupling" { return .Some(parameter(40,false)) }
+    if key == "spring_predelay_ms" { return .Some(parameter(41,false)) }
+    if key == "spring_hp_hz" { return .Some(parameter(42,false)) }
+    if key == "spring_lp_hz" { return .Some(parameter(43,false)) }
+    if key == "spring_mod_depth" { return .Some(parameter(44,false)) }
+    if key == "spring_side_hp_hz" { return .Some(parameter(45,false)) }
+    if key == "spring_width" { return .Some(parameter(46,false)) }
+    if key == "spring_gain_db" { return .Some(parameter(47,false)) }
+    if key == "spring_mix" { return .Some(parameter(48,false)) }
+    if key == "grains_on" { return .Some(parameter(49,false)) }
+    if key == "grains_delay_ms" { return .Some(parameter(50,false)) }
+    if key == "grains_grain_ms" { return .Some(parameter(51,false)) }
+    if key == "grains_density_hz" { return .Some(parameter(52,false)) }
+    if key == "grains_pitch_st" { return .Some(parameter(53,false)) }
+    if key == "grains_pitch_jitter_st" { return .Some(parameter(54,false)) }
+    if key == "grains_pos_jitter_ms" { return .Some(parameter(55,false)) }
+    if key == "grains_reverse_prob" { return .Some(parameter(56,false)) }
+    if key == "grains_feedback" { return .Some(parameter(57,false)) }
+    if key == "grains_damp_hz" { return .Some(parameter(58,false)) }
+    if key == "grains_stereo_spread" { return .Some(parameter(59,false)) }
+    if key == "grains_freeze" { return .Some(parameter(60,false)) }
+    if key == "grains_mix" { return .Some(parameter(61,false)) }
+    if key == "spectral_blur_on" { return .Some(parameter(62,false)) }
+    if key == "spectral_blur_blur" { return .Some(parameter(63,false)) }
+    if key == "spectral_blur_decay_s" { return .Some(parameter(64,false)) }
+    if key == "spectral_blur_phase_scatter" { return .Some(parameter(65,false)) }
+    if key == "spectral_blur_tilt_db" { return .Some(parameter(66,false)) }
+    if key == "spectral_blur_gate_db" { return .Some(parameter(67,false)) }
+    if key == "spectral_blur_freeze" { return .Some(parameter(68,false)) }
+    if key == "spectral_blur_mix" { return .Some(parameter(69,false)) }
+    if key == "pitch_on" { return .Some(parameter(70,false)) }
+    if key == "pitch_mode" { return .Some(parameter(71,false)) }
+    if key == "pitch_semitones" { return .Some(parameter(72,false)) }
+    if key == "pitch_cents" { return .Some(parameter(73,false)) }
+    if key == "pitch_detune_cents" { return .Some(parameter(74,false)) }
+    if key == "pitch_window_ms" { return .Some(parameter(75,false)) }
+    if key == "pitch_feedback" { return .Some(parameter(76,false)) }
+    if key == "pitch_damp_hz" { return .Some(parameter(77,false)) }
+    if key == "pitch_mix" { return .Some(parameter(78,false)) }
+    if key == "phaser_on" { return .Some(parameter(79,false)) }
+    if key == "phaser_stages" { return .Some(parameter(80,false)) }
+    if key == "phaser_rate_hz" { return .Some(parameter(81,false)) }
+    if key == "phaser_depth" { return .Some(parameter(82,false)) }
+    if key == "phaser_center_hz" { return .Some(parameter(83,false)) }
+    if key == "phaser_spread_oct" { return .Some(parameter(84,false)) }
+    if key == "phaser_feedback" { return .Some(parameter(85,false)) }
+    if key == "phaser_stereo_phase_deg" { return .Some(parameter(86,false)) }
+    if key == "phaser_mix" { return .Some(parameter(87,false)) }
+    if key == "auto_pan_on" { return .Some(parameter(88,false)) }
+    if key == "auto_pan_shape" { return .Some(parameter(89,false)) }
+    if key == "auto_pan_rate_hz" { return .Some(parameter(90,false)) }
+    if key == "auto_pan_depth" { return .Some(parameter(91,false)) }
+    if key == "auto_pan_width" { return .Some(parameter(92,false)) }
+    if key == "auto_pan_phase_deg" { return .Some(parameter(93,false)) }
+    if key == "auto_pan_mix" { return .Some(parameter(94,false)) }
+    if key == "bitcrusher_on" { return .Some(parameter(95,false)) }
+    if key == "bitcrusher_bits" { return .Some(parameter(96,false)) }
+    if key == "bitcrusher_downsample" { return .Some(parameter(97,false)) }
+    if key == "bitcrusher_anti_alias" { return .Some(parameter(98,false)) }
+    if key == "bitcrusher_jitter" { return .Some(parameter(99,false)) }
+    if key == "bitcrusher_dither" { return .Some(parameter(100,false)) }
+    if key == "bitcrusher_output_db" { return .Some(parameter(101,false)) }
+    if key == "bitcrusher_dc_block" { return .Some(parameter(102,false)) }
+    if key == "bitcrusher_mix" { return .Some(parameter(103,false)) }
+    if key == "formant_on" { return .Some(parameter(104,false)) }
+    if key == "formant_vowel" { return .Some(parameter(105,false)) }
+    if key == "formant_shift_st" { return .Some(parameter(106,false)) }
+    if key == "formant_resonance" { return .Some(parameter(107,false)) }
+    if key == "formant_drive" { return .Some(parameter(108,false)) }
+    if key == "formant_env_amount" { return .Some(parameter(109,false)) }
+    if key == "formant_attack_ms" { return .Some(parameter(110,false)) }
+    if key == "formant_release_ms" { return .Some(parameter(111,false)) }
+    if key == "formant_lfo_hz" { return .Some(parameter(112,false)) }
+    if key == "formant_lfo_amount" { return .Some(parameter(113,false)) }
+    if key == "formant_bpm" { return .Some(parameter(114,false)) }
+    if key == "formant_stereo_phase_deg" { return .Some(parameter(115,false)) }
+    if key == "formant_tempo_sync" { return .Some(parameter(116,false)) }
+    if key == "formant_div" { return .Some(parameter(117,false)) }
+    if key == "formant_lfo_shape" { return .Some(parameter(118,false)) }
+    if key == "formant_key" { return .Some(parameter(119,false)) }
+    if key == "formant_source_lane" { return .Some(parameter(120,false)) }
+    if key == "formant_mix" { return .Some(parameter(121,false)) }
+    if key == "resonator_on" { return .Some(parameter(122,false)) }
+    if key == "resonator_kind" { return .Some(parameter(123,false)) }
+    if key == "resonator_chord" { return .Some(parameter(124,false)) }
+    if key == "resonator_root_hz" { return .Some(parameter(125,false)) }
+    if key == "resonator_decay_s" { return .Some(parameter(126,false)) }
+    if key == "resonator_damp_hz" { return .Some(parameter(127,false)) }
+    if key == "resonator_spread" { return .Some(parameter(128,false)) }
+    if key == "resonator_brightness" { return .Some(parameter(129,false)) }
+    if key == "resonator_output_db" { return .Some(parameter(130,false)) }
+    if key == "resonator_mix" { return .Some(parameter(131,false)) }
+    if key == "vocoder_on" { return .Some(parameter(132,false)) }
+    if key == "vocoder_carrier_hz" { return .Some(parameter(133,false)) }
+    if key == "vocoder_formant_shift_st" { return .Some(parameter(134,false)) }
+    if key == "vocoder_unvoiced_mix" { return .Some(parameter(135,false)) }
+    if key == "vocoder_attack_ms" { return .Some(parameter(136,false)) }
+    if key == "vocoder_release_ms" { return .Some(parameter(137,false)) }
+    if key == "vocoder_bandwidth_q" { return .Some(parameter(138,false)) }
+    if key == "vocoder_stereo_spread" { return .Some(parameter(139,false)) }
+    if key == "vocoder_carrier" { return .Some(parameter(140,false)) }
+    if key == "vocoder_bands" { return .Some(parameter(141,false)) }
+    if key == "vocoder_source_lane" { return .Some(parameter(142,false)) }
+    if key == "vocoder_mix" { return .Some(parameter(143,false)) }
+    if key == "talkbox_on" { return .Some(parameter(144,false)) }
+    if key == "talkbox_carrier_hz" { return .Some(parameter(145,false)) }
+    if key == "talkbox_resonance" { return .Some(parameter(146,false)) }
+    if key == "talkbox_brightness" { return .Some(parameter(147,false)) }
+    if key == "talkbox_unvoiced_mix" { return .Some(parameter(148,false)) }
+    if key == "talkbox_env_follow" { return .Some(parameter(149,false)) }
+    if key == "talkbox_carrier" { return .Some(parameter(150,false)) }
+    if key == "talkbox_order" { return .Some(parameter(151,false)) }
+    if key == "talkbox_source_lane" { return .Some(parameter(152,false)) }
+    if key == "talkbox_mix" { return .Some(parameter(153,false)) }
+    if key == "de_hum_on" { return .Some(parameter(154,false)) }
+    if key == "de_hum_base_hz" { return .Some(parameter(155,false)) }
+    if key == "de_hum_q" { return .Some(parameter(156,false)) }
+    if key == "de_hum_wind_hz" { return .Some(parameter(157,false)) }
+    if key == "de_hum_wind_amount" { return .Some(parameter(158,false)) }
+    if key == "de_hum_harmonics" { return .Some(parameter(159,false)) }
+    if key == "de_hum_odd_only" { return .Some(parameter(160,false)) }
+    if key == "de_hum_dc_block" { return .Some(parameter(161,false)) }
+    if key == "de_hum_mix" { return .Some(parameter(162,false)) }
+    if key == "de_harsh_on" { return .Some(parameter(163,false)) }
+    if key == "de_harsh_depth" { return .Some(parameter(164,false)) }
+    if key == "de_harsh_sharpness" { return .Some(parameter(165,false)) }
+    if key == "de_harsh_selectivity" { return .Some(parameter(166,false)) }
+    if key == "de_harsh_lo_hz" { return .Some(parameter(167,false)) }
+    if key == "de_harsh_hi_hz" { return .Some(parameter(168,false)) }
+    if key == "de_harsh_attack_ms" { return .Some(parameter(169,false)) }
+    if key == "de_harsh_release_ms" { return .Some(parameter(170,false)) }
+    if key == "de_harsh_delta" { return .Some(parameter(171,false)) }
+    if key == "de_harsh_mix" { return .Some(parameter(172,false)) }
+    if key == "de_plosive_on" { return .Some(parameter(173,false)) }
+    if key == "de_plosive_cutoff_hz" { return .Some(parameter(174,false)) }
+    if key == "de_plosive_max_reduction_db" { return .Some(parameter(175,false)) }
+    if key == "de_plosive_sensitivity" { return .Some(parameter(176,false)) }
+    if key == "de_plosive_release_ms" { return .Some(parameter(177,false)) }
+    if key == "de_plosive_delta" { return .Some(parameter(178,false)) }
+    if key == "de_plosive_mix" { return .Some(parameter(179,false)) }
+    if key == "de_wind_on" { return .Some(parameter(180,false)) }
+    if key == "de_wind_sensitivity" { return .Some(parameter(181,false)) }
+    if key == "de_wind_reduction_db" { return .Some(parameter(182,false)) }
+    if key == "de_wind_min_hz" { return .Some(parameter(183,false)) }
+    if key == "de_wind_max_hz" { return .Some(parameter(184,false)) }
+    if key == "de_wind_attack_ms" { return .Some(parameter(185,false)) }
+    if key == "de_wind_release_ms" { return .Some(parameter(186,false)) }
+    if key == "de_wind_delta" { return .Some(parameter(187,false)) }
+    if key == "de_wind_mix" { return .Some(parameter(188,false)) }
+    if key == "leveler_on" { return .Some(parameter(189,false)) }
+    if key == "leveler_target_lufs" { return .Some(parameter(190,false)) }
+    if key == "leveler_max_boost_db" { return .Some(parameter(191,false)) }
+    if key == "leveler_max_cut_db" { return .Some(parameter(192,false)) }
+    if key == "leveler_gate_db" { return .Some(parameter(193,false)) }
+    if key == "leveler_speed" { return .Some(parameter(194,false)) }
+    if key == "leveler_ceiling_db" { return .Some(parameter(195,false)) }
+    if key == "leveler_mix" { return .Some(parameter(196,false)) }
+    if key == "room_on" { return .Some(parameter(197,false)) }
+    if key == "room_t60_s" { return .Some(parameter(198,false)) }
+    if key == "room_predelay_ms" { return .Some(parameter(199,false)) }
+    if key == "room_damp" { return .Some(parameter(200,false)) }
+    if key == "room_size" { return .Some(parameter(201,false)) }
+    if key == "room_width" { return .Some(parameter(202,false)) }
+    if key == "room_hp_hz" { return .Some(parameter(203,false)) }
+    if key == "room_mix" { return .Some(parameter(204,false)) }
+    if key == "hall_on" { return .Some(parameter(205,false)) }
+    if key == "hall_t60_s" { return .Some(parameter(206,false)) }
+    if key == "hall_predelay_ms" { return .Some(parameter(207,false)) }
+    if key == "hall_damp" { return .Some(parameter(208,false)) }
+    if key == "hall_size" { return .Some(parameter(209,false)) }
+    if key == "hall_width" { return .Some(parameter(210,false)) }
+    if key == "hall_mod_depth" { return .Some(parameter(211,false)) }
+    if key == "hall_hp_hz" { return .Some(parameter(212,false)) }
+    if key == "hall_mix" { return .Some(parameter(213,false)) }
+    if key == "tile_chamber_on" { return .Some(parameter(214,false)) }
+    if key == "tile_chamber_predelay_ms" { return .Some(parameter(215,false)) }
+    if key == "tile_chamber_t60_low_s" { return .Some(parameter(216,false)) }
+    if key == "tile_chamber_t60_mid_s" { return .Some(parameter(217,false)) }
+    if key == "tile_chamber_t60_high_s" { return .Some(parameter(218,false)) }
+    if key == "tile_chamber_spk_hp_hz" { return .Some(parameter(219,false)) }
+    if key == "tile_chamber_spk_lp_hz" { return .Some(parameter(220,false)) }
+    if key == "tile_chamber_warmth" { return .Some(parameter(221,false)) }
+    if key == "tile_chamber_size" { return .Some(parameter(222,false)) }
+    if key == "tile_chamber_coherence" { return .Some(parameter(223,false)) }
+    if key == "tile_chamber_width" { return .Some(parameter(224,false)) }
+    if key == "tile_chamber_gain_db" { return .Some(parameter(225,false)) }
+    if key == "tile_chamber_seed" { return .Some(parameter(226,false)) }
+    if key == "tile_chamber_shell_gain" { return .Some(parameter(227,false)) }
+    if key == "tile_chamber_shell_t60_s" { return .Some(parameter(228,false)) }
+    if key == "tile_chamber_shell_couple" { return .Some(parameter(229,false)) }
+    if key == "tile_chamber_mix" { return .Some(parameter(230,false)) }
+    if key == "shimmer_on" { return .Some(parameter(231,false)) }
+    if key == "shimmer_shift_st" { return .Some(parameter(232,false)) }
+    if key == "shimmer_shift2_st" { return .Some(parameter(233,false)) }
+    if key == "shimmer_shift2_mix" { return .Some(parameter(234,false)) }
+    if key == "shimmer_shimmer_mix" { return .Some(parameter(235,false)) }
+    if key == "shimmer_shimmer_in_loop" { return .Some(parameter(236,false)) }
+    if key == "shimmer_pre_delay_ms" { return .Some(parameter(237,false)) }
+    if key == "shimmer_decay_s" { return .Some(parameter(238,false)) }
+    if key == "shimmer_size" { return .Some(parameter(239,false)) }
+    if key == "shimmer_damp_hz" { return .Some(parameter(240,false)) }
+    if key == "shimmer_low_cut_hz" { return .Some(parameter(241,false)) }
+    if key == "shimmer_mod_depth" { return .Some(parameter(242,false)) }
+    if key == "shimmer_mod_hz" { return .Some(parameter(243,false)) }
+    if key == "shimmer_diffusion" { return .Some(parameter(244,false)) }
+    if key == "shimmer_freeze" { return .Some(parameter(245,false)) }
+    if key == "shimmer_width" { return .Some(parameter(246,false)) }
+    if key == "shimmer_mix" { return .Some(parameter(247,false)) }
+    if key == "gated_verb_on" { return .Some(parameter(248,false)) }
+    if key == "gated_verb_pre_delay_ms" { return .Some(parameter(249,false)) }
+    if key == "gated_verb_density" { return .Some(parameter(250,false)) }
+    if key == "gated_verb_shape" { return .Some(parameter(251,false)) }
+    if key == "gated_verb_thresh_db" { return .Some(parameter(252,false)) }
+    if key == "gated_verb_hold_ms" { return .Some(parameter(253,false)) }
+    if key == "gated_verb_gate_release_ms" { return .Some(parameter(254,false)) }
+    if key == "gated_verb_damp_hz" { return .Some(parameter(255,false)) }
+    if key == "gated_verb_low_cut_hz" { return .Some(parameter(256,false)) }
+    if key == "gated_verb_width" { return .Some(parameter(257,false)) }
+    if key == "gated_verb_mix" { return .Some(parameter(258,false)) }
+    if key == "reverse_bloom_on" { return .Some(parameter(259,false)) }
+    if key == "reverse_bloom_pre_delay_ms" { return .Some(parameter(260,false)) }
+    if key == "reverse_bloom_density" { return .Some(parameter(261,false)) }
+    if key == "reverse_bloom_shape" { return .Some(parameter(262,false)) }
+    if key == "reverse_bloom_thresh_db" { return .Some(parameter(263,false)) }
+    if key == "reverse_bloom_hold_ms" { return .Some(parameter(264,false)) }
+    if key == "reverse_bloom_gate_release_ms" { return .Some(parameter(265,false)) }
+    if key == "reverse_bloom_damp_hz" { return .Some(parameter(266,false)) }
+    if key == "reverse_bloom_low_cut_hz" { return .Some(parameter(267,false)) }
+    if key == "reverse_bloom_width" { return .Some(parameter(268,false)) }
+    if key == "reverse_bloom_mix" { return .Some(parameter(269,false)) }
+    if key == "binaural_on" { return .Some(parameter(270,false)) }
+    if key == "binaural_azimuth_deg" { return .Some(parameter(271,false)) }
+    if key == "binaural_elevation_deg" { return .Some(parameter(272,false)) }
+    if key == "binaural_distance_m" { return .Some(parameter(273,false)) }
+    if key == "binaural_head_radius_cm" { return .Some(parameter(274,false)) }
+    if key == "binaural_pinna" { return .Some(parameter(275,false)) }
+    if key == "binaural_room_mix" { return .Some(parameter(276,false)) }
+    if key == "binaural_mix" { return .Some(parameter(277,false)) }
+    if key == "orbit_on" { return .Some(parameter(278,false)) }
+    if key == "orbit_azimuth_deg" { return .Some(parameter(279,false)) }
+    if key == "orbit_distance_m" { return .Some(parameter(280,false)) }
+    if key == "orbit_doppler" { return .Some(parameter(281,false)) }
+    if key == "orbit_dist_atten" { return .Some(parameter(282,false)) }
+    if key == "orbit_motion_hz" { return .Some(parameter(283,false)) }
+    if key == "orbit_span_m" { return .Some(parameter(284,false)) }
+    if key == "orbit_motion" { return .Some(parameter(285,false)) }
+    if key == "orbit_mix" { return .Some(parameter(286,false)) }
+    if key == "flyby_on" { return .Some(parameter(287,false)) }
+    if key == "flyby_azimuth_deg" { return .Some(parameter(288,false)) }
+    if key == "flyby_distance_m" { return .Some(parameter(289,false)) }
+    if key == "flyby_doppler" { return .Some(parameter(290,false)) }
+    if key == "flyby_dist_atten" { return .Some(parameter(291,false)) }
+    if key == "flyby_motion_hz" { return .Some(parameter(292,false)) }
+    if key == "flyby_span_m" { return .Some(parameter(293,false)) }
+    if key == "flyby_motion" { return .Some(parameter(294,false)) }
+    if key == "flyby_mix" { return .Some(parameter(295,false)) }
+    if key == "maida_vale_on" { return .Some(parameter(296,false)) }
+    if key == "maida_vale_predelay_ms" { return .Some(parameter(297,false)) }
+    if key == "maida_vale_decay_scale" { return .Some(parameter(298,false)) }
+    if key == "maida_vale_low_cut_hz" { return .Some(parameter(299,false)) }
+    if key == "maida_vale_high_cut_hz" { return .Some(parameter(300,false)) }
+    if key == "maida_vale_width" { return .Some(parameter(301,false)) }
+    if key == "maida_vale_gain_db" { return .Some(parameter(302,false)) }
+    if key == "maida_vale_mix" { return .Some(parameter(303,false)) }
+    if key == "st_margarets_on" { return .Some(parameter(304,false)) }
+    if key == "st_margarets_predelay_ms" { return .Some(parameter(305,false)) }
+    if key == "st_margarets_decay_scale" { return .Some(parameter(306,false)) }
+    if key == "st_margarets_low_cut_hz" { return .Some(parameter(307,false)) }
+    if key == "st_margarets_high_cut_hz" { return .Some(parameter(308,false)) }
+    if key == "st_margarets_width" { return .Some(parameter(309,false)) }
+    if key == "st_margarets_gain_db" { return .Some(parameter(310,false)) }
+    if key == "st_margarets_mix" { return .Some(parameter(311,false)) }
+    if key == "guildhall_on" { return .Some(parameter(312,false)) }
+    if key == "guildhall_predelay_ms" { return .Some(parameter(313,false)) }
+    if key == "guildhall_decay_scale" { return .Some(parameter(314,false)) }
+    if key == "guildhall_low_cut_hz" { return .Some(parameter(315,false)) }
+    if key == "guildhall_high_cut_hz" { return .Some(parameter(316,false)) }
+    if key == "guildhall_width" { return .Some(parameter(317,false)) }
+    if key == "guildhall_gain_db" { return .Some(parameter(318,false)) }
+    if key == "guildhall_mix" { return .Some(parameter(319,false)) }
+    if key == "heslington_on" { return .Some(parameter(320,false)) }
+    if key == "heslington_predelay_ms" { return .Some(parameter(321,false)) }
+    if key == "heslington_decay_scale" { return .Some(parameter(322,false)) }
+    if key == "heslington_low_cut_hz" { return .Some(parameter(323,false)) }
+    if key == "heslington_high_cut_hz" { return .Some(parameter(324,false)) }
+    if key == "heslington_width" { return .Some(parameter(325,false)) }
+    if key == "heslington_gain_db" { return .Some(parameter(326,false)) }
+    if key == "heslington_mix" { return .Some(parameter(327,false)) }
+    .None
+}
+
+/// Independent inserts retain their original storage units. Only the displayed
+/// value (and the corresponding typed value) uses percent.
+pub fn parameter_percent(c:Control) -> bool {
+    let .Parameter { at,.. } = c else { return false }
+    match at {
+        2 | 3 | 4 | 7 | 8 | 13 | 14 | 24 | 26 | 29 | 30 | 36 | 38 | 40 | 44 | 46 |
+        56 | 57 | 59 | 63 | 65 | 76 | 82 | 85 | 91 | 92 | 98 | 99 | 100 | 107 | 108 |
+        109 | 113 | 128 | 129 | 135 | 139 | 146 | 147 | 148 | 149 | 158 | 164 | 165 |
+        166 | 176 | 181 | 194 | 200 | 202 | 208 | 210 | 211 | 221 | 223 | 224 | 227 |
+        229 | 234 | 235 | 242 | 244 | 246 | 250 | 257 | 261 | 268 | 275 | 276 | 281 |
+        282 | 290 | 291 | 298 | 301 | 306 | 309 | 314 | 317 | 322 | 325 => true,
+        _ => false,
+    }
+}
+
+priv fn processor_mask(value:f32, labels:[str]) -> str {
+    let names = ""
+    for i in 0..labels.len() {
+        if (value.to_u64() & (1u64 << i)) == 0 { continue }
+        if !names.is_empty() { names.push(" + ") }
+        names.push(labels[i])
+    }
+    if names.is_empty() { "Off" } else { names }
+}
+
+priv fn processor_pitch(hz:f32) -> str {
+    let midi = (69.0 + 12.0*std.f64.log2(hz.to_f64()/440.0)).round().to_u64()
+    let pitch = ["C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"][midi%12]
+    "${number(hz,1)} Hz · ${pitch}${(midi/12).to_i64()-1}"
+}
+
+priv fn processor_rate(hz:f32) -> str {
+    let hundredths = (hz*100.0).round().to_u64()
+    "${hundredths/100}.${hundredths/10%10}${hundredths%10} Hz"
+}
+
+fn parameter_text(at:u64, value:f32) -> str {
+    if parameter_percent(parameter(at,false)) { return "${number(value*100.0,1)}%" }
+    match at {
+        9 => processor_mask(value,["1","2","3"]),
+        15 => processor_mask(value,["I","II","III","IV"]),
+        27 | 81 | 90 | 112 | 243 | 283 | 292 => processor_rate(value),
+        53 | 54 | 72 | 106 | 134 | 232 | 233 => {
+            let sign = if value > 0.0 { "+" } else { "" }
+            "${sign}${number(value,2)} st"
+        },
+        73 | 74 => "${number(value,1)} ct",
+        84 => "${number(value,2)} oct",
+        86 | 93 | 115 | 272 => "${number(value,1)}°",
+        97 => "÷${number(value,1)} · ${number(48.0/value,2)} kHz",
+        105 => {
+            let vowels = ["A","E","I","O","U"]
+            let k = value.to_u64()
+            let blend = value-k.to_f32()
+            if k == 4 || blend < 0.005 { vowels[k].clone() }
+            else { "${vowels[k]} → ${vowels[k+1]} ${number(blend*100.0,1)}%" }
+        },
+        114 => if value == 0.0 { "Song" } else { "${number(value,1)} BPM" },
+        125 | 133 | 145 => processor_pitch(value),
+        190 => "${number(value,1)} LUFS",
+        271 | 279 | 288 => {
+            if value.abs() < 0.05 { return "front" }
+            if value.abs() >= 179.95 { return "180° back" }
+            let direction = if value < 0.0 { "left" } else { "right" }
+            "${number(value.abs(),1)}° ${direction}"
+        },
+        273 | 280 | 284 | 289 | 293 => "${number(value,2)} m",
+        274 => "${number(value,2)} cm",
+        299 | 300 | 307 | 308 | 315 | 316 | 323 | 324 => if value == 0.0 { "Off" } else { "${number(value,1)} Hz" },
+        10 => { let names: [str;3] = ["Classic", "Even", "Dotted"]; names[value.to_u64()].clone() },
+        71 => { let names: [str;3] = ["Dual", "Quad", "Stereo detune"]; names[value.to_u64()].clone() },
+        80 => { let names: [str;5] = ["4", "6", "8", "10", "12"]; names[value.to_u64()].clone() },
+        89 => { let names: [str;6] = ["Sine", "Triangle", "Saw down", "Saw up", "Square", "Sample & hold"]; names[value.to_u64()].clone() },
+        117 => { let names: [str;18] = ["1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "Dotted 1/1", "Dotted 1/2", "Dotted 1/4", "Dotted 1/8", "Dotted 1/16", "Dotted 1/32", "Triplet 1/1", "Triplet 1/2", "Triplet 1/4", "Triplet 1/8", "Triplet 1/16", "Triplet 1/32"]; names[value.to_u64()].clone() },
+        118 => { let names: [str;6] = ["Sine", "Triangle", "Saw down", "Saw up", "Square", "Sample & hold"]; names[value.to_u64()].clone() },
+        119 => { let names: [str;2] = ["Internal", "External"]; names[value.to_u64()].clone() },
+        123 => { let names: [str;2] = ["Comb", "Modal"]; names[value.to_u64()].clone() },
+        124 => { let names: [str;8] = ["Octave", "Fifth", "Minor 9", "Sus 4", "Inharmonic", "Wood", "Glass", "Metallic"]; names[value.to_u64()].clone() },
+        140 => { let names: [str;7] = ["Saw", "Pulse", "Fifth", "Minor 7", "Major 7", "Noise", "Sidechain"]; names[value.to_u64()].clone() },
+        150 => { let names: [str;5] = ["Saw", "Pulse", "Chord", "Noise", "Sidechain"]; names[value.to_u64()].clone() },
+        251 => { let names: [str;3] = ["Flat", "Reverse", "Snappy"]; names[value.to_u64()].clone() },
+        262 => { let names: [str;3] = ["Flat", "Reverse", "Snappy"]; names[value.to_u64()].clone() },
+        285 => { let names: [str;4] = ["Manual", "Orbit", "Flyby", "Pendulum"]; names[value.to_u64()].clone() },
+        294 => { let names: [str;4] = ["Manual", "Orbit", "Flyby", "Pendulum"]; names[value.to_u64()].clone() },
+        _ => "",
+    }
+}
+
+fn StudioFx.configure_processor(mut f:StudioFx, mode:u64, v:[f32;16], reset:bool) {
+    match mode {
+        0 => {
+            f.tape_echo.set_spec(sounds.TapeEchoSpec {
+                time_ms: v[0],
+                feedback: v[1],
+                wow_flutter: v[2],
+                wear: v[3],
+                bass_db: v[4],
+                treble_db: v[5],
+                stereo_spread: v[6],
+                reverb_mix: v[7],
+                head_mask: v[8].to_u8(),
+                spacing: match v[9].to_u64() { 0 => .Classic, 1 => .Even, _ => .Dotted },
+                mix: 1.0,
+            })
+            if reset { f.tape_echo.reset(163) }
+        },
+        1 => {
+            f.spatial_chorus.set_spec(sounds.SpatialChorusSpec {
+                depth: v[0],
+                width: v[1],
+                mode_mask: v[2].to_u8(),
+                mix: 1.0,
+            })
+            if reset { f.spatial_chorus.reset(163) }
+        },
+        2 => {
+            f.steel_plate.set_spec(sounds.SteelPlateSpec {
+                t60_low_s: v[0],
+                t60_high_s: v[1],
+                damp_hz: v[2],
+                predelay_ms: v[3],
+                hp_hz: v[4],
+                lp_hz: v[5],
+                dispersion: v[6],
+                size: v[7],
+                mod_depth: v[8],
+                mod_rate_hz: v[9],
+                side_hp_hz: v[10],
+                coherence: v[11],
+                width: v[12],
+                gain_db: v[13],
+                seed: v[14].to_u32(),
+                mix: 1.0,
+            })
+            if reset { f.steel_plate.reset(163) }
+        },
+        3 => {
+            f.spring_tank.set_spec(sounds.SpringTankSpec {
+                t60_s: v[0],
+                damp: v[1],
+                chirp_hz: v[2],
+                drip: v[3],
+                springs: v[4].to_u32(),
+                coupling: v[5],
+                predelay_ms: v[6],
+                hp_hz: v[7],
+                lp_hz: v[8],
+                mod_depth: v[9],
+                side_hp_hz: v[10],
+                width: v[11],
+                gain_db: v[12],
+                mix: 1.0,
+            })
+            if reset { f.spring_tank.reset(163) }
+        },
+        4 => {
+            f.granular_delay.set_spec(sounds.GranularDelaySpec {
+                delay_ms: v[0],
+                grain_ms: v[1],
+                density_hz: v[2],
+                pitch_st: v[3],
+                pitch_jitter_st: v[4],
+                pos_jitter_ms: v[5],
+                reverse_prob: v[6],
+                feedback: v[7],
+                damp_hz: v[8],
+                stereo_spread: v[9],
+                freeze: v[10] > 0.5,
+                mix: 1.0,
+            })
+            if reset { f.granular_delay.reset(163) }
+        },
+        5 => {
+            f.spectral_blur.set_spec(sounds.SpectralBlurSpec {
+                blur: v[0],
+                decay_s: v[1],
+                phase_scatter: v[2],
+                tilt_db: v[3],
+                gate_db: v[4],
+                freeze: v[5] > 0.5,
+                mix: 1.0,
+            })
+            if reset { f.spectral_blur.reset(163) }
+        },
+        6 => {
+            f.pitch_shifter.set_spec(sounds.PitchShifterSpec {
+                mode: match v[0].to_u64() { 0 => .Dual, 1 => .Quad, _ => .StereoDetune },
+                semitones: v[1],
+                cents: v[2],
+                detune_cents: v[3],
+                window_ms: v[4],
+                feedback: v[5],
+                damp_hz: v[6],
+                mix: 1.0,
+            })
+            if reset { f.pitch_shifter.reset(163) }
+        },
+        7 => {
+            f.phaser.set_spec(sounds.PhaserSpec {
+                stages: match v[0].to_u64() { 0 => .Four, 1 => .Six, 2 => .Eight, 3 => .Ten, _ => .Twelve },
+                rate_hz: v[1],
+                depth: v[2],
+                center_hz: v[3],
+                spread_oct: v[4],
+                feedback: v[5],
+                stereo_phase_deg: v[6],
+                mix: 1.0,
+            })
+            if reset { f.phaser.reset(163) }
+        },
+        8 => {
+            f.auto_pan.set_spec(sounds.AutoPanSpec {
+                shape: match v[0].to_u64() { 0 => .Sine, 1 => .Triangle, 2 => .SawDown, 3 => .SawUp, 4 => .Square, _ => .SampleHold },
+                rate_hz: v[1],
+                depth: v[2],
+                width: v[3],
+                phase_deg: v[4],
+                mix: 1.0,
+            })
+            if reset { f.auto_pan.reset(163) }
+        },
+        9 => {
+            f.bitcrusher.set_spec(sounds.BitcrusherSpec {
+                bits: v[0],
+                downsample: v[1],
+                anti_alias: v[2],
+                jitter: v[3],
+                dither: v[4],
+                output_db: v[5],
+                dc_block: v[6] > 0.5,
+                mix: 1.0,
+            })
+            if reset { f.bitcrusher.reset(163) }
+        },
+        10 => {
+            f.formant_filter.set_spec(sounds.FormantFilterSpec {
+                vowel: v[0],
+                shift_st: v[1],
+                resonance: v[2],
+                drive: v[3],
+                env_amount: v[4],
+                attack_ms: v[5],
+                release_ms: v[6],
+                lfo_hz: v[7],
+                lfo_amount: v[8],
+                bpm: v[9],
+                stereo_phase_deg: v[10],
+                tempo_sync: v[11] > 0.5,
+                div: match v[12].to_u64() { 0 => .Whole, 1 => .Half, 2 => .Quarter, 3 => .Eighth, 4 => .Sixteenth, 5 => .ThirtySecond, 6 => .DottedWhole, 7 => .DottedHalf, 8 => .DottedQuarter, 9 => .DottedEighth, 10 => .DottedSixteenth, 11 => .DottedThirtySecond, 12 => .TripletWhole, 13 => .TripletHalf, 14 => .TripletQuarter, 15 => .TripletEighth, 16 => .TripletSixteenth, _ => .TripletThirtySecond },
+                lfo_shape: match v[13].to_u64() { 0 => .Sine, 1 => .Triangle, 2 => .SawDown, 3 => .SawUp, 4 => .Square, _ => .SampleHold },
+                key: match v[14].to_u64() { 0 => .Internal, _ => .External },
+                mix: 1.0,
+            })
+            if reset { f.formant_filter.reset(163) }
+        },
+        11 => {
+            f.modal_resonator.set_spec(sounds.ModalResonatorSpec {
+                kind: match v[0].to_u64() { 0 => .Comb, _ => .Modal },
+                chord: match v[1].to_u64() { 0 => .Octave, 1 => .Fifth, 2 => .Minor9, 3 => .Sus4, 4 => .Inharmonic, 5 => .Wood, 6 => .Glass, _ => .Metallic },
+                root_hz: v[2],
+                decay_s: v[3],
+                damp_hz: v[4],
+                spread: v[5],
+                brightness: v[6],
+                output_db: v[7],
+                mix: 1.0,
+            })
+            if reset { f.modal_resonator.reset(163) }
+        },
+        12 => {
+            f.live_vocoder.set_spec(sounds.LiveVocoderSpec {
+                carrier_hz: v[0],
+                formant_shift_st: v[1],
+                unvoiced_mix: v[2],
+                attack_ms: v[3],
+                release_ms: v[4],
+                bandwidth_q: v[5],
+                stereo_spread: v[6],
+                carrier: match v[7].to_u64() { 0 => .Saw, 1 => .Pulse, 2 => .ChordFifth, 3 => .ChordMin7, 4 => .ChordMaj7, 5 => .Noise, _ => .Sidechain },
+                bands: v[8].to_u8(),
+                mix: 1.0,
+            })
+            if reset { f.live_vocoder.reset(163) }
+        },
+        13 => {
+            f.live_talkbox.set_spec(sounds.LiveTalkboxSpec {
+                carrier_hz: v[0],
+                resonance: v[1],
+                brightness: v[2],
+                unvoiced_mix: v[3],
+                env_follow: v[4],
+                carrier: match v[5].to_u64() { 0 => .Saw, 1 => .Pulse, 2 => .Chord, 3 => .Noise, _ => .Sidechain },
+                order: v[6].to_u8(),
+                mix: 1.0,
+            })
+            if reset { f.live_talkbox.reset(163) }
+        },
+        14 => {
+            f.live_de_hum.set_spec(sounds.LiveDeHumSpec {
+                base_hz: v[0],
+                q: v[1],
+                wind_hz: v[2],
+                wind_amount: v[3],
+                harmonics: v[4].to_u8(),
+                odd_only: v[5] > 0.5,
+                dc_block: v[6] > 0.5,
+            })
+            if reset { f.live_de_hum.reset(163) }
+        },
+        15 => {
+            f.live_de_harsh.set_spec(sounds.LiveDeHarshSpec {
+                depth: v[0],
+                sharpness: v[1],
+                selectivity: v[2],
+                lo_hz: v[3],
+                hi_hz: v[4],
+                attack_ms: v[5],
+                release_ms: v[6],
+                delta: v[7] > 0.5,
+                mix: 1.0,
+            })
+            if reset { f.live_de_harsh.reset(163) }
+        },
+        16 => {
+            f.live_de_plosive.set_spec(sounds.LiveDePlosiveSpec {
+                cutoff_hz: v[0],
+                max_reduction_db: v[1],
+                sensitivity: v[2],
+                release_ms: v[3],
+                delta: v[4] > 0.5,
+            })
+            if reset { f.live_de_plosive.reset(163) }
+        },
+        17 => {
+            f.live_de_wind.set_spec(sounds.LiveDeWindSpec {
+                sensitivity: v[0],
+                reduction_db: v[1],
+                min_hz: v[2],
+                max_hz: v[3],
+                attack_ms: v[4],
+                release_ms: v[5],
+                delta: v[6] > 0.5,
+            })
+            if reset { f.live_de_wind.reset(163) }
+        },
+        18 => {
+            f.live_leveler.set_spec(sounds.LiveLevelerSpec {
+                target_lufs: v[0],
+                max_boost_db: v[1],
+                max_cut_db: v[2],
+                gate_db: v[3],
+                speed: v[4],
+                ceiling_db: v[5],
+            })
+            if reset { f.live_leveler.reset(163) }
+        },
+        19 => {
+            f.space.fdn.set_room(sounds.RoomSpec {
+                t60_s: v[0],
+                predelay_ms: v[1],
+                damp: v[2],
+                size: v[3],
+                width: v[4],
+                hp_hz: v[5],
+            })
+            if reset { f.space.fdn.reset(163) }
+        },
+        20 => {
+            f.space.hall.set_hall(sounds.HallSpec {
+                t60_s: v[0],
+                predelay_ms: v[1],
+                damp: v[2],
+                size: v[3],
+                width: v[4],
+                mod_depth: v[5],
+                hp_hz: v[6],
+            })
+            if reset { f.space.hall.reset(163) }
+        },
+        21 => {
+            f.space.chamber.set_spec(sounds.TileChamberSpec {
+                predelay_ms: v[0],
+                t60_low_s: v[1],
+                t60_mid_s: v[2],
+                t60_high_s: v[3],
+                spk_hp_hz: v[4],
+                spk_lp_hz: v[5],
+                warmth: v[6],
+                size: v[7],
+                coherence: v[8],
+                width: v[9],
+                gain_db: v[10],
+                seed: v[11].to_u32(),
+                shell_gain: v[12],
+                shell_t60_s: v[13],
+                shell_couple: v[14],
+                mix: 1.0,
+            })
+            if reset { f.space.chamber.reset(163) }
+        },
+        22 => {
+            f.space.shimmer.set_spec(sounds.ShimmerReverbSpec {
+                shift_st: v[0],
+                shift2_st: v[1],
+                shift2_mix: v[2],
+                shimmer_mix: v[3],
+                shimmer_in_loop: v[4] > 0.5,
+                pre_delay_ms: v[5],
+                decay_s: v[6],
+                size: v[7],
+                damp_hz: v[8],
+                low_cut_hz: v[9],
+                mod_depth: v[10],
+                mod_hz: v[11],
+                diffusion: v[12],
+                freeze: v[13] > 0.5,
+                width: v[14],
+                mix: 1.0,
+            })
+            if reset { f.space.shimmer.reset(163) }
+        },
+        23 => {
+            f.space.gate.set_spec(sounds.GatedReverbSpec {
+                pre_delay_ms: v[0],
+                density: v[1],
+                shape: match v[2].to_u64() { 0 => .Flat, 1 => .ReverseBloom, _ => .Snappy },
+                thresh_db: v[3],
+                hold_ms: v[4],
+                gate_release_ms: v[5],
+                damp_hz: v[6],
+                low_cut_hz: v[7],
+                width: v[8],
+                mix: 1.0,
+            })
+            if reset { f.space.gate.reset(163) }
+        },
+        24 => {
+            f.space.bloom.set_spec(sounds.GatedReverbSpec {
+                pre_delay_ms: v[0],
+                density: v[1],
+                shape: match v[2].to_u64() { 0 => .Flat, 1 => .ReverseBloom, _ => .Snappy },
+                thresh_db: v[3],
+                hold_ms: v[4],
+                gate_release_ms: v[5],
+                damp_hz: v[6],
+                low_cut_hz: v[7],
+                width: v[8],
+                mix: 1.0,
+            })
+            if reset { f.space.bloom.reset(163) }
+        },
+        25 => {
+            f.space.binaural.set_spec(sounds.BinauralPannerSpec {
+                azimuth_deg: v[0],
+                elevation_deg: v[1],
+                distance_m: v[2],
+                head_radius_cm: v[3],
+                pinna: v[4],
+                room_mix: v[5],
+                mix: 1.0,
+            })
+            if reset { f.space.binaural.reset(163) }
+        },
+        26 => {
+            f.space.motion.set_spec(sounds.DopplerPannerSpec {
+                azimuth_deg: v[0],
+                distance_m: v[1],
+                doppler: v[2],
+                dist_atten: v[3],
+                motion_hz: v[4],
+                span_m: v[5],
+                motion: match v[6].to_u64() { 0 => .Manual, 1 => .Orbit, 2 => .Flyby, _ => .Pendulum },
+                mix: 1.0,
+            })
+            if reset { f.space.motion.reset(163) }
+        },
+        27 => {
+            f.space.flyby.set_spec(sounds.DopplerPannerSpec {
+                azimuth_deg: v[0],
+                distance_m: v[1],
+                doppler: v[2],
+                dist_atten: v[3],
+                motion_hz: v[4],
+                span_m: v[5],
+                motion: match v[6].to_u64() { 0 => .Manual, 1 => .Orbit, 2 => .Flyby, _ => .Pendulum },
+                mix: 1.0,
+            })
+            if reset { f.space.flyby.reset(163) }
+        },
+        28 => {
+            f.space.rooms[0].set_spec(sounds.IrReverbSpec {
+                predelay_ms: v[0],
+                decay_scale: v[1],
+                low_cut_hz: v[2],
+                high_cut_hz: v[3],
+                width: v[4],
+                gain_db: v[5],
+                ir: sounds.MeasuredIr.all()[0],
+                mix: 1.0,
+            })
+            if reset { f.space.rooms[0].reset(163) }
+        },
+        29 => {
+            f.space.rooms[1].set_spec(sounds.IrReverbSpec {
+                predelay_ms: v[0],
+                decay_scale: v[1],
+                low_cut_hz: v[2],
+                high_cut_hz: v[3],
+                width: v[4],
+                gain_db: v[5],
+                ir: sounds.MeasuredIr.all()[1],
+                mix: 1.0,
+            })
+            if reset { f.space.rooms[1].reset(163) }
+        },
+        30 => {
+            f.space.rooms[2].set_spec(sounds.IrReverbSpec {
+                predelay_ms: v[0],
+                decay_scale: v[1],
+                low_cut_hz: v[2],
+                high_cut_hz: v[3],
+                width: v[4],
+                gain_db: v[5],
+                ir: sounds.MeasuredIr.all()[2],
+                mix: 1.0,
+            })
+            if reset { f.space.rooms[2].reset(163) }
+        },
+        31 => {
+            f.space.rooms[3].set_spec(sounds.IrReverbSpec {
+                predelay_ms: v[0],
+                decay_scale: v[1],
+                low_cut_hz: v[2],
+                high_cut_hz: v[3],
+                width: v[4],
+                gain_db: v[5],
+                ir: sounds.MeasuredIr.all()[3],
+                mix: 1.0,
+            })
+            if reset { f.space.rooms[3].reset(163) }
+        },
+        _ => {},
+    }
+}
+
+fn processor_tail(s:MixerState,id:str,mode:u64) -> f32 {
+    let master = id.is_empty()
+    match mode {
+        2 => 0.25+2.0*std.f32.max(std.f32.max(0.0,s.value(id,parameter(18,master))),s.value(id,parameter(19,master))),
+        3 => 0.25+2.0*std.f32.max(0.0,s.value(id,parameter(35,master))),
+        5 => 0.25+2.0*std.f32.max(0.0,s.value(id,parameter(64,master))),
+        11 => 0.25+2.0*std.f32.max(0.0,s.value(id,parameter(126,master))),
+        19 => 0.25+2.0*std.f32.max(0.0,s.value(id,parameter(198,master))),
+        20 => 0.25+2.0*std.f32.max(0.0,s.value(id,parameter(206,master))),
+        21 => 0.25+2.0*std.f32.max(std.f32.max(std.f32.max(0.0,s.value(id,parameter(216,master))),s.value(id,parameter(217,master))),s.value(id,parameter(218,master))),
+        22 => 0.25+2.0*std.f32.max(0.0,s.value(id,parameter(238,master))),
+        23 | 24 => 2.0,
+        28 | 29 | 30 | 31 => 2.0,
+        _ => 0.0,
+    }
+}

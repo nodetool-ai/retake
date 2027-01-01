@@ -7,6 +7,9 @@ struct WindowProbe {
     due: u64 = 0
     before: f32 = 0.0
     choices: u64 = 0
+    audition_from: Option<u64> = .None
+    heard: bool = false
+    master_comp: u64 = 0
 }
 
 priv fn press_control(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) -> bool {
@@ -50,13 +53,54 @@ priv fn press_export(mut w: ui.Scene<Msg>, mut s: State) -> bool {
 
 enum ProbeStep { Wait, Next, Failed { why: str }, Done }
 
-fn WindowProbe.step(mut p: WindowProbe, mut w: ui.Scene<Msg>, mut s: State, reconfigured: u64, mut editors: Vec<Editor>) -> ProbeStep {
+/// Run before playback starts. The only possible signal in the virtual
+/// device must come from the preview worker through the normal producer.
+priv fn WindowProbe.listen(mut p:WindowProbe, mut s:State, mut editors:Vec<Editor>, out:retake.audio.Output) -> ProbeStep
+    needs { retake.audio.Device, std.sys.Stdio }
+{
+    if s.playing || s.armed.is_some() { return .Failed { why:"expected idle transport and MIDI" } }
+    if editors.is_empty() {
+        for i in 0..lane_count(s) {
+            if has_instrument(s,i) {
+                update(mut s,.OpenInstrument { lane:i })
+                return .Wait
+            }
+        }
+        return .Failed { why:"missing factory instrument" }
+    }
+    let .Some(from) = p.audition_from else {
+        p.audition_from = .Some(out.stats().frames_out)
+        if !editors[0].probe_audition(mut s) { return .Failed { why:"instrument audition button" } }
+        return .Wait
+    }
+    let samples:Vec<f32> = Vec.filled(4096,0.0f32)
+    let cursor = from
+    while true {
+        let n = out.capture_read(cursor,mut samples.items.slice_mut(0,4096))
+        if n == 0 { break }
+        for i in 0..n*2 {
+            if samples[i].abs() > 0.001 {
+                say("Instrument audition reached device · ${editors[0].title}")
+                editors[0].probe_key(mut s,.Escape)
+                p.heard = true
+                return .Wait
+            }
+        }
+        cursor += n
+    }
+    if out.stats().frames_out > from+96000 { return .Failed { why:"silent instrument audition" } }
+    .Wait
+}
+
+fn WindowProbe.step(mut p: WindowProbe, mut w: ui.Scene<Msg>, mut s: State, reconfigured: u64, mut editors: Vec<Editor>,
+    out:retake.audio.Output) -> ProbeStep needs { retake.audio.Device, std.sys.Stdio } {
     let root = ui.key("root")
     let bar = root.child("transport")
     let sheet = root.child("body").child("settings_at").child("settings").child("body")
     if s.lost.is_some() { return .Failed { why: "device lost" } }
     if p.stage == 0 {
         if s.cur.is_none() || w.rect_of(bar.child("play").child("hit")).is_none() { return .Wait }
+        if !p.heard { return p.listen(mut s,mut editors,out) }
         w.input_with(mut s, ui.Input.Key { key: ch(','), mods: ui.Mods { ctrl: true } }, draw, on)
         if !s.settings_open { return .Failed { why: "settings shortcut" } }
     } else if p.stage == 1 {
@@ -125,17 +169,24 @@ fn WindowProbe.step(mut p: WindowProbe, mut w: ui.Scene<Msg>, mut s: State, reco
         }
     } else if p.stage == 16 {
         if editors.len() != 2 || !editors[0].host.is_open() || !editors[1].host.is_open() {
-            return .Failed { why: "two native COMP windows" }
+            return .Failed { why: "two offscreen COMP windows" }
         }
+        // A demo can already have an implicit master chain from its saved
+        // knob settings. Moving a COMP must not replace an existing COMP.
+        p.master_comp = s.mix.free_instance("",.Comp)
+        say("UI master before drag ${std.json.encode(s.mix.chain(""))}")
         let g = console_geometry(s)
-        let x = g.x(2)+56.0
-        let y = g.line(1)+60.0
+        let id = root.child("body").child("console").child("strips").index(2).child("slots").index(1).child("line").child("name")
+        let .Some(box) = w.rect_of(id) else { return .Failed { why:"second compressor handle" } }
+        let x = box.x+box.w*0.5
+        let y = box.y+box.h*0.35
         w.input_with(mut s,ui.Input.Down { x,y },draw,on)
         w.input_with(mut s,ui.Input.Move { x: g.master_x+42.0,y },draw,on)
         w.input_with(mut s,ui.Input.Up { x: g.master_x+42.0,y },draw,on)
     } else if p.stage == 17 {
-        if editors.len() != 2 || editors[1].title != "Master · COMP" || editors[0].title != "Bass · COMP" {
-            return .Failed { why: "window follows COMP to master" }
+        let dest = retake.mixer.Slot { kind:.Comp,inst:p.master_comp }
+        if editors.len() != 2 || editors[1].title != "Master · ${dest.title()}" || editors[0].title != "Bass · COMP" {
+            return .Failed { why: "window follows ${dest.title()} to master" }
         }
         editors[0].probe_key(mut s,.Space)
         if !s.playing { return .Failed { why: "play from plugin" } }
@@ -155,4 +206,58 @@ fn Editor.probe_key(mut e: Editor, mut s: State, key: ui.KeyIn) {
     let old = std.mem.replace(mut s.panel,std.mem.replace(mut e.panel,Panel {}))
     e.scene.input_with(mut s,ui.Input.Key { key },draw_plugin,on)
     e.panel = std.mem.replace(mut s.panel,old)
+}
+
+priv fn Editor.probe_audition(mut e:Editor, mut s:State) -> bool {
+    let .Some(box) = e.scene.rect_of(ui.key("instrument").child("bar").child("listen")) else { return false }
+    let old = std.mem.replace(mut s.panel,std.mem.replace(mut e.panel,Panel {}))
+    let x = box.x+box.w*0.5
+    let y = box.y+box.h*0.5
+    e.scene.input_with(mut s,.Down { x,y },draw_plugin,on)
+    e.scene.input_with(mut s,.Up { x,y },draw_plugin,on)
+    e.panel = std.mem.replace(mut s.panel,old)
+    s.audition.is_some()
+}
+
+/// Exercise two offscreen editors and their lifecycle without opening a song
+/// or starting audio.
+fn probe_instruments() -> u8 needs { ui.WindowHost, Background, std.sys.Stdio } {
+    let s = new_state("")
+    s.cur = .Some(TakeView {
+        take:1,gen:1,slot:0,song_name:"Panel test",lane_ids:["drums","keys"],lane_names:["Drums","Keys"],
+        blocks:[[],[]],peaks:[0.0,0.0],frames:192000,tempo:120.0,beats_per_bar:4,
+        sections:[SectionView { name:"A",start:0.0,end:4.0 }],lufs:-12.0,
+        lane_sounds:[["rt_808_bd","rt_808_sd"],["rt_juno_strings"]],
+    })
+    let controls = retake.mixer.Controls.new()
+    let editors:Vec<Editor> = []
+    defer { close_editors(mut editors) }
+    update(mut s,.OpenInstrument { lane:0 })
+    update(mut s,.OpenInstrument { lane:1 })
+    let _ = poll_editors(mut editors,mut s,controls,1,true)
+    if editors.len() != 2 || !editors[0].host.is_open() || !editors[1].host.is_open() ||
+        editors[0].title != "Drums · TR-808" || editors[1].title != "Keys · JUNO-X" {
+        say("Instrument windows failed to open")
+        return 1u8
+    }
+    let token = editors[1].token
+    update(mut s,.OpenInstrument { lane:1 })
+    let _ = poll_editors(mut editors,mut s,controls,2,true)
+    if editors.len() != 2 || editors[1].token != token { say("Duplicate instrument window"); return 1u8 }
+    editors[0].probe_key(mut s,.Escape)
+    let _ = poll_editors(mut editors,mut s,controls,3,true)
+    if editors.len() != 1 || editors[0].token != token || !editors[0].host.is_open() {
+        say("Escape should only close the first window")
+        return 1u8
+    }
+    if !editors[0].probe_audition(mut s) {
+        say("Missing instrument audition button")
+        return 1u8
+    }
+    if !(s.audition is .Some(t) && t.sound == "rt_juno_strings") { say("Wrong instrument after close"); return 1u8 }
+    s.cur = .None
+    let _ = poll_editors(mut editors,mut s,controls,4,true)
+    if !editors.is_empty() || !s.windows.is_empty() { say("Windows outlived their tracks"); return 1u8 }
+    say("Instrument windows passed · open, reuse, Escape, audition and track removal")
+    0u8
 }

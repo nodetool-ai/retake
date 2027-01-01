@@ -76,6 +76,9 @@ pub struct TakeView {
     pub patterns: Vec<PatternInfo> = []
     /// Available sound names declared for each lane in song.json.
     pub lane_sounds: Vec<Vec<str>> = []
+    pub lane_patches: Vec<Vec<retake.song.SoundPatch>> = []
+    /// Friendly preset names indexed by sound ID for this take.
+    pub preset_names: Vec<(str,str)> = []
     /// Per-lane bus flag (true for group/submix bus strips).
     pub lane_buses: Vec<bool> = []
     /// Per-lane optional target bus id.
@@ -203,6 +206,9 @@ pub fn block_at(blocks: Vec<Block>, t: f32) -> Option<u64> {
     found
 }
 
+/// From this width the side panel stands beside the tracks. Below it, it is a drawer.
+pub const SIDE_MIN_W: f32 = 1300.0
+
 /// Where things are, for one window size and one set of open strips.
 @derive(Copy)
 pub struct Layout {
@@ -218,8 +224,9 @@ pub struct Layout {
 }
 
 /// `strips` is the total height of the open curve rows. `channel`: the slider strip shows.
-pub fn layout(win_w: f32, win_h: f32, lanes: u64, strips: f32, lower_open: u64, channel: bool = false, learn_bar: bool = false) -> Layout {
-    let side_inline = win_w >= 1300.0
+/// `side`: a wide window shows the side panel beside the tracks.
+pub fn layout(win_w: f32, win_h: f32, lanes: u64, strips: f32, lower_open: u64, channel: bool = false, learn_bar: bool = false, side: bool = true) -> Layout {
+    let side_inline = side && win_w >= SIDE_MIN_W
     let main_w = if side_inline { win_w - 361.0 } else { win_w }
     let body_h = win_h - 48.0 - 72.0
     let lower_h = 40.0 + lower_open.to_f32() * 56.0 + if channel { 112.0 } else { 0.0 } + if learn_bar { 36.0 } else { 0.0 }
@@ -361,4 +368,16 @@ pub fn folder_name(path: str) -> str {
         if !part.is_empty() { return part.clone() }
     }
     "song"
+}
+
+fn instrument_label(s: State, lane: u64, sound: str) -> str {
+    let .Some(t) = s.cur else { return "" }
+    if bus_lane(t, lane) { return "" }
+    if audio_lane(t, lane) { return "Audio" }
+    if sound.is_empty() { return "" }
+    if sound.starts_with("rt_") && voice_family(sound) != "Other instruments" {
+        return voice_family(sound)
+    }
+    let id = if sound.starts_with("rt_") { sound[3..sound.len()].clone() } else { sound.clone() }
+    title(id.replace("_", " "))
 }

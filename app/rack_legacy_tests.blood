@@ -1,0 +1,12 @@
+namespace retake.app
+
+test "finish model probes actual filter cutoff and flat response" {
+    let s=loaded()
+    s.panel=Panel {active:true,lane:0,slot:retake.mixer.Slot {kind:.Finish}}
+    let flat=finish_impulse(s,0.0)
+    let cut=finish_impulse(s,80.0)
+    assert response_at(flat.view_of(),80.0).abs()<0.01
+    assert (response_at(cut.view_of(),80.0)+3.01).abs()<0.1
+    assert response_at(cut.view_of(),20.0)< -23.0
+    assert response_at(cut.view_of(),1000.0).abs()<0.1
+}

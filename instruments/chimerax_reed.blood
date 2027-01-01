@@ -93,14 +93,14 @@ pub fn ReedVoice.start(mut voice: ReedVoice, hz: f64, seed: u64) {
     voice.pole = (-TAU * std.f64.max(1.95*target, if tenor { 1200.0 } else { 1650.0 })/RATE).exp()
 }
 
-pub fn ReedVoice.tick(mut voice: ReedVoice, time: f64, gate: f64, bend: f64, from_hz: f64) -> Frame {
+pub fn ReedVoice.tick(mut voice: ReedVoice, time: f64, gate: f64, bend: f64, from_hz: f64, breath:f64=1.0) -> Frame {
     let p = voice.p
     let tenor = voice.tenor
     let hz = pitch_at(voice.target, from_hz, bend, time, p.rate, p.cents, p.glide)
     let w = TAU*hz/RATE
     let env = release(time, gate, 0.25)
     let tongue = (1.0-(-time/0.002).exp())*release(time, gate, 0.06)
-    let mouth = (0.62 - 0.16*(-time/p.attack).exp())*env
+    let mouth = (0.62 - 0.16*(-time/p.attack).exp())*env*(0.6+0.4*breath)
     // Truncated cone apex and series-damped mouthpiece compliance.
     let g = if tenor { (0.375*w).tan() } else { 0.0 }
     let apex = g/(1.0+g)
@@ -147,17 +147,24 @@ pub fn ReedVoice.tick(mut voice: ReedVoice, time: f64, gate: f64, bend: f64, fro
 }
 
 pub fn reed(t: retake.engine.Trigger, tenor: bool, p: Air) -> retake.engine.Sound {
+    let pressure=retake.instruments.PhysicalAxis.new(t,"gesture.pressure",1.0,2)
+    let place=retake.instruments.PhysicalAxis.new(t,"gesture.place",0.0,1)
+    let bright=retake.instruments.PhysicalAxis.new(t,"gesture.bright",1.0)
+    let tuned_air=p
+    tuned_air.cutoff*=0.25+0.75*bright.at(t,0.0)
     let out = retake.engine.Sound.new_capped(t.gate + 0.25, t.max_frames)
     let notes = retake.instruments.trigger_pitches(t, 220.0)
     let order = voice_order(notes)
-    let reed = ReedVoice.new(tenor, p)
+    let reed = ReedVoice.new(tenor, tuned_air)
     for rank in 0..order.len() {
         let k = order[rank]
         let voice = Voice.new(t, k, notes[k], false)
         reed.start(notes[k], retake.instruments.mix_seed(t.seed, rank+1))
         for i in 0..out.frames() {
             let time = i.to_f64()/RATE
-            let frame = reed.tick(time, t.gate, t.pitch_bend(time), t.from_hz)
+            if i%16==0 && bright.index.is_some() { reed.tone.set(p.cutoff*(0.25+0.75*bright.at(t,time))) }
+            let bend=retake.instruments.physical_bend(t,time,place,p.rate)
+            let frame = reed.tick(time, t.gate, bend, t.from_hz,pressure.at(t,time))
             voice.write(mut out, i, frame)
             if k == 0 {
                 out.trace("pressure", "", i, reed.mouth)

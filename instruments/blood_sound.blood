@@ -1,0 +1,777 @@
+/// Built-in bridge to `blood-sound` (`sounds` package): exposes the studio, modern and Score
+/// catalog instruments (`rt_bs_<id>`), acoustic/orchestral drum kits (`rt_bs_drum_<style>_<piece>`),
+/// and 143 procedural SFX presets (`rt_bs_sfx_<id>`) directly inside Retake.
+///
+/// All outputs render strictly dry at 48 kHz (`dry: true`, `room: 0.0`) and headroom-trimmed
+/// for Retake's mixer. Whole-lane rendering (`render_song` / `mix_lane`) gives pianos full
+/// sustain pedal + sympathetic resonance and horns/strings/woodwinds true legato phrasing.
+namespace retake.instruments.blood_sound
+
+pub const PREFIX: str = "rt_bs_"
+pub const DRUM_PREFIX: str = "rt_bs_drum_"
+pub const SFX_PREFIX: str = "rt_bs_sfx_"
+pub const SOURCE_FILE: str = "instruments/blood_sound.blood"
+/// Internal `Hit.model` tag used only during whole-lane song rendering (never in `SoundInfo.model`).
+pub const WHOLE_LANE_MODEL: u64 = 9000
+
+/// Curated multi-piece acoustic/orchestral/genre drum kit starter for Add Track.
+pub struct DrumKitPreset {
+    pub id: str
+    pub label: str
+    pub subtitle: str
+    pub sounds: Vec<str>
+}
+
+pub fn is_blood_sound(sound: str) -> bool {
+    sound.starts_with(PREFIX)
+}
+
+pub fn is_drum_sound(sound: str) -> bool {
+    sound.starts_with(DRUM_PREFIX)
+}
+
+pub fn is_sfx_sound(sound: str) -> bool {
+    sound.starts_with(SFX_PREFIX)
+}
+
+pub fn is_catalog_sound(sound: str) -> bool {
+    sound.starts_with(PREFIX) && !sound.starts_with(DRUM_PREFIX) && !sound.starts_with(SFX_PREFIX)
+}
+
+pub fn catalog_id(sound: str) -> Option<str> {
+    if !is_catalog_sound(sound) { return .None }
+    .Some(sound[PREFIX.len()..sound.len()].clone())
+}
+
+pub fn sfx_id(sound: str) -> Option<str> {
+    if !is_sfx_sound(sound) { return .None }
+    .Some(sound[SFX_PREFIX.len()..sound.len()].clone())
+}
+
+/// Parses `rt_bs_drum_<style>_<piece>` for any of the 10 styles x 41 pieces.
+pub fn parse_drum_sound(sound: str) -> Option<(sounds.DrumKitStyle, sounds.DrumPiece)> {
+    if !is_drum_sound(sound) { return .None }
+    let rest = sound[DRUM_PREFIX.len()..sound.len()].clone()
+    for st in sounds.drum_kit_styles_all() {
+        let sname = st.name()
+        let prefix = "${sname}_"
+        if rest.starts_with(prefix) {
+            let pname = rest[prefix.len()..rest.len()].clone()
+            let piece = try { sounds.drum_piece(pname)? } catch { _ => { return .None } }
+            return .Some((st, piece))
+        }
+    }
+    .None
+}
+
+/// Curated acoustic, jazz, funk, orchestral, folk, and metal drum kits from `blood-sound`.
+pub fn drum_kit_presets() -> Vec<DrumKitPreset> {
+    [
+        DrumKitPreset {
+            id: "bs_kit_studio_tight", label: "Studio Tight Kit",
+            subtitle: "Close-miked acoustic studio drums",
+            sounds: [
+                "rt_bs_drum_studio_tight_kick", "rt_bs_drum_studio_tight_snare",
+                "rt_bs_drum_studio_tight_snare_ghost", "rt_bs_drum_studio_tight_rimshot",
+                "rt_bs_drum_studio_tight_cross_stick", "rt_bs_drum_studio_tight_hat_closed",
+                "rt_bs_drum_studio_tight_hat_half", "rt_bs_drum_studio_tight_hat_open",
+                "rt_bs_drum_studio_tight_tom_high", "rt_bs_drum_studio_tight_tom_mid",
+                "rt_bs_drum_studio_tight_tom_low", "rt_bs_drum_studio_tight_ride",
+                "rt_bs_drum_studio_tight_ride_bell", "rt_bs_drum_studio_tight_crash",
+                "rt_bs_drum_studio_tight_splash",
+            ],
+        },
+        DrumKitPreset {
+            id: "bs_kit_jazz_brush", label: "Jazz Brush Kit",
+            subtitle: "Wire brushes, brushed ride, feathered kick",
+            sounds: [
+                "rt_bs_drum_jazz_brush_kick", "rt_bs_drum_jazz_brush_snare",
+                "rt_bs_drum_jazz_brush_brush_tap", "rt_bs_drum_jazz_brush_brush_sweep",
+                "rt_bs_drum_jazz_brush_hat_pedal", "rt_bs_drum_jazz_brush_ride",
+                "rt_bs_drum_jazz_brush_crash",
+            ],
+        },
+        DrumKitPreset {
+            id: "bs_kit_jazz_stick", label: "Jazz Stick Kit",
+            subtitle: "Open bop kit with wood-tip sticks and living ride",
+            sounds: [
+                "rt_bs_drum_jazz_stick_kick", "rt_bs_drum_jazz_stick_snare",
+                "rt_bs_drum_jazz_stick_snare_ghost", "rt_bs_drum_jazz_stick_cross_stick",
+                "rt_bs_drum_jazz_stick_hat_closed", "rt_bs_drum_jazz_stick_hat_open",
+                "rt_bs_drum_jazz_stick_ride", "rt_bs_drum_jazz_stick_ride_bell",
+                "rt_bs_drum_jazz_stick_crash",
+            ],
+        },
+        DrumKitPreset {
+            id: "bs_kit_punchy_funk", label: "Punchy Funk Kit",
+            subtitle: "Cranked 13-inch snare, tight hats, dry kick",
+            sounds: [
+                "rt_bs_drum_punchy_funk_kick", "rt_bs_drum_punchy_funk_snare",
+                "rt_bs_drum_punchy_funk_snare_ghost", "rt_bs_drum_punchy_funk_rimshot",
+                "rt_bs_drum_punchy_funk_hat_closed", "rt_bs_drum_punchy_funk_hat_open",
+                "rt_bs_drum_punchy_funk_tom_high", "rt_bs_drum_punchy_funk_tom_low",
+                "rt_bs_drum_punchy_funk_ride", "rt_bs_drum_punchy_funk_crash",
+            ],
+        },
+        DrumKitPreset {
+            id: "bs_kit_orchestral", label: "Orchestral Percussion",
+            subtitle: "Concert bass drum, rope snare, gong, triangle, chimes",
+            sounds: [
+                "rt_bs_drum_orchestral_concert_bass", "rt_bs_drum_orchestral_rope_snare",
+                "rt_bs_drum_orchestral_gong", "rt_bs_drum_orchestral_triangle_open",
+                "rt_bs_drum_orchestral_tambourine", "rt_bs_drum_orchestral_woodblock",
+                "rt_bs_drum_orchestral_claves", "rt_bs_drum_orchestral_anvil",
+                "rt_bs_drum_orchestral_mark_tree", "rt_bs_drum_orchestral_finger_cymbal",
+            ],
+        },
+        DrumKitPreset {
+            id: "bs_kit_chamber_folk", label: "Chamber Folk Percussion",
+            subtitle: "Frame drum, darbuka, conga, bongo, tambourine, shaker",
+            sounds: [
+                "rt_bs_drum_chamber_folk_frame_drum", "rt_bs_drum_chamber_folk_darbuka",
+                "rt_bs_drum_chamber_folk_conga", "rt_bs_drum_chamber_folk_bongo",
+                "rt_bs_drum_chamber_folk_tambourine", "rt_bs_drum_chamber_folk_shaker",
+                "rt_bs_drum_chamber_folk_woodblock", "rt_bs_drum_chamber_folk_claves",
+            ],
+        },
+        DrumKitPreset {
+            id: "bs_kit_metal", label: "Metal Acoustic Kit",
+            subtitle: "Punchy 22-inch kick, dual snares, tight toms, bronze",
+            sounds: [
+                "rt_bs_drum_metal_kick", "rt_bs_drum_metal_snare",
+                "rt_bs_drum_metal_hat_closed", "rt_bs_drum_metal_hat_open",
+                "rt_bs_drum_metal_tom_high", "rt_bs_drum_metal_tom_mid",
+                "rt_bs_drum_metal_tom_low", "rt_bs_drum_metal_ride",
+                "rt_bs_drum_metal_crash", "rt_bs_drum_metal_splash",
+            ],
+        },
+    ]
+}
+
+priv fn is_mono_catalog(id: str) -> bool {
+    match id {
+        "trumpet" | "muted_trumpet" | "trombone" | "french_horn" | "tuba"
+        | "alto_sax" | "tenor_sax" | "bari_sax" | "scream_sax"
+        | "clarinet" | "oboe" | "bassoon" | "concert_flute" | "piccolo"
+        | "recorder" | "ocarina" | "harmonica"
+        | "solo_violin" | "viola" | "bowed_cello" | "erhu"
+        | "upright_bass" | "electric_bass" | "picked_bass" | "fuzz_bass"
+        | "acid_mono_bass" | "sync_lead" | "wc_folded_lead" | "wt_growl_bass"
+        | "solo_singer" | "throat_singer" | "analog_sub" | "reese" | "pd_reso_bass" => true
+        _ => false
+    }
+}
+
+/// True for catalog instruments whose keys live in the bass octave (C1-B1 range).
+pub fn is_bass_sound(sound: str) -> bool {
+    match catalog_id(sound) {
+        .Some(id) => id == "upright_bass" || id == "electric_bass" || id == "picked_bass"
+            || id == "fuzz_bass" || id == "tuba" || id == "acid_mono_bass"
+            || id == "wt_growl_bass" || id == "fm_slap_bass"
+            || id == "pd_reso_bass" || id == "analog_sub" || id == "reese"
+        .None => false
+    }
+}
+
+priv fn is_decaying_catalog(id: str, family: str) -> bool {
+    family == "Pianos" || family == "Mallets" || family == "Found Objects"
+        || id == "felt_grand" || id == "harpsichord"
+        || id == "modal_wood" || id == "modal_metal" || id == "modal_glass"
+        || id == "cinema_boom" || id == "fm_pluck" || id == "add_crystal_bell"
+        || id == "vec_hybrid_pluck"
+        || id == "acoustic_guitar" || id == "nylon_guitar" || id == "jazz_guitar"
+        || id == "coil_guitar" || id == "concert_harp" || id == "folk_harp"
+        || id == "psaltery" || id == "pizzicato_strings" || id == "mandolin"
+        || id == "koto" || id == "oud" || id == "sitar" || id == "ukulele"
+        || id == "dan_tranh" || id == "twelve_string_guitar" || id == "resonator_guitar"
+        || id == "upright_bass" || id == "electric_bass" || id == "picked_bass"
+}
+
+priv fn tail_seconds(id: str, family: str) -> f64 {
+    if family == "Pianos" || family == "Mallets" || id == "felt_grand"
+        || id == "concert_harp" || id == "folk_harp" || id == "sitar" || id == "koto"
+        || id == "glass" || id == "modal_glass" || id == "modal_metal" || id == "add_crystal_bell" {
+        2.4
+    } else if family == "Strings" || family == "Keys" || family == "Voices"
+        || family == "Hybrids" || family == "Plates & Texture" || family == "Synths" {
+        1.3
+    } else {
+        0.65
+    }
+}
+
+/// Calibrated headroom trim so dry `blood-sound` lanes match Retake's `< 0.5` typical peak
+/// and stay safely under Retake's `0.70` per-lane clipping check even on dense chords.
+priv fn catalog_headroom(family: str) -> f32 {
+    if family == "Pianos" { 0.48 }
+    else if family == "Horns" || family == "Woodwinds" || family == "Mallets" { 0.82 }
+    else { 0.60 }
+}
+
+/// Metadata for one `blood-sound` catalog instrument, pre-grouped for UI pickers.
+pub struct CatalogItem {
+    pub sound: str
+    pub id: str
+    pub label: str
+    pub family: str
+    pub blurb: str
+    pub probe_midi: u64
+}
+
+/// The library exposes three catalogs and three rendering APIs. Keep Add Track,
+/// the voice browser and the built-in kit on the same list, preserving old IDs.
+priv fn instrument_entries() -> Vec<sounds.CatalogEntry> {
+    let entries = sounds.all_instrument_entries()
+    for e in move sounds.modern_synth_entries() { entries.push(move e) }
+    entries
+}
+
+priv fn probe_key(id: str) -> u64 {
+    if section_info(id) is .Some(item) { return item.probe_midi }
+    match id {
+        "pd_reso_bass" => 43,
+        "glass" | "modal_glass" | "add_crystal_bell" => 72,
+        _ => sounds.catalog_probe_midi(id).to_u64(),
+    }
+}
+
+priv fn lookup_entry(id: str) -> Option<sounds.CatalogEntry> {
+    for e in instrument_entries() {
+        if e.id == id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn family_for_entry(id: str, raw_family: str) -> str {
+    if raw_family == "Strings" {
+        return match id {
+            "upright_bass" | "electric_bass" | "picked_bass" | "fuzz_bass" => "Studio Bass",
+            "solo_violin" | "viola" | "bowed_cello" | "chamber_strings"
+            | "pizzicato_strings" | "erhu" | "hurdy_gurdy" => "Studio Strings",
+            "acoustic_guitar" | "nylon_guitar" | "jazz_guitar" | "coil_guitar"
+            | "single_coil_clean" | "single_coil_quack" | "single_coil_twang"
+            | "neck_humbucker" | "bridge_crunch" | "hollowbody_guitar"
+            | "baritone_guitar" | "extended_drop_guitar" | "twelve_string_guitar"
+            | "resonator_guitar" | "slide_guitar" | "pedal_steel"
+            | "high_gain_guitar" | "lead_guitar" => "Studio Guitars",
+            _ => "Plucked & Harp",
+        }
+    }
+    match raw_family {
+        "Pianos" => "Studio Pianos",
+        "Keys" => "Studio Keys",
+        "Horns" => "Studio Brass & Sax",
+        "Woodwinds" | "Winds" => "Studio Winds",
+        "Mallets" => "Studio Mallets",
+        "Voices" => "Studio Voices",
+        "Percussion" => "Studio Percussion",
+        "Found Objects" | "Hybrids" | "Plates & Texture" => "Textures & Objects",
+        "Synths" => "Studio Synths",
+        _ => "Studio",
+    }
+}
+
+/// Returns all `blood-sound` catalog entries in a single pass with musical family names,
+/// blurbs, and natural audition MIDI pitches.
+pub fn catalog_items() -> Vec<CatalogItem> {
+    let out: Vec<CatalogItem> = []
+    for e in instrument_entries() {
+        out.push(CatalogItem {
+            sound: "${PREFIX}${e.id}",
+            id: e.id.clone(),
+            label: e.label.clone(),
+            family: family_for_entry(e.id, e.family),
+            blurb: e.blurb.clone(),
+            probe_midi: probe_key(e.id),
+        })
+    }
+    for item in move sections() { out.push(move item) }
+    out
+}
+
+/// Voice picker family grouping for any `rt_bs_*` sound ID.
+pub fn family_of(sound: str) -> str {
+    if is_drum_sound(sound) { return "Acoustic Drums" }
+    if is_sfx_sound(sound) { return "Studio SFX" }
+    if catalog_id(sound) is .Some(id) {
+        if section_info(id) is .Some(item) { return item.family.clone() }
+        if lookup_entry(id) is .Some(e) { return family_for_entry(e.id, e.family) }
+    }
+    "Studio"
+}
+
+/// Human-readable display title for any `rt_bs_*` sound ID.
+pub fn label_of(sound: str) -> str {
+    if parse_drum_sound(sound) is .Some((st, _)) {
+        let prefix = "${DRUM_PREFIX}${st.name()}_"
+        let piece = sound[prefix.len()..sound.len()].clone().replace("_", " ")
+        return "${st.label()} · ${piece}"
+    }
+    if sfx_id(sound) is .Some(id) { return "SFX · ${id.replace("_", " ")}" }
+    if catalog_id(sound) is .Some(id) {
+        if section_info(id) is .Some(item) { return item.label.clone() }
+        if lookup_entry(id) is .Some(e) { return e.label.clone() }
+    }
+    sound.clone()
+}
+
+/// Musical one-line description for any `rt_bs_*` sound ID.
+pub fn blurb_of(sound: str) -> str {
+    if parse_drum_sound(sound) is .Some((st, _)) {
+        return "${st.label()} · acoustic drum piece"
+    }
+    if is_sfx_sound(sound) { return "Procedural studio sound effect" }
+    if catalog_id(sound) is .Some(id) {
+        if section_info(id) is .Some(item) { return item.blurb.clone() }
+        if lookup_entry(id) is .Some(e) { return e.blurb.clone() }
+    }
+    ""
+}
+
+/// Natural musical preview MIDI note for any `rt_bs_*` catalog sound.
+pub fn probe_midi_of(sound: str) -> u64 {
+    if catalog_id(sound) is .Some(id) {
+        return probe_key(id)
+    }
+    60u64
+}
+
+/// All built-in `blood-sound` `SoundInfo` entries registered into Retake's `WithBuiltins`.
+pub fn builtin_infos() -> Vec<retake.engine.SoundInfo> {
+    let out: Vec<retake.engine.SoundInfo> = []
+    for e in instrument_entries() {
+        out.push(retake.engine.SoundInfo {
+            model: 0,
+            sound: "${PREFIX}${e.id}",
+            file: SOURCE_FILE.clone(),
+            symbol: "play",
+            mono: is_mono_catalog(e.id),
+        })
+    }
+    for item in sections() {
+        out.push(retake.engine.SoundInfo { model:0,sound:item.sound.clone(),file:SOURCE_FILE.clone(),symbol:"play",mono:false })
+    }
+    for kit in drum_kit_presets() {
+        for s in kit.sounds {
+            out.push(retake.engine.SoundInfo {
+                model: 0,
+                sound: s.clone(),
+                file: SOURCE_FILE.clone(),
+                symbol: "play",
+                mono: false,
+            })
+        }
+    }
+    out
+}
+
+/// Maps Retake vocal vowel tags onto `blood-sound`'s 6-stop `Place` axis:
+/// `Ah = 0.0`, `Eh = 0.2`, `Ee = 0.4`, `Oh = 0.6`, `Oo = 0.8`, `Mm = 1.0`.
+priv fn vowel_place(vowel: str) -> Option<f32> {
+    match vowel {
+        "a" | "A" | "ah" | "AH" => .Some(0.0f32)
+        "e" | "E" | "eh" | "EH" => .Some(0.2f32)
+        "i" | "I" | "ee" | "EE" => .Some(0.4f32)
+        "o" | "O" | "oh" | "OH" => .Some(0.6f32)
+        "u" | "U" | "oo" | "OO" => .Some(0.8f32)
+        "m" | "M" | "mm" | "MM" => .Some(1.0f32)
+        _ => .None
+    }
+}
+
+priv fn hz_to_midi(hz: f64) -> (u8, f32) {
+    let f = if hz > 15.0 { hz } else { 261.625565 }
+    let mf = 69.0 + 12.0 * (f / 440.0).log2()
+    let m = std.f64.clamp(mf.round(), 12.0, 120.0)
+    let cents = ((mf - m) * 100.0).to_f32()
+    (m.to_u8(), cents)
+}
+
+priv fn push_trigger_controls(
+    mut tl: sounds.Timeline,
+    id: str,
+    controls: Vec<retake.engine.ControlLane>,
+    onset_s: f64,
+    span_s: f64,
+) {
+    if controls.is_empty() || span_s <= 0.0 { return }
+    let pressure_mode = sounds.catalog_pressure_mode(id)
+    for c in controls {
+        let cc = c.cc ?? match c.name {
+            "mod" => 1u64, "breath" => 2, "expression" => 11,
+            "sustain" => 64, "sostenuto" => 66, "soft" => 67, "cutoff" => 74, _ => 128,
+        }
+        let is_bend = c.name == "pitch_bend"
+        if !is_bend && cc >= 128 { continue }
+        let step_s = 0.020
+        let n_pts = std.num.max(2u64, std.num.min(256u64, (span_s / step_s).ceil().to_u64() + 1))
+        let cur = retake.engine.ControlCursor.new(c)
+        let prev_v: f64 = -10.0
+        for i in 0..n_pts {
+            let local_t = std.f64.min(span_s, i.to_f64() * step_s)
+            let v = std.f64.clamp(cur.sample(c, local_t), if is_bend { -1.0 } else { 0.0 }, 1.0)
+            if i > 0 && (v - prev_v).abs() < 0.008 { continue }
+            prev_v = v
+            let at = onset_s + local_t
+            // Smooth initial mid-lane control transitions so global touches never snap live releasing tails.
+            let over = if i == 0 && at <= 0.001 { 0.0 } else { step_s }
+            if is_bend {
+                let semi = (v * 2.0).to_f32()
+                tl.bend_all(at, over, semi)
+            } else if cc == 64 {
+                tl.sustain(at, v.to_f32())
+            } else if cc == 66 {
+                tl.pedal(.Sostenuto, at, v.to_f32())
+            } else if cc == 67 {
+                tl.pedal(.Soft, at, v.to_f32())
+            } else if cc == 1 {
+                tl.touch_all(.Place, at, over, v.to_f32())
+            } else if cc == 74 {
+                tl.touch_all(.Bright, at, over, v.to_f32())
+            } else if (cc == 2 || cc == 11) && (!(pressure_mode is .None) || acoustic_keys(id).1.contains("pressure")) {
+                tl.touch_all(.Pressure, at, over, v.to_f32())
+            }
+        }
+    }
+}
+
+priv fn buffer_to_sound(buf: sounds.AudioBuffer, scale: f32, decays: bool, pitch_hz: f64) -> retake.engine.Sound {
+    let nf = buf.frames()
+    let out = retake.engine.Sound { samples: Vec.filled<f32>(nf * 2, 0.0), decays }
+    for i in 0..nf {
+        let l = buf.samples[i * 2] * scale
+        let r = buf.samples[i * 2 + 1] * scale
+        let sl = if l.is_finite() { l } else { 0.0f32 }
+        let sr = if r.is_finite() { r } else { 0.0f32 }
+        out.samples[i * 2] = sl
+        out.samples[i * 2 + 1] = sr
+        if i % retake.engine.TRACE_EVERY == 0 {
+            let amp = std.f32.max(sl.abs(), sr.abs()).to_f64()
+            out.trace("level", "", i, amp)
+            if pitch_hz > 0.0 { out.trace("pitch", "Hz", i, pitch_hz) }
+        }
+    }
+    out
+}
+
+/// Score synths schedule fractional MIDI notes directly. Unlike the two
+/// timeline renderers they apply glide from the preceding bass note.
+priv fn uses_score(id: str) -> bool {
+    for entry in sounds.synth_catalog_entries() {
+        if entry.id == id { return true }
+    }
+    false
+}
+
+priv fn score_note(at: f64, dur: f64, key: u8, cents: f32, vel: f32, glide: bool) -> sounds.SynthNote {
+    sounds.SynthNote {
+        at_s: at, dur_s: dur, midi: key.to_f32(), cents, vel,
+        glide_ms: if glide { std.f64.min(65.0, dur * 400.0).to_f32() } else { 0.0 },
+    }
+}
+
+priv fn render_catalog(
+    id: str, tl: sounds.Timeline, notes: [sounds.SynthNote], score: bool,
+    dur: f64, spec: sounds.CatalogRenderSpec, trigger: retake.engine.Trigger,
+) -> sounds.AudioBuffer fails { sounds.SoundError } {
+    if score {
+        let buf = sounds.render_instrument_notes(id, notes, [], dur, sounds.SynthRenderSpec {
+            rate: spec.rate, seed: spec.seed, bpm: spec.bpm, dry: true,
+            warm:score_value(trigger,"warm",0.65), grit:score_value(trigger,"grit",0.25),
+            bright:score_value(trigger,"bright",0.55),
+            tuning_cents:score_value(trigger,"tune_cents",0.0,-200.0,200.0),
+        })?
+        let gain = score_value(trigger,"gain_db",0.0,-36.0,6.0)
+        if gain != 0.0 {
+            let ratio = std.f64.pow(10.0,gain.to_f64()/20.0).to_f32()
+            for x in mut buf.samples { x *= ratio }
+        }
+        return move buf
+    }
+    if sounds.catalog_is_modern_synth(id) {
+        return sounds.render_modern_synth(id, tl, dur, spec, spec.tuning_cents.to_f64())?
+    }
+    sounds.catalog_render(id, tl, dur, spec)?
+}
+
+/// Renders one Retake `Trigger` through any `blood-sound` catalog instrument (dry at 48 kHz).
+pub fn play_catalog(id: str, t: retake.engine.Trigger) -> retake.engine.Sound {
+    if t.gain <= 0.0 { return retake.engine.Sound.new(0.0) }
+    if section_info(id) is .Some(item) { return play_section(item,t) }
+    let score = uses_score(id)
+    let notes: Vec<sounds.SynthNote> = []
+    let entry = lookup_entry(id)
+    let family = match entry { .Some(e) => e.family.clone(), .None => "" }
+    let tl = sounds.Timeline.new()
+    let peak_v: u64 = 1
+    for v in t.velocities { peak_v = std.num.max(v, peak_v) }
+    let count = std.num.max(1u64, t.hz.len())
+    let first_hz = if t.hz.is_empty() {
+        retake.song.pitch_hz(probe_key(id).to_f64())
+    } else {
+        t.hz[0]
+    }
+    let (_, base_cents) = hz_to_midi(first_hz)
+    let gate = std.f64.max(t.gate, 0.03)
+    let base_vel = std.f64.clamp(t.gain, 0.05, 1.0)
+    let is_vocal = sounds.catalog_is_vocal(id)
+    let vp_opt: Option<f32> = if is_vocal { vowel_place(t.vowel) } else { .None }
+    if !score { push_patch(mut tl,id,t,0.0,gate,true) }
+    let hold = piano_capture(id,t,gate,true,gate+tail_seconds(id,family))
+    for j in 0..count {
+        let hz = if t.hz.is_empty() { first_hz } else { t.hz[j] }
+        let (key, cents) = hz_to_midi(hz)
+        let rel = if j < t.velocities.len() { t.velocities[j].to_f64() / peak_v.to_f64() } else { 1.0 }
+        let vel = std.f64.clamp(base_vel * rel, 0.04, 1.0).to_f32()
+        if score {
+            notes.push(score_note(0.0, gate, key, cents, vel, j == 0 && t.from_hz > 15.0))
+            continue
+        }
+        tl.note(0.0, hold, key, std.f64.clamp(vel.to_f64()*acoustic_velocity(id,t),0.0,1.0).to_f32())
+        if vp_opt is .Some(vp) {
+            tl.touch(key, .Place, 0.0, 0.0, vp)
+        }
+        if j == 0 && t.from_hz > 15.0 && (t.from_hz - hz).abs() > 0.25 {
+            let semi = (12.0 * (t.from_hz / hz).log2()).to_f32()
+            let glide_s = std.f64.min(0.065, gate * 0.4)
+            tl.bend(key, 0.0, 0.0, semi)
+            tl.bend(key, 0.0, glide_s, 0.0f32)
+        }
+    }
+    if !score {
+        push_trigger_controls(mut tl, id, t.controls, 0.0, gate)
+    }
+    let tail = tail_seconds(id, family)
+    let dur_s = gate + if family == "Synths" { synth_tail(id,t,gate,tail) } else { tail }
+    if t.max_frames > 0 {
+        dur_s = std.f64.min(dur_s, t.max_frames.to_f64() / 48000.0)
+    }
+    let bpm = if t.beat > 0.05 { (60.0 / t.beat).to_f32() } else { 120.0f32 }
+    let spec = sounds.CatalogRenderSpec {
+        rate: sounds.SampleRate.studio(),
+        tuning_cents: base_cents,
+        seed: if t.seed == 0 { 1u64 } else { t.seed },
+        bpm,
+        dry: true,
+    }
+    let buf = try { render_catalog(id, tl, notes.view_of(), score, dur_s, spec,t)? } catch {
+        _ => { return retake.engine.Sound.new(0.0) }
+    }
+    // Preserve sub-unity gain scaling gently when notes are very quiet, while keeping headroom safe.
+    let trim = catalog_headroom(family) * std.f64.clamp(t.gain / base_vel, 0.0, 1.5).to_f32()
+    buffer_to_sound(buf, trim, is_decaying_catalog(id, family), first_hz)
+}
+
+/// Renders one dry drum hit from any of `blood-sound`'s 10 styles x 41 pieces at 48 kHz.
+pub fn play_drum(t: retake.engine.Trigger, style: sounds.DrumKitStyle, piece: sounds.DrumPiece) -> retake.engine.Sound {
+    if t.gain <= 0.0 { return retake.engine.Sound.new(0.0) }
+    let seed = if t.seed == 0 { 1u64 } else { t.seed }
+    let rate = sounds.SampleRate.studio()
+    let dk = sounds.DrumKit.new(sounds.DrumKitSpec { style, room: 0.0, seed })
+    dk.prepare(rate)
+    let dur_s = match piece {
+        .Crash | .Splash | .Ride | .RideBell | .Gong | .MarkTree | .BellTree | .ConcertBass => 2.6
+        .HatOpen | .HatHalf | .TomLow | .TomMid | .BrushSweep => 1.4
+        _ => 0.85
+    }
+    if t.max_frames > 0 { dur_s = std.f64.min(dur_s, t.max_frames.to_f64() / 48000.0) }
+    let frames = std.num.max(1200u64, (dur_s * 48000.0).ceil().to_u64())
+    let buf = sounds.AudioBuffer.silent(48000u32, frames)
+    let vel = std.f64.clamp(t.gain, 0.05, 1.0).to_f32()
+    dk.render_one_shot(sounds.DrumHit { at_s: 0.0, piece, vel }, seed, mut buf)
+    buffer_to_sound(buf, 0.54f32, true, 0.0)
+}
+
+/// Renders any of `blood-sound`'s 143 procedural SFX presets at 48 kHz.
+pub fn play_sfx(t: retake.engine.Trigger, id: str) -> retake.engine.Sound {
+    if t.gain <= 0.0 { return retake.engine.Sound.new(0.0) }
+    let seed = if t.seed == 0 { 1u64 } else { t.seed }
+    let dur = if t.gate > 0.12 { std.f64.min(t.gate, 12.0).to_f32() } else { 0.0f32 }
+    let opts = sounds.SfxRenderOptions {
+        vel: std.f64.clamp(t.gain, 0.05, 1.0).to_f32(),
+        dur_s: dur,
+        seed,
+    }
+    let .Some(buf) = sounds.render_sfx_by_id(id, opts, sounds.SampleRate.studio()) else {
+        return retake.engine.Sound.new(0.0)
+    }
+    let trim = 0.52f32 * std.f64.clamp(t.gain / std.f64.max(t.gain, 0.05), 0.0, 1.5).to_f32()
+    buffer_to_sound(buf, trim, false, 0.0)
+}
+
+/// Dispatches any `rt_bs_*` built-in sound (catalog instrument, drum piece, or SFX preset).
+pub fn play(t: retake.engine.Trigger) -> Option<retake.engine.Sound> {
+    if !is_blood_sound(t.sound) { return .None }
+    if parse_drum_sound(t.sound) is .Some((style, piece)) {
+        return .Some(play_drum(t, style, piece))
+    }
+    if sfx_id(t.sound) is .Some(sid) {
+        return .Some(play_sfx(t, sid))
+    }
+    if catalog_id(t.sound) is .Some(cid) {
+        return .Some(play_catalog(cid, t))
+    }
+    .None
+}
+
+/// Renders all hits of one `rt_bs_<catalog_id>` sound on `lane_id` in a single stateful
+/// library render pass, preserving sustain pedal, sympathetic resonance, and legato.
+pub fn mix_lane(
+    sound: str,
+    hits: Vec<retake.engine.Hit>,
+    lane_id: str,
+    mut lane: retake.engine.Lane,
+    bpm: f32,
+) -> bool {
+    let .Some(cat_id) = catalog_id(sound) else { return false }
+    let frames = lane.audio.len() / 2
+    if frames == 0 { return false }
+    let mine: Vec<u64> = []
+    for h in 0..hits.len() {
+        let hit = hits[h]
+        if hit.model == WHOLE_LANE_MODEL && hit.event.lane == lane_id
+            && hit.event.sound == sound && hit.event.start_frame < frames {
+            mine.push(h)
+        }
+    }
+    if mine.is_empty() { return false }
+    let score = uses_score(cat_id)
+    let notes: Vec<sounds.SynthNote> = []
+    let entry = lookup_entry(cat_id)
+    let family = match entry { .Some(e) => e.family.clone(), .None => "" }
+    let tl = sounds.Timeline.new()
+    let seed = hits[mine[0]].trigger.seed
+    if seed == 0 { seed = 1u64 }
+    let is_vocal = sounds.catalog_is_vocal(cat_id)
+    // Track each MIDI key's last note-off so re-articulated vowels on a still-releasing key
+    // morph smoothly instead of snapping live formant SVFs (while distinct keys stay isolated).
+    let key_end_s: [f64; 128] = [-10.0; 128]
+    for h in mine {
+        let hit = hits[h]
+        let ev = hit.event
+        let t = hit.trigger
+        let start_s = ev.start_frame.to_f64() / 48000.0
+        let end_frame = std.num.max(ev.start_frame + 1, ev.end_frame)
+        let n = std.num.min(end_frame, frames) - ev.start_frame
+        let dur_s = n.to_f64() / 48000.0
+        if !score { push_patch(mut tl,cat_id,t,start_s,dur_s,h == mine[0]) }
+        let hold = piano_capture(cat_id,t,dur_s,ev.start_frame == hits[mine[0]].event.start_frame,(frames-ev.start_frame).to_f64()/48000.0)
+        let curves: Vec<retake.song.Curve> = []
+        let peak_v: u64 = 1
+        for v in t.velocities { peak_v = std.num.max(v, peak_v) }
+        let count = std.num.max(1u64, t.hz.len())
+        let base_vel = std.f64.clamp(t.gain, 0.0, 1.0)
+        let vp_opt: Option<f32> = if is_vocal { vowel_place(t.vowel) } else { .None }
+        for j in 0..count {
+            let hz = if t.hz.is_empty() {
+                retake.song.pitch_hz(probe_key(cat_id).to_f64())
+            } else {
+                t.hz[j]
+            }
+            let (key, cents) = hz_to_midi(hz)
+            let rel = if j < t.velocities.len() { t.velocities[j].to_f64() / peak_v.to_f64() } else { 1.0 }
+            let vel = std.f64.clamp(base_vel * rel, 0.0, 1.0)
+            if vel <= 0.0 { continue }
+            let note_dur = std.f64.max(dur_s, 0.02)
+            if score {
+                notes.push(score_note(start_s, note_dur, key, cents, vel.to_f32(), j == 0 && t.from_hz > 15.0))
+            } else {
+                tl.note(start_s, std.f64.max(note_dur,hold), key, std.f64.clamp(vel*acoustic_velocity(cat_id,t),0.0,1.0).to_f32())
+            }
+            if vp_opt is .Some(vp) {
+                let ki = std.num.min(key.to_u64(), 127u64)
+                let over_s = if start_s < key_end_s[ki] + 0.55 { 0.045 } else { 0.0 }
+                tl.touch(key, .Place, start_s, over_s, vp)
+            }
+            let ki = std.num.min(key.to_u64(), 127u64)
+            key_end_s[ki] = std.f64.max(key_end_s[ki], start_s + note_dur)
+            if !score && j == 0 && t.from_hz > 15.0 && (t.from_hz - hz).abs() > 0.25 {
+                let semi = (12.0 * (t.from_hz / hz).log2()).to_f32()
+                let glide_s = std.f64.min(0.065, dur_s * 0.4)
+                tl.bend(key, start_s, 0.0, semi)
+                tl.bend(key, start_s, glide_s, 0.0f32)
+            }
+            let chord_note: Option<u64> = if count > 1 { .Some(j) } else { .None }
+            for (cname, unit, cv) in [("pitch", "Hz", hz), ("level", "", vel)] {
+                curves.push(retake.song.Curve {
+                    event: ev.id.clone(), name: cname.clone(), unit: unit.clone(),
+                    source: "", chord_note,
+                    points: [retake.song.Point { t: 0.0, v: cv }, retake.song.Point { t: dur_s, v: cv }],
+                })
+            }
+        }
+        if !score {
+            push_trigger_controls(mut tl, cat_id, t.controls, start_s, dur_s)
+        }
+        for c in move retake.engine.control_curves(t.controls, curves, ev.id, n) { curves.push(move c) }
+        lane.notes.push(retake.engine.Played { hit: h, ring_s: dur_s, frames: n, curves })
+    }
+    let total_s = frames.to_f64() / 48000.0
+    let spec = sounds.CatalogRenderSpec {
+        rate: sounds.SampleRate.studio(),
+        seed,
+        bpm,
+        dry: true,
+    }
+    let buf = try { render_catalog(cat_id, tl, notes.view_of(), score, total_s, spec,hits[mine[0]].trigger)? } catch {
+        _ => { return false }
+    }
+    let trim = catalog_headroom(family)
+    let limit = std.num.min(frames, buf.frames())
+    for i in 0..limit {
+        let fade = std.f32.min(1.0, (frames - i - 1).to_f32() / 144.0)
+        let l = buf.samples[i * 2] * trim * fade
+        let r = buf.samples[i * 2 + 1] * trim * fade
+        if l.is_finite() { lane.audio[2 * i] += l }
+        if r.is_finite() { lane.audio[2 * i + 1] += r }
+    }
+    true
+}
+
+/// Tags hits handled by built-in `blood-sound` catalog engines for whole-lane rendering.
+/// Song-local overrides (whose `SoundInfo.file != SOURCE_FILE`) stay on `Kit.play`.
+pub fn tag_whole_lane_hits(infos: Vec<retake.engine.SoundInfo>, mut hits: Vec<retake.engine.Hit>) {
+    let builtin_bs: Set<str> = Set.new()
+    for info in infos {
+        if info.file == SOURCE_FILE && is_catalog_sound(info.sound) && !info.sound.starts_with("rt_bs_section_") {
+            let _ = builtin_bs.insert(info.sound.clone())
+        }
+    }
+    if builtin_bs.is_empty() { return }
+    for h in mut hits {
+        if h.model == 0 && builtin_bs.contains(h.event.sound) && !score_automation(h.trigger) {
+            h.model = WHOLE_LANE_MODEL
+        }
+    }
+}
+
+/// Mixes all tagged `blood-sound` catalog sounds on one lane.
+pub fn mix_lane_all(hits: Vec<retake.engine.Hit>, lane_id: str, mut lane: retake.engine.Lane, bpm: f32) {
+    let sounds_used: Vec<str> = []
+    for h in hits {
+        if h.model == WHOLE_LANE_MODEL && h.event.lane == lane_id && !sounds_used.contains(h.event.sound) {
+            sounds_used.push(h.event.sound.clone())
+        }
+    }
+    if sounds_used.is_empty() { return }
+    for s in sounds_used {
+        let _ = mix_lane(s, hits, lane_id, mut lane, bpm)
+    }
+    lane.notes.sort_by { a, b => a.hit.cmp(b.hit) }
+}
+
+/// Whole-lane song renderer for songs using built-in `blood-sound` catalog instruments.
+pub fn render_song<K: retake.engine.Kit>(kit: K, dir: str, out: str) -> retake.engine.Rendered
+    needs { std.sys.Fs, std.tasks.Tasks } fails { retake.song.SongError } {
+    let (loaded, infos, hits) = retake.engine.begin_render(kit, dir, out)?
+    tag_whole_lane_hits(infos, mut hits)
+    let frames = loaded.song.length().frames() + retake.engine.TAIL_FRAMES
+    let bpm = loaded.song.tempo.to_f32()
+    let ids: Vec<str> = [l.id.clone() for l in loaded.song.lanes]
+    let done = std.tasks.par_map(ids, { id =>
+        let lane = retake.engine.render_lane_rings(kit, hits, id, frames, true)
+        mix_lane_all(hits, id, mut lane, bpm)
+        lane
+    })
+    retake.engine.save_lanes(loaded, infos, move hits, move done, dir, out)?
+}

@@ -29,13 +29,7 @@ pub fn WithBuiltins.with_banks<K: retake.engine.Kit>(
 pub fn sampler_bank_for_sounds(sounds: [str]) -> Option<sampler.BuiltinBank> {
     let ids: Vec<u64> = []
     for s in sounds {
-        if s == "rt_sampler_break" || s == "rt_sampler_glitch" { ids.push(sampler.SRC_BREAK) }
-        else if s == "rt_sampler_drill" || s == "rt_sampler_bounce" || s == "rt_sampler_wl_drill" { ids.push(sampler.SRC_SNARE) }
-        else if s == "rt_sampler_wl_bubble" { ids.push(sampler.SRC_DROP) }
-        else if s == "rt_sampler_stretch" || s == "rt_sampler_lofi" || s == "rt_sampler_wl_vocal" || s == "rt_sampler_wl_brake" { ids.push(sampler.SRC_VOCAL) }
-        else if s == "rt_sampler_comb" { ids.push(sampler.SRC_METAL) }
-        else if s == "rt_sampler_brake" { ids.push(sampler.SRC_ACID_SUB) }
-        else if s == "rt_sampler_wl_outro" { ids.push(sampler.SRC_CHOIR_WALL) }
+        if s.starts_with("rt_sampler_") && program(s) is .Some(.Sampler { source,.. }) { ids.push(source) }
     }
     if ids.is_empty() { return .None }
     .Some(sampler.BuiltinBank.for_subset(ids))
@@ -112,10 +106,42 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_moog_bass", "instruments/moogx.blood", "play", true),
         binfo("rt_moog_growl", "instruments/moogx.blood", "play", true),
         binfo("rt_moog_lead", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_round_sub", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_rubber_bass", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_wooden_funk", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_deep_pulse", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_overdriven_bass", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_hollow_square", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_singing_triangle", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_cream_lead", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_narrow_pulse", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_fifth_lead", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_glide_solo", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_saturated_saw", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_muted_pulse", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_filter_pop", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_short_brass", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_dusty_keys", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_dark_motor", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_octave_bounce", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_feedback_drone", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_broken_radio", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_slow_bloom", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_berlin_sequence", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_acid_ladder", "instruments/moogx.blood", "play", true),
+        binfo("rt_moog_filter_fm_bell", "instruments/moogx.blood", "play", true),
         binfo("rt_juno_sub", "instruments/junox.blood", "play", true),
         binfo("rt_juno_strings", "instruments/junox.blood", "play", false),
         binfo("rt_juno_pad", "instruments/junox.blood", "play", false),
         binfo("rt_juno_pluck", "instruments/junox.blood", "play", false),
+        binfo("rt_juno_poly_brass", "instruments/junox.blood", "play", false),
+        binfo("rt_juno_funky_clav", "instruments/junox.blood", "play", false),
+        binfo("rt_juno_rotary_organ", "instruments/junox.blood", "play", false),
+        binfo("rt_juno_acid_bass", "instruments/junox.blood", "play", true),
+        binfo("rt_juno_glass_pwm", "instruments/junox.blood", "play", false),
+        binfo("rt_juno_felt_keys", "instruments/junox.blood", "play", false),
+        binfo("rt_juno_inverse_pad", "instruments/junox.blood", "play", false),
+        binfo("rt_juno_dry_reed", "instruments/junox.blood", "play", false),
         binfo("rt_prophet_brass", "instruments/prophetx.blood", "play", false),
         binfo("rt_prophet_sync", "instruments/prophetx.blood", "play", true),
         binfo("rt_sh101_acid_bass", "instruments/sh101.blood", "play", true),
@@ -133,6 +159,11 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_tb303_rubber_slide", "instruments/tb303.blood", "play", true),
         binfo("rt_tb303_resonant_chirp", "instruments/tb303.blood", "play", true),
         binfo("rt_tb303_electro_pluck", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_soft_square", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_pin_drop", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_long_arc", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_square_glide", "instruments/tb303.blood", "play", true),
+        binfo("rt_tb303_hot_step", "instruments/tb303.blood", "play", true),
         binfo("rt_ms20_korg35_scream_bass", "instruments/ms20.blood", "play", true),
         binfo("rt_ms20_korg35_industrial_lead", "instruments/ms20.blood", "play", true),
         binfo("rt_ms20_ota_rev2_warm_bass", "instruments/ms20.blood", "play", true),
@@ -290,6 +321,15 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_tom", "instruments/drumx.blood", "tom", false),
         binfo("rt_crash", "instruments/drumx.blood", "crash", false),
         binfo("rt_808_bd", "instruments/tr808.blood", "bd", false),
+        binfo("rt_808_ma", "instruments/tr808.blood", "ma", false),
+        binfo("rt_808_cl", "instruments/tr808.blood", "cl", false),
+        binfo("rt_808_rs", "instruments/tr808.blood", "rs", false),
+        binfo("rt_808_hc", "instruments/tr808.blood", "hc", false),
+        binfo("rt_808_mc", "instruments/tr808.blood", "mc", false),
+        binfo("rt_808_lc", "instruments/tr808.blood", "lc", false),
+        binfo("rt_808_ht", "instruments/tr808.blood", "ht", false),
+        binfo("rt_808_mt", "instruments/tr808.blood", "mt", false),
+        binfo("rt_808_lt", "instruments/tr808.blood", "lt", false),
         binfo("rt_808_bd_sub", "instruments/tr808.blood", "bd", false),
         binfo("rt_808_sd", "instruments/tr808.blood", "sd", false),
         binfo("rt_808_cp", "instruments/tr808.blood", "cp", false),
@@ -298,11 +338,23 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_808_oh", "instruments/tr808.blood", "oh", false),
         binfo("rt_808_cy", "instruments/tr808.blood", "cy", false),
         binfo("rt_606_bd", "instruments/tr606.blood", "bd", false),
+        binfo("rt_606_ht", "instruments/tr606.blood", "ht", false),
+        binfo("rt_606_lt", "instruments/tr606.blood", "lt", false),
         binfo("rt_606_sd", "instruments/tr606.blood", "sd", false),
         binfo("rt_606_ch", "instruments/tr606.blood", "ch", false),
         binfo("rt_606_oh", "instruments/tr606.blood", "oh", false),
         binfo("rt_606_cy", "instruments/tr606.blood", "cy", false),
         binfo("rt_cr78_bd", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_maracas", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_tamb", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_oh", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_cy", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_cb", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_clave", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_high_bongo", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_low_bongo", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_conga", "instruments/cr78.blood", "play_preset", false),
+        binfo("rt_cr78_rs", "instruments/cr78.blood", "play_preset", false),
         binfo("rt_cr78_sd", "instruments/cr78.blood", "play_preset", false),
         binfo("rt_cr78_ch", "instruments/cr78.blood", "play_preset", false),
         binfo("rt_cr78_metal", "instruments/cr78.blood", "play_preset", false),
@@ -313,16 +365,29 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_sdsv_tom_mid", "instruments/sdsv.blood", "tom", false),
         binfo("rt_sdsv_tom_high", "instruments/sdsv.blood", "tom", false),
         binfo("rt_dr110_bd", "instruments/dr110.blood", "bd", false),
+        binfo("rt_dr110_cy", "instruments/dr110.blood", "cy", false),
         binfo("rt_dr110_sd", "instruments/dr110.blood", "sd", false),
         binfo("rt_dr110_cp", "instruments/dr110.blood", "cp", false),
         binfo("rt_dr110_ch", "instruments/dr110.blood", "ch", false),
         binfo("rt_dr110_oh", "instruments/dr110.blood", "oh", false),
         binfo("rt_kr55_bd", "instruments/kr55.blood", "play_bd", false),
+        binfo("rt_kr55_ht", "instruments/kr55.blood", "play", false),
+        binfo("rt_kr55_lt", "instruments/kr55.blood", "play", false),
+        binfo("rt_kr55_oh", "instruments/kr55.blood", "play", false),
+        binfo("rt_kr55_cy", "instruments/kr55.blood", "play", false),
+        binfo("rt_kr55_cb", "instruments/kr55.blood", "play", false),
+        binfo("rt_kr55_clave", "instruments/kr55.blood", "play", false),
+        binfo("rt_kr55_bongo", "instruments/kr55.blood", "play", false),
+        binfo("rt_kr55_conga", "instruments/kr55.blood", "play", false),
+        binfo("rt_kr55_rs", "instruments/kr55.blood", "play", false),
         binfo("rt_kr55_sd", "instruments/kr55.blood", "play_sd", false),
         binfo("rt_kr55_tom", "instruments/kr55.blood", "play_tom", false),
         binfo("rt_kr55_ch", "instruments/kr55.blood", "play_hihat_closed", false),
         binfo("rt_kr55_cabasa", "instruments/kr55.blood", "play_cabasa", false),
         binfo("rt_909_bd", "instruments/tr909.blood", "bd", false),
+        binfo("rt_909_ht", "instruments/tr909.blood", "ht", false),
+        binfo("rt_909_mt", "instruments/tr909.blood", "mt", false),
+        binfo("rt_909_lt", "instruments/tr909.blood", "lt", false),
         binfo("rt_909_bd_punchy", "instruments/tr909.blood", "bd", false),
         binfo("rt_909_sd", "instruments/tr909.blood", "sd", false),
         binfo("rt_909_hc", "instruments/tr909.blood", "hc", false),
@@ -332,6 +397,14 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_909_cr", "instruments/tr909.blood", "cr", false),
         binfo("rt_909_rd", "instruments/tr909.blood", "rd", false),
         binfo("rt_linn_bd", "instruments/linndrum.blood", "bass", false),
+        binfo("rt_linn_rd", "instruments/linndrum.blood", "ride", false),
+        binfo("rt_linn_tamb", "instruments/linndrum.blood", "tambourine", false),
+        binfo("rt_linn_cabasa", "instruments/linndrum.blood", "cabasa", false),
+        binfo("rt_linn_high_conga", "instruments/linndrum.blood", "conga_high", false),
+        binfo("rt_linn_low_conga", "instruments/linndrum.blood", "conga_low", false),
+        binfo("rt_linn_ht", "instruments/linndrum.blood", "tom_high", false),
+        binfo("rt_linn_lt", "instruments/linndrum.blood", "tom_low", false),
+        binfo("rt_linn_rs", "instruments/linndrum.blood", "sidestick", false),
         binfo("rt_linn_sd", "instruments/linndrum.blood", "snare", false),
         binfo("rt_linn_cp", "instruments/linndrum.blood", "clap", false),
         binfo("rt_linn_ch", "instruments/linndrum.blood", "hat_closed", false),
@@ -340,6 +413,11 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_linn_cb", "instruments/linndrum.blood", "cowbell", false),
         binfo("rt_linn_cr", "instruments/linndrum.blood", "crash", false),
         binfo("rt_dmx_bd", "instruments/dmx.blood", "bass", false),
+        binfo("rt_dmx_rd", "instruments/dmx.blood", "ride", false),
+        binfo("rt_dmx_shaker", "instruments/dmx.blood", "shaker", false),
+        binfo("rt_dmx_tamb", "instruments/dmx.blood", "tambourine", false),
+        binfo("rt_dmx_ht", "instruments/dmx.blood", "tom_small", false),
+        binfo("rt_dmx_lt", "instruments/dmx.blood", "tom_large", false),
         binfo("rt_dmx_sd", "instruments/dmx.blood", "snare", false),
         binfo("rt_dmx_cp", "instruments/dmx.blood", "clap", false),
         binfo("rt_dmx_rim", "instruments/dmx.blood", "rimshot", false),
@@ -348,6 +426,11 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
         binfo("rt_dmx_tom", "instruments/dmx.blood", "tom_med", false),
         binfo("rt_dmx_cr", "instruments/dmx.blood", "crash", false),
         binfo("rt_drumtraks_bd", "instruments/drumtraks.blood", "bass", false),
+        binfo("rt_drumtraks_rd", "instruments/drumtraks.blood", "ride", false),
+        binfo("rt_drumtraks_cr", "instruments/drumtraks.blood", "crash", false),
+        binfo("rt_drumtraks_cabasa", "instruments/drumtraks.blood", "cabasa", false),
+        binfo("rt_drumtraks_tamb", "instruments/drumtraks.blood", "tambourine", false),
+        binfo("rt_drumtraks_tom2", "instruments/drumtraks.blood", "tom2", false),
         binfo("rt_drumtraks_sd", "instruments/drumtraks.blood", "snare", false),
         binfo("rt_drumtraks_cp", "instruments/drumtraks.blood", "clap", false),
         binfo("rt_drumtraks_rim", "instruments/drumtraks.blood", "rimshot", false),
@@ -396,7 +479,27 @@ pub fn builtin_sounds() -> Vec<retake.engine.SoundInfo> {
     for p in retake.engine.study_presets() {
         out.push(binfo("rt_${p.id}", "instruments/collection.blood", "play", p.id.starts_with("sc_b")))
     }
+    for b in move blood_sound.builtin_infos() {
+        out.push(move b)
+    }
     out
+}
+
+priv fn is_cutoff_param_name(name: str) -> bool {
+    name == "cutoff" || name == "vcf_freq" || name == "filter_cutoff" || name == "lpf_cutoff"
+}
+
+priv fn ctrl_peak_in_gate(c: retake.engine.ControlLane, gate: f64) -> (f64, f64) {
+    let v0 = std.f64.clamp(c.at(0.0), 0.0, 1.0)
+    let lo = v0
+    let hi = v0
+    let steps = 16u64
+    for i in 1..steps + 1 {
+        let v = std.f64.clamp(c.at(gate * i.to_f64() / steps.to_f64()), 0.0, 1.0)
+        lo = std.f64.min(lo, v)
+        hi = std.f64.max(hi, v)
+    }
+    (lo, hi)
 }
 
 /// Renders one built-in `rt_*` sound using precomputed banks when available.
@@ -415,28 +518,61 @@ pub fn play_builtin_with_banks(
     }
     if s.starts_with("rt_mt_") { return techno.play(t, techno_bank) }
     if s.starts_with("rt_brk_") { return breakbeat.play(t, breakbeat_bank) }
-    if moogx_patch(s) is .Some(p) { return .Some(moogx.play(t, p)) }
-    if junox_patch(s) is .Some(p) { return .Some(junox.play(t, p)) }
-    if prophetx_patch(s) is .Some(p) { return .Some(prophetx.play(t, p)) }
-    if sh101_patch(s) is .Some(p) { return .Some(sh101.play(t, p)) }
-    if tb303_patch(s) is .Some(p) { return .Some(tb303.play(t, p)) }
-    if ms20_patch(s) is .Some(p) { return .Some(ms20.play(t, p)) }
-    if obxa_patch(s) is .Some(p) { return .Some(obxa.play(t, p)) }
-    if jupiter8_patch(s) is .Some(p) { return .Some(jupiter8.play(t, p)) }
-    if solina_patch(s) is .Some(p) { return .Some(solina.play(t, p)) }
-    if odyssey_patch(s) is .Some(p) { return .Some(odyssey.play(t, p)) }
-    if dxxx_patch(s) is .Some(p) { return .Some(dxxx.play(t, p)) }
-    if hammondx_patch(s) is .Some(p) { return .Some(hammondx.play(t, p)) }
-    if choirx_patch(s) is .Some(p) { return .Some(choirx.play(t, p)) }
-    if grainy_patch(s) is .Some(p) {
-        return .Some(if grainy_bank is .Some(gb) { grainy.play_bank(t, p, gb) } else { grainy.play(t, p) })
+    if s.starts_with("rt_bs_") { return blood_sound.play(t) }
+    if program(s) is .Some(pr) {
+        let has_param_ctrl = false
+        let prefix = "${s}."
+        for ctrl in t.controls {
+            if ctrl.cc.is_none() && ctrl.name.starts_with(prefix) { has_param_ctrl = true; break }
+        }
+        if t.settings.is_empty() && !has_param_ctrl { return .Some(pr.render(t,grainy_bank,wt_bank,sampler_bank)) }
+        let settings = t.settings.clone()
+        if has_param_ctrl {
+            let ib = Binding { inspect: true }
+            let _ = pr.clone().bind(mut ib)
+            for ctrl in t.controls {
+                if ctrl.cc.is_some() || !ctrl.name.starts_with(prefix) { continue }
+                let pname = ctrl.name[prefix.len()..ctrl.name.len()].clone()
+                for p in ib.params {
+                    if p.name != pname { continue }
+                    let pos = std.f64.clamp(ctrl.at(0.0), 0.0, 1.0)
+                    // On long sustained notes with a moving cutoff sweep, open the voice to its peak so
+                    // post-render continuous SVF tracking in `apply_controls` can sweep smoothly across the hold.
+                    if t.gate >= 0.35 && is_cutoff_param_name(pname) && ctrl.point_count() > 1 {
+                        let (lo, hi) = ctrl_peak_in_gate(ctrl, t.gate)
+                        if hi - lo > 0.02 { pos = hi }
+                    }
+                    let val = p.at(pos)
+                    let replaced = false
+                    for st in mut settings {
+                        if st.name == pname { st.value = val; replaced = true; break }
+                    }
+                    if !replaced { settings.push(retake.song.Setting { name: pname.clone(), value: val }) }
+                    break
+                }
+            }
+        }
+        let binding = Binding { settings }
+        let adjusted = pr.bind(mut binding)
+        let output = adjusted.render(t,grainy_bank,wt_bank,sampler_bank)
+        apply_modulation(t,mut output)
+        return .Some(move output)
     }
-    if bl1_patch(s) is .Some(p) { return .Some(play_bl1(t, p, wt_bank)) }
-    if fablesynth_patch(s) is .Some(p) { return .Some(play_wt(t, p, wt_bank)) }
-    if s == "rt_bass_808" { return .Some(modern.bass808(t)) }
-    if s == "rt_keys_tape" { return .Some(dxxx.play_tape(t)) }
-    if s.starts_with("rt_sampler_") { return play_sampler(t, sampler_bank) }
-    if play_drum(t) is .Some(hit) { return .Some(move hit) }
+    if !physical_panel(s) { return .None }
+    let .Some(out) = physical_note(t) else { return .None }
+    let expression=PhysicalAxis.new(t,"gesture.expression",1.0)
+    if expression.initial!=1.0 || expression.index.is_some() {
+        for i in 0..out.frames() {
+            let gain=expression.at(t,i.to_f64()/48000.0).to_f32()
+            out.samples[2*i]*=gain
+            out.samples[2*i+1]*=gain
+        }
+    }
+    .Some(move out)
+}
+
+priv fn physical_note(t:retake.engine.Trigger) -> Option<retake.engine.Sound> {
+    let s=t.sound
     if s == "rt_grand_piano" { return .Some(grand_piano.play(t)) }
     if s == "rt_violin" { return .Some(violin.play(t)) }
     if s == "rt_double_bass" { return .Some(double_bass.play(t)) }
@@ -659,12 +795,4 @@ impl<K: retake.engine.Kit> retake.engine.Kit for WithBuiltins<K> {
             .None => retake.engine.Kit.play(kit.song, t),
         }
     }
-}
-
-priv fn play_bl1(t: retake.engine.Trigger, patch: bl1.Patch, bank: Option<fablesynth.Bank>) -> retake.engine.Sound {
-    if bank is .Some(wb) { bl1.play_bank(t, patch, wb) } else { bl1.play(t, patch) }
-}
-
-priv fn play_wt(t: retake.engine.Trigger, patch: fablesynth.Patch, bank: Option<fablesynth.Bank>) -> retake.engine.Sound {
-    if bank is .Some(wb) { fablesynth.play_bank(t, patch, wb) } else { fablesynth.play(t, patch) }
 }

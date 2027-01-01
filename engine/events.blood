@@ -330,6 +330,7 @@ pub fn plan(loaded: retake.song.Loaded, infos: Vec<SoundInfo>, sources: Vec<str>
                         pitches: chord,
                     },
                     trigger: Trigger {
+                        settings: lane.settings(sound),
                         sound,
                         gate,
                         hz: std.mem.take(mut pitched.0),

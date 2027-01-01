@@ -1,0 +1,170 @@
+namespace retake.instruments.blood_sound
+
+pub fn section_player(sound:str,hz:f64,rank:u64,desk:u64) -> str {
+    let .Some(id) = catalog_id(sound) else { return "" }
+    if section_info(id).is_none() { return "" }
+    if id != "section_tutti" { return chair_model(id,hz,desk+rank) }
+    let family = match (desk+rank)%4 { 1 => "section_winds", 3 => "section_brass", _ => "section_strings" }
+    chair_model(family,hz,desk/4+rank)
+}
+
+fn gesture_event(mut tl:sounds.Timeline,key:str,at:f64,over:f64,v:f32) {
+    match key {
+        "gesture.place" => tl.touch_all(.Place,at,over,v),
+        "gesture.bright" => tl.touch_all(.Bright,at,over,v),
+        "gesture.speed" => tl.touch_all(.Speed,at,over,v),
+        "gesture.pressure" => tl.touch_all(.Pressure,at,over,v),
+        "gesture.pitch_bend" => tl.bend_all(at,over,v),
+        "gesture.sustain" => tl.sustain(at,v),
+        "gesture.soft" => tl.pedal(.Soft,at,v),
+        "gesture.sostenuto" => tl.pedal(.Sostenuto,at,v),
+        _ => {},
+    }
+}
+
+pub fn is_acoustic(sound:str) -> bool {
+    let .Some(id) = catalog_id(sound) else { return false }
+    if section_info(id).is_some() { return true }
+    let (keys,gestures) = acoustic_keys(id)
+    !keys.is_empty() || !gestures.is_empty()
+}
+
+pub fn acoustic_controls(sound:str) -> Vec<retake.instruments.Parameter> {
+    if !is_acoustic(sound) { return [] }
+    panel_controls(sound)
+}
+
+fn gesture_controls(id:str) -> Vec<retake.instruments.Parameter> {
+    let params:Vec<retake.instruments.Parameter> = []
+    for axis in acoustic_keys(id).1.split(" ") {
+        if axis.is_empty() { continue }
+        let name = "gesture.${axis}"
+        let p = match axis {
+            "pressure" => retake.instruments.Parameter { name:name.clone(),factory:if id == "barrel_organ" || id == "pedal_steel" { 1.0 } else { 0.5 } },
+            "velocity" => retake.instruments.Parameter { name:name.clone(),low:0.1,high:1.5,factory:1.0 },
+            "pitch_bend" => retake.instruments.Parameter { name:name.clone(),low:-2.0,high:2.0,factory:0.0 },
+            "sustain" | "soft" | "sostenuto" => retake.instruments.Parameter { name:name.clone(),factory:0.0,step:if axis == "sostenuto" { 1.0 } else { 0.0 } },
+            _ => retake.instruments.Parameter { name:name.clone(),factory:0.5 },
+        }
+        params.push(move p)
+    }
+    move params
+}
+
+fn acoustic_label(name:str) -> str {
+    match name {
+        "gesture.pitch_bend" => "Pitch bend", "gesture.pressure" => "Pressure",
+        "gesture.velocity" => "Velocity", "gesture.speed" => "Speed",
+        "gesture.bright" => "Brightness", "gesture.place" => "Position",
+        "gesture.sustain" => "Sustain", "gesture.soft" => "Soft", "gesture.sostenuto" => "Sostenuto",
+        "players" => "Players", "stagger_ms" => "Stagger", "spread_cents" => "Spread",
+        "width" => "Width", "length" => "Length", "dynamics" => "Dynamics", _ => "Output gain",
+    }
+}
+
+fn acoustic_gestures(mut tl:sounds.Timeline,id:str,t:retake.engine.Trigger,start:f64,gate:f64) {
+    for p in gesture_controls(id) {
+        if p.name == "gesture.velocity" || p.name == "gesture.sostenuto" { continue }
+        let target = "${t.sound}.${p.name}"
+        for setting in t.settings {
+            if setting.name == p.name {
+                gesture_event(mut tl,p.name,start,0.0,p.limit(setting.value).to_f32())
+                break
+            }
+        }
+        for c in t.controls {
+            if c.cc.is_some() || c.name != target || c.point_count() == 0 { continue }
+            gesture_event(mut tl,p.name,start,0.0,p.at(c.at(0.0)).to_f32())
+            let last = 0.0
+            let pedal = p.name == "gesture.sustain" || p.name == "gesture.soft"
+            for i in 0..c.point_count() {
+                let (at,_) = c.point_at(i)
+                let end = std.f64.min(at,gate)
+                if end <= last { continue }
+                gesture_event(mut tl,p.name,start+if pedal { end } else { last },end-last,p.at(c.at(end)).to_f32())
+                last = end
+                if end >= gate { break }
+            }
+        }
+    }
+}
+
+fn acoustic_velocity(id:str,t:retake.engine.Trigger) -> f64 {
+    if id != "mug_struck" && id != "mug_kit" { return 1.0 }
+    score_value(t,"gesture.velocity",1.0,0.1,1.5).to_f64()
+}
+
+/// Legacy pianos ignore .Sostenuto in their event loop. Extend only keys
+/// already down at the pedal edge. A saved pedal catches the opening chord.
+/// Subsequent notes remain unlatched until the pedal is released and pressed again.
+fn piano_capture(id:str,t:retake.engine.Trigger,gate:f64,opening:bool,remaining:f64) -> f64 {
+    if !acoustic_keys(id).1.ends_with("sostenuto") { return gate }
+    for c in t.controls {
+        if c.cc != .Some(66) && c.name != "sostenuto" && c.name != "${t.sound}.gesture.sostenuto" { continue }
+        if c.point_count() == 0 { continue }
+        let down = c.at(0.0) >= 0.5
+        let caught = opening && down
+        for i in 0..c.point_count() {
+            let (at,v) = c.point_at(i)
+            if at <= 0.0 { continue }
+            if at >= remaining || (at >= gate && !caught) { break }
+            if v >= 0.5 && !down && at < gate { caught = true }
+            if v < 0.5 && down && caught {
+                if at > gate { return std.f64.min(remaining,at) }
+                caught = false
+            }
+            down = v >= 0.5
+        }
+        return if caught { remaining } else { gate }
+    }
+    if opening {
+        for p in t.settings { if p.name == "gesture.sostenuto" && p.value >= 0.5 { return remaining } }
+    }
+    gate
+}
+
+/// A short three-key playing test. Legato instruments share their actual
+/// timeline. Sections retain the patch's own orchestration and seating.
+pub fn acoustic_phrase(t:retake.engine.Trigger) -> retake.engine.Sound {
+    let .Some(id) = catalog_id(t.sound) else { return retake.engine.Sound.new(0.0) }
+    if !is_acoustic(t.sound) || t.gain <= 0.0 { return retake.engine.Sound.new(0.0) }
+    let base = t.frequency(retake.song.pitch_hz(probe_key(id).to_f64()))
+    let stride = std.f64.clamp(t.gate*0.42,0.16,0.36)
+    let gate = stride*3.5
+    let out = retake.engine.Sound.new_capped(gate+1.0,t.max_frames)
+    let tl = sounds.Timeline.new()
+    let item = section_info(id)
+    let (key,cents) = hz_to_midi(base)
+    let direction:f64 = if key > 112u8 { -1.0 } else { 1.0 }
+    let family = if lookup_entry(id) is .Some(e) { e.family.clone() } else { "" }
+    if item.is_none() {
+        push_patch(mut tl,id,t,0.0,gate,true)
+        push_trigger_controls(mut tl,id,t.controls,0.0,gate)
+    }
+    for i in 0..3u64 {
+        let start = i.to_f64()*stride
+        let at = (start*48000.0).round().to_u64()
+        if at >= out.frames() { break }
+        let hz = base*std.f64.pow(2.0,direction*[0.0f64,2.0,5.0][i]/12.0)
+        let gain = t.gain*[0.86f64,0.72,0.94][i]
+        let dur = stride*if i == 2 { 1.5 } else { 1.10 }
+        if item is .Some(section) {
+            let note = play_section(section,retake.engine.Trigger {
+                hz:[hz],gain,gate:dur,max_frames:out.frames()-at,..t.clone()
+            })
+            for j in 0..note.samples.len() { out.samples[2*at+j] += 0.62*note.samples[j] }
+        } else {
+            let (midi,_) = hz_to_midi(hz)
+            let hold = piano_capture(id,t,dur,i == 0,gate+1.0-start)
+            tl.note(start,hold,midi,std.f64.clamp(gain*acoustic_velocity(id,t),0.04,1.0).to_f32())
+            if sounds.catalog_is_vocal(id) && vowel_place(t.vowel) is .Some(v) { tl.touch(midi,.Place,start,0.0,v) }
+        }
+    }
+    if item.is_some() { return move out }
+    let spec = sounds.CatalogRenderSpec {
+        rate:sounds.SampleRate.studio(),dry:true,tuning_cents:cents,seed:std.num.max(t.seed,1u64),
+        bpm:if t.beat > 0.05 { (60.0/t.beat).to_f32() } else { 120.0 },
+    }
+    let buf = try { sounds.catalog_render(id,tl,out.frames().to_f64()/48000.0,spec)? } catch { _ => return move out }
+    buffer_to_sound(buf,catalog_headroom(family),is_decaying_catalog(id,family),base)
+}

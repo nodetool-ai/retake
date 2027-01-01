@@ -1,0 +1,57 @@
+namespace retake.app
+
+/// Solina stops switch the corresponding registration. Their level can also
+/// be pulled continuously with the small faders on the left cheek.
+priv fn register(mut d:Instrument, x:f32, key:str, text:str) {
+    let v = d.value(key)
+    let on = v > 0.0001
+    let factory = if d.control(key) is .Some(i) { d.voices[d.selected].controls[i].factory } else { 0.0 }
+    d.cap(x-13.0,126.0,26.0,29.0,0xd84c38,on)
+    d.lamp(x,115.0,on,3.0)
+    d.legend(x,170.0,text,8.5)
+    d.bind_at(key,x-18.0,107.0,36.0,54.0,.Some(if on { 0.0 } else if factory > 0.0 { factory } else { 0.82 }))
+}
+
+priv fn solina_slider(mut d:Instrument, x:f32, key:str, text:str) {
+    let w = 96.0f32
+    let a = x+(d.position(key)-0.5)*w
+    d.box(x-w*0.5-5.0,139.0,w+10.0,7.0,0x0d0f0f,2.0)
+    d.box(x-w*0.5-5.0,145.0,w+10.0,1.3,0x555453)
+    d.cap(a-7.5,127.0,15.0,27.0,0xd45539)
+    d.box(a-0.8,128.0,1.6,22.0,0x821f18)
+    d.legend(x,169.0,text,8.5,133.0)
+    d.bind_at(key,x-57.0,120.0,114.0,40.0,.None,false,.Horizontal { travel:w })
+}
+
+fn panel_solina(mut d:Instrument) {
+    let gold = 0xedce94u32
+    let dark = 0x242527u32
+    d.cheeks(1224.0,410.0,26.0,dark)
+    d.ink = gold
+    d.wood(26.0,0.0,1172.0,80.0)
+    d.box(26.0,1.0,1172.0,79.0,0x2d1f1b,0.0,0.59)
+    for y in [51.0f32,66.0] {
+        d.box(256.0,y,709.0,3.4,0x271e18,1.5)
+        d.box(258.0,y+3.4,705.0,1.2,0xa37e59)
+    }
+    d.shade(30.0,83.0,1164.0,107.0,0x323336,0x191b1d)
+    d.lamp(54.0,140.0,true,4.0)
+    d.print(74.0,140.0,178.0,"String Ensemble",19.0,gold,ui.FACE_MEDIUM,.Left)
+    d.knob(276.0,140.0,13.5,"master_tune_cents","TUNE",.Moog,7,false)
+    register(mut d,330.0,"cello","CELLO")
+    register(mut d,379.0,"contrabass","BASS")
+    solina_slider(mut d,472.0,"crescendo","CRESCENDO")
+    solina_slider(mut d,606.0,"sustain","SUSTAIN")
+    solina_slider(mut d,740.0,"output_gain","VOLUME")
+    register(mut d,840.0,"viola","VIOLA")
+    register(mut d,888.0,"violin","VIOLIN")
+    register(mut d,939.0,"trumpet","TRUMPET")
+    register(mut d,990.0,"horn","HORN")
+    d.outline(1042.0,118.0,121.0,42.0,gold,2.0,1.5)
+    d.print(1102.0,138.0,115.0,"solina",28.0,gold,ui.FACE_MEDIUM)
+    d.piano(250.0,196.0,823.0,205.0,29,36)
+    d.slides(55.0,234.0,33.0,43.0,"cello contrabass viola violin trumpet horn","CL|CB|VA|VN|TR|HN",0xdd6c4a,16.0)
+    d.dials(70.0,355.0,67.0,16.0,"lfo_slow_hz lfo_fast_hz stereo_width","SLOW|FAST|WIDTH",.Moog)
+    d.switch_at(1135.0,234.0,"ensemble_on","ENSEMBLE",0xdd563a,29.0,25.0)
+    d.slides(1111.0,308.0,47.0,64.0,"ensemble_depth ensemble_mix","DEPTH|MIX",0xdd6c4a,18.0)
+}

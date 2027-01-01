@@ -57,7 +57,7 @@ priv fn mono_synth(sound: str) -> bool {
         || sound.starts_with("rt_bl1_") { return true }
     if sound.starts_with("rt_odyssey_") { return sound != "rt_odyssey_duophonic_fifth" }
     match sound {
-        "rt_juno_sub" | "rt_prophet_sync" | "rt_obxa_sync_lead" | "rt_obxa_funk_4pole_bass"
+        "rt_juno_sub" | "rt_juno_acid_bass" | "rt_prophet_sync" | "rt_obxa_sync_lead" | "rt_obxa_funk_4pole_bass"
         | "rt_jupiter8_deep_bass" | "rt_bass_808" | "rt_wt_acid" | "rt_wt_reese" | "rt_wt_lead"
         | "rt_wt_garage_organ" | "rt_wt_dnb_roller" | "rt_wt_chip_lead" | "rt_wt_neuro"
         | "rt_wt_sub_reese" => true,
@@ -86,7 +86,7 @@ fn Synth.prepare(mut s: Synth, sound: str) -> bool {
     }
     if retake.instruments.junox_patch(sound) is .Some(p) {
         s.kind = .Junox
-        s.pool(sound,6,33600)
+        s.pool(sound,6,std.num.max(33600u64,retake.instruments.junox.tail_frames(p)))
         for i in 0..s.count { s.junox.push(retake.instruments.junox.Live.new(p)) }
         return true
     }
@@ -186,7 +186,7 @@ fn Synth.prepare(mut s: Synth, sound: str) -> bool {
     false
 }
 
-fn Synth.start(mut s: Synth, i: u64, hz: f64, velocity: f64, seed: u64) {
+fn Synth.start(mut s: Synth, i: u64, hz: f64, velocity: f64, seed: u64, held_hz: f64) {
     match s.kind {
         .Moogx => retake.instruments.moogx.Live.start(mut s.moogx[i],hz,velocity,seed),
         .Prophetx => retake.instruments.prophetx.Live.start(mut s.prophetx[i],hz,velocity,seed),
@@ -198,7 +198,7 @@ fn Synth.start(mut s: Synth, i: u64, hz: f64, velocity: f64, seed: u64) {
         .Grainy => retake.instruments.grainy.Live.start(mut s.grainy[i],hz,velocity,seed),
         .Bl1 => retake.instruments.bl1.Live.start(mut s.bl1[i],hz,velocity,seed),
         .Sh101 => retake.instruments.sh101.Live.start(mut s.sh101[i],hz,velocity,seed),
-        .Tb303 => retake.instruments.tb303.Live.start(mut s.tb303[i],hz,velocity,seed),
+        .Tb303 => retake.instruments.tb303.Live.start_midi(mut s.tb303[i],hz,velocity,seed,held_hz),
         .Ms20 => retake.instruments.ms20.Live.start(mut s.ms20[i],hz,velocity,seed),
         .Obxa => retake.instruments.obxa.Live.start(mut s.obxa[i],hz,velocity,seed),
         .Jupiter8 => retake.instruments.jupiter8.Live.start(mut s.jupiter8[i],hz,velocity,seed),

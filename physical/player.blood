@@ -125,6 +125,20 @@ priv fn slot(p: Player, key: i32) -> u64 {
     best
 }
 
+fn Player.capture_fixed(mut p:Player,t:retake.engine.Trigger,key:i32) {
+    if !p.cc.sostenuto { return }
+    for lane in t.controls {
+        if lane.cc==.Some(66) || lane.name=="sostenuto" || lane.name.ends_with(".gesture.sostenuto") { return }
+    }
+    for setting in t.settings {
+        if setting.name=="gesture.sostenuto" && setting.value>=0.5 {
+            for i in 0..p.voices.len() {
+                if p.voices[i].key==key && p.voices[i].down { p.voices[i].caught=true }
+            }
+        }
+    }
+}
+
 pub fn Player.event(mut p: Player, status: i32, key: i32, value: f64) {
     if key < 0 || key > 127 || !std.f64.is_finite(value) { return }
     let kind = status & 240

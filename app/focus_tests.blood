@@ -1,0 +1,84 @@
+/// One level of detail at a time: the side panel, the automation rows and the shared selection.
+namespace retake.app
+
+priv fn bare() -> State {
+    let s = loaded()
+    s.marks = []
+    s.drawer = false
+    s.win_w = 1440.0
+    s.win_h = 900.0
+    s
+}
+
+priv fn automate(mut s: State, lane: u64, param: str) {
+    s.auto_lanes.push(AutoLane { lane_id: lane_id(s, lane), pattern: "x", sound: "", param: param.clone(), ctrl_name: param.clone(), title: param.clone() })
+}
+
+test "a wide window opens the side panel for content or by hand" {
+    let s = bare()
+    assert !side_shown(s) && !layout_of(s).side_inline && layout_of(s).main_w == 1440.0
+    update(mut s, Msg.Drawer)
+    assert side_shown(s) && layout_of(s).side_inline
+    // Escape and the mixer keep a panel that the person opened.
+    update(mut s, Msg.Close)
+    update(mut s, Msg.ShowView { mixer: true })
+    update(mut s, Msg.ShowView { mixer: false })
+    assert side_shown(s)
+    update(mut s, Msg.Drawer)
+    assert !side_shown(s)
+    update(mut s, Msg.ShowTab { tab: .Takes })
+    assert layout_of(s).side_inline
+    let marked = loaded()
+    marked.win_w = 1440.0
+    marked.drawer = false
+    marked.marks = [told(1, .Working)]
+    assert layout_of(marked).side_inline
+    update(mut marked, Msg.Drawer)
+    assert !layout_of(marked).side_inline
+}
+
+test "automation rows follow the selected track and a pin keeps them open" {
+    let s = bare()
+    automate(mut s, 0, "cutoff")
+    automate(mut s, 1, "drive")
+    assert auto_lane_total(s, 0) == 1 && auto_lane_count(s, 0) == 0 && auto_lane_count(s, 1) == 0
+    update(mut s, Msg.ClickLane { lane: 0, shift: false })
+    assert auto_lane_count(s, 0) == 1 && auto_lane_count(s, 1) == 0
+    update(mut s, Msg.PinAutomation { lane: 1 })
+    update(mut s, Msg.ClickLane { lane: 0, shift: false })
+    assert auto_lane_count(s, 0) == 0 && auto_lane_count(s, 1) == 1
+    update(mut s, Msg.PinAutomation { lane: 1 })
+    assert strip_heights(s)[1] == 0.0
+}
+
+test "Tracks and Mixer share the selection, the keys stand still and a double press crosses over" {
+    for width in [860.0f32, 1100.0, 1440.0] {
+        let s = bare()
+        s.win_w = width
+        update(mut s, Msg.ClickLane { lane: 1, shift: false })
+        let w = ui.Scene.open<Msg>(64, s.win_w, s.win_h)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.FakeShell {}
+        let views = ui.key("root").child("transport").child("views")
+        step(mut w, mut sh, s)
+        let .Some(before) = w.rect_of(views.child("mixer")) else { assert false; return }
+        assert before.x + before.w <= width
+        w.input_with(mut s, ui.Input.Down { x: before.x + 10.0, y: before.y + 10.0 }, draw, on)
+        w.input_with(mut s, ui.Input.Up { x: before.x + 10.0, y: before.y + 10.0 }, draw, on)
+        step(mut w, mut sh, s)
+        assert s.console && strip_lane(s) == .Some(1)
+        let g = console_geometry(s)
+        assert g.start <= 1 && 1 < g.start + g.count
+        let .Some(after) = w.rect_of(views.child("mixer")) else { assert false; return }
+        assert after.x == before.x && after.y == before.y
+        // The key of the present view changes nothing.
+        update(mut s, Msg.ShowView { mixer: true })
+        assert s.console
+        update(mut s, Msg.PickStrip { lane: 0, go: false })
+        assert s.console && strip_lane(s) == .Some(0)
+        update(mut s, Msg.PickStrip { lane: 0, go: true })
+        assert !s.console && strip_lane(s) == .Some(0) && layout_of(s).shows(0)
+        update(mut s, Msg.ShowStrip { lane: 1 })
+        assert s.console && strip_lane(s) == .Some(1)
+    }
+}

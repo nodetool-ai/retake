@@ -1,0 +1,51 @@
+namespace retake.app
+
+test "Acoustic performance exposes every supported control and gesture in bounds" {
+    let d=Instrument.load("rt_bs_solo_violin",1,120.0,[])
+    assert d.voices.len()>=120
+    let layouts:Set<str>=Set.new()
+    for i in 0..d.voices.len() {
+        d.select(i)
+        let a=acoustic_layout(d.voices[i].id)
+        let _=layouts.insert(a.title.clone())
+        assert a.hi>a.lo && a.lo>=21 && a.hi<=108
+        let bound:Set<u64>=Set.new()
+        d.acoustic_more=true
+        d.playing_keys_lo=1u64<<60
+        d.playing_keys_hi=9
+        for page in 0..acoustic_page_count(d) {
+            d.acoustic_page=page
+            d.rebuild()
+            assert d.unbound.is_empty()
+            let notes=0u64
+            let gesture=false
+            let phrase=false
+            for key in d.keys {
+                assert key.at.x>=0.0 && key.at.x+key.at.w<=d.width+0.01
+                assert key.at.y>=0.0 && key.at.y+key.at.h<=d.height+0.01
+                if key.action is .Control {index,..} { let _=bound.insert(index) }
+                if key.action is .Audition {..} { notes+=1 }
+                if key.action is .Gesture {..} {gesture=true}
+                if key.action is .Phrase {phrase=true}
+            }
+            assert notes==88 && gesture && phrase
+        }
+        assert bound.len()==d.voices[i].controls.len()
+    }
+    assert layouts.len()==8
+}
+
+test "Acoustic performance follows exact live notes and audition transposition" {
+    let d=Instrument.load("rt_bs_section_strings",1,120.0,[])
+    assert acoustic_notes(d).is_empty()
+    d.playing_keys_lo=(1u64<<52)|(1u64<<55)
+    d.playing_keys_hi=1u64<<3
+    d.pressed=48
+    d.octave=1
+    assert acoustic_notes(d)==[52u64,55,60,67]
+    assert acoustic_layout("rt_bs_concert_flute").family==.Winds
+    assert acoustic_layout("rt_bs_tenor_sax").family==.Winds
+    assert acoustic_layout("rt_bs_section_strings").section
+    assert acoustic_layout("rt_bs_close_grand").x_key=="piano.lid"
+    assert acoustic_layout("rt_bs_choir_alto").x_key=="gesture.place"
+}

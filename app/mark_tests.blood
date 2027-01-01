@@ -105,7 +105,7 @@ test "only a mark in work moves, and less motion holds it still" {
     let (b, b2) = work_light(p, list[0], 1.1, true)
     assert a.fill.a == b.fill.a && a2.rect is .Some(q) && b2.rect is .Some(r) && q.x == r.x && q.w == r.w
     // The live values: playhead, two meters, two for the mark.
-    let out: [ui.LiveBox; 33] = [ui.LiveBox { fill: ui.Color.clear() }; 33]
+    let out: [ui.LiveBox; 49] = [ui.LiveBox { fill: ui.Color.clear() }; 49]
     assert live_values(s, p, retake.mixer.Controls.new(), mut out) == 5
 }
 

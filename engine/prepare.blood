@@ -27,6 +27,8 @@ pub struct PrepMeta {
     pub decays: bool = false,
     @std.Json(omit_empty)
     pub drum_sounds: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub patches: Vec<retake.song.SoundPatch> = [],
 }
 
 pub fn prep_meta_path(out_dir: str) -> str { std.path.join(out_dir, "meta.json") }
@@ -51,7 +53,12 @@ priv fn ordered_keys(center: u64, low: u64, high: u64) -> Vec<u64> {
 
 /// Shift the 61-key window down an octave for bass presets that need C1–B1.
 pub fn pitched_keys(sound: str) -> Vec<u64> {
-    if sound == "rt_double_bass" || sound == "rt_brk_bass" { ordered_keys(36, 24, 84) }
+    if sound.starts_with("rt_sc_b") { ordered_keys(36, 24, 84) }
+    else if sound == "rt_nf_coil_bass" || sound == "rt_nf_vacuum_bass" || sound == "rt_nf_rotor_reese" || sound == "rt_nf_clutch_growl" || sound == "rt_nf_notch_bass" { ordered_keys(27, 24, 84) }
+    else if sound == "rt_double_bass" || sound == "rt_brk_bass" || sound == "rt_mt_bass" || sound == "rt_th_lagoon_bass"
+        || sound == "rt_bs_upright_bass" || sound == "rt_bs_electric_bass" || sound == "rt_bs_picked_bass"
+        || sound == "rt_bs_fuzz_bass" || sound == "rt_bs_tuba" || sound == "rt_bs_acid_mono_bass"
+        || sound == "rt_bs_wt_growl_bass" || sound == "rt_bs_fm_slap_bass" { ordered_keys(36, 24, 84) }
     else { middle_out_keys(60) }
 }
 
@@ -103,20 +110,50 @@ pub fn monitor_meta<K: Kit>(kit: K, lane: retake.song.Lane, sound: str, beat_s: 
     probe_sound(kit, lane, sound, beat_s)
 }
 
+/// A drum machine can respond to pitch without being a keyboard instrument.
+pub fn machine_hit(sound: str) -> bool {
+    sound.starts_with("rt_808_") ||
+        sound.starts_with("rt_909_") ||
+        sound.starts_with("rt_606_") ||
+        sound.starts_with("rt_cr78_") ||
+        sound.starts_with("rt_dr110_") ||
+        sound.starts_with("rt_kr55_") ||
+        sound.starts_with("rt_sdsv_") ||
+        sound.starts_with("rt_linn_") ||
+        sound.starts_with("rt_dmx_") ||
+        sound.starts_with("rt_drumtraks_")
+}
+
+pub fn factory_hit(sound: str) -> bool {
+    machine_hit(sound) ||
+        sound == "rt_kick" || sound.starts_with("rt_kick_") ||
+        sound == "rt_snare" || sound.starts_with("rt_snare_") ||
+        sound == "rt_clap" || sound.starts_with("rt_clap_") ||
+        sound == "rt_hat" || sound.starts_with("rt_hat_") ||
+        sound == "rt_rim" || sound.starts_with("rt_rim_") ||
+        sound == "rt_tom" || sound.starts_with("rt_tom_") ||
+        sound == "rt_crash" || sound.starts_with("rt_crash_") ||
+        sound.starts_with("rt_bs_drum_") || sound.starts_with("rt_bs_sfx_")
+}
+
 /// Probes one sound by rendering a short note, a medium note, and a note an octave lower.
 /// Determines release time, whether key length changes the sound (one-shot), and whether pitch changes it.
 pub fn probe_sound<K: Kit>(kit: K, lane: retake.song.Lane, sound: str, beat_s: f64) -> PrepMeta {
+    if factory_hit(sound) {
+        return PrepMeta { lane: lane.id.clone(), sound: sound.clone(), pitched: false,
+            one_shot: true, release_s: 0.0, drum_sounds: lane.sounds.clone(), patches: lane.patches.clone() }
+    }
     let seed = seed_of("prep/${lane.id}/${sound}/probe")
     let short_n = Kit.play(kit, Trigger {
-        sound: sound.clone(), gate: 0.08, hz: [261.625565], from_hz: 0.0,
+        sound: sound.clone(), settings: lane.settings(sound), gate: 0.08, hz: [261.625565], from_hz: 0.0,
         gain: 1.0, vowel: "", seed, beat: beat_s,
     })
     let med_n = Kit.play(kit, Trigger {
-        sound: sound.clone(), gate: 0.50, hz: [261.625565], from_hz: 0.0,
+        sound: sound.clone(), settings: lane.settings(sound), gate: 0.50, hz: [261.625565], from_hz: 0.0,
         gain: 1.0, vowel: "", seed, beat: beat_s,
     })
     let low_n = Kit.play(kit, Trigger {
-        sound: sound.clone(), gate: 0.50, hz: [130.812783], from_hz: 0.0,
+        sound: sound.clone(), settings: lane.settings(sound), gate: 0.50, hz: [130.812783], from_hz: 0.0,
         gain: 1.0, vowel: "", seed, beat: beat_s,
     })
 
@@ -143,6 +180,7 @@ pub fn probe_sound<K: Kit>(kit: K, lane: retake.song.Lane, sound: str, beat_s: f
         soft_strike: med_n.soft_strike,
         decays: med_n.decays,
         drum_sounds,
+        patches: lane.patches.clone(),
     }
 }
 
@@ -163,7 +201,10 @@ pub fn prepare_key<K: Kit>(kit: K, meta: PrepMeta, midi: u64, beat_s: f64) -> Ve
             sound_name = meta.drum_sounds[idx].clone()
         }
     }
+    let settings: Vec<retake.song.Setting> = []
+    for patch in meta.patches { if patch.sound == sound_name { settings = patch.params.clone(); break } }
     let rendered = Kit.play(kit, Trigger {
+        settings,
         sound: sound_name.clone(),
         gate,
         hz,

@@ -1,0 +1,208 @@
+/// Effect face layouts use catalog key suffixes, never storage offsets. This
+/// keeps visual ordering independent of the order in mixer.json.
+namespace retake.app
+
+@derive(Copy, Eq)
+enum FxPicture { Tail, Gate, Taps, Cycle, Field, Spectrum, Curve, History, Pitch }
+
+@derive(Copy, Eq)
+enum FxKind { Dial, Keys, Menu, Latch, Mask, Lane, Stepper, Seed }
+
+struct FxLayout {
+    picture: FxPicture
+    keys: Vec<retake.mixer.Control> = []
+    main: Vec<retake.mixer.Control> = []
+    more: Vec<Vec<retake.mixer.Control>> = []
+}
+
+/// Picture, key row, main dials, then More rows separated by |.
+/// Alternative controls share a row and are filtered by fx_visible.
+priv fn fx_plan(mode:u64) -> (FxPicture,str,str,str) {
+    match mode {
+        0 => (.Taps,"head_mask spacing","time_ms feedback wow_flutter mix",
+            "wear reverb_mix bass_db treble_db|stereo_spread"),
+        1 => (.Cycle,"mode_mask","depth width mix",""),
+        2 => (.Tail,"","t60_low_s t60_high_s damp_hz mix",
+            "size dispersion mod_depth mod_rate_hz|predelay_ms hp_hz lp_hz side_hp_hz|width coherence gain_db seed"),
+        3 => (.Tail,"springs","t60_s drip damp mix",
+            "chirp_hz coupling mod_depth predelay_ms|hp_hz lp_hz side_hp_hz width|gain_db"),
+        4 => (.Taps,"freeze","grain_ms density_hz pitch_st mix",
+            "delay_ms pos_jitter_ms pitch_jitter_st reverse_prob|feedback damp_hz stereo_spread"),
+        5 => (.Spectrum,"freeze","blur decay_s phase_scatter mix","tilt_db gate_db"),
+        6 => (.Pitch,"mode","semitones cents detune_cents mix","window_ms feedback damp_hz"),
+        7 => (.Spectrum,"stages","rate_hz depth feedback mix","center_hz spread_oct stereo_phase_deg"),
+        8 => (.Cycle,"shape","rate_hz depth width mix","phase_deg"),
+        9 => (.Curve,"","bits downsample output_db mix","anti_alias jitter dither dc_block"),
+        10 => (.Spectrum,"","vowel shift_st resonance mix",
+            "lfo_amount lfo_hz div lfo_shape stereo_phase_deg|tempo_sync bpm|env_amount attack_ms release_ms drive|key source_lane"),
+        11 => (.Spectrum,"kind chord","root_hz decay_s brightness mix","damp_hz spread output_db"),
+        12 => (.Spectrum,"carrier source_lane","carrier_hz formant_shift_st bands mix",
+            "bandwidth_q unvoiced_mix attack_ms release_ms|stereo_spread"),
+        13 => (.Spectrum,"carrier source_lane","carrier_hz resonance brightness mix","env_follow unvoiced_mix order"),
+        // The two mains-frequency keys are shortcuts for the continuous Base dial.
+        14 => (.Spectrum,"base_hz odd_only","base_hz harmonics q wind_amount","wind_hz dc_block mix"),
+        15 => (.Spectrum,"delta","depth sharpness selectivity","lo_hz hi_hz attack_ms release_ms|mix"),
+        16 => (.History,"delta","sensitivity max_reduction_db cutoff_hz","release_ms mix"),
+        17 => (.Spectrum,"delta","sensitivity reduction_db max_hz","min_hz attack_ms release_ms mix"),
+        18 => (.History,"","target_lufs speed max_boost_db max_cut_db","gate_db ceiling_db mix"),
+        19 => (.Tail,"","t60_s size damp mix","predelay_ms hp_hz width"),
+        20 => (.Tail,"","t60_s size damp mix","predelay_ms hp_hz width mod_depth"),
+        21 => (.Tail,"","t60_mid_s size warmth mix",
+            "t60_low_s t60_high_s predelay_ms|spk_hp_hz spk_lp_hz|shell_gain shell_t60_s shell_couple|width coherence gain_db seed"),
+        22 => (.Tail,"freeze shimmer_in_loop","decay_s shimmer_mix shift_st mix",
+            "shift2_st shift2_mix|pre_delay_ms size diffusion width|damp_hz low_cut_hz mod_depth mod_hz"),
+        23 | 24 => (.Gate,"shape","thresh_db hold_ms gate_release_ms mix","density pre_delay_ms damp_hz low_cut_hz|width"),
+        25 => (.Field,"","azimuth_deg elevation_deg distance_m mix","room_mix pinna head_radius_cm"),
+        26 | 27 => (.Field,"motion","motion_hz distance_m doppler mix","span_m azimuth_deg dist_atten"),
+        28 | 29 | 30 | 31 => (.Tail,"","decay_scale predelay_ms width mix","low_cut_hz high_cut_hz gain_db"),
+        _ => (.Curve,"","",""),
+    }
+}
+
+fn fx_picture_kind(mode:u64) -> FxPicture { fx_plan(mode).0 }
+
+fn fx_param(mode:u64,key:str) -> retake.mixer.Control {
+    let slot = retake.mixer.Slot { kind:.Processor { mode } }
+    retake.mixer.find_control(.Lane,"${slot.name()}_${key}") ?? slot.kind.power(false)
+}
+
+priv fn fx_visible(s:State,mode:u64,key:str) -> bool {
+    if mode == 10 {
+        if key == "source_lane" { return panel_value(s,fx_param(mode,"key")) == 1.0 }
+        if key == "div" || key == "bpm" { return panel_value(s,fx_param(mode,"tempo_sync")) > 0.5 }
+        if key == "lfo_hz" { return panel_value(s,fx_param(mode,"tempo_sync")) <= 0.5 }
+    }
+    if (mode == 12 || mode == 13) && (key == "source_lane" || key == "carrier_hz") {
+        let external = panel_value(s,fx_param(mode,"carrier")) == if mode == 12 { 6.0 } else { 4.0 }
+        return external == (key == "source_lane")
+    }
+    true
+}
+
+priv fn fx_row(s:State,mode:u64,list:str) -> Vec<retake.mixer.Control> {
+    let row:Vec<retake.mixer.Control> = []
+    for key in list.split(" ") {
+        if !key.is_empty() && fx_visible(s,mode,key) { row.push(fx_param(mode,key)) }
+    }
+    row
+}
+
+fn fx_layout(s:State,mode:u64) -> FxLayout {
+    let (picture,keys,main,rows) = fx_plan(mode)
+    let out = FxLayout { picture,keys:fx_row(s,mode,keys),main:fx_row(s,mode,main) }
+    for list in rows.split("|") {
+        let row = fx_row(s,mode,list)
+        if !row.is_empty() { out.more.push(move row) }
+    }
+    out
+}
+
+fn fx_kind(c:retake.mixer.Control) -> FxKind {
+    let .Parameter { at,.. } = c else { return .Dial }
+    match at {
+        9 | 15 => .Mask,
+        10 | 39 | 71 | 80 | 119 | 123 | 150 | 251 | 262 | 285 | 294 => .Keys,
+        89 | 117 | 118 | 124 | 140 => .Menu,
+        32 | 226 => .Seed,
+        141 | 151 | 159 => .Stepper,
+        _ => match c.spec().kind { .Toggle => .Latch, .Source => .Lane, _ => .Dial },
+    }
+}
+
+fn fx_choices(c:retake.mixer.Control) -> Vec<str> {
+    let .Parameter { at,.. } = c else { return [] }
+    if at == 9 { return ["1","2","3"] }
+    if at == 15 { return ["I","II","III","IV"] }
+    if at == 155 { return ["50 Hz","60 Hz"] }
+    let kind = fx_kind(c)
+    if kind != .Menu && kind != .Keys { return [] }
+    let spec = c.spec()
+    let names:Vec<str> = []
+    for i in 0..(spec.max-spec.min+1.0).to_u64() { names.push(spec.format(spec.min+i.to_f32())) }
+    names
+}
+
+fn fx_choice_value(c:retake.mixer.Control,index:u64) -> f32 {
+    if c is .Parameter { at,.. } {
+        if at == 9 || at == 15 { return (1u64 << index).to_f32() }
+        if at == 155 { return if index == 0 { 50.0 } else { 60.0 } }
+    }
+    c.spec().min+index.to_f32()
+}
+
+fn fx_dim(s:State,c:retake.mixer.Control) -> bool {
+    let .Parameter { at,.. } = c else { return false }
+    match at {
+        74 => panel_value(s,fx_param(6,"mode")) != 2.0,
+        238 => panel_value(s,fx_param(22,"freeze")) > 0.5,
+        283 | 284 => panel_value(s,fx_param(26,"motion")) == 0.0,
+        292 | 293 => panel_value(s,fx_param(27,"motion")) == 0.0,
+        _ => false,
+    }
+}
+
+fn fx_limit_at(s:State,lane:u64,c:retake.mixer.Control,v:f32,inst:u64) -> f32 {
+    let value = c.spec().clamp(v)
+    let .Parameter { at,.. } = c else { return value }
+    let other = match at {
+        9 => { if v >= 0.5 { return value }; 9u64 },
+        167 => 168, 168 => 167, 183 => 184, 184 => 183,
+        _ => return value,
+    }
+    let peer = retake.mixer.Control.Parameter { at:other,master:lane == MASTER }
+    let limit = s.mix.value(lane_id(s,lane),peer,inst)
+    if at == 9 { return limit }
+    if at < other { std.f32.min(value,limit) } else { std.f32.max(value,limit) }
+}
+
+fn fx_limit(s:State,c:retake.mixer.Control,v:f32) -> f32 {
+    fx_limit_at(s,s.panel.lane,c,v,s.panel.slot.inst)
+}
+
+/// Parse what the faceplate displays, while still accepting bare values in
+/// storage units. Seed values are numeric, never a 65,535-item choice list.
+fn fx_parse(c:retake.mixer.Control,t:str) -> Option<f32> {
+    let .Parameter { at,.. } = c else { return .None }
+    let spec = c.spec()
+    if t == "off" && (spec.min == 0.0 || spec.kind == .Toggle) { return .Some(0.0) }
+    if spec.kind == .Toggle && t == "on" { return .Some(1.0) }
+    if spec.kind == .Source && t == "self" { return .Some(0.0) }
+    if at == 114 && t == "song" { return .Some(0.0) }
+    if (at == 271 || at == 279 || at == 288) && t == "front" { return .Some(0.0) }
+    let kind = fx_kind(c)
+    if kind == .Menu || kind == .Keys || kind == .Mask || at == 105 {
+        for i in spec.min.to_u64()..spec.max.to_u64()+1 {
+            if std.text.ascii_lower_str(spec.format(i.to_f32())) == t { return .Some(i.to_f32()) }
+        }
+    }
+    let word = t.replace("−","-").replace("÷","").replace("lane ","")
+    if at == 105 {
+        for i in 0..4u64 {
+            let from = ["a","e","i","o"][i]
+            let to = ["e","i","o","u"][i]
+            let prefix = "${from} → ${to} "
+            if word.starts_with(prefix) && word.ends_with("%") {
+                let digits = word[prefix.len()..word.len()-1].clone()
+                try { return .Some(i.to_f32()+std.f32.clamp(std.num.parse_f64(digits)?.to_f32()/100.0,0.0,1.0)) }
+                catch { _ => return .None }
+            }
+        }
+    }
+    let end = 0u64
+    while end < word.len() {
+        let ch = word.byte(end)
+        if (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '+' { end += 1 }
+        else { break }
+    }
+    if end == 0 { return .None }
+    let start = if word.starts_with("+") { 1u64 } else { 0u64 }
+    let v = 0.0f32
+    try { v = std.num.parse_f64(word[start..end].clone())?.to_f32() } catch { _ => return .None }
+    let unit = word[end..word.len()].trim()
+    if retake.mixer.parameter_percent(c) && (unit == "%" || v.abs() > spec.max) { v /= 100.0 }
+    if unit == "khz" && spec.kind == .Hertz { v *= 1000.0 }
+    if unit == "ms" && spec.kind == .Seconds { v /= 1000.0 }
+    if unit == "s" && spec.kind == .Millis { v *= 1000.0 }
+    if (at == 271 || at == 279 || at == 288) && word.ends_with("left") { v = -v.abs() }
+    .Some(spec.clamp(v))
+}

@@ -2,9 +2,11 @@ namespace retake.app
 
 /// Budget for quiet gaps between repeats before trimming the rendered stereo signal.
 fn export_tail(mix: retake.mixer.MixerState, ids: [str], tempo: f32) -> u64 {
+    let insert_tail = 0.0f32
     let echo = false
     let room = false
     for id in ids {
+        insert_tail = std.f32.max(insert_tail,mix.space_tail(id))
         if mix.value(id, .Echo) > retake.mixer.OFF_DB { echo = true }
         if mix.value(id, .Space) > retake.mixer.OFF_DB { room = true }
     }
@@ -21,6 +23,7 @@ fn export_tail(mix: retake.mixer.MixerState, ids: [str], tempo: f32) -> u64 {
         }
         seconds = std.f32.max(seconds, end)
     }
+    seconds = std.f32.max(seconds,insert_tail) + mix.space_tail("")
     (std.f32.min(30.0, seconds) * 48000.0).to_u64()
 }
 

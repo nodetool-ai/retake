@@ -1,0 +1,338 @@
+namespace retake.instruments
+
+priv struct BsEmptyKit {}
+impl retake.engine.Kit for BsEmptyKit {
+    fn sounds(kit: BsEmptyKit) -> Vec<retake.engine.SoundInfo> { [] }
+    fn play(kit: BsEmptyKit, t: retake.engine.Trigger) -> retake.engine.Sound { retake.engine.Sound.new(0.0) }
+}
+
+priv struct BsOverrideKit {}
+impl retake.engine.Kit for BsOverrideKit {
+    fn sounds(kit: BsOverrideKit) -> Vec<retake.engine.SoundInfo> {
+        [retake.engine.SoundInfo { sound: "rt_bs_jazz_grand", file: "instruments/band.blood", symbol: "custom_piano", mono: false }]
+    }
+    fn play(kit: BsOverrideKit, t: retake.engine.Trigger) -> retake.engine.Sound {
+        let out = retake.engine.Sound.new(0.05)
+        for i in 0..out.frames() { out.set(i, 0.123, -0.123) }
+        out
+    }
+}
+
+priv fn bs_trig(sound: str, midi: f64, gate: f64, gain: f64 = 0.8) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound: sound.clone(),
+        gate,
+        hz: [retake.song.pitch_hz(midi)],
+        from_hz: 0.0,
+        gain,
+        vowel: "",
+        seed: 42u64,
+        beat: 0.5,
+        max_frames: 48000,
+    }
+}
+
+priv fn bs_peak(s: retake.engine.Sound) -> f32 {
+    let pk: f32 = 0.0
+    for x in s.samples {
+        assert x.is_finite()
+        let a = x.abs()
+        if a > pk { pk = a }
+    }
+    pk
+}
+
+test "blood-sound registers all 114 catalog entries and curated drum kits in builtin_sounds" {
+    let infos = builtin_sounds()
+    let seen: Set<str> = Set.new()
+    for info in infos {
+        assert seen.insert(info.sound.clone())
+        if info.sound.starts_with("rt_bs_") {
+            assert info.model == 0
+            assert info.file == blood_sound.SOURCE_FILE
+            assert !blood_sound.family_of(info.sound).is_empty()
+            assert !blood_sound.label_of(info.sound).is_empty()
+        }
+    }
+    let catalog = sounds.catalog_entries()
+    assert catalog.len() >= 114
+    for e in catalog {
+        assert seen.contains("rt_bs_${e.id}")
+    }
+    for kit in blood_sound.drum_kit_presets() {
+        assert !kit.sounds.is_empty()
+        for s in kit.sounds {
+            assert seen.contains(s)
+            assert blood_sound.parse_drum_sound(s).is_some()
+        }
+    }
+}
+
+test "blood-sound renders dry, finite, headroom-safe audio across every family" {
+    let kit = WithBuiltins { song: BsEmptyKit {} }
+    let cases: [(str, f64, f64); 14] = [
+        ("rt_bs_jazz_grand", 60.0, 0.25),
+        ("rt_bs_felt_upright", 60.0, 0.25),
+        ("rt_bs_rhodes_mk1", 60.0, 0.25),
+        ("rt_bs_trumpet", 67.0, 0.25),
+        ("rt_bs_french_horn", 58.0, 0.25),
+        ("rt_bs_acoustic_guitar", 57.0, 0.25),
+        ("rt_bs_upright_bass", 43.0, 0.25),
+        ("rt_bs_chamber_strings", 60.0, 0.30),
+        ("rt_bs_clarinet", 62.0, 0.25),
+        ("rt_bs_vibraphone", 67.0, 0.25),
+        ("rt_bs_choir_satb", 60.0, 0.30),
+        ("rt_bs_pipe_organ", 60.0, 0.25),
+        ("rt_bs_wc_vactrol_pluck", 60.0, 0.20),
+        ("rt_bs_bowed_glass", 64.0, 0.30),
+    ]
+    for (sound, midi, gate) in cases {
+        let out = retake.engine.Kit.play(kit, bs_trig(sound, midi, gate, 0.85))
+        let pk = bs_peak(out)
+        assert pk > 0.005 && pk <= 0.70
+        assert !out.traces.is_empty()
+    }
+}
+
+test "blood-sound renders dry acoustic/orchestral drum hits and procedural SFX" {
+    let kit = WithBuiltins { song: BsEmptyKit {} }
+    for s in [
+        "rt_bs_drum_studio_tight_kick",
+        "rt_bs_drum_jazz_brush_brush_sweep",
+        "rt_bs_drum_orchestral_concert_bass",
+        "rt_bs_drum_cinematic_kick",
+        "rt_bs_sfx_ui_click",
+        "rt_bs_sfx_whoosh",
+    ] {
+        let t = retake.engine.Trigger {
+            sound: s.clone(), gate: 0.25, hz: [], from_hz: 0.0, gain: 0.85,
+            vowel: "", seed: 7u64, beat: 0.5, max_frames: 36000,
+        }
+        let out = retake.engine.Kit.play(kit, t)
+        let pk = bs_peak(out)
+        assert pk > 0.005 && pk <= 0.70
+    }
+}
+
+test "blood-sound whole-lane mix_lane honors CC64 sustain and song overrides still win" {
+    let kit = WithBuiltins { song: BsOverrideKit {} }
+    let overridden = retake.engine.Kit.play(kit, bs_trig("rt_bs_jazz_grand", 60.0, 0.1, 0.8))
+    assert overridden.frames() > 0 && (overridden.samples[0] - 0.123).abs() < 0.0001
+
+    // Whole-lane render of two sustained piano notes with CC64 pedal held across the gap.
+    let pedal = retake.engine.ControlLane {
+        name: "sustain", cc: .Some(64),
+        times: [0.0, 0.35], values: [1.0, 1.0],
+    }
+    let t1 = bs_trig("rt_bs_jazz_grand", 60.0, 0.15, 0.8)
+    t1.controls = [pedal.clone()]
+    let t2 = bs_trig("rt_bs_jazz_grand", 64.0, 0.15, 0.8)
+    t2.controls = [pedal]
+    let hits: Vec<retake.engine.Hit> = [
+        retake.engine.Hit {
+            model: blood_sound.WHOLE_LANE_MODEL,
+            event: retake.song.Event {
+                id: "p/1", lane: "piano", sound: "rt_bs_jazz_grand", at: "1.1.1",
+                beat: retake.song.Beats { beats: 0.0 }, start_frame: 0, end_frame: 7200,
+                pitch: .Some(60.0), level: retake.song.Db { db: -2.0 }, source: "song.json:1", instrument_source: .None,
+            },
+            trigger: t1, mono: false,
+        },
+        retake.engine.Hit {
+            model: blood_sound.WHOLE_LANE_MODEL,
+            event: retake.song.Event {
+                id: "p/2", lane: "piano", sound: "rt_bs_jazz_grand", at: "1.2.1",
+                beat: retake.song.Beats { beats: 0.5 }, start_frame: 12000, end_frame: 19200,
+                pitch: .Some(64.0), level: retake.song.Db { db: -2.0 }, source: "song.json:2", instrument_source: .None,
+            },
+            trigger: t2, mono: false,
+        },
+    ]
+    let lane = retake.engine.Lane { audio: Vec.filled<f32>(48000 * 2, 0.0), notes: [] }
+    assert blood_sound.mix_lane("rt_bs_jazz_grand", hits, "piano", mut lane, 120.0)
+    assert lane.notes.len() == 2
+    let pk: f32 = 0.0
+    for x in lane.audio {
+        assert x.is_finite()
+        if x.abs() > pk { pk = x.abs() }
+    }
+    assert pk > 0.01 && pk <= 0.70
+}
+
+test "blood-sound whole-lane vocal vowel changes never pop releasing voices" {
+    // Reproduces the exact mid-quantum releasing-tail vowel transition (o -> e -> a -> o,
+    // plus repeated same-key o -> e) that previously snapped live formant SVFs.
+    let specs: [(u64, u64, f64, str); 5] = [
+        (4800,  25000, 67.0, "o"), // G4 "o" (ends 0.521s, releasing at next onset)
+        (28198, 48000, 65.0, "e"), // F4 "e" (mid-quantum mod64=38, 66ms after G4 note-off)
+        (51000, 72000, 69.0, "a"), // A4 "a"
+        (74930, 95000, 69.0, "o"), // A4 "o" (same-key re-articulation while releasing)
+        (96900, 118000, 65.0, "u"), // F4 "u" (.Oo = 0.8, not .Mm = 1.0)
+    ]
+    let hits: Vec<retake.engine.Hit> = []
+    for idx in 0..specs.len() {
+        let (sf, ef, midi, vowel) = specs[idx]
+        let t = bs_trig("rt_bs_solo_singer", midi, (ef - sf).to_f64() / 48000.0, 0.55)
+        t.vowel = vowel.clone()
+        hits.push(retake.engine.Hit {
+            model: blood_sound.WHOLE_LANE_MODEL,
+            event: retake.song.Event {
+                id: "v/${idx}", lane: "vox", sound: "rt_bs_solo_singer", at: "1.1.1",
+                beat: retake.song.Beats { beats: sf.to_f64() / 24000.0 },
+                start_frame: sf, end_frame: ef,
+                pitch: .Some(midi), level: retake.song.Db { db: -5.0 },
+                source: "song.json:1", instrument_source: .None,
+            },
+            trigger: t, mono: true,
+        })
+    }
+    let lane = retake.engine.Lane { audio: Vec.filled<f32>(144000 * 2, 0.0), notes: [] }
+    assert blood_sound.mix_lane("rt_bs_solo_singer", hits, "vox", mut lane, 122.0)
+    let pk: f32 = 0.0
+    let max_step: f32 = 0.0
+    for i in 1..144000u64 {
+        let l = lane.audio[i * 2]
+        let r = lane.audio[i * 2 + 1]
+        assert l.is_finite() && r.is_finite()
+        pk = std.f32.max(pk, std.f32.max(l.abs(), r.abs()))
+        let dl = (l - lane.audio[(i - 1) * 2]).abs()
+        let dr = (r - lane.audio[(i - 1) * 2 + 1]).abs()
+        max_step = std.f32.max(max_step, std.f32.max(dl, dr))
+    }
+    assert pk > 0.02 && pk <= 0.70
+    // Previously spiked to delta ~0.35 on vowel change; clean vocal formant transitions stay well below 0.08.
+    assert max_step < 0.08
+}
+
+test "blood-sound Studio Synths play all modern and Score patches both alone and on a lane" {
+    let extra = sounds.modern_synth_entries()
+    for e in move sounds.synth_catalog_entries() { extra.push(move e) }
+    assert extra.len() == 26
+    let ids:Set<str> = Set.new()
+    for info in builtin_sounds() { let _ = ids.insert(info.sound.clone()) }
+    for e in extra {
+        let id = "rt_bs_${e.id}"
+        assert ids.contains(id)
+        assert blood_sound.family_of(id) == "Studio Synths"
+        assert blood_sound.label_of(id) == e.label
+        let key = blood_sound.probe_midi_of(id).to_f64()
+        let t = bs_trig(id,key,0.42)
+        let .Some(s) = play_builtin(t) else { assert false; continue }
+        assert s.frames() == t.max_frames
+        let peak = bs_peak(s)
+        assert peak > 0.0005 && peak < 0.7
+        let hits:Vec<retake.engine.Hit> = [retake.engine.Hit {
+            model:blood_sound.WHOLE_LANE_MODEL,
+            event:retake.song.Event {
+                id:"p/1", lane:"p", sound:id.clone(), at:"1.1.1",
+                beat:retake.song.Beats { beats:0.0 }, start_frame:0, end_frame:20160,
+                pitch:.Some(key), level:retake.song.Db { db:-2.0 },
+                source:"song.json:1", instrument_source:.None,
+            },
+            trigger:t, mono:false,
+        }]
+        let lane = retake.engine.Lane { audio:Vec.filled<f32>(96000,0.0), notes:[] }
+        assert blood_sound.mix_lane(id,hits,"p",mut lane,120.0)
+        assert lane.notes.len() == 1
+        let lane_peak = 0.0f32
+        for x in lane.audio {
+            assert x.is_finite()
+            lane_peak = std.f32.max(lane_peak,x.abs())
+        }
+        assert lane_peak > 0.0005 && lane_peak < 0.7
+    }
+}
+
+test "Studio Synths apply saved output gains and parameter lanes to actual audio" {
+    let count = 0u64
+    for item in blood_sound.catalog_items() {
+        if item.family != "Studio Synths" { continue }
+        count += 1
+        let params = panel_controls(item.sound)
+        assert has_panel(item.sound)
+        assert params.len() >= 3 && params.len() == blood_sound.panel_labels(item.sound).len()
+        let names:Set<str> = Set.new()
+        for p in params {
+            assert names.insert(p.name.clone())
+            assert retake.song.is_param_controller("${item.sound}.${p.name}")
+        }
+        assert names.contains("gain_db")
+    }
+    assert count == 42
+    for id in ["rt_bs_warm_poly_pad","rt_bs_pd_glass_keys","rt_bs_vec_obsidian_pad","rt_bs_reese"] {
+        let t = bs_trig(id,blood_sound.probe_midi_of(id).to_f64(),0.55)
+        let .Some(dry) = play_builtin(t) else { assert false; continue }
+        t.settings = [retake.song.Setting { name:"gain_db",value:-30.0 }]
+        let .Some(low) = play_builtin(t) else { assert false; continue }
+        t.settings = []
+        t.controls = [retake.engine.ControlLane {
+            name:"${id}.gain_db",cc:.None,times:[0.0,0.2,0.35],values:[0.0,0.0,0.88],
+        }]
+        let .Some(sweep) = play_builtin(t) else { assert false; continue }
+        let base = 0.0
+        let edited = 0.0
+        let early = 0.0
+        let late = 0.0
+        for i in 2400..22000u64 {
+            base += dry.samples[2*i].to_f64().abs()
+            edited += low.samples[2*i].to_f64().abs()
+            let a = sweep.samples[2*i].to_f64().abs()
+            if i < 9000 { early += a }
+            if i > 17500 { late += a }
+        }
+        assert base > 0.1 && edited < base * 0.25
+        assert early < base * 0.1
+        if id != "rt_bs_reese" { assert late > early }
+    }
+}
+
+test "Studio Synths keep factory, saved and automated releases until the caller frame cap" {
+    let t = bs_trig("rt_bs_vec_obsidian_pad",60.0,0.42)
+    t.max_frames = 0
+    let .Some(factory) = play_builtin(t) else { assert false; return }
+    assert factory.frames() >= 120960
+    t.settings = [retake.song.Setting { name:"release_s",value:3.0 }]
+    let .Some(saved) = play_builtin(t) else { assert false; return }
+    assert saved.frames() == 168000
+    t.controls = [retake.engine.ControlLane {
+        name:"rt_bs_vec_obsidian_pad.release_s",cc:.None,times:[0.0,0.4],values:[0.1,1.0],
+    }]
+    let .Some(swept) = play_builtin(t) else { assert false; return }
+    assert swept.frames() == 312000
+    t.max_frames = 24000
+    let .Some(capped) = play_builtin(t) else { assert false; return }
+    assert capped.frames() == 24000
+}
+
+test "orchestral sections render stereo chords with bounded previews" {
+    let n = 0u64
+    for item in blood_sound.catalog_items() {
+        if !item.id.starts_with("section_") { continue }
+        n += 1
+        assert blood_sound.has_panel(item.sound)
+        assert blood_sound.panel_controls(item.sound).len() == 7
+        let t = bs_trig(item.sound,item.probe_midi.to_f64(),0.25)
+        t.hz.push(t.hz[0]*1.5)
+        t.max_frames = 12000
+        let .Some(s) = play_builtin(t) else { assert false; return }
+        assert s.frames() == t.max_frames
+        assert bs_peak(s) > 0.001 && bs_peak(s) <= 0.85
+        let stereo = false
+        for i in 0..s.frames() { if s.samples[i*2] != s.samples[i*2+1] { stereo = true; break } }
+        assert stereo
+    }
+    assert n == 13
+}
+
+test "orchestral seating is repeatable and width zero folds to mono" {
+    let t = bs_trig("rt_bs_section_horns",55.0,0.2)
+    t.max_frames = 12000
+    t.settings = [retake.song.Setting { name:"width",value:0.0 }]
+    let .Some(a) = play_builtin(t) else { assert false; return }
+    let .Some(b) = play_builtin(t) else { assert false; return }
+    assert a.samples == b.samples
+    for i in 0..a.frames() { assert a.samples[i*2] == a.samples[i*2+1] }
+    t.settings.push(retake.song.Setting { name:"gain_db",value:-12.0 })
+    let .Some(c) = play_builtin(t) else { assert false; return }
+    assert bs_peak(c) > 0.001 && bs_peak(c) < bs_peak(a)*0.4
+}

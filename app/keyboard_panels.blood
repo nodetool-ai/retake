@@ -1,0 +1,79 @@
+/// Shared rail, control-bank and program key geometry. All dimensions are in
+/// faceplate points. The keybed and controls live in one scaled coordinate space.
+namespace retake.app
+
+fn Instrument.cheeks(mut d:Instrument, width:f32, height:f32, thick:f32 = 21.0, bg:u32 = 0x222325) {
+    d.width = width
+    d.height = height
+    d.box(0.0,0.0,width,height,bg)
+    d.box(0.0,1.0,width,2.0,0xa7a29a,0.0,0.45)
+    d.box(0.0,height-5.0,width,5.0,0x0b0b0c)
+    d.wood(0.0,0.0,thick,height,true)
+    d.wood(width-thick,0.0,thick,height,true)
+    for x in [thick,width-thick-4.0] { d.box(x,0.0,4.0,height,0x090807,0.0,0.65) }
+}
+
+fn Instrument.dials(mut d:Instrument, x:f32, y:f32, gap:f32, r:f32, keys:str, labels:str,
+    style:CapStyle = .Black, ticks:u64 = 11, above:bool = true) {
+    let ids = keys.split(" ")
+    let captions = labels.split("|")
+    for i in 0..ids.len() {
+        d.knob(x+i.to_f32()*gap,y,r,ids[i],captions[i],style,ticks,above)
+    }
+}
+
+fn Instrument.slides(mut d:Instrument, x:f32, y:f32, gap:f32, h:f32, keys:str, labels:str, stripe:u32 = 0xeee7d3, w:f32 = 18.0) {
+    let ids = keys.split(" ")
+    let captions = labels.split("|")
+    for i in 0..ids.len() {
+        d.fader(x+i.to_f32()*gap,y,h,ids[i],captions[i],stripe,w)
+    }
+}
+
+fn Instrument.strip(mut d:Instrument, x:f32, y:f32, w:f32, label:str, tint:u32, ink:u32 = 0xfff9e9, h:f32 = 19.0) {
+    d.box(x,y,w,h,tint)
+    d.print(x+w*0.5,y+h*0.5,w,label,10.5,ink)
+}
+
+fn Instrument.toggles(mut d:Instrument, x:f32, y:f32, gap:f32, keys:str, labels:str, color:u32 = 0xe7d8ba, w:f32 = 22.0, h:f32 = 18.0) {
+    let ids = keys.split(" ")
+    let captions = labels.split("|")
+    for i in 0..ids.len() {
+        d.switch_at(x+i.to_f32()*gap,y,ids[i],captions[i],color,w,h)
+    }
+}
+
+/// Preset keys always follow the actual order and size of the bank.
+fn Instrument.memories(mut d:Instrument, x:f32, y:f32, gap:f32, h:f32, color:u32, ink:u32 = 0x1e1c19, slots:u64 = 0) {
+    let count = if slots == 0 { d.voices.len() } else { slots }
+    if count == 0 { return }
+    let first = d.selected/count*count
+    for i in first..std.num.min(first+count,d.voices.len()) {
+        let on = i == d.selected
+        let a = x+gap*(i-first).to_f32()
+        let w = gap-5.0
+        d.cap(a,y,w,h,color,on)
+        d.lamp(a+w*0.5,y-8.5,on,2.5)
+        d.print(a+w*0.5,y+h*0.5,w,"${i+1}",10.5,ink)
+        d.spot(a-2.0,y-6.0,gap-1.0,h+8.0,d.voices[i].label,.Select { index:i })
+    }
+}
+
+fn Instrument.vent(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, pitch:f32 = 5.0) {
+    for i in 0..(w/pitch).to_u64() {
+        let a = x+i.to_f32()*pitch
+        d.box(a,y+0.8,2.8,h,0xffffff,1.0,0.14)
+        d.box(a,y,2.6,h,0x050506,1.0,0.80)
+    }
+}
+
+/// Octave controls beside the playing surface, independent of the patch.
+fn Instrument.octaves(mut d:Instrument, x:f32, y:f32, gap:f32 = 34.0, color:u32 = 0xe5e2d9) {
+    d.legend(x,y-22.0,"OCTAVE",9.0)
+    for i in 0..2u64 {
+        let a = x+gap*(i.to_f32()-0.5)
+        d.cap(a-gap*0.41,y-10.0,gap*0.82,21.0,color)
+        d.print(a,y-0.8,gap,if i == 0 { "−" } else { "+" },14.0,0x262525)
+        d.spot(a-gap*0.5,y-14.0,gap,28.0,if i == 0 { "Octave down" } else { "Octave up" },.Octave { up:i == 1 })
+    }
+}

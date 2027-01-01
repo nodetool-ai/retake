@@ -1,0 +1,98 @@
+namespace retake.mixer
+
+test "individual inserts round trip all addresses and run paired without callback allocation" {
+    let c = Controls.new()
+    let m = Mixer.new(one_lane(noise(131072,0.2,63)))
+    let out = Vec.filled<f32>(2048,0.0)
+    c.play()
+    for group in 0..4u64 {
+        let s = default_state(lane_ids().view_of())
+        for at in 0..8u64 {
+            let mode = group*8+at
+            let kind = plugin_at(10+mode)
+            let .Some(edit) = s.transfer(.None,kind,"a",at,false) else { assert false; return }
+            for patch in edit.patches { let _ = s.apply_patch(patch) }
+            assert slot_named(s.chain("a")[at]).kind == kind
+            for j in 0..kind.size() {
+                let lane = control_at(kind.power(false).index()+j)
+                let master = control_at(kind.power(true).index()+j)
+                assert plugin_of(lane) == .Some(kind) && insert_control(true,lane) == master
+                assert address(.Lane,lane.spec().key) == .Some((lane,0u64))
+            }
+        }
+        let saved = parse_state(std.json.encode(s))?
+        assert saved.chain("a") == s.chain("a")
+        c.apply(saved,lane_ids().view_of())
+        for _ in 0..4 {
+            budgeted(mut m,c,mut out.items.slice_mut(0,2048))
+            for x in out { assert x.is_finite() }
+        }
+    }
+}
+
+test "individual inserts preserve hall and room settings on transfer and bypass" {
+    let s = default_state(lane_ids().view_of())
+    let .Some(hall) = find_control(.Lane,"hall_t60_s") else { assert false; return }
+    let .Some(room) = find_control(.Lane,"room_t60_s") else { assert false; return }
+    let h = plugin_at(30)
+    let r = plugin_at(29)
+    s.set_by_hand("a",h.power(false),1.0)
+    s.set_by_hand("a",r.power(false),1.0)
+    s.set_by_hand("a",hall,4.0)
+    s.set_by_hand("a",room,0.35)
+    assert s.chain("a") == ["hall","room"]
+    let .Some(copy) = s.transfer(.Some(("a",0)),h,"",0,true) else { assert false; return }
+    for patch in copy.patches { let _ = s.apply_patch(patch) }
+    assert s.value("",insert_control(true,hall)) == 4.0
+    assert s.value("a",room) == 0.35
+    let dry = noise(32768,0.1,81)
+    let both = render_mix(one_lane(dry.clone()),s,lane_ids().view_of(),120.0,0)
+    s.set_by_hand("a",h.power(false),0.0)
+    assert both != render_mix(one_lane(dry.clone()),s,lane_ids().view_of(),120.0,0)
+    s.set_by_hand("a",h.power(false),1.0)
+    s.set_by_hand("a",r.power(false),0.0)
+    assert both != render_mix(one_lane(dry.clone()),s,lane_ids().view_of(),120.0,0)
+}
+
+test "individual inserts measured decay changes the rendered kernel" {
+    let s = default_state(lane_ids().view_of())
+    let .Some(decay) = find_control(.Lane,"guildhall_decay_scale") else { assert false; return }
+    let .Some(mix) = find_control(.Lane,"guildhall_mix") else { assert false; return }
+    s.set_by_hand("a",plugin_at(40).power(false),1.0)
+    s.set_by_hand("a",mix,100.0)
+    let impulse:Vec<f32> = Vec.filled(96000,0.0f32)
+    impulse[0] = 0.5
+    impulse[1] = 0.5
+    let full = render_mix(one_lane(impulse.clone()),s,lane_ids().view_of(),120.0,0)
+    s.set_by_hand("a",decay,0.25)
+    let short = render_mix(one_lane(impulse.clone()),s,lane_ids().view_of(),120.0,0)
+    let a = 0.0f32
+    let b = 0.0f32
+    for i in 48000..full.len() {
+        a += full[i].abs()
+        b += short[i].abs()
+    }
+    assert a > 0.0 && b < a*0.5
+}
+
+test "individual inserts accept every parameter endpoint in the active processor" {
+    let c = Controls.new()
+    let bank = StudioFx.new()
+    for mode in 0..FX_COUNT {
+        let start = first_param(mode)
+        let end = first_param(mode+1)
+        bank.tune_insert(c,0,mode,true,true)
+        for k in start+1..end {
+            let control = parameter(k,false)
+            let spec = control.spec()
+            for v in [spec.min,spec.max,spec.default] {
+                c.set(0,control,v)
+                bank.tune_insert(c,0,mode,false,false)
+                for i in 0..128u64 {
+                    let (l,r) = bank.step_insert(mode,0.12,-0.05,[],i)
+                    assert l.is_finite() && r.is_finite()
+                }
+            }
+        }
+    }
+}

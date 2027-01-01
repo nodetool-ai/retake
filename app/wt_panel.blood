@@ -1,0 +1,105 @@
+namespace retake.app
+
+priv fn wt_osc(mut d:Instrument, x:f32, prefix:str, name:str) {
+    let ink = 0xb5ee5cu32
+    let on = d.value("${prefix}_on") > 0.5
+    d.module(x,60.0,337.0,294.0,name,"${prefix}_on",0x424a53)
+    d.table_picker(x+10.0,88.0,317.0,"${prefix}_table")
+    for j in 0..4u64 {
+        let u = x+10.0+j.to_f32()*80.0
+        let key = "${prefix}_${["oct","semi","fine","unison"][j]}"
+        let label = ["OCT","SEMI","FINE","UNI"][j]
+        d.box(u,113.0,77.0,20.0,0x262b30,2.0)
+        d.print(u+6.0,123.0,39.0,label,9.0,0xb6bfc7,ui.FACE_BOLD,.Left)
+        d.print(u+68.0,123.0,35.0,"${d.value(key).round().to_i64()}",11.0,d.ink,ui.FACE_MONO,.Right)
+        d.bind_at(key,u,112.0,77.0,21.5)
+    }
+    d.wave_scope(x+10.0,138.0,317.0,80.0,"${prefix}_pos","${prefix}_table",if on { ink } else { 0x739157 })
+    d.dials(x+40.0,254.0,64.0,16.0,
+        "${prefix}_pos ${prefix}_detune ${prefix}_blend ${prefix}_spread ${prefix}_level",
+        "WT POS|DETUNE|BLEND|SPREAD|LEVEL",.Black,9,false)
+    d.pager(x+14.0,306.0,136.0,"${prefix}_warp",
+        ["Warp off","Sync","Sync win","Bend","Asym","PWM","Mirror","Quant","FM","AM","RM"])
+    d.dials(x+202.0,312.0,84.0,15.0,"${prefix}_warp_amt ${prefix}_pan","WARP|PAN",.Black,9,false)
+}
+
+priv fn wt_lfo(mut d:Instrument, x:f32, key:str, label:str) {
+    d.module(x,360.0,233.0,164.0,label)
+    d.pager(x+10.0,398.0,119.0,"${key}_shape",["Sine","Triangle","Saw","Square","S & H"])
+    let sync = d.value("${key}_sync") > 0.5
+    d.switch_at(x+181.0,412.0,"${key}_sync","SYNC",0x526372,32.0,16.0)
+    if sync {
+        d.pager(x+10.0,458.0,118.0,"${key}_div",["1/1","1/2","1/4","1/4.","1/4T","1/8","1/8.","1/8T","1/16","1/16T","1/32"])
+    } else {
+        d.box(x+10.0,453.0,118.0,35.0,0x14191f,2.0)
+        d.print(x+69.0,470.0,114.0,"${number_on_face(d.value("${key}_rate"))} Hz",15.0,d.accent,ui.FACE_MONO)
+    }
+    d.knob(x+181.0,470.0,16.0,if sync { "${key}_div" } else { "${key}_rate" },if sync { "DIV" } else { "RATE" },.Black,10,false)
+}
+
+fn panel_wt(mut d:Instrument) {
+    d.width = 1174.0
+    d.height = 654.0
+    let ink = 0xe9eff5u32
+    let blue = 0x64befdu32
+    d.ink = ink
+    d.accent = blue
+    d.metal_edges(0x191d22,0x101215,7.0)
+    d.shade(8.0,5.0,1157.0,49.0,0x343b45,0x20262d)
+    d.print(25.0,29.0,115.0,"WT-1",30.0,ink,ui.FACE_BOLD,.Left)
+    d.print(120.0,30.0,186.0,"F A B L E S Y N T H",12.0,blue,ui.FACE_BOLD,.Left)
+    d.box(378.0,13.0,398.0,34.0,0x14181c,3.0)
+    d.print(577.0,30.0,342.0,d.voices[d.selected].label,14.0,ink,ui.FACE_MEDIUM)
+    d.print(396.0,30.0,20.0,"‹",16.0,blue)
+    d.print(758.0,30.0,20.0,"›",16.0,blue)
+    d.spot(378.0,13.0,34.0,34.0,"Previous",.Step { next:false })
+    d.spot(412.0,13.0,330.0,34.0,"Bank",.Browser)
+    d.spot(742.0,13.0,34.0,34.0,"Next",.Step { next:true })
+    d.print(1144.0,30.0,345.0,"DUAL   WAVETABLE   SYNTHESIZER",11.5,ink,ui.FACE_SEMIBOLD,.Right)
+    d.module(14.0,60.0,154.0,147.0,"SUB","sub_on",0x424a53)
+    d.pager(24.0,90.0,133.0,"sub_shape",["Sine","Square"])
+    d.dials(55.0,156.0,70.0,16.0,"sub_oct sub_level","OCTAVE|LEVEL",.Black,9,false)
+    d.module(14.0,213.0,154.0,141.0,"NOISE","noise_on",0x424a53)
+    d.pager(24.0,245.0,133.0,"noise_type",["White","Pink"])
+    d.knob(90.0,306.0,16.0,"noise_level","LEVEL",.Black,9,false)
+    wt_osc(mut d,174.0,"osc_a","OSC A")
+    wt_osc(mut d,517.0,"osc_b","OSC B")
+    d.module(860.0,60.0,300.0,294.0,"FILTER","filter1_on",0x424a53)
+    d.pager(870.0,88.0,280.0,"filter1_ftype",["Low Pass 12","Low Pass 24","Band Pass","High Pass","Notch","Comb","Vowel"])
+    d.display(870.0,120.0,280.0,97.0,blue)
+    let cut = d.position("filter1_cutoff")
+    let res = d.position("filter1_res")
+    let mode = d.value("filter1_ftype").to_u64()
+    let last = 0.0f32
+    for j in 0..97u64 {
+        let t = j.to_f32()/96.0
+        let z = (t-cut)*if mode == 1 { 34.0 } else { 19.0 }
+        let bell = 1.0/(1.0+z*z)
+        let low = 1.0/(1.0+z.exp())
+        let level = match mode {
+            2 => bell, 3 => (1.0-low)*0.7+bell*res*0.52, 4 => 1.0-bell,
+            5 => 0.5+0.38*(z*2.7).cos(), 6 => 0.25+(z*1.6).cos()*0.22+bell*0.48,
+            _ => low*0.7+res*bell*0.58,
+        }
+        let now = 212.0-std.f32.clamp(level,0.0,1.0)*84.0
+        let a = 873.0+t*274.0
+        if j != 0 { d.stroke(a-274.0/96.0,last,a,now,1.8,blue) }
+        last = now
+    }
+    d.bind_at("filter1_cutoff",870.0,120.0,280.0,97.0,.None,false,.Horizontal { travel:280.0 })
+    d.dials(913.0,254.0,96.0,17.0,"filter1_cutoff filter1_res filter1_drive","CUTOFF|RES|DRIVE",.Black,9,false)
+    d.dials(957.0,316.0,104.0,14.5,"filter1_env filter1_key","ENV|KEY",.Black,9,false)
+    for i in 0..2u64 {
+        let x = 14.0+333.0*i.to_f32()
+        let n = i+1
+        let names = "env${n}_a env${n}_d env${n}_s env${n}_r"
+        d.module(x,360.0,327.0,164.0,if i == 0 { "ENV 1    •    AMP" } else { "ENV 2    •    MOD" })
+        d.envelope(x+10.0,391.0,307.0,59.0,names,blue)
+        d.dials(x+45.0,481.0,79.0,14.5,names,"ATTACK|DECAY|SUSTAIN|RELEASE",.Black,9,false)
+    }
+    wt_lfo(mut d,680.0,"lfo1","LFO 1")
+    wt_lfo(mut d,919.0,"lfo2","LFO 2")
+    d.wheels(40.0,551.0,65.0,"filter1_env")
+    d.piano(126.0,534.0,887.0,112.0,36,36)
+    d.dials(1057.0,586.0,68.0,16.0,"glide output_gain","GLIDE|MASTER",.Black,11,false)
+}

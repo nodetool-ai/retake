@@ -1,0 +1,59 @@
+namespace retake.app
+
+/// Exercise the actual editor with an isolated master strip, without opening
+/// the user's song, a device or a visible studio window.
+priv fn fx_shot_mark(mut s:State,c:retake.mixer.Control,suggested:bool) {
+    let spec = s.panel.control(c).spec()
+    let target = spec.from_position(if spec.to_position(spec.default) < 0.5 { 0.72 } else { 0.28 })
+    s.mix.master.insert(spec.key.clone(),retake.mixer.Entry {
+        value:spec.default,held:true,suggested:if suggested { .Some(target) } else { .None },
+    })
+}
+
+fn effect_panel_shots(dir:str) -> u8 needs { ui.WindowHost,std.sys.Stdio } {
+    for i in 0..10+retake.mixer.FX_COUNT {
+        let kind = retake.mixer.plugin_at(i)
+        if kind == .Unavailable { continue }
+        let slot = retake.mixer.Slot { kind }
+        for theme in ["light","dark"] {
+            for variant in ["active","bypass","held","suggested"] {
+                let s = new_state("")
+                s.dark = theme == "dark"
+                s.panel = Panel { active:true,lane:MASTER,slot,height:panel_height(kind) }
+                // The fixed master limiter and return have no bypass switch.
+                if kind.is_insert() {
+                    s.mix.master.insert(kind.power(true).spec().key.clone(),retake.mixer.Entry {
+                        value:if variant == "bypass" { 0.0 } else { 1.0 },held:false,suggested:.None,
+                    })
+                }
+                if variant == "held" || variant == "suggested" {
+                    let a = rack_layout(s)
+                    let suggested = variant == "suggested"
+                    if kind == .Fx { fx_shot_mark(mut s,.FxA,suggested) }
+                    else if !a.main.is_empty() { fx_shot_mark(mut s,a.main[0],suggested) }
+                    if !a.more.is_empty() {
+                        fx_shot_mark(mut s,a.more[0][0],suggested)
+                        if !rack_expanded(s,a) { say("hidden flag on ${slot.name()}"); return 1u8 }
+                        s.panel.more = true
+                        s.panel.height += 80.0*a.more.len().to_f32()
+                    }
+                }
+                let host = ui.Window.open(s.panel.width,s.panel.height,kind.label(),if s.dark { .Dark } else { .Light },.Headless {})
+                if !host.is_open() { return 2u8 }
+                let scene = ui.Scene.new<Msg>(s.panel.width,s.panel.height)
+                scene.prefer(.Instant)
+                for _ in 0..3u64 {
+                    scene.invalidate()
+                    let frame = scene.step_host_with(s,mut host,draw_plugin)
+                    let _ = host.present(mut scene,frame,false)
+                }
+                let path = "${dir}/${slot.name()}-${theme}-${variant}.png"
+                let ok = host.screenshot(path)
+                host.close()
+                say("shot ${ok} ${path}")
+                if !ok { return 1u8 }
+            }
+        }
+    }
+    0u8
+}

@@ -1,0 +1,128 @@
+namespace retake.app
+
+/// Slanted outline lettering on the original silkscreen.
+priv fn dmx_contour(mut d:Instrument, x:f32, path:[(f32,f32)]) {
+    let (a,b) = path[path.len()-1]
+    for (u,v) in path {
+        d.stroke(x+a-b*0.26,47.0+b,x+u-v*0.26,47.0+v,1.8,d.ink)
+        a = u
+        b = v
+    }
+}
+
+priv fn dmx_mark(mut d:Instrument) {
+    dmx_contour(mut d,82.0,[
+        (-6.0,0.0),(34.0,0.0),(46.0,1.2),(54.0,4.0),(61.0,10.0),(65.0,18.0),(66.0,27.0),
+        (65.0,36.0),(61.0,44.0),(54.0,50.0),(46.0,53.0),(34.0,54.0),(-6.0,54.0),(0.0,50.5),(0.0,3.5),
+    ])
+    dmx_contour(mut d,82.0,[
+        (20.0,5.5),(29.0,5.5),(36.0,6.6),(41.0,10.5),(44.0,16.0),(45.0,27.0),
+        (44.0,38.0),(41.0,43.5),(36.0,47.4),(29.0,48.5),(20.0,48.5),
+    ])
+    dmx_contour(mut d,154.0,[
+        (-5.0,0.0),(20.0,0.0),(39.0,25.0),(57.0,0.0),(82.0,0.0),(77.0,3.5),(77.0,50.5),
+        (82.0,54.0),(52.0,54.0),(57.0,50.5),(57.0,20.0),(33.0,54.0),(8.0,20.0),
+        (8.0,50.5),(13.0,54.0),(-5.0,54.0),(0.0,50.5),(0.0,3.5),
+    ])
+    dmx_contour(mut d,240.0,[
+        (-2.0,0.0),(28.0,0.0),(24.0,3.0),(37.0,18.0),(50.0,3.0),(46.0,0.0),
+        (66.0,0.0),(41.0,23.0),(68.0,54.0),(37.0,54.0),(41.0,51.0),(27.0,34.0),
+        (12.0,51.0),(16.0,54.0),(-3.0,54.0),(23.0,29.0),
+    ])
+}
+
+/// The panel's blue rules are the fader scales. The marker on the cap
+/// follows the full 142 point throw of the slot.
+priv fn dmx_fader(mut d:Instrument, x:f32, key:str) {
+    let y = 162.0+(1.0-d.position(key))*142.0
+    d.box(x-3.4,158.0,7.0,151.0,0x535557,2.7)
+    d.box(x-3.7,157.5,6.2,150.0,0x080c0f,2.5)
+    d.box(x-19.0,y-9.5,43.0,28.0,0x050809,1.8,0.57)
+    d.box(x-20.0,y-13.0,40.0,26.0,0x070b0c,1.7)
+    d.box(x-18.7,y-12.5,37.4,21.5,0x343b3c,1.7)
+    d.box(x-18.7,y-11.7,37.4,2.1,0x5e6664,0.8)
+    d.box(x-18.7,y+1.5,37.4,7.0,0x202728,0.5)
+    d.box(x-19.0,y-1.0,38.0,2.1,0xe9e6d7,0.5)
+    d.bind_at(key,x-24.0,148.0,48.0,170.0,.None,false,.Vertical { travel:142.0 })
+}
+
+fn panel_dmx(mut d:Instrument) {
+    let board = 0x191f22u32
+    let white = 0xe9e9dcu32
+    let blue = 0x3e799fu32
+    let black = 0x262b2fu32
+    d.cheeks(1110.0,576.0,26.0,board)
+    d.ink = white
+    d.accent = 0xff4b37u32
+    d.shade(30.0,5.0,1050.0,545.0,0x1e2528,0x171b1e)
+    for y in [28.0f32,36.0,113.0,120.0,538.0] { d.box(31.0,y,1048.0,1.1,blue) }
+    dmx_mark(mut d)
+    d.box(803.0,47.0,239.0,48.0,0xdbd9ca,2.0)
+    d.print(922.0,64.0,236.0,"D I G I T A L   D R U M   M A C H I N E",10.0,board)
+    d.print(922.0,81.0,212.0,"8 VOICES     •     3 DYNAMICS",9.0,board,ui.FACE_MEDIUM)
+    for j in 0..28u64 { d.box(31.0,135.0+j.to_f32()*14.4,1048.0,1.2,blue,0.0,0.84) }
+    // Keep every sound under a single level strip. The three key rows
+    // select the alternate hits and their soft, medium or loud strikes.
+    let ids = ["bd","sd","ch","tom","cr","cp","tamb","shaker"]
+    let mid = ["bd","sd","ch","lt","rd","cp","tamb","shaker"]
+    let low = ["bd","sd","oh","ht","cr","cp","rim","shaker"]
+    let names = ["BASS","SNARE","HI-HAT","TOMS","CYMBAL","CLAPS","PERC 1","PERC 2"]
+    let label1 = ["1","1","CLOSED","MID","CRASH","1","TAMB 1","SHAKER 1"]
+    let label2 = ["2","2","ACCENT","LOW","RIDE","2","TAMB 2","SHAKER 2"]
+    let label3 = ["3","3","OPEN","HIGH","CRASH","3","RIM","SHAKER 3"]
+    let selected = d.voices[d.selected].id
+    for i in 0..3u64 { d.box(43.0,388.0+i.to_f32()*62.0,628.0,16.0,board) }
+    for i in 0..8u64 {
+        let x = 81.0+79.0*i.to_f32()
+        let id = if selected == "rt_dmx_${mid[i]}" || selected == "rt_dmx_${low[i]}" { selected.clone() }
+            else { "rt_dmx_${ids[i]}" }
+        d.pick(id)
+        dmx_fader(mut d,x,"level")
+        d.box(x-38.0,317.0,76.0,20.0,board)
+        d.print(x,327.0,78.0,names[i],11.0,white)
+        for j in 0..3u64 {
+            let y = 345.0+j.to_f32()*62.0
+            let hit = if j == 0 { ids[i] } else if j == 1 { mid[i] } else { low[i] }
+            let label = if j == 0 { label1[i] } else if j == 1 { label2[i] } else { label3[i] }
+            let strength = if j == 0 { 0.63f64 } else if j == 1 { 0.85 } else { 1.0 }
+            d.hit_key(x-24.0,y,48.0,40.0,"rt_dmx_${hit}",label,black,strength)
+        }
+    }
+    d.current = d.selected
+    dmx_fader(mut d,713.0,"pan")
+    dmx_fader(mut d,789.0,"level")
+    d.box(677.0,317.0,151.0,20.0,board)
+    d.legend(713.0,327.0,"PAN",11.0)
+    d.legend(789.0,327.0,"VOLUME",11.0)
+    d.box(677.0,346.0,151.0,88.0,board,3.0)
+    d.dials(715.0,401.0,72.0,18.0,"tune decay","TUNE|DECAY")
+    d.box(677.0,514.0,365.0,18.0,board)
+    d.transport_key(690.0,469.0,52.0,41.0,"RESET",black,false)
+    d.transport_key(763.0,469.0,52.0,41.0,"START",white)
+    d.box(843.0,144.0,209.0,50.0,0x0d0e0e,3.0)
+    d.box(849.0,149.0,197.0,39.0,0x260d19,2.0)
+    let num_text = if d.selected < 9 { "0${d.selected+1}" } else { "${d.selected+1}" }
+    d.box(850.0,149.0,195.0,10.0,0xff9ac1,1.0,0.04)
+    d.print(947.0,169.0,194.0,"VOICE ${num_text}   ${d.tempo.round().to_u64()} BPM",15.6,0xff6090,ui.FACE_MONO)
+    let num = [7u64,8,9,4,5,6,1,2,3,10,0,11]
+    for i in 0..12u64 {
+        let x = 870.0+52.0*(i%3).to_f32()
+        let y = 217.0+48.0*(i/3).to_f32()
+        let n = num[i]
+        let label = if n == 10 { "‹" } else if n == 11 { "›" } else { "${n}" }
+        let index = if n == 0 { 9u64 } else { n-1 }
+        d.cap(x,y,46.0,42.0,black,n < 10 && d.selected == index)
+        d.print(x+23.0,y+20.0,38.0,label,16.0,white)
+        if n >= 10 { d.spot(x-1.0,y-1.0,48.0,44.0,label,.Step { next:n == 11 }) }
+        else { d.spot(x-1.0,y-1.0,48.0,44.0,d.voices[index].label,.Select { index }) }
+    }
+    for i in 0..3u64 {
+        let x = 857.0+62.0*i.to_f32()
+        let label = ["TEST","BANK","UNDO"][i]
+        let action:SurfaceAction = match i { 0 => .Audition { midi:36 }, 1 => .Browser, _ => .Undo }
+        d.cap(x,469.0,53.0,41.0,if i == 0 { 0xc13e37 } else { black })
+        d.legend(x+26.5,524.0,label,9.5)
+        d.spot(x-2.0,467.0,57.0,45.0,label,action)
+    }
+    d.print(1050.0,554.0,210.0,"R E T A K E",15.0,white,ui.FACE_BOLD,.Right)
+}

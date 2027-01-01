@@ -933,3 +933,23 @@ test "moogx circuit safety determinism max frames prefix and legacy unchanged" {
         assert leg_a.samples[i] == leg_cap.samples[i]
     }
 }
+
+test "moogx circuit bass factory presets sound at concert written pitch" {
+    // Written G1 (49.0 Hz) on rt_moog_bass / rt_moog_growl must drive Osc 1/2 at 49.0 Hz (8'),
+    // not an octave lower at infrasonic 24.5 Hz (16').
+    let t = retake.engine.Trigger {
+        sound: "rt_moog_bass", gate: 0.25, hz: [49.0], from_hz: 0.0, gain: 0.85, vowel: "", seed: 7, beat: 0.5,
+    }
+    for patch in [funky_worm_bass(), cp3_overload_growl()] {
+        let s = play(t, patch)
+        let checked = false
+        for tr in s.traces {
+            if tr.name == "pitch" && !tr.values.is_empty() {
+                let f = tr.values[tr.values.len() / 2].to_f64()
+                assert (f - 49.0).abs() < 0.5
+                checked = true
+            }
+        }
+        assert checked
+    }
+}

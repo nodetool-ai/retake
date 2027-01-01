@@ -25,7 +25,7 @@ priv fn pattern_lane_either(before: retake.song.Song, after: retake.song.Song, p
 priv fn take_note_ops(before: retake.song.Song, after: retake.song.Song, ops: Vec<retake.song.HandOp>) -> str {
     let rest = ops.len() - 1
     let head = match ops[rest] {
-        .Automation { edit } => "By hand: ${retake.song.controller_name(edit.cc)} on ${edit.pattern}",
+        .Automation { edit } => "By hand: ${retake.song.edit_target_name(edit)} on ${edit.pattern}",
         .Shuffle { percent } => "By hand: shuffle ${percent}%",
         .Track { edit } => "By hand: ${retake.song.track_words(edit)}",
         .Record { edit } => "By hand: ${retake.song.record_words(edit)}",

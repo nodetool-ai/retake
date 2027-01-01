@@ -1,0 +1,429 @@
+/// One instrument editor per track. Unsaved patches and pointer capture belong
+/// to the editor, never to the mixer or the armed MIDI track.
+namespace retake.app
+
+/// One starting sound for each panel, in Add Track order.
+fn panel_starters() -> Vec<str> {
+    [
+        "rt_808_bd","rt_909_bd","rt_tb303_acid_squelch","rt_juno_strings","rt_moog_bass",
+        "rt_prophet_brass","rt_epiano","rt_606_bd","rt_sh101_acid_bass","rt_jupiter8_lush_strings",
+        "rt_linn_bd","rt_dmx_bd","rt_ms20_korg35_scream_bass","rt_odyssey_funk_4035_lead",
+        "rt_obxa_jump_brass","rt_cr78_bd","rt_dr110_bd","rt_kr55_bd","rt_sdsv_bass","rt_drumtraks_bd",
+        "rt_solina_classic_ensemble_strings","rt_organ_jazz","rt_wt_velvet","rt_bl1_acid_line",
+        "rt_kick","rt_kick_trap","rt_bass_808","rt_choir_aah","rt_strata_glass","rt_sampler_break",
+        "rt_bs_pd_glass_keys","rt_bs_section_strings",
+    ]
+}
+
+pub struct PanelVoice {
+    id: str
+    label: str
+    controls: Vec<retake.instruments.Parameter>
+    saved: Vec<retake.song.Setting> = []
+    draft: Vec<retake.song.Setting> = []
+}
+
+fn PanelVoice.value(p: PanelVoice, c: retake.instruments.Parameter) -> f64 {
+    for s in p.draft { if s.name == c.name { return c.limit(s.value) } }
+    c.factory
+}
+
+fn PanelVoice.set(mut p: PanelVoice, c: retake.instruments.Parameter, value: f64) {
+    let v = c.limit(value)
+    for i in 0..p.draft.len() {
+        if p.draft[i].name != c.name { continue }
+        if (v-c.factory).abs() < 0.0000001 {
+            try { let _ = p.draft.remove(i)? } catch { _ => {} }
+        } else { p.draft[i].value = v }
+        return
+    }
+    if (v-c.factory).abs() > 0.0000001 { p.draft.push(retake.song.Setting { name:c.name.clone(), value:v }) }
+}
+
+@derive(Copy)
+pub enum SurfaceAction {
+    Play
+    Rewind
+    Scale { index:u64 = 4 }
+    Monitor
+    Audition { midi:u64, strength:f64 = 1.0 }
+    Select { index:u64, strength:f64 = 1.0 }
+    Parameter { index:u64 }
+    Step { next:bool }
+    Octave { up:bool }
+    Bend { amount:f32 = 0.0, begin:bool = false, finish:bool = false, cancel:bool = false }
+    Phrase
+    AcousticPage { next:bool }
+    AcousticMore
+    Technique { index:u64 }
+    Gesture { x:f64 = 0.0, y:f64 = 0.0, begin:bool = false, finish:bool = false, reset:bool = false }
+    Vowel { x:f64 = 0.0, y:f64 = 0.0, begin:bool = false, finish:bool = false, reset:bool = false }
+    Control { voice:u64, index:u64, ev:SliderEv, choice:Option<f64> = .None, flip:bool = false }
+    Factory
+    Revert
+    Apply
+    Browser
+    Matrix
+    Slot
+    Escape
+    Undo
+    ContextMenu { voice:u64, index:u64, second:Option<u64> = .None, x:f32, y:f32 }
+    DismissMenu
+    AddAutomation { voice:u64, index:u64 }
+    RemoveAutomation { voice:u64, index:u64 }
+}
+
+@derive(Copy)
+pub struct KnobMenu {
+    pub voice:u64
+    pub index:u64
+    pub second:Option<u64> = .None
+    pub x:f32
+    pub y:f32
+}
+
+/// A dial has a consistent feel in screen points. A slider's handle
+/// follows the pointer by the actual distance printed on its face.
+@derive(Copy)
+enum PanelMotion {
+    Rotary
+    Vertical { travel:f32 }
+    Horizontal { travel:f32 }
+}
+
+struct PanelKey {
+    at: ui.Rect
+    title: str
+    action: SurfaceAction
+    motion: PanelMotion = .Rotary
+}
+
+struct DialDrag {
+    voice:u64, index:u64, last:f32, position:f64, before:Vec<retake.song.Setting>
+}
+
+struct KnobEdit {
+    voice:u64, before:Vec<retake.song.Setting>
+}
+
+struct PanelLabel {
+    text:str
+    mark:ui.PaintText
+}
+
+struct ScopeData {
+    id:u64
+    data:Vec<f32>
+}
+
+/// Logical points are shared by the engraved face and the native button hit targets.
+pub struct Instrument {
+    take:u64 = 0
+    gen:u64 = 0
+    source:str = ""
+    slots:Vec<str> = []
+    family:str = ""
+    voices:Vec<PanelVoice> = []
+    selected:u64 = 0
+    page:u64 = 0
+    current:u64 = 0
+    width:f32 = 1080.0
+    height:f32 = 488.0
+    ink:u32 = 0xf3efdfu32
+    accent:u32 = 0xf78033u32
+    rects:Vec<ui.PaintRect> = []
+    labels:Vec<PanelLabel> = []
+    lines:Vec<ui.engine.TriInst> = []
+    keys:Vec<PanelKey> = []
+    unbound:Vec<str> = []
+    scopes:Vec<ScopeData> = []
+    drag:Option<DialDrag> = .None
+    acoustic_page:u64 = 0
+    acoustic_more:bool = false
+    gesture_x:f64 = 0.5
+    gesture_y:f64 = 0.5
+    writing_gesture:bool = false
+    gesture_active:bool = false
+    gesture_points:Vec<(str,f64,f64,f64)> = []
+    live_cc:[f64;128] = [-1.0;128]
+    live_bend:f64 = 0.0
+    vowel_drag:bool = false
+    changes:Vec<KnobEdit> = []
+    readout:str = ""
+    browser:bool = false
+    matrix:bool = false
+    octave:i64 = 0
+    bending:bool = false
+    bend:f32 = 0.0
+    last_key:u64 = 128
+    last_hz:f64 = 0.0
+    tempo:f32 = 120.0
+    step:u64 = 16
+    scale:u64 = 0
+    pattern_page:u64 = std.u64.MAX
+    pattern_dots:[bool;96] = [false;96]
+    listen:bool = true
+    pressed:u64 = 128
+    lamp_until:f32 = 0.0
+    playing_keys_lo:u64 = 0
+    playing_keys_hi:u64 = 0
+    playing_voices:u64 = 0
+    auto_values:Map<str, f64> = Map.new()
+    auto_params:Set<str> = Set.new()
+    context:Option<KnobMenu> = .None
+    saving:bool = false
+    saved_from_take:u64 = 0
+}
+
+fn panel_name(id:str) -> str {
+    match id {
+        "rt_moog_bass" => "Funky Worm Bass", "rt_moog_lead" => "Lucky Man Lead", "rt_moog_growl" => "Overload Growl",
+        "rt_juno_pad" => "Dreamy Pad", "rt_juno_strings" => "Warm Strings", "rt_juno_pluck" => "Synthwave Pluck",
+        "rt_juno_sub" => "Sub Bass", "rt_prophet_sync" => "Sync Lead", "rt_prophet_brass" => "Brass '78",
+        "rt_epiano" => "E. Piano 1", "rt_fm_bell" => "Tubular Bells", "rt_clav" => "Clavinet",
+        "rt_organ_full" => "Full Organ", "rt_organ_jazz" => "Jimmy Jazz", "rt_strata_glass" => "Glass Cathedral",
+        "rt_strata_horizon" => "Nordic Horizon", "rt_choir_aah" => "Cathedral Aah", "rt_choir_ooh" => "Nordic Ooh",
+        "rt_bass_808" => "Tuned Sub", "rt_sdsv_tom_low" => "Low Tom", "rt_sdsv_tom_mid" => "Mid Tom",
+        "rt_sdsv_tom_high" => "High Tom", "rt_808_hc" => "High Conga",
+        "rt_sampler_break" => "Break Chop", "rt_sampler_drill" => "Drill Snare",
+        "rt_sampler_bounce" => "Bouncing Ball", "rt_sampler_stretch" => "Window Stretch",
+        "rt_sampler_brake" => "Tape Brake", "rt_sampler_glitch" => "Micro Glitch",
+        "rt_sampler_comb" => "Acid Comb", "rt_sampler_lofi" => "Lo-Fi 12 Bit",
+        "rt_sampler_wl_vocal" => "Vocal Chop", "rt_sampler_wl_drill" => "Drill Rush",
+        "rt_sampler_wl_brake" => "Stutter Brake", "rt_sampler_wl_bubble" => "Bubble Pop",
+        "rt_sampler_wl_outro" => "Outro Crush",
+        _ => factory_title(id),
+    }
+}
+
+fn Instrument.find(d:Instrument, id:str) -> Option<u64> {
+    for i in 0..d.voices.len() { if d.voices[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Instrument.load(source:str, take:u64, tempo:f32, patches:Vec<retake.song.SoundPatch>) -> Instrument {
+    let bank = retake.instruments.builtin_sounds()
+    Instrument.from_bank(source,take,tempo,patches,bank.view_of())
+}
+
+fn Instrument.from_bank(source:str, take:u64, tempo:f32, patches:Vec<retake.song.SoundPatch>, bank:[retake.engine.SoundInfo]) -> Instrument {
+    let family = if is_acoustic_panel(source) { "Orchestra" } else { voice_family(source) }
+    let d = Instrument { take,source:source.clone(),slots:[source.clone()],family:family.clone(),tempo }
+    for info in bank {
+        if family == "Orchestra" {
+            if !is_acoustic_panel(info.sound) { continue }
+        } else if voice_family(info.sound) != family { continue }
+        let params = retake.instruments.panel_controls(info.sound)
+        if params.is_empty() { continue }
+        let saved:Vec<retake.song.Setting> = []
+        for p in patches { if p.sound == info.sound { saved = p.params.clone(); break } }
+        d.voices.push(PanelVoice { id:info.sound.clone(),label:panel_name(info.sound),controls:params,draft:saved.clone(),saved })
+    }
+    if family == "Modern drums" || family == "DRUMX" {
+        d.voices.sort_by { a,b => native_pad(a.id).cmp(native_pad(b.id)) }
+    }
+    d.selected = d.find(source) ?? 0
+    d.rebuild()
+    d
+}
+
+/// Switching between two programs already on this lane edits them in
+/// place. Only selecting an unassigned program calls for a replacement.
+fn Instrument.replaces(d:Instrument) -> bool {
+    if d.selected >= d.voices.len() { return false }
+    let id = d.voices[d.selected].id
+    id != d.source && !d.slots.contains(id)
+}
+
+/// On a machine with a complete kit, use the existing kick slot for a
+/// variation even when the most recent MIDI selection was another drum.
+fn Instrument.replacement_source(d:Instrument) -> str {
+    if d.replaces() {
+        let other = match d.voices[d.selected].id {
+            "rt_808_bd_sub" => "rt_808_bd", "rt_808_bd" => "rt_808_bd_sub",
+            "rt_909_bd_punchy" => "rt_909_bd", "rt_909_bd" => "rt_909_bd_punchy",
+            _ => "",
+        }
+        if !other.is_empty() && d.slots.contains(other) { return other }
+    }
+    d.source.clone()
+}
+
+fn Instrument.patch_edits(d:Instrument) -> Vec<retake.song.SoundPatch> {
+    let changes:Vec<retake.song.SoundPatch> = []
+    let replace = d.replaces()
+    let source = d.replacement_source()
+    for i in 0..d.voices.len() {
+        let p = d.voices[i]
+        if p.saved == p.draft || (replace && p.id == source) { continue }
+        if i == d.selected || d.slots.contains(p.id) {
+            changes.push(retake.song.SoundPatch { sound:p.id.clone(),params:p.draft.clone() })
+        }
+    }
+    changes
+}
+
+fn Instrument.dirty(d:Instrument) -> bool {
+    if d.replaces() { return true }
+    for p in d.voices { if p.saved != p.draft && d.slots.contains(p.id) { return true } }
+    false
+}
+
+fn Instrument.select(mut d:Instrument, index:u64) {
+    if index >= d.voices.len() { return }
+    if index != d.selected {
+        d.last_hz = 0.0
+        d.gesture_active = false
+        d.gesture_points.clear()
+        d.acoustic_page = 0
+    }
+    d.selected = index
+    d.browser = false
+    d.drag = .None
+    d.vowel_drag = false
+    d.bending = false
+    d.bend = 0.0
+    d.readout = ""
+}
+
+fn Instrument.next(mut d:Instrument, next:bool) {
+    let n = d.voices.len()
+    if n > 0 { d.select((d.selected + if next { 1u64 } else { n-1 })%n) }
+}
+
+fn Instrument.pick(mut d:Instrument, id:str) {
+    d.current = d.find(id) ?? d.selected
+}
+
+fn Instrument.control(d:Instrument, key:str) -> Option<u64> {
+    if d.current >= d.voices.len() { return .None }
+    let params = d.voices[d.current].controls
+    for i in 0..params.len() { if params[i].name == key { return .Some(i) } }
+    .None
+}
+
+fn Instrument.key_down(d:Instrument, midi:u64) -> bool {
+    if midi == d.pressed { return true }
+    if midi < 64 { (d.playing_keys_lo & (1u64 << midi)) != 0 }
+    else if midi < 128 { (d.playing_keys_hi & (1u64 << (midi - 64))) != 0 }
+    else { false }
+}
+
+/// True when `midi` is playing directly, or when a playing note outside `[lo, hi]`
+/// folds by octaves onto the edge octave of this keyboard.
+fn Instrument.key_lit(d:Instrument, midi:u64, lo:u64, hi:u64) -> bool {
+    if d.key_down(midi) { return true }
+    if d.playing_keys_lo == 0 && d.playing_keys_hi == 0 { return false }
+    if midi < lo + 12 {
+        let m = midi
+        while m >= 12 {
+            m -= 12
+            if m < lo && d.key_down(m) { return true }
+        }
+    }
+    if midi + 12 > hi {
+        let m = midi + 12
+        while m < 128 {
+            if m > hi && d.key_down(m) { return true }
+            m += 12
+        }
+    }
+    false
+}
+
+fn Instrument.has_key_below(d:Instrument, lo:u64) -> bool {
+    if d.playing_keys_lo == 0 && d.playing_keys_hi == 0 { return false }
+    for m in 0..std.num.min(lo, 128u64) { if d.key_down(m) { return true } }
+    false
+}
+
+fn Instrument.has_key_above(d:Instrument, hi:u64) -> bool {
+    if d.playing_keys_lo == 0 && d.playing_keys_hi == 0 { return false }
+    for m in std.num.min(hi + 1, 128u64)..128u64 { if d.key_down(m) { return true } }
+    false
+}
+
+fn Instrument.voice_lit(d:Instrument, id:str) -> bool {
+    let .Some(i) = d.find(id) else { return false }
+    if d.pressed != 128 && i == d.selected { return true }
+    i < 64 && (d.playing_voices & (1u64 << i)) != 0
+}
+
+fn Instrument.any_playing(d:Instrument) -> bool {
+    d.pressed != 128 || d.playing_keys_lo != 0 || d.playing_keys_hi != 0 || d.playing_voices != 0
+}
+
+fn Instrument.is_automated(d:Instrument, key:str) -> bool {
+    if d.current >= d.voices.len() { return false }
+    d.auto_params.contains("${d.voices[d.current].id}.${key}")
+}
+
+fn Instrument.value(d:Instrument, key:str) -> f64 {
+    let .Some(i) = d.control(key) else { return 0.0 }
+    let p = d.voices[d.current]
+    let dragging = d.drag is .Some(g) && g.voice == d.current && g.index == i
+    if !dragging && !d.auto_values.is_empty() {
+        if d.auto_values.lookup("${p.id}.${key}") is .Some(norm) {
+            return p.controls[i].at(norm)
+        }
+    }
+    p.value(p.controls[i])
+}
+
+fn Instrument.position(d:Instrument, key:str) -> f32 {
+    let .Some(i) = d.control(key) else { return 0.5 }
+    let p = d.voices[d.current]
+    p.controls[i].position(d.value(key)).to_f32()
+}
+
+fn Instrument.rebuild(mut d:Instrument) {
+    d.rects.clear()
+    d.labels.clear()
+    d.lines.clear()
+    d.keys.clear()
+    d.unbound.clear()
+    if d.voices.is_empty() { return }
+    d.current = d.selected
+    d.ink = 0xf3efdfu32
+    d.accent = 0xf78033u32
+    if d.matrix && retake.instruments.modulation_available(d.voices[d.selected].id) {
+        panel_modulation(mut d)
+        return
+    }
+    match d.family {
+        "TR-808" => panel_808(mut d),
+        "TR-909" => panel_909(mut d),
+        "Sampler" => panel_sampler(mut d),
+        "Modern drums" => panel_modern(mut d),
+        "DRUMX" => panel_drumx(mut d),
+        "808 Bass" => panel_sub(mut d),
+        "CHOIRX" => panel_choir(mut d),
+        "STRATA" => panel_strata(mut d),
+        "BL-303" => panel_bl(mut d),
+        "WT-1" => panel_wt(mut d),
+        "DXXX" => panel_dx(mut d),
+        "HammondX" => panel_hammond(mut d),
+        "Solina" => panel_solina(mut d),
+        "MS-20" => panel_ms20(mut d),
+        "Odyssey" => panel_odyssey(mut d),
+        "OB-Xa" => panel_obxa(mut d),
+        "Drumtraks" => panel_drumtraks(mut d),
+        "KR-55" => panel_kr55(mut d),
+        "DR-110" => panel_dr110(mut d),
+        "SDS-V" => panel_sds(mut d),
+        "DMX" => panel_dmx(mut d),
+        "LinnDrum" => panel_linn(mut d),
+        "CR-78" => panel_cr78(mut d),
+        "TR-606" => panel_606(mut d),
+        "Jupiter-8" => panel_jupiter(mut d),
+        "SH-101" => panel_sh101(mut d),
+        "PROPHET-X" => panel_prophet(mut d),
+        "MOOGX" => panel_moog(mut d),
+        "JUNO-X" => panel_juno(mut d),
+        "TB-303" => panel_303(mut d),
+        "Studio Synths" => panel_studio_synth(mut d),
+        "Orchestra" => { acoustic_position(mut d); acoustic_panel(mut d) },
+        _ => {},
+    }
+    d.current = d.selected
+}

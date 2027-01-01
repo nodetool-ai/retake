@@ -1,0 +1,163 @@
+/// Rack sampler. The numbered function chart and the keypad select the same
+/// twelve parameters. The data wheel edits the selection shown in the LCD.
+namespace retake.app
+
+priv fn sampler_control(mut d:Instrument, x:f32, y:f32, key:str, text:str) {
+    let v = d.value(key).to_u64()
+    let count = if key == "loop_mode" { 4u64 } else if key == "filter_mode" { 5u64 } else { 2u64 }
+    d.lamp(x,y-20.0,v != 0,2.4,0xff6530)
+    d.cap(x-13.0,y-8.0,26.0,16.0,if v == 0 { 0xf0e3ac } else { 0xffcd6a },v > 0)
+    d.legend(x,y-34.0,text,8.5,53.0)
+    d.bind_at(key,x-18.0,y-16.0,36.0,31.0,.Some(((v+1)%count).to_f64()))
+}
+
+priv fn sampler_data(mut d:Instrument, x:f32, y:f32, key:str) {
+    let ink = 0x373942u32
+    d.legend(x,y-62.0,"CONTROL",10.0)
+    d.disc(x+5.0,y+11.0,54.0,ink,0.12)
+    d.disc(x+2.0,y+6.0,51.0,ink,0.48)
+    d.disc(x,y,50.0,0x15151c)
+    d.disc(x,y-2.0,48.5,0x5c5b5c)
+    for i in 0..68u64 {
+        let angle = i.to_f32()*6.2831853/68.0
+        d.disc(x+47.0*angle.cos(),y-1.0+47.0*angle.sin(),1.0,0x131318,0.70)
+    }
+    d.disc(x,y-2.0,45.0,0x878888)
+    d.disc(x,y,44.5,0x3e4047)
+    d.disc(x,y-1.7,42.0,0x494b51)
+    let a = (d.position(key)-0.5)*4.85
+    let u = x+29.0*a.sin()
+    let v = y-29.0*a.cos()
+    d.disc(u,v+1.4,10.0,0x82858a)
+    d.disc(u,v,10.0,0x24252b)
+    d.disc(u,v+1.0,8.4,ink)
+    d.bind_at(key,x-52.0,y-52.0,104.0,104.0)
+}
+
+fn panel_sampler(mut d:Instrument) {
+    d.width = 1200.0
+    d.height = 382.0
+    let silver = 0xcacbc6u32
+    let navy = 0x1e2329u32
+    let steel = 0x677076u32
+    let gold = 0xf0e3acu32
+    let burgundy = 0x862e31u32
+    let green = 0x172b24u32
+    d.ink = navy
+    d.accent = burgundy
+    d.metal_edges(silver,0xadaea9,54.0)
+    d.shade(54.0,5.0,1092.0,367.0,0xe2e1da,0xb7b9b5)
+    for x in [27.0f32,1173.0] {
+        for y in [93.0f32,284.0] {
+            d.box(x-15.0,y-8.0,30.0,17.0,0xf5f2e6,8.0)
+            d.box(x-15.0,y-10.0,30.0,17.0,0x272728,8.0)
+            d.box(x-13.0,y-7.0,26.0,13.0,0x111215,6.0)
+        }
+    }
+    d.print(88.0,39.0,146.0,"RETAKE",25.0,burgundy,ui.FACE_BOLD,.Left)
+    d.print(206.0,44.0,176.0,"MIDI  DIGITAL  SAMPLER",11.0,navy,ui.FACE_BOLD,.Left)
+    d.print(371.0,36.0,224.0,"S 9 5 0",27.5,navy,ui.FACE_MEDIUM,.Left)
+    d.box(88.0,69.0,60.0,69.0,0x1b1b1c,3.8)
+    d.cap(93.0,74.0,50.0,59.0,0x444645,d.listen)
+    d.box(101.0,103.0,33.0,2.2,if d.listen { 0xef8445 } else { 0x232421 })
+    d.legend(118.0,154.0,"POWER")
+    d.spot(86.0,68.0,64.0,72.0,"Toggle audition",.Monitor)
+    d.knob(278.0,116.0,22.0,"downsample_hz","SAMPLE RATE",.Grey,17)
+    d.legend(278.0,157.0,"Hz",9.0)
+    d.box(96.0,232.0,248.0,75.0,0x141519,3.0)
+    d.box(101.0,238.0,238.0,63.0,0x292a2e,1.8)
+    d.box(115.0,251.0,210.0,11.0,0x07080b,2.6)
+    d.box(170.0,252.0,99.0,8.0,0x6a6b69,1.0)
+    d.box(179.0,259.0,80.0,12.0,0x07080b,1.0)
+    d.box(186.0,258.0,66.0,3.0,0x3d3f43)
+    d.box(118.0,283.0,14.0,4.0,0x91cf65,1.0)
+    d.cap(279.0,278.0,44.0,15.0,0x5a5c5e)
+    d.legend(220.0,218.0,"PROGRAM  BANK",10.0,156.0)
+    d.spot(94.0,229.0,251.0,81.0,"Load preset",.Browser)
+
+    let names = ["START POINT","END POINT","TRANSPOSE","FINE TUNE","ATTACK","DECAY","SUSTAIN","RELEASE","RETRIGGER","BIT DEPTH","CUTOFF","RESONANCE"]
+    let params = ["start","end","transpose","detune_cents","attack","decay","sustain","release","retrig_rate","bit_depth","filter_cutoff","filter_res"]
+    let codes = ["0","1","2","3","4","5","6","7","8","9","A","B"]
+    let n = d.page%12
+    let key = params[n]
+    let unit = ["",""," st"," ct"," s"," s",""," s",""," bit"," Hz",""][n]
+    let label = std.text.ascii_upper_str(d.voices[d.selected].label)
+    d.box(369.0,58.0,531.0,75.0,0x121418,2.0)
+    d.box(393.0,67.0,386.0,56.0,0x070d0e,2.0)
+    d.shade(397.0,70.0,378.0,49.0,0x99b599,0xb5c6a9)
+    let num = if d.selected < 9 { "0${d.selected+1}" } else { "${d.selected+1}" }
+    d.print(410.0,82.0,310.0,"P${num}   ${label}",15.5,green,ui.FACE_MONO,.Left)
+    d.print(410.0,105.0,212.0,"${codes[n]}   ${names[n]}",14.0,green,ui.FACE_MONO,.Left)
+    d.print(760.0,105.0,148.0,"${number_on_face(d.value(key))}${unit}",14.0,green,ui.FACE_MONO,.Right)
+    for i in 0..17u64 {
+        d.box(674.0+i.to_f32()*5.0,78.0,4.0,8.0,green,0.0,if i.to_f32() <= d.position(key)*16.0 { 0.9 } else { 0.17 })
+    }
+    d.spot(394.0,68.0,382.0,25.0,"Browse programs",.Browser)
+    d.bind_at(key,395.0,94.0,382.0,29.0)
+    d.print(837.0,82.0,98.0,"MIDI  RECEIVE",9.0,0xe0e0d9)
+    d.lamp(837.0,105.0,d.pressed != 128,4.2)
+
+    let loop_name = ["ONCE","LOOP","PING","MICRO"][d.value("loop_mode").to_u64()]
+    let filter_name = ["BYPASS","LPF","BPF","HPF","NOTCH"][d.value("filter_mode").to_u64()]
+    let functions = ["PLAY","BANK","REV","PITCH","SYNC","FREEZE",loop_name.clone(),filter_name.clone()]
+    for i in 0..8u64 {
+        let x = 385.0+i.to_f32()*41.5
+        let text = functions[i]
+        if i < 2 {
+            d.cap(x-13.0,183.0,26.0,16.0,gold,d.pressed != 128 && i == 0)
+            d.legend(x,157.0,text,8.5)
+            d.lamp(x,171.0,i == 0 && d.pressed != 128,2.4)
+            d.spot(x-18.0,174.0,36.0,32.0,text,if i == 0 { .Audition { midi:60 } } else { .Browser })
+        } else {
+            sampler_control(mut d,x,191.0,["reverse","track_pitch","retrig_sync","freeze","loop_mode","filter_mode"][i-2],text)
+        }
+    }
+    d.outline(369.0,229.0,323.0,107.0,steel,1.0)
+    for i in 0..12u64 {
+        let x = 369.0+(i/4).to_f32()*108.0
+        let y = 229.0+(i%4).to_f32()*26.5
+        if n == i { d.box(x,y,107.0,26.0,0xa5ada9) }
+        d.box(x,y,1.0,26.5,steel)
+        d.box(x,y,107.0,1.0,steel)
+        d.print(x+6.0,y+13.0,82.0,names[i],9.5,navy,ui.FACE_MEDIUM,.Left)
+        d.print(x+95.0,y+13.0,21.0,codes[i],11.5,if n == i { burgundy } else { navy })
+        d.spot(x,y,106.0,26.0,names[i],.Parameter { index:i })
+    }
+    d.box(704.0,144.0,196.0,193.0,0x737d80,2.0)
+    d.print(764.0,161.0,114.0,"PARAMETER",9.5,0xf3f2e9)
+    d.print(859.0,161.0,77.0,"FUNCTION",9.5,0xf3f2e9)
+    for i in 0..20u64 {
+        let row = i/5
+        let col = i%5
+        let x = 715.0+col.to_f32()*36.0
+        let y = 186.0+row.to_f32()*39.0
+        if col < 3 {
+            let code = [7u64,8,9,4,5,6,1,2,3,0,10,11][row*3+col]
+            d.cap(x,y,27.0,16.0,if n == code { gold } else { 0x485153 },n == code)
+            d.print(x+13.5,y-7.0,32.0,codes[code],10.0,0xfff9eb)
+            d.spot(x-2.0,y-12.0,32.0,32.0,names[code],.Parameter { index:code })
+        } else {
+            let k = row*2+col-3
+            let name = ["PREV","NEXT","OCT −","OCT +","RESET","BACK","BANK","ENT"][k]
+            d.cap(x,y,27.0,16.0,0x8c8d74)
+            d.print(x+13.5,y-7.0,36.0,name,8.3,0xfff9eb)
+            let act:SurfaceAction = match k {
+                0 | 1 => .Step { next:k == 1 },
+                2 | 3 => .Octave { up:k == 3 },
+                4 => .Factory, 5 => .Revert, 6 => .Browser,
+                _ => .Audition { midi:60 },
+            }
+            d.spot(x-2.0,y-12.0,32.0,32.0,name,act)
+        }
+    }
+    sampler_data(mut d,1021.0,103.0,key)
+    for i in 0..3u64 {
+        let x = 950.0+71.0*i.to_f32()
+        d.knob(x,238.0,20.0,["tape_stop","pan","output_gain"][i],["BRAKE","PAN","OUTPUT"][i],[CapStyle.Red,CapStyle.Ivory,CapStyle.Ivory][i],9)
+        d.legend(x,292.0,["INPUT","HEADPHONES","OUTPUT"][i],8.3,72.0)
+        d.disc(x,314.0,13.0,0x363735)
+        d.disc(x,314.0,11.5,0xe2dcc1)
+        d.disc(x,314.0,8.6,0x504b3e)
+        d.disc(x,314.0,7.2,0x101113)
+    }
+}

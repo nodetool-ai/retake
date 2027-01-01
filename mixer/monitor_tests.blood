@@ -52,3 +52,95 @@ test "active rack meters are allocation free on audio thread and do not change s
     assert meters.comp < -1.0 && meters.clip < -0.5 && meters.limiter < -0.1
     assert meters.send > -50.0 && meters.wet > -100.0 && meters.bands[2] < 0.0
 }
+
+test "processor meters separate simultaneous windows, preserve anti-phase stereo and clear closed taps" {
+    let c = Controls.new(true)
+    let s = default_state(lane_ids().view_of())
+    let crush = Slot { kind: .Processor { mode:9 } }
+    let hall = Slot { kind: .Processor { mode:20 } }
+    let phaser = Slot { kind: .Processor { mode:7 } }
+    let .Some(level) = find_control(.Lane,"bitcrusher_output_db") else { assert false; return }
+    for kind in [crush.kind,hall.kind] {
+        let .Some(add) = s.transfer(.None,kind,"a",s.chain("a").len(),false) else { assert false; return }
+        for patch in add.patches { let _ = s.apply_patch(patch) }
+    }
+    s.set_by_hand("a",level,-18.0)
+    let .Some(mix) = find_control(.Lane,"bitcrusher_mix") else { assert false; return }
+    s.set_by_hand("a",mix,100.0)
+    s.set_by_hand("a",hall.kind.power(false),0.0)
+    s.set_by_hand("",phaser.kind.power(true),1.0)
+    c.apply(s,lane_ids().view_of())
+    let x = sine(24576,937.5,0.5)
+    for i in 0..24576u64 { x[2*i+1] = -x[2*i] }
+    let a = Mixer.new(one_lane(x.clone()))
+    let b = Mixer.new(one_lane(move x))
+    let out = Vec.filled<f32>(2048,0.0)
+    let dry = Vec.filled<f32>(24576,0.0)
+    c.play()
+    for i in 0..12u64 { budgeted(mut a,c,mut dry.items.slice_mut(i*2048,(i+1)*2048)) }
+    c.play()
+    let both = (1u64 << 9) | (1u64 << 20)
+    c.monitor_processors(0,both,1u64 << 9)
+    c.monitor_processors(MAX_LANES,1u64 << 7,1u64 << 7)
+    for i in 0..12u64 {
+        budgeted(mut b,c,mut out.items.slice_mut(0,2048))
+        for j in 0..2048u64 { assert out[j] == dry[i*2048+j] }
+    }
+    let first = RackMeters {}
+    let second = RackMeters {}
+    let master = RackMeters {}
+    c.read_plugin(mut first,0,crush)
+    c.read_plugin(mut second,0,hall)
+    c.read_plugin(mut master,MAX_LANES,phaser)
+    assert first.before > -10.0 && first.after < first.before-6.0
+    assert first.input_history[89] == first.before
+    assert first.input_spectrum[66] > -12.0 && first.spectrum[66] < first.input_spectrum[66]-6.0
+    assert second.before == first.after && second.after == second.before
+    assert second.input_spectrum[66] == OFF_DB
+    assert master.before > OFF_DB && master.spectrum[66] > OFF_DB
+    c.monitor_processors(0,1u64 << 20,0)
+    budgeted(mut b,c,mut out.items.slice_mut(0,2048))
+    c.read_plugin(mut first,0,crush)
+    assert first.before == OFF_DB && first.input_spectrum[66] == OFF_DB
+    c.monitor_processors(0,0,0)
+    budgeted(mut b,c,mut out.items.slice_mut(0,2048))
+    c.read_plugin(mut second,0,hall)
+    assert second.before == OFF_DB
+}
+
+test "legacy title peaks are local to each insert and limiter" {
+    let c=Controls.new()
+    let bank=Inserts {}
+    for i in 0..INSERT_PLUGINS {
+        let v=0.1*(i+1).to_f32()
+        bank.measure(c.monitors[0],i,v,0.0,0.0,-0.5*v,0.0)
+    }
+    c.monitors[0].publish(bank,BlockLevels {limiter_in:1.5,limiter_out:0.8},1.0,512)
+    let meters=RackMeters {}
+    for i in 0..INSERT_PLUGINS {
+        c.read_plugin(mut meters,0,Slot {kind:plugin_at(i)})
+        let v=0.1*(i+1).to_f32()
+        assert meters.before==gain_to_db(v)
+        assert meters.after==gain_to_db(0.5*v)
+    }
+    c.read_plugin(mut meters,0,Slot {kind:.Limiter})
+    assert meters.before==gain_to_db(1.5) && meters.after==gain_to_db(0.8)
+}
+
+test "live leveler reports real cuts and drains its peak between UI frames" {
+    let c=Controls.new(true)
+    let s=default_state(lane_ids().view_of())
+    let level=Slot {kind:.Processor {mode:18}}
+    s.set_by_hand("a",level.kind.power(false),1.0)
+    c.apply(s,lane_ids().view_of())
+    let m=Mixer.new(one_lane(sine(65536,937.5,0.95)))
+    let out=Vec.filled<f32>(2048,0.0)
+    c.monitor_processors(0,1u64<<18,0)
+    c.play()
+    for _ in 0..48u64 { budgeted(mut m,c,mut out.items.slice_mut(0,2048)) }
+    let meters=RackMeters {}
+    c.read_plugin(mut meters,0,level)
+    assert meters.reduction_history[89]>0.05
+    c.read_plugin(mut meters,0,level)
+    assert meters.reduction_history[88]>0.05 && meters.reduction_history[89]==0.0
+}

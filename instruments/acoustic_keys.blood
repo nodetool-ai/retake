@@ -1,0 +1,87 @@
+/// Dry 48 kHz Studio path. Only admit keys with a measured response in the
+/// acoustic probe. This allow-list also protects against untested new keys.
+/// The second column lists gesture axes, without their gesture. prefix.
+namespace retake.instruments.blood_sound
+
+fn acoustic_keys(id:str) -> (str,str) {
+    match id {
+        "accordion" | "electric_bass" | "jazz_guitar" =>
+            ("","place bright pressure pitch_bend sustain"),
+        "acoustic_guitar" | "bassoon" | "clarinet" | "concert_flute"
+        | "harmonica" | "nylon_guitar" | "oboe" | "ocarina"
+        | "piccolo" | "recorder" =>
+            ("","speed place bright pressure pitch_bend"),
+        "alto_sax" | "bari_sax" | "brass_section" | "french_horn"
+        | "muted_trumpet" | "scream_sax" | "tenor_sax" | "trombone"
+        | "trumpet" | "tuba" =>
+            ("exc.tilt_db exc.growl","speed place bright pressure pitch_bend"),
+        "bagpipe" =>
+            ("bagpipe.pure bagpipe.unsteady bagpipe.air_db bagpipe.bright bagpipe.gain_db","place bright pressure pitch_bend sustain"),
+        "baritone_guitar" | "single_coil_clean" | "single_coil_quack" =>
+            ("guitar.gain guitar.tone guitar.volume guitar.pick_hard guitar.noise guitar.feedback guitar.gain_db","bright pressure pitch_bend sustain"),
+        "barrel_organ" | "pizzicato_strings" | "vibraphone" =>
+            ("","bright pressure pitch_bend sustain"),
+        "bowed_cello" | "bowed_glass" | "bowed_piano" | "bowed_vibes"
+        | "brushed_bronze" | "brushed_piano" | "chamber_strings" | "fuzz_bass"
+        | "mandolin" | "mug_bowed" | "picked_bass" =>
+            ("","speed place bright pressure pitch_bend sustain"),
+        "bridge_crunch" | "extended_drop_guitar" | "neck_humbucker" =>
+            ("guitar.gain guitar.tone guitar.volume guitar.pick_hard guitar.feedback guitar.gain_db","bright pressure pitch_bend sustain"),
+        "celesta" | "solo_violin" | "tubular_bells" | "viola" =>
+            ("","speed bright pressure pitch_bend sustain"),
+        "choir_alto" | "choir_bass" | "choir_cathedral" | "choir_satb"
+        | "choir_soprano" | "choir_tenor" =>
+            ("choir.bright choir.breath choir.vibrato choir.detune choir.width choir.attack_ms choir.release_ms choir.gain_db","speed place bright pressure pitch_bend sustain"),
+        "choir_whisper" =>
+            ("choir.vowel choir.bright choir.width choir.attack_ms choir.release_ms choir.gain_db","place bright pressure sustain"),
+        "close_grand" | "felt_upright" | "jazz_grand" | "modal_grand"
+        | "waveguide_grand" =>
+            ("piano.hammer_hardness piano.felt piano.lid piano.body piano.unison_detune piano.inharmonicity piano.string_length piano.age_wear piano.mech_noise piano.sympathetic piano.stereo_width piano.drive piano.tuning_hz","sustain soft sostenuto"),
+        "coil_guitar" | "high_gain_guitar" | "lead_guitar" =>
+            ("","speed place bright pressure pitch_bend soft"),
+        "concert_harp" | "folk_harp" | "psaltery" =>
+            ("","place bright pressure pitch_bend"),
+        "dan_tranh" =>
+            ("exc.release_ms exc.ring exc.noise_db exc.thump_db exc.tilt_db exc.loud_db exc.loose_db exc.dark_db exc.vib_cents exc.vib_hz exc.aim_cents exc.press_cents pickup.gain pickup.piezo body.direct body.width fx.0.eq.hp_hz fx.0.eq.low_db fx.0.eq.mid1_db fx.0.eq.mid2_db fx.0.eq.high_db fx.0.eq.lp_hz fx.0.eq.mix fx.1.comp.thresh_db fx.1.comp.knee_db fx.1.comp.makeup_db fx.2.limit.ceiling_db fx.2.limit.drive_db fx.2.limit.mix out.gain_db","place bright pressure pitch_bend soft"),
+        "erhu" =>
+            ("exc.attack_ms exc.release_ms exc.accent_db exc.tongue exc.breath_db exc.loud_db exc.bright_db exc.tilt_db exc.scoop_cents exc.vib_cents exc.vib_hz exc.drift exc.growl exc.bloom_db exc.breath_air exc.embouchure exc.tongue_hard exc.vocal_tract exc.brassiness exc.half_valve exc.mute_cup exc.mute_mix exc.vib_rate_mul exc.vib_depth_mul exc.vib_irreg exc.flutter exc.subtone exc.lip_bend_cents pickup.gain pickup.piezo body.direct body.width fx.0.comp.thresh_db fx.0.comp.attack_ms fx.0.comp.knee_db fx.0.comp.makeup_db fx.1.eq.hp_hz fx.1.eq.low_db fx.1.eq.mid1_db fx.1.eq.mid2_db fx.1.eq.high_db fx.1.eq.lp_hz fx.1.eq.mix out.gain_db","speed place bright pressure pitch_bend soft"),
+        "felt_grand" | "rhodes_mk1" | "wurlitzer_200" =>
+            ("","sustain soft sostenuto"),
+        "glockenspiel" | "hand_chimes" | "kalimba" | "marimba"
+        | "timpani" | "xylophone" =>
+            ("","speed bright pressure pitch_bend"),
+        "handpan" =>
+            ("exc.release_ms exc.ring exc.noise_db exc.thump_db exc.tilt_db exc.loud_db exc.loose_db exc.dark_db exc.vib_cents exc.vib_hz exc.aim_cents pickup.gain pickup.piezo body.direct body.width fx.0.eq.hp_hz fx.0.eq.low_db fx.0.eq.mid1_db fx.0.eq.mid2_db fx.0.eq.high_db fx.0.eq.lp_hz fx.0.eq.mix fx.1.comp.thresh_db fx.1.comp.attack_ms fx.1.comp.knee_db fx.1.comp.makeup_db out.gain_db","bright pressure pitch_bend soft"),
+        "harpsichord" =>
+            ("harpsichord.couple_8 harpsichord.couple_4","sustain"),
+        "hollowbody_guitar" =>
+            ("guitar.gain guitar.feedback guitar.gain_db","place bright pressure pitch_bend sustain"),
+        "koto" | "oud" =>
+            ("world.gain_db","place bright pressure pitch_bend"),
+        "mug_kit" | "mug_struck" =>
+            ("","velocity"),
+        "music_box" =>
+            ("music_box.lid music_box.box music_box.pin_click music_box.ring music_box.detune music_box.shimmer music_box.clockwork music_box.brightness music_box.gain_db","bright pressure pitch_bend"),
+        "pedal_steel" | "slide_guitar" =>
+            ("ac.gain_db","bright pressure pitch_bend"),
+        "pipe_organ" =>
+            ("","place bright pitch_bend sustain"),
+        "resonator_guitar" | "ukulele" =>
+            ("ac.body_mix ac.gain_db","speed place bright pressure pitch_bend"),
+        "sitar" =>
+            ("world.jawari world.sympathy world.brightness world.micro_cents world.gain_db","bright pressure pitch_bend sustain"),
+        "solo_singer" | "throat_singer" =>
+            ("choir.vowel choir.bright choir.breath choir.vibrato choir.attack_ms choir.release_ms choir.gain_db","speed place bright pressure pitch_bend sustain"),
+        "steel_drum" =>
+            ("exc.release_ms exc.ring exc.noise_db exc.thump_db exc.tilt_db exc.loud_db exc.loose_db exc.dark_db exc.vib_cents exc.vib_hz exc.aim_cents pickup.gain pickup.piezo body.direct body.width fx.0.eq.hp_hz fx.0.eq.low_db fx.0.eq.mid1_db fx.0.eq.mid2_db fx.0.eq.high_db fx.0.eq.lp_hz fx.0.eq.mix fx.1.comp.thresh_db fx.1.comp.ratio fx.1.comp.attack_ms fx.1.comp.release_ms fx.1.comp.knee_db fx.1.comp.makeup_db fx.1.comp.hp_hz fx.1.comp.key fx.1.comp.mix fx.2.limit.ceiling_db fx.2.limit.drive_db out.gain_db","bright pressure pitch_bend soft"),
+        "tonewheel_organ" =>
+            ("","speed bright pressure sustain"),
+        "twelve_string_guitar" =>
+            ("ac.body_mix ac.stagger ac.gain_db","speed place bright pressure pitch_bend"),
+        "upright_bass" =>
+            ("bass.gain_db bass.body_mix bass.buzz bass.sympathy bass.noise_db bass.transient bass.release_ms","speed bright pressure pitch_bend sustain"),
+        "vocal_tract" =>
+            ("tract.vowel tract.scale tract.velum tract.tenseness tract.subharmonic tract.vibrato tract.gain_db","speed place bright pressure pitch_bend sustain"),
+        _ => ("",""),
+    }
+}

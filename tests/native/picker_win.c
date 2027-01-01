@@ -1,4 +1,7 @@
 // Drive the modal dialog on its own UI thread. No system-wide key events.
+#ifndef RETAKE_ISOLATED_DESKTOP
+#error "Run tests/native.py on an isolated hosted desktop for the Windows picker test."
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include "../../app/desktop_other.c"

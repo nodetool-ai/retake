@@ -212,10 +212,10 @@ test "the limiter output never passes the ceiling in true peak" {
 }
 
 /// Renders in blocks while `change` moves controls at frame `at`.
-fn run_with(move set: LaneSet, state: MixerState, frames: u64, at: u64, change: (Controls) -> ()) -> Vec<f32> {
+fn run_with(move set: LaneSet, state: MixerState, frames: u64, at: u64, fx_mask:u64, change: (Controls) -> ()) -> Vec<f32> {
     let c = Controls.new()
     c.apply(state, lane_ids().view_of())
-    let m = Mixer.new(set)
+    let m = Mixer.prepared(set,fx_mask)
     c.play()
     m.start_at(c, 0)
     let out: Vec<f32> = Vec.filled(frames * 2, 0.0f32)
@@ -240,7 +240,9 @@ test "no control move makes a step larger than the signal itself plus a small ma
             let control = spec.control
             let to = if control == .Mute || control == .Solo { 1.0f32 } else { targets[k] }
             let state = state_with([(.Space, -12.0), (.Echo, -12.0)], true)
-            let out = run_with(one_lane(sine(48000, 200.0, 0.25)), state, 48000, 24576, { c => c.set(0, control, to) })
+            // Only a power change can wake an FX bank on this otherwise dry chain.
+            let mask = if control == .FxOn { 1u64 } else if control == .MasterFxOn { 1u64 << MAX_LANES } else { 0u64 }
+            let out = run_with(one_lane(sine(48000, 200.0, 0.25)), state, 48000, 24576, mask, { c => c.set(0, control, to) })
             // Sound at full drive or +12 dB has a steeper wave of its own; compare with that.
             let body = std.f32.max(peak(out.view_of(), 0, 36000, 48000), peak(out.view_of(), 1, 36000, 48000))
             let own = steady * std.f32.max(1.0, body / 0.25) * (if control == .Drive { 3.0 } else if control == .Tone { 1.3 } else { 1.0 })
@@ -257,13 +259,13 @@ test "no control move makes a step larger than the signal itself plus a small ma
 test "pause, play, seek, loop and A/B are free of clicks" {
     let steady = 0.25 * 6.2831853 * 200.0 / 48000.0
     let limit = steady * 2.0
-    let paused = run_with(one_lane(sine(48000, 200.0, 0.25)), state_with([], true), 24064, 12032, { c => c.pause() })
+    let paused = run_with(one_lane(sine(48000, 200.0, 0.25)), state_with([], true), 24064, 12032, 0, { c => c.pause() })
     assert max_step(paused.view_of(), 0) < limit
     assert peak(paused.view_of(), 0, 14000, 24064) == 0.0
     // Seek to a point half a wave away.
-    let sought = run_with(one_lane(sine(48000, 200.0, 0.25)), state_with([], true), 24064, 12032, { c => c.seek(120) })
+    let sought = run_with(one_lane(sine(48000, 200.0, 0.25)), state_with([], true), 24064, 12032, 0, { c => c.seek(120) })
     assert max_step(sought.view_of(), 0) < limit
-    let looped = run_with(one_lane(sine(48000, 200.0, 0.25)), state_with([], true), 24064, 0, { c => c.set_loop(1000, 5170) })
+    let looped = run_with(one_lane(sine(48000, 200.0, 0.25)), state_with([], true), 24064, 0, 0, { c => c.set_loop(1000, 5170) })
     assert max_step(looped.view_of(), 0) < limit
     assert peak(looped.view_of(), 0, 20000, 24064) > 0.2
 }
@@ -287,6 +289,8 @@ test "A/B swaps at the same position within 20 ms, without a gap" {
     assert c.position() == 24000
 }
 
+// Nine mixers with effects ready on every lane take most of a minute without optimization.
+@timeout(ms: 120000)
 test "any block size gives the same samples" {
     let settings: [(Control, f32)] = [(.Tone, 3.0), (.LowCut, 80.0), (.Drive, 40.0), (.Punch, 50.0), (.Space, -10.0), (.Echo, -8.0), (.Level, 6.0)]
     let sizes: [u64; 9] = [1, 37, 64, 128, 256, 512, 1024, MAX_BLOCK_FRAMES, 5000]
@@ -868,4 +872,71 @@ test "group bus sums member lanes, runs bus plugins, and handles bus/member mute
     for i in 0..out_kick_solo.len() {
         assert (out_kick_solo[i] - out_kick_ref[i]).abs() < 0.0001
     }
+}
+
+test "Mixer live lane overrides one lane with crossfade, keeps A/B isolated and retires cleanly" {
+    let ids: Vec<str> = ["drums", "keys"]
+    let frames: u64 = 4096
+    let drums = sine(frames, 120.0, 0.25)
+    let keys_base = sine(frames, 440.0, 0.25)
+    let keys_live = sine(frames, 880.0, 0.50)
+    let set0 = LaneSet { frames, lanes: [drums.clone(), keys_base.clone()], kicks: [], trim_db: 0.0 }
+    let set1 = LaneSet { frames, lanes: [drums.clone(), keys_base.clone()], kicks: [], trim_db: 0.0 }
+    let c = Controls.new()
+    let st = default_state(ids.view_of())
+    c.apply(st, ids.view_of())
+    c.play()
+    let m = Mixer.new(move set0)
+    let _ = m.put_set(1, move set1)
+    m.start_at(c, 0)
+
+    // Reference without override.
+    let ref_m = Mixer.new(LaneSet { frames, lanes: [drums.clone(), keys_base.clone()], kicks: [], trim_db: 0.0 })
+    ref_m.start_at(c, 0)
+    let base_out = Vec.filled<f32>(1024 * 2, 0.0f32)
+    process(mut ref_m, c, mut base_out.items.slice_mut(0, base_out.len()))
+
+    // Install live override on lane 1 (keys) for slot 0 and prove zero RT heap allocs/copies during crossfade.
+    let displaced = m.put_live_lane(1, LiveLane { slot: 0, start: 0, samples: keys_live.clone() }, true)
+    assert displaced.is_empty()
+    let live_out = Vec.filled<f32>(1024 * 2, 0.0f32)
+    budgeted(mut m, c, mut live_out.items.slice_mut(0, 512 * 2))
+    budgeted(mut m, c, mut live_out.items.slice_mut(512 * 2, 1024 * 2))
+    // After the 480-frame crossfade, output differs clearly from base (louder 880 Hz keys).
+    let diff = 0.0f32
+    for i in 600..1000u64 {
+        diff = std.f32.max(diff, (live_out[i * 2] - base_out[i * 2]).abs())
+    }
+    assert diff > 0.15
+
+    // Muting lane 1 silences the live override too (it routes through the full lane strip).
+    st.set_by_hand("keys", .Mute, 1.0)
+    st.set_by_hand("drums", .Mute, 1.0)
+    c.apply(st, ids.view_of())
+    let muted_out = Vec.filled<f32>(1024 * 2, 0.0f32)
+    process(mut m, c, mut muted_out.items.slice_mut(0, muted_out.len()))
+    assert peak(muted_out.view_of(), 0, 800, 1024) < 0.001
+    st.set_by_hand("keys", .Mute, 0.0)
+    st.set_by_hand("drums", .Mute, 0.0)
+    c.apply(st, ids.view_of())
+
+    // Seamless window expansion (crossfade = false) returns the old live buffer without restarting fade.
+    let expanded = m.put_live_lane(1, LiveLane { slot: 0, start: 0, samples: keys_live.clone() }, false)
+    assert expanded.len() == keys_live.len()
+
+    // Deferred slot clear waits while slot 0 is active or crossfading out, then retires once on slot 1.
+    assert m.clear_live_lane(1, false, .Some(0u32)).is_empty()
+    c.select_set(1u32)
+    let xfade_out = Vec.filled<f32>(1024 * 2, 0.0f32)
+    process(mut m, c, mut xfade_out.items.slice_mut(0, xfade_out.len()))
+    let retired = m.take_retired_live()
+    assert retired.len() == keys_live.len()
+
+    // Smooth revert on slot 1 fades back to base and retires `live_prev` once fade completes.
+    let _ = m.put_live_lane(1, LiveLane { slot: 1, start: 0, samples: keys_live.clone() }, true)
+    let _ = m.clear_live_lane(1, true, .None)
+    let back_out = Vec.filled<f32>(1024 * 2, 0.0f32)
+    process(mut m, c, mut back_out.items.slice_mut(0, back_out.len()))
+    let retired2 = m.take_retired_live()
+    assert retired2.len() == keys_live.len()
 }

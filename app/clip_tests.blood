@@ -365,3 +365,78 @@ test "laid_out pattern-indexed output matches naive O(N x C) scan across pattern
         assert (fast[i].len - ref_out[i].len).abs() < 0.0001
     }
 }
+
+test "cross track clip drag previews at the same bar and undo restores both lanes" {
+    let s = with_clips()
+    let x = at_time(s,9.0)
+    let w = layout_of(s).time_w
+    update(mut s,Msg.TimelineKeys { p:.Down { x,y:head_y(s,0),w },shift:false,cmd:false })
+    update(mut s,Msg.TimelineKeys { p:.Move { x,y:body_y(s,1),w },shift:false,cmd:false })
+    assert clip_lines(s,0) == "p@1+0x4"
+    assert clip_lines(s,1) == "k@1+0x4 q · kick@5+0x2 k@7+0x2"
+    assert s.select is .Some(sel) && sel.lane == .Some(1) && sel.start == 8.0
+    assert sounds_at(s,1).contains("@5.2.1")
+    assert sent(s) == 0
+    update(mut s,Msg.TimelineKeys { p:.Up { x,w },shift:false,cmd:false })
+    assert sent(s) == 1 && s.undo.len() == 1
+    update(mut s,Msg.Undo)
+    assert clip_lines(s,0) == "p@1+0x4 q@5+0x2" && clip_lines(s,1) == "k@1+0x8"
+    assert sent(s) == 2 && s.undo.is_empty()
+}
+
+test "cross track clip option drag copies diagonally and cancel leaves no edit" {
+    for cancel in [true,false] {
+        let s = with_clips()
+        let w = layout_of(s).time_w
+        let x = at_time(s,13.0)
+        update(mut s,Msg.TimelineKeys { p:.Down { x:at_time(s,9.0),y:head_y(s,0),w },shift:false,cmd:false,opt:true })
+        update(mut s,Msg.TimelineKeys { p:.Move { x,y:head_y(s,1),w },shift:false,cmd:false,opt:true })
+        assert clip_lines(s,0) == "p@1+0x4 q@5+0x2" && clip_lines(s,1) == "k@1+0x6 q · kick@7+0x2"
+        if cancel {
+            update(mut s,Msg.TimelineKeys { p:.Cancel,shift:false,cmd:false })
+            assert sent(s) == 0 && clip_lines(s,1) == "k@1+0x8"
+        } else {
+            update(mut s,Msg.TimelineKeys { p:.Up { x,w },shift:false,cmd:false,opt:true })
+            assert sent(s) == 1 && clip_lines(s,0) == "p@1+0x4 q@5+0x2"
+        }
+    }
+}
+
+test "cross track clip drag rejects buses and audio instrument mismatches" {
+    for bus in [true,false] {
+        let s = with_clips()
+        if s.cur is .Some(t) {
+            let next = t.clone()
+            next.lane_buses = [false,bus]
+            next.lane_sounds = [["bass"],["rt_audio"]]
+            if bus { next.lane_sounds = [["bass"],[]] }
+            s.cur = .Some(next)
+        }
+        let w = layout_of(s).time_w
+        let x = at_time(s,13.0)
+        update(mut s,Msg.TimelineKeys { p:.Down { x:at_time(s,9.0),y:head_y(s,0),w },shift:false,cmd:false })
+        update(mut s,Msg.TimelineKeys { p:.Move { x,y:head_y(s,0),w },shift:false,cmd:false })
+        update(mut s,Msg.TimelineKeys { p:.Move { x,y:head_y(s,1),w },shift:false,cmd:false })
+        assert s.clip_drag is .Some(d) && d.blocked && d.edit.is_none()
+        update(mut s,Msg.TimelineKeys { p:.Up { x,w },shift:false,cmd:false })
+        assert sent(s) == 0 && clip_lines(s,0) == "p@1+0x4 q@5+0x2"
+    }
+}
+
+test "cross track clip group keeps a shared pattern and offset on the new lane" {
+    let s = with_clips()
+    if s.cur is .Some(t) {
+        let next = t.clone()
+        next.clips[0] = [clip_view("p",1,2,2),clip_view("p",4,2,2)]
+        s.cur = .Some(next)
+    }
+    s.select = .Some(Select { lane:.Some(0),start:0.0,end:10.0 })
+    let w = layout_of(s).time_w
+    let x = at_time(s,1.0)
+    update(mut s,Msg.TimelineKeys { p:.Down { x,y:head_y(s,0),w },shift:false,cmd:false })
+    update(mut s,Msg.TimelineKeys { p:.Move { x,y:head_y(s,1),w },shift:false,cmd:false })
+    update(mut s,Msg.TimelineKeys { p:.Up { x,w },shift:false,cmd:false })
+    assert s.clip_pending.len() == 1 && s.clip_pending[0].edit.transfers.len() == 1
+    assert clip_lines(s,0) == "" && clip_lines(s,1) == "p · kick@1+0x2 k@3+0x1 p · kick@4+0x2 k@6+0x3"
+    assert s.select is .Some(sel) && sel.lane == .Some(1)
+}

@@ -103,9 +103,9 @@ pub struct Link {
     pub reopen: std.sync.Atomic<bool>
     /// The newest load installed in the mixer.
     pub installed: std.sync.Atomic<u64>
-    /// Click track on while MIDI recording is active.
+    /// Playback or recording click, gated by transport below.
     pub click: std.sync.Atomic<bool>
-    /// Song tempo (BPM * 100) and beats per bar for the recording metronome.
+    /// Song tempo (BPM * 100) and beats per bar for the metronome.
     pub tempo_x100: std.sync.Atomic<u64>
     pub bpb: std.sync.Atomic<u64>
     /// Incremented by the producer after reconfiguring audio output device or buffer size.
@@ -162,6 +162,7 @@ pub fn produce(o: retake.audio.Output, controls: retake.mixer.Controls, link: Li
     cc_filters: std.sync.Channel<CcFilter>,
     prep_in: std.sync.Channel<PrepUpdate>, prep_retired: std.sync.Channel<RetiredBuf>,
     prep_urgent: std.sync.Channel<u8>, replay: ReplayPipe,
+    live_lanes: std.sync.Channel<LiveLaneMsg>, inserts:retake.mixer.InsertPipe,
 ) needs { retake.audio.Device, MidiInput, std.tasks.Tasks } {
     let player = ReplayPlayer {}
     let mixer = retake.mixer.Mixer.new(retake.mixer.LaneSet.empty())
@@ -181,11 +182,29 @@ pub fn produce(o: retake.audio.Output, controls: retake.mixer.Controls, link: Li
     }
     try { o.start()? } catch { retake.audio.DeviceError { .. } => link.lost.store(true, std.sync.Ordering.Release) }
     while !link.stop.load(std.sync.Ordering.Acquire) {
+        mixer.install_inserts(inserts)
         while sets.try_recv() is .Ok(msg) {
             let SetMsg { slot, gen, set } = move msg
+            while true {
+                let stale = mixer.retire_live_for_slot(slot)
+                if stale.is_empty() { break }
+                let _ = prep_retired.try_send(RetiredBuf { samples: move stale })
+            }
             let old = mixer.put_set(slot, move set)
             let _ = retired.try_send(move old)
             link.installed.store(gen, std.sync.Ordering.Release)
+        }
+        while live_lanes.try_recv() is .Ok(msg) {
+            let displaced = match move msg {
+                .Update { lane, data, crossfade } => mixer.put_live_lane(lane, move data, crossfade),
+                .Clear { lane, smooth, only_slot } => mixer.clear_live_lane(lane, smooth, only_slot),
+            }
+            if !displaced.is_empty() { let _ = prep_retired.try_send(RetiredBuf { samples: move displaced }) }
+        }
+        while true {
+            let done_live = mixer.take_retired_live()
+            if done_live.is_empty() { break }
+            let _ = prep_retired.try_send(RetiredBuf { samples: move done_live })
         }
         let latest_cfg: Option<AudioReconfig> = .None
         while reconfig.try_recv() is .Ok(cfg) { latest_cfg = .Some(cfg) }
@@ -254,17 +273,17 @@ pub fn produce(o: retake.audio.Output, controls: retake.mixer.Controls, link: Li
         } else {
             .None
         }
-        if replay_block(mut player, replay, mut block.items.slice_mut(0,frames*2)) {
-            let _ = o.write(block.view_of()[0..frames*2])
-            continue
+        if !replay_block(mut player, replay, mut block.items.slice_mut(0,frames*2)) {
+            retake.mixer.process_with_live(mut mixer, controls, live_lane, live_buf.view_of(), mut block.items.slice_mut(0, frames * 2))
+            // Metronome click goes after master effects so track drive/EQ never colors it.
+            let click_on = controls.is_playing() && link.click.load(std.sync.Ordering.Acquire)
+            let tempo = link.tempo_x100.load(std.sync.Ordering.Acquire).to_f64() / 100.0
+            let bpb = link.bpb.load(std.sync.Ordering.Acquire)
+            synth.mix_click(mut block.items.slice_mut(0, frames * 2), click_on, pos, tempo, bpb)
         }
-        retake.mixer.process_with_live(mut mixer, controls, live_lane, live_buf.view_of(), mut block.items.slice_mut(0, frames * 2))
-
-        // Recording metronome click goes after master effects so track drive/EQ never colors it.
-        let click_on = controls.is_playing() && link.click.load(std.sync.Ordering.Acquire)
-        let tempo = link.tempo_x100.load(std.sync.Ordering.Acquire).to_f64() / 100.0
-        let bpb = link.bpb.load(std.sync.Ordering.Acquire)
-        synth.mix_click(mut block.items.slice_mut(0, frames * 2), click_on, pos, tempo, bpb)
+        // Keep audition time moving during A/B replay as well. A preview
+        // should be heard on the key press, never queued until replay ends.
+        synth.preview.mix(mut block.items.slice_mut(0, frames * 2))
         let _ = o.write(block.view_of()[0..frames * 2])
     }
     let _ = synth.drain_retired(prep_retired, 256u64)

@@ -1,0 +1,123 @@
+namespace retake.mixer
+
+fn amp_sine_rms(samples: [f32], skip: u64) -> f64 {
+    let n = samples.len() / 2
+    let acc = 0.0f64
+    let cnt = 0u64
+    for i in skip..n {
+        let l = samples[i * 2].to_f64()
+        acc += l * l
+        cnt += 1
+    }
+    if cnt == 0 { 0.0 } else { std.f64.sqrt(acc / cnt.to_f64()) }
+}
+
+test "bass amp models produce finite distinct harmonic output with no DC drift" {
+    let frames = 4096u64
+    let c = Controls.new()
+    let prev_rms = 0.0f64
+    for model in 0..4u64 {
+        c.set(0, .AmpOn, 1.0)
+        c.set(0, .AmpModel, model.to_f32())
+        c.set(0, .AmpCab, 0.0)
+        c.set(0, .AmpGain, 18.0)
+        c.set(0, .AmpMix, 100.0)
+        c.set(0, .AmpOut, 0.0)
+        let a = BassAmp {}
+        a.tune(c, true, 0)
+        let mean = 0.0f64
+        let out: Vec<f32> = Vec.with_capacity(frames * 2)
+        for i in 0..frames {
+            let x = (std.f64.sin(6.283185307179586 * 82.4 * i.to_f64() / 48000.0) * 0.35).to_f32()
+            let (l, r) = a.step(x, x)
+            assert std.f32.is_finite(l) && std.f32.is_finite(r)
+            assert l.abs() < 4.0
+            if i >= 1024 { mean += l.to_f64() }
+            out.push(l); out.push(r)
+        }
+        let rms = amp_sine_rms(out.view_of(), 1024)
+        assert rms > 0.05
+        assert (mean / (frames - 1024).to_f64()).abs() < 0.02
+        if model > 0 { assert (rms - prev_rms).abs() > 0.0001 }
+        prev_rms = rms
+    }
+}
+
+test "cabinet simulator shapes high frequency rolloff and bypass passes highs" {
+    let frames = 4096u64
+    let c = Controls.new()
+    c.set(0, .AmpOn, 1.0)
+    c.set(0, .AmpModel, 2.0) // Modern clean
+    c.set(0, .AmpGain, 0.0)
+    c.set(0, .AmpBass, 0.0)
+    c.set(0, .AmpMid, 0.0)
+    c.set(0, .AmpTreble, 0.0)
+    c.set(0, .AmpMix, 100.0)
+
+    // 1x15 vintage cab should attenuate 6 kHz strongly vs Off (bypass)
+    c.set(0, .AmpCab, 1.0)
+    let cab15 = BassAmp {}
+    cab15.tune(c, true, 0)
+    let out15: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let x = (std.f64.sin(6.283185307179586 * 6000.0 * i.to_f64() / 48000.0) * 0.2).to_f32()
+        let (l, r) = cab15.step(x, x)
+        out15.push(l); out15.push(r)
+    }
+
+    c.set(0, .AmpCab, 4.0) // Off
+    let bypass = BassAmp {}
+    bypass.tune(c, true, 0)
+    let out_off: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let x = (std.f64.sin(6.283185307179586 * 6000.0 * i.to_f64() / 48000.0) * 0.2).to_f32()
+        let (l, r) = bypass.step(x, x)
+        out_off.push(l); out_off.push(r)
+    }
+
+    let rms15 = amp_sine_rms(out15.view_of(), 1024)
+    let rms_off = amp_sine_rms(out_off.view_of(), 1024)
+    assert rms15 < rms_off * 0.30
+
+    // UI response helper matches physical rolloff behavior
+    assert amp_cab_response_db(1.0, 0.0, 0.0, 0.0, 52.0) > 1.5
+    assert amp_cab_response_db(1.0, 0.0, 0.0, 0.0, 6000.0) < -10.0
+    assert amp_cab_response_db(4.0, 0.0, 0.0, 0.0, 6000.0).abs() < 0.05
+}
+
+test "amp DI mix 0 percent passes clean dry signal" {
+    let c = Controls.new()
+    c.set(0, .AmpOn, 1.0)
+    c.set(0, .AmpGain, 24.0)
+    c.set(0, .AmpCab, 0.0)
+    c.set(0, .AmpMix, 0.0)
+    c.set(0, .AmpOut, 0.0)
+    let a = BassAmp {}
+    a.tune(c, true, 0)
+    for i in 0..512u64 {
+        let x = (std.f64.sin(6.283185307179586 * 110.0 * i.to_f64() / 48000.0) * 0.4).to_f32()
+        let (l, r) = a.step(x, -x)
+        assert (l - x).abs() < 1e-6 && (r + x).abs() < 1e-6
+    }
+}
+
+test "switching amp models and cabs mid-stream stays smooth and click-free" {
+    let c = Controls.new()
+    c.set(0, .AmpOn, 1.0)
+    c.set(0, .AmpModel, 0.0)
+    c.set(0, .AmpCab, 0.0)
+    let a = BassAmp {}
+    a.tune(c, true, 0)
+    let prev = 0.0f32
+    let max_jump = 0.0f32
+    for i in 0..4096u64 {
+        if i == 1024 { c.set(0, .AmpModel, 1.0); c.set(0, .AmpCab, 2.0); a.tune(c, false, 0) }
+        if i == 2048 { c.set(0, .AmpModel, 3.0); c.set(0, .AmpCab, 4.0); a.tune(c, false, 0) }
+        let x = (std.f64.sin(6.283185307179586 * 90.0 * i.to_f64() / 48000.0) * 0.25).to_f32()
+        let (l, _) = a.step(x, x)
+        assert std.f32.is_finite(l)
+        if i > 0 { max_jump = std.f32.max(max_jump, (l - prev).abs()) }
+        prev = l
+    }
+    assert max_jump < 0.15
+}

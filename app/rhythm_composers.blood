@@ -1,0 +1,444 @@
+/// Rhythm Composers. The instrument keys play the corresponding factory
+/// voices. The lamp above each key also follows the transport in sixteenths.
+namespace retake.app
+
+fn Instrument.brand(mut d:Instrument, x:f32, y:f32, size:f32, ink:u32) {
+    let a = size*0.9
+    for i in 0..3u64 {
+        let v = i.to_f32()*size*0.13
+        d.outline(x+v,y-size*0.36+v,a*1.25-v*2.0,size*0.72-v*2.0,ink,size*0.12,size*0.074)
+    }
+    d.box(x+a*0.43,y+size*0.03,a*0.15,size*0.40,ink)
+    d.print(x+a*1.38,y,size*4.4,"Retake",size,ink,ui.FACE_BOLD,.Left)
+}
+
+/// Each printed group represents one beat. The 808 and the later machines
+/// put their subdivisions in different orders above the same 16 keys.
+fn Instrument.grid(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, bg:u32, ink:u32) {
+    let col = w/16.0
+    let rh = h/4.0
+    let old = d.family == "TR-808"
+    if !old { d.box(x,y,w,h,ink) }
+    for i in 0..4u64 {
+        let top = y+i.to_f32()*rh
+        let a = top+rh*0.5
+        let k = if old { [1u64,2,0,3][i] } else { [2u64,1,3,0][i] }
+        let steps = [4u64,3,6,8][k]
+        let triplet = steps%3 == 0
+        let stride = if triplet { steps/3 } else { steps }
+        for j in 0..16u64 {
+            let left = x+j.to_f32()*col
+            if j%steps == 0 {
+                let width = std.num.min(16-j,steps).to_f32()*col
+                let gap = if old { 2.4f32 } else { 0.8 }
+                d.box(left+gap,top+0.6,width-2.0*gap,rh-1.2,bg,if old { 2.7 } else { 0.0 })
+                if triplet && width > col {
+                    let l = left+col*0.49+5.0
+                    let r = left+width-col*0.35
+                    d.stroke(l,top+3.5,(l+r)*0.5,top+1.9,0.7,ink,0.72)
+                    d.stroke((l+r)*0.5,top+1.9,r,top+3.5,0.7,ink,0.72)
+                }
+            }
+            if j%stride != 0 { continue }
+            let b = left+col*0.49
+            d.disc(b-1.4,a+2.3,1.85,ink)
+            d.box(b-0.4,a-4.1,1.0,6.9,ink)
+            if triplet { d.stroke(b,a-3.8,b+3.2,a-1.4,1.1,ink) }
+        }
+        if !old { d.lamp(x+7.0,a,d.scale == k,2.45) }
+        d.spot(x,top,w,rh,"Step lights · ${steps} per beat",.Scale { index:k })
+    }
+}
+
+fn Instrument.timer(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, text:str) {
+    d.box(x-2.0,y-2.0,w+4.0,h+4.0,0x151214,3.0)
+    d.box(x,y,w,h,0x3e1014,1.6)
+    d.box(x+1.0,y+1.0,w-2.0,h*0.43,0x762a31,1.0,0.42)
+    d.digits(x,y,w,h,text,0xff5038,true)
+}
+
+fn Instrument.digits(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, text:str, ink:u32, led:bool = false) {
+    let digits:[u8] = text
+    let width = std.f32.min(h*0.57,w/(digits.len().to_f32()+0.3))
+    let left = x+(w-width*digits.len().to_f32())*0.5
+    let a = width*0.31
+    let b = h*0.33
+    let t = std.f32.min(3.2,h*0.075)
+    // a, b, c, d, e, f, g starting at the top and going clockwise.
+    let masks = [63u64,6,91,79,102,109,125,7,127,111]
+    for i in 0..digits.len() {
+        let digit = digits[i]
+        if digit < '0' || digit > '9' { continue }
+        let mask = masks[digit.to_u64()-48]
+        let cx = left+width*(i.to_f32()+0.5)
+        let cy = y+h*0.5
+        let bit = 1u64
+        for j in 0..7u64 {
+            let horizontal = j%3 == 0
+            let dx = if horizontal { 0.0f32 } else if j < 3 { a } else { -a }
+            let dy = [0.0-b,-b*0.5,b*0.5,b,b*0.5,-b*0.5,0.0][j]
+            let len = if horizontal { 2.0*a-t*0.55 } else { t }
+            let high = if horizontal { t } else { b-t*0.55 }
+            let px = cx+dx-len*0.5
+            let py = cy+dy-high*0.5
+            let on = mask/bit%2 == 1
+            if on && led { d.box(px-1.6,py-1.6,len+3.2,high+3.2,0xff130b,2.4,0.22) }
+            let tint = if on || !led { ink } else { 0x752423u32 }
+            d.box(px,py,len,high,tint,t*0.5,if on { 1.0 } else if led { 0.48 } else { 0.10 })
+            bit *= 2
+        }
+    }
+}
+
+fn Instrument.transport_key(mut d:Instrument, x:f32, y:f32, w:f32, h:f32, label:str, color:u32, play:bool = true) {
+    d.cap(x,y,w,h,color,play && d.step < 16)
+    d.legend(x+w*0.5,y+h+14.0,label,9.5,120.0)
+    d.spot(x-1.0,y-2.0,w+2.0,h+4.0,label,if play { .Play } else { .Rewind })
+}
+
+fn Instrument.metal_edges(mut d:Instrument, base:u32, rail:u32, width:f32) {
+    d.box(0.0,0.0,d.width,d.height,base)
+    d.box(0.0,0.0,d.width,4.0,0xffffff,0.0,0.25)
+    d.box(0.0,d.height-8.0,d.width,8.0,0x0b0908,0.0,0.35)
+    d.box(0.0,d.height-2.0,d.width,2.0,0x090807,0.0,0.65)
+    for x in [0.0f32,d.width-width] {
+        d.box(x,0.0,width,d.height,rail,3.0)
+        d.box(x+1.0,1.0,1.5,d.height-2.0,0xffffff,0.0,0.22)
+        d.box(x+2.0,1.0,width-4.0,4.0,0xffffff,0.0,0.15)
+        d.box(x+width-4.0,0.0,4.0,d.height,0x090909,0.0,0.55)
+    }
+}
+
+fn panel_808(mut d:Instrument) {
+    d.width = 1100.0
+    d.height = 584.0
+    let orange = 0xff8a30u32
+    let paper = 0xf6e2a2u32
+    let black = 0x262524u32
+    d.ink = 0xeee7d4u32
+    d.metal_edges(black,0x151517,29.0)
+    d.shade(30.0,4.0,1036.0,379.0,0x363534,0x212122)
+    for y in [23.0f32,205.0,359.0,558.0] { for x in [45.0f32,1054.0] { d.screw(x,y) } }
+    for x in [252.0f32,569.0,768.0] { d.screw(x,21.0) }
+    d.brand(788.0,42.0,37.0,orange)
+    d.legend(88.0,20.0,"POWER",9.0)
+    d.cap(74.0,33.0,27.0,21.0,0x171719,!d.listen)
+    d.lamp(116.0,44.0,d.listen,3.2)
+    d.print(136.0,44.0,110.0,if d.listen { "ON" } else { "OFF" },9.0,d.ink,ui.FACE_SEMIBOLD,.Left)
+    d.spot(71.0,29.0,57.0,30.0,"Toggle audition",.Monitor)
+    d.outline(278.0,78.0,756.0,226.0,0xaaa79c,1.5,1.35)
+    d.outline(66.0,78.0,213.0,120.0,0xaaa79c,1.5,1.35)
+    let w = 63.0f32
+    let ids = ["","bd","sd","lt","mt","ht","rs","cp","cb","cy","oh","ch"]
+    let names = ["Accent","BassDrum","SnareDrum","L.Tom","M.Tom","H.Tom","RimShot","HandClap","CowBell","Cymbal","OpenHat","ClsdHat"]
+    let alt = ["","","","Lo.Conga","M.Conga","Hi.Conga","Claves","Maracas","","","",""]
+    let alts = ["","","","lc","mc","hc","cl","ma","","","",""]
+    let active = d.voices[d.selected].id
+    for i in 0..12u64 {
+        let x = 278.0+(i.to_f32()+0.5)*w
+        let other = !alt[i].is_empty() && active == "rt_808_${alts[i]}"
+        let id = if i == 0 || (i == 1 && active == "rt_808_bd_sub") { active.clone() }
+            else if other { active.clone() } else { "rt_808_${ids[i]}" }
+        d.pick(id)
+        d.box(x-w*0.5,78.0,1.2,226.0,0xd1c9b8,0.0,0.75)
+        d.knob(x,115.0,14.4,if i == 0 { "accent" } else { "level" },if i == 0 { "" } else { "LEVEL" },.Amber)
+        let param = match i { 1 | 2 | 9 => "tone", 3 | 4 | 5 => "tune", 10 => "decay", _ => "" }
+        if !param.is_empty() {
+            d.knob(x,180.0,14.4,param,match param { "tune" => "TUNING", "tone" => "TONE", _ => "DECAY" },.Ivory)
+        }
+        if i == 1 || i == 2 || i == 9 {
+            d.knob(x,244.0,14.4,if i == 2 { "snappy" } else { "decay" },if i == 2 { "SNAPPY" } else { "DECAY" },.Ivory)
+        }
+        if !alt[i].is_empty() {
+            let a = "rt_808_${alts[i]}"
+            d.box(x-29.0,218.0,58.0,17.0,if other { orange } else { paper },2.0)
+            d.print(x,226.5,58.0,alt[i],9.5,black)
+            d.cap(x-7.5,242.0,15.0,26.0,0x0f1010)
+            d.box(x-5.0,if other { 242.0 } else { 253.0 },10.0,14.0,0xd7d3c9,2.0)
+            d.trigger(x-29.0,217.0,58.0,21.0,a)
+            d.trigger(x-16.0,240.0,32.0,31.0,if other { "rt_808_${ids[i]}" } else { a })
+        }
+        d.box(x-29.8,281.0,59.6,19.5,if !other && i != 0 && active == id { orange } else { paper },2.0)
+        d.print(x,290.5,59.2,names[i],10.0,black,ui.FACE_SEMIBOLD)
+        if i > 0 { d.trigger(x-30.0,278.0,60.0,25.0,"rt_808_${ids[i]}") }
+    }
+    d.current = d.selected
+    // The top selector follows the same drum and variation as the keys.
+    // The printed positions trigger a hit. The center opens the entire bank.
+    d.legend(116.0,89.0,"TUNING",9.0)
+    d.knob(116.0,143.0,23.0,"tune","",.Black,11)
+    for i in 0..6u64 {
+        let a = (i.to_f32()/5.0-0.5)*4.82
+        let x = 116.0+a.sin()*38.5
+        let y = 143.0-a.cos()*40.0
+        d.outline(x-8.0,y-5.0,16.0,10.0,paper,1.3,0.8)
+        d.print(x,y,16.0,"${i*2}",8.0,paper)
+    }
+    d.lamp(116.0,183.0,d.pressed != 128,2.7)
+    d.legend(222.0,89.0,"INSTRUMENT",9.0)
+    let selected = 0u64
+    for i in 1..12u64 {
+        let alt_on = !alts[i].is_empty() && active == "rt_808_${alts[i]}"
+        let code = if alt_on { alts[i] } else { ids[i] }
+        let id = if i == 1 && active == "rt_808_bd_sub" { active.clone() } else { "rt_808_${code}" }
+        let a = ((i-1).to_f32()/10.0-0.5)*4.82
+        let x = 222.0+a.sin()*44.0
+        let y = 143.0-a.cos()*40.0
+        if id == active { selected = i-1 }
+        d.box(x-8.7,y-5.1,17.4,10.2,if id == active { orange } else { paper },1.0)
+        d.print(x,y,17.4,std.text.ascii_upper_str(code),8.0,black)
+        d.trigger(x-9.0,y-6.0,18.0,12.0,id)
+    }
+    d.rotary(222.0,143.0,22.0,selected.to_f32()/10.0,.Black,11)
+    d.spot(198.0,119.0,48.0,48.0,"Select drum",.Browser)
+    d.print(222.0,184.0,96.0,d.voices[d.selected].label,9.0,paper)
+    d.box(67.0,196.0,211.0,1.0,0xb7b2a1)
+    d.legend(117.0,222.0,"TEMPO")
+    for x in [82.0f32,102.0,122.0,142.0] { d.lamp(x,204.0,d.step/4 == ((x-82.0)/20.0).to_u64(),2.3) }
+    d.disc(122.0,292.0,56.5,0x151515)
+    d.disc(122.0,291.0,55.0,0xd7d0bc)
+    d.disc(122.0,292.0,54.0,0xb4afa0)
+    let prev = d.ink
+    d.ink = black
+    d.rotary(122.0,292.0,42.0,std.f32.clamp((d.tempo-40.0)/200.0,0.0,1.0),.Black,41)
+    d.ink = prev
+    d.print(122.0,361.0,110.0,"${d.tempo.round().to_u64()} BPM",11.0,paper)
+    d.knob(224.0,242.0,19.0,"pan","PAN",.Black,9)
+    d.knob(224.0,328.0,18.0,"decay","DECAY",.Black,9)
+    d.box(278.0,352.0,670.0,2.6,orange)
+    d.print(938.0,331.0,255.0,"TR-808",28.0,orange,ui.FACE_BOLD,.Right)
+    d.print(796.0,331.0,440.0,"Rhythm Composer",31.0,orange,ui.FACE_MEDIUM,.Right)
+    d.print(937.0,367.0,300.0,"Computer Controlled",15.0,d.ink,ui.FACE_REGULAR,.Right)
+    d.knob(993.0,344.0,19.0,"level","VOLUME",.Black,11,false)
+    d.shade(66.0,387.0,968.0,162.0,0xccc6b8,0xaaa89f)
+    d.box(258.0,387.0,686.0,162.0,0x242526)
+    d.grid(271.0,394.0,659.0,56.0,0xcac6b9,black)
+    d.ink = 0x19191bu32
+    d.legend(133.0,402.0,"BASS VARIATION",10.5,124.0)
+    let sub = active == "rt_808_bd_sub"
+    d.cap(107.0,418.0,53.0,17.0,0x474742)
+    d.box(if sub { 136.0 } else { 110.0 },419.0,20.0,13.0,0xd9d3be,1.0)
+    d.lamp(119.0,450.0,!sub)
+    d.lamp(148.0,450.0,sub)
+    d.trigger(101.0,413.0,66.0,28.0,if sub { "rt_808_bd" } else { "rt_808_bd_sub" })
+    d.trigger(102.0,441.0,31.0,20.0,"rt_808_bd")
+    d.trigger(134.0,441.0,31.0,20.0,"rt_808_bd_sub")
+    d.transport_key(96.0,478.0,76.0,37.0,"START / STOP",0xe6b656)
+    d.legend(222.0,402.0,"PRE-SCALE",9.0)
+    d.cap(213.0,418.0,17.0,34.0,0x19191a)
+    for i in 0..4u64 { d.box(232.0,422.0+i.to_f32()*8.0,5.0,1.1,black) }
+    d.box(216.0,419.0+[2.0f32,0.0,1.0,3.0][d.scale]*8.0,11.0,7.0,0xe3decd,1.0)
+    d.spot(201.0,411.0,42.0,47.0,"Step light speed",.Scale {})
+    d.legend(222.0,466.0,"STEP NO.",9.0)
+    d.lamp(222.0,487.0,d.step < 16,4.0)
+    d.ink = 0xe7dcb6u32
+    let hits = ["bd","sd","lt","mt","ht","rs","cp","cb","cy","oh","ch","lc","mc","hc","cl","ma"]
+    for i in 0..16u64 {
+        let x = 272.0+i.to_f32()*41.2
+        let tint = [0xe14c24u32,0xfa922c,0xf2cc43,0xefe7d5]
+        let id = "rt_808_${hits[i]}"
+        let on = active == id || (i == 0 && active == "rt_808_bd_sub")
+        let hit_now = d.voice_lit(id) || (i == 0 && d.voice_lit("rt_808_bd_sub"))
+        d.legend(x+17.7,463.0,"${i+1}",11.0)
+        d.cap(x,476.0,35.5,47.0,tint[i/4],hit_now,3.0)
+        d.lamp(x+17.7,486.0,d.step == i || hit_now || (d.step == 16 && on),3.7)
+        d.trigger(x-1.0,474.0,38.0,52.0,if i == 0 && sub { active } else { id })
+        d.print(x+17.7,536.0,39.0,std.text.ascii_upper_str(hits[i]),10.5,if on { orange } else { d.ink })
+    }
+    d.ink = black
+    d.legend(989.0,402.0,"SELECT",9.5)
+    d.cap(978.0,418.0,22.0,17.0,0x373733)
+    d.spot(971.0,413.0,36.0,28.0,"Select drum",.Browser)
+    d.legend(989.0,460.0,"TAP",10.5)
+    d.cap(968.0,478.0,43.0,37.0,0xe8b035)
+    d.spot(964.0,474.0,51.0,46.0,"Tap selected drum",.Audition { midi:36 })
+    d.legend(990.0,532.0,"TRIGGER",9.5)
+}
+
+/// The broad, squared stencil on the 909 has a very different silhouette
+/// from the narrow lettering on the control strips.
+priv fn model_909(mut d:Instrument, x:f32, y:f32, ink:u32) {
+    d.box(x,y,42.0,8.0,ink,1.0)
+    d.box(x+15.0,y+1.0,12.0,36.0,ink,0.8)
+    d.box(x+46.0,y,11.0,37.0,ink,0.8)
+    d.outline(x+46.0,y,48.0,24.0,ink,7.0,8.0)
+    d.box(x+46.0,y,10.0,8.0,ink)
+    d.box(x+81.0,y+19.0,12.0,18.0,ink,1.2)
+    d.box(x+99.0,y+16.0,23.0,7.5,ink,0.8)
+    for i in 0..3u64 {
+        let a = x+126.0+i.to_f32()*53.0
+        d.outline(a,y,49.0,37.0,ink,9.0,9.0)
+        if i != 1 {
+            d.box(a+4.0,y+15.0,38.0,7.5,ink,1.2)
+            d.box(a-0.8,y+22.5,11.0,3.8,0xe1dfd9)
+        }
+    }
+}
+
+/// The wide, almost square letterforms above the 909's channel strips.
+priv fn composer_909(mut d:Instrument, ink:u32) {
+    let letters:[u8] = "RHYTHM COMPOSER"
+    let y = 110.0f32
+    for i in 0..letters.len() {
+        let a = 722.0+i.to_f32()*23.0
+        let c = letters[i]
+        if c == ' ' { continue }
+        if c == 'O' || c == 'C' || c == 'P' || c == 'R' {
+            let h = if c == 'O' || c == 'C' { 14.0f32 } else { 9.0 }
+            d.outline(a,y,19.5,h,ink,3.8,2.9)
+            if c == 'C' { d.box(a+16.0,y+4.0,4.0,6.0,0xe1dfd9) }
+            if h < 14.0 { d.box(a,y,3.2,14.0,ink,0.6) }
+            if c == 'R' { d.box(a+15.0,y+7.0,3.5,7.0,ink,0.8) }
+        } else if c == 'H' || c == 'M' {
+            d.box(a,y,3.5,14.0,ink,0.5)
+            d.box(a+16.0,y,3.5,14.0,ink,0.5)
+            if c == 'H' { d.box(a,y+5.0,18.0,3.0,ink) }
+            else {
+                d.stroke(a+2.2,y+0.9,a+10.7,y+11.0,3.2,ink)
+                d.stroke(a+17.3,y+0.9,a+8.8,y+11.0,3.2,ink)
+            }
+        } else if c == 'Y' || c == 'T' {
+            if c == 'Y' {
+                d.stroke(a+1.4,y+1.0,a+10.0,y+8.0,3.2,ink)
+                d.stroke(a+18.0,y+1.0,a+9.5,y+8.0,3.2,ink)
+            } else { d.box(a,y,19.5,3.2,ink,0.6) }
+            let start = if c == 'Y' { 6.0f32 } else { 2.0 }
+            d.box(a+8.0,y+start,3.5,14.0-start,ink,0.5)
+        } else {
+            for t in [0.0f32,5.5,11.0] { d.box(a,y+t,19.5,3.0,ink,1.5) }
+            d.box(a,y,3.5,if c == 'S' { 8.0 } else { 14.0 },ink,1.5)
+            if c == 'S' { d.box(a+16.0,y+6.0,3.5,8.0,ink,1.5) }
+        }
+    }
+}
+
+/// Deep-set ivory key, sloped skirt and inset rectangular LED.
+priv fn key_909(mut d:Instrument, x:f32, lit:bool, down:bool, selected:bool) {
+    let y = if down { 463.0f32 } else { 459.0 }
+    let fill = if selected { 0xffe6bcu32 } else { 0xf1ebd8u32 }
+    d.box(x-2.0,457.5,50.5,48.0,0x302a29,1.7)
+    d.box(x-1.0,458.0,48.5,46.5,0x171617,1.4)
+    d.box(x,y,46.5,502.0-y,0x918873,2.2)
+    d.box(x,y,45.0,499.0-y,0xd1c9b9,1.5)
+    d.box(x+0.6,y+0.6,42.5,496.0-y,0xfdfaf0,1.7)
+    d.box(x+3.0,y+1.2,40.5,495.0-y,fill,2.5)
+    d.box(x+15.5,y+4.7,15.5,6.8,0x746b5f,1.0)
+    d.box(x+16.0,y+5.2,14.5,5.5,if lit { 0xfd3d19 } else { 0x372c2f },0.8)
+    if lit {
+        d.box(x+13.0,y+2.0,20.5,12.0,0xfd3d19,4.5,0.18)
+        d.box(x+17.5,y+6.0,11.5,2.0,0xffaf79,1.0)
+    }
+}
+
+fn panel_909(mut d:Instrument) {
+    d.width = 1120.0
+    d.height = 558.0
+    let ink = 0x393844u32
+    let orange = 0xe76530u32
+    let cream = 0xfff1d2u32
+    d.ink = ink
+    d.metal_edges(0xd8d6cf,0xb5b3aa,19.0)
+    d.shade(20.0,4.0,1080.0,540.0,0xe4e2dc,0xd1cfc7)
+    d.brand(58.0,42.0,29.0,orange)
+    model_909(mut d,56.0,87.0,ink)
+    composer_909(mut d,ink)
+    let names = ["TOTAL ACCENT","BASS DRUM","SNARE DRUM","LOW TOM","MID TOM","HI TOM","RIM / CLAP","HI HAT","CYMBAL"]
+    let hits = ["","bd","sd","lt","mt","ht","rs","ch","cr"]
+    let active = d.voices[d.selected].id
+    for i in 0..9u64 {
+        let x = 56.0+i.to_f32()*112.0
+        d.box(x,140.0,110.0,17.5,ink)
+        d.print(x+55.0,148.5,110.0,names[i],9.5,0xffab77)
+        d.box(x-1.0,157.5,1.1,120.0,ink)
+        if i == 0 {
+            d.current = d.selected
+            d.knob(x+55.0,249.0,16.0,"accent","",.Grey,9)
+            continue
+        }
+        let id = if i == 1 && active == "rt_909_bd_punchy" { active.clone() } else { "rt_909_${hits[i]}" }
+        d.pick(id)
+        let a = x+27.0
+        let b = x+83.0
+        if i <= 5 { d.knob(a,194.0,15.0,"tune","TUNE",.Grey,7) }
+        if i == 6 { d.knob(a,194.0,15.0,"level","RIM",.Grey,7); d.pick("rt_909_hc") }
+        if i == 8 { d.knob(a,194.0,15.0,"level","CRASH",.Grey,7); d.pick("rt_909_rd") }
+        // The shared hi-hat level follows the last selected hat. Both
+        // decay knobs stay attached to their own sounds.
+        if i == 7 && active == "rt_909_oh" { d.pick(active) }
+        d.knob(b,194.0,15.0,"level",match i { 6 => "CLAP", 8 => "RIDE", _ => "LEVEL" },.Grey,7)
+        if i == 1 || i == 2 {
+            d.knob(a,252.0,15.0,if i == 1 { "attack" } else { "tone" },if i == 1 { "ATTACK" } else { "TONE" },.Grey,7)
+            d.knob(b,252.0,15.0,if i == 1 { "decay" } else { "snappy" },if i == 1 { "DECAY" } else { "SNAPPY" },.Grey,7)
+        } else if i <= 5 { d.knob(a,252.0,15.0,"decay","DECAY",.Grey,7) }
+        else if i == 7 {
+            d.pick("rt_909_ch")
+            d.knob(a,252.0,15.0,"decay","CH DECAY",.Grey,7)
+            d.pick("rt_909_oh")
+            d.knob(b,252.0,15.0,"decay","OH DECAY",.Grey,7)
+        } else if i == 8 {
+            d.knob(b,252.0,15.0,"tune","TUNE",.Grey,7)
+            d.pick("rt_909_cr")
+            d.knob(a,252.0,15.0,"tune","TUNE",.Grey,7)
+        }
+    }
+    d.current = d.selected
+    d.box(1064.0,140.0,1.0,138.0,ink)
+    d.transport_key(58.0,304.0,46.0,35.0,"START",cream)
+    d.transport_key(117.0,304.0,46.0,35.0,"RESET",cream,false)
+    d.timer(190.0,304.0,95.0,36.0,"${d.tempo.round().to_u64()}")
+    d.legend(237.5,289.0,"MEAS / TEMPO",9.5)
+    d.rotary(345.0,318.0,28.5,std.f32.clamp((d.tempo-40.0)/200.0,0.0,1.0),.Grey,35)
+    d.legend(345.0,360.0,"TEMPO",9.0)
+    let bank = ["bd","sd","rs","hc","lt","mt","ht","bd_punchy","ch","oh","cr","rd"]
+    let shortcuts = ["BD","SD","RIM","CLAP","LO","MID","HI","PUNCH","CH","OH","CR","RD","SCALE","TAP"]
+    for i in 0..14u64 {
+        let x = 411.0+i.to_f32()*34.0+((i/4).to_f32()*9.0)
+        let current = i < 12 && active == "rt_909_${bank[i]}"
+        d.cap(x,306.0,22.0,20.0,if current { orange } else { 0xc3bfb7 },current,1.4)
+        d.print(x+11.0,293.0,34.0,shortcuts[i],8.0,ink)
+        if i < 12 { d.trigger(x-2.0,302.0,26.0,28.0,"rt_909_${bank[i]}") }
+        else { d.spot(x-2.0,302.0,26.0,28.0,shortcuts[i],if i == 12 { .Scale {} } else { .Audition { midi:36 } }) }
+    }
+    for (x,len,name) in [(411.0f32,124.0f32,"DRUMS"),(556.0,124.0,"TOMS / BASS"),(701.0,124.0,"CYMBALS"),(846.0,56.0,"EDIT")] {
+        d.box(x,338.0,len,16.0,orange)
+        d.print(x+len*0.5,346.0,len,name,9.0,ink)
+    }
+    d.cap(930.0,304.0,39.0,35.0,0xd3cbb0)
+    d.legend(949.5,291.0,"SELECT",9.5)
+    d.spot(929.0,302.0,41.0,39.0,"Select drum",.Browser)
+    d.knob(1032.0,318.0,25.0,"level","VOLUME",.Grey,25,false)
+    d.outline(54.0,378.0,1012.0,156.0,ink)
+    d.grid(152.0,378.0,914.0,58.0,ink,0xe1dfd7)
+    for i in 0..6u64 {
+        let x = 70.0+(i%2).to_f32()*40.0
+        let y = 395.0+(i/2).to_f32()*45.0
+        d.cap(x,y,23.0,19.0,0xb2b1ab,false,1.2)
+        let name = ["BACK","NEXT","SOFT","HARD","SELECT","RESET"][i]
+        d.legend(x+11.5,y+30.0,name,7.8)
+        let action:SurfaceAction = match i {
+            0 | 1 => .Step { next:i == 1 },
+            2 | 3 => .Audition { midi:36,strength:if i == 2 { 0.58 } else { 1.0 } },
+            4 => .Browser,
+            _ => .Factory,
+        }
+        d.spot(x-3.0,y-3.0,29.0,26.0,name,action)
+    }
+    let voices = ["bd","bd","sd","sd","lt","lt","mt","mt","ht","ht","rs","hc","ch","oh","cr","rd"]
+    let labels = ["BASS DRUM","SNARE DRUM","LOW TOM","MID TOM","HI TOM"]
+    let paired = ["RIM","CLAP","CLOSED","OPEN","CRASH","RIDE"]
+    for i in 0..16u64 {
+        let x = 157.0+i.to_f32()*56.9
+        let id = if i == 1 { "rt_909_bd_punchy" } else { "rt_909_${voices[i]}" }
+        let on = active == id && (i < 2 || i >= 10 || i%2 == 0)
+        let hit_now = d.voice_lit(id) && (i < 2 || i >= 10 || i%2 == 0)
+        d.legend(x+23.0,448.0,"${i+1}",11.5)
+        key_909(mut d,x,d.step == i || hit_now || (d.step == 16 && on),hit_now,on)
+        d.trigger(x-1.5,457.0,50.0,48.0,id,if i < 10 && i%2 == 0 { 0.76 } else { 1.0 })
+        if i%2 == 0 {
+            d.outline(x,513.0,103.0,16.0,ink,2.5)
+            if i < 10 { d.legend(x+51.5,521.0,labels[i/2],9.0,103.0) }
+            else { d.box(x+51.0,513.0,1.0,16.0,ink) }
+        }
+        if i >= 10 { d.legend(x+23.0,521.0,paired[i-10],9.0,48.0) }
+    }
+}

@@ -211,7 +211,7 @@ test "every meter level is accepted by the frame at many window sizes" {
         w.invalidate()
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         let g = console_geometry(s)
-        let values: [ui.LiveBox; 33] = [ui.LiveBox { fill: ui.Color.clear() }; 33]
+        let values: [ui.LiveBox; 49] = [ui.LiveBox { fill: ui.Color.clear() }; 49]
         for i in 0..200u64 {
             for k in 0..g.count + 1 {
                 values[k] = ui.LiveBox { fill: ui.Color.srgb(255, 255, 255, 1.0), rect: .Some(meter_rect(g.fader_h - 24.0, (i * 7 + k * 13).to_f32() / 1500.0)) }
@@ -220,4 +220,39 @@ test "every meter level is accepted by the frame at many window sizes" {
         }
     }
     assert refused == 0
+}
+
+test "console horizontal wheel crosses pages over controls and keeps master pinned" {
+    let s = loaded()
+    let .Some(t) = s.cur.take() else { assert false; return }
+    for i in 2..11u64 {
+        t.lane_ids.push("lane${i}")
+        t.lane_names.push("Track ${i}")
+        t.blocks.push([])
+        t.peaks.push(0.0)
+    }
+    s.cur = .Some(move t)
+    s.win_w = 860.0
+    s.win_h = 600.0
+    update(mut s,.Mixer)
+    let w = ui.Scene.open<Msg>(68,860.0,600.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    step(mut w,mut sh,s)
+    let g = console_geometry(s)
+    let x = g.width*0.5
+    let y = 480.0f32
+    for _ in 0..2u64 {
+        w.input_with(mut s,ui.Input.Wheel { x,y,dx:g.width*0.3,dy:1.0,precise:true },draw,on)
+    }
+    assert console_geometry(s).start == 1
+    step(mut w,mut sh,s)
+    w.input_with(mut s,ui.Input.Wheel { x,y,dx:4000.0,dy:0.0,precise:true },draw,on)
+    let end = console_geometry(s)
+    assert end.start+end.count == 11 && end.master_x == g.master_x
+    step(mut w,mut sh,s)
+    w.input_with(mut s,ui.Input.Wheel { x,y,dx:0.0,dy:-1.0,precise:false },draw,on)
+    assert console_geometry(s).start == end.start-1
+    update(mut s,.MixPage { page:0 })
+    assert console_geometry(s).start == 0 && s.undo.is_empty()
 }

@@ -33,6 +33,18 @@ pub fn validate_song(s: Song) -> Vec<Problem> {
         }
         if !lane_ids.insert(l.id.clone()) { report(mut out, "lanes[${i}].id", "lane \"${l.id}\" is declared twice") }
         if !l.is_bus() && l.sounds.is_empty() { report(mut out, "lanes[${i}].sounds", "a lane needs at least one sound") }
+        let patched: Set<str> = Set.new()
+        for patch in l.patches {
+            if l.is_bus() || !l.sounds.contains(patch.sound) || !patched.insert(patch.sound.clone()) {
+                report(mut out, "lanes[${i}].patches", "each sound on the track can have one patch")
+            }
+            let keys: Set<str> = Set.new()
+            for param in patch.params {
+                if param.name.is_empty() || !param.value.is_finite() || !keys.insert(param.name.clone()) {
+                    report(mut out, "lanes[${i}].patches", "use one finite value per named control")
+                }
+            }
+        }
     }
     for i in 0..s.lanes.len() {
         let l = s.lanes[i]

@@ -1,0 +1,53 @@
+namespace retake.instruments
+
+test "physical panel defaults preserve every model and each gesture affects its rendered sound" {
+    let count=0u64
+    for b in builtin_sounds() {
+        let id=b.sound
+        if !physical_panel(id) { continue }
+        count+=1
+        assert has_panel(id)
+        let t=retake.engine.Trigger { max_frames:12288,..trig(id,[220.0],0.15,211) }
+        let .Some(dry)=play_builtin(t) else { assert false; return }
+        let settings:Vec<retake.song.Setting> = []
+        let params=panel_controls(id)
+        assert params.len()>=3
+        for p in params {
+            settings.push(retake.song.Setting {name:p.name.clone(),value:p.factory})
+            let changed=retake.engine.Trigger {
+                settings:[retake.song.Setting {name:p.name.clone(),value:if p.factory==1.0 {0.25} else {1.0}}],
+                ..t.clone()
+            }
+            let .Some(wet)=play_builtin(changed) else { assert false; return }
+            assert wet.frames()==dry.frames()
+            let delta=0.0f64
+            for i in 0..wet.samples.len() {
+                let x=wet.samples[i]
+                assert x.is_finite() && x.abs()<0.7
+                delta+=(x-dry.samples[i]).abs().to_f64()
+            }
+            assert delta>0.001
+        }
+        let .Some(factory)=play_builtin(retake.engine.Trigger {settings,..t.clone()}) else { assert false; return }
+        assert_bit_identical(dry,factory)
+    }
+    assert count==20
+}
+
+test "physical gesture sweeps and mod wheel change the held note after their first point" {
+    for id in ["rt_violin","rt_tenor_sax","rt_shakuhachi","rt_vocal_tract","rt_trumpet"] {
+        let t=retake.engine.Trigger { max_frames:12288,..trig(id,[220.0],0.3,211) }
+        let .Some(dry)=play_builtin(t) else { assert false; return }
+        for axis in ["pressure","bright","expression","mod"] {
+            let wheel=axis=="mod"
+            let ctrl=retake.engine.ControlLane {
+                name:if wheel {"mod"} else {"${id}.gesture.${axis}"},
+                cc:if wheel { .Some(1) } else { .None },
+                times:[0.0,0.08,0.15],values:if wheel { [0.0,0.0,1.0] } else { [1.0,1.0,0.15] },
+            }
+            let .Some(wet)=play_builtin(retake.engine.Trigger {controls:[move ctrl],..t.clone()}) else { assert false; return }
+            for i in 0..7680u64 { assert dry.samples[i]==wet.samples[i] }
+            assert dry.samples!=wet.samples
+        }
+    }
+}

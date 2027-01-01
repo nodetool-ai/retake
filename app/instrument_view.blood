@@ -1,0 +1,326 @@
+namespace retake.app
+
+const INSTRUMENT_BAR:f32 = 46.0
+
+priv fn scaled_rect(r:ui.Rect, k:f32) -> ui.Rect { ui.Rect.new(r.x*k,r.y*k,r.w*k,r.h*k) }
+
+/// Cached at tab selection. Reuse the panel itself, leaving out the lettering,
+/// engraving and fine texture that would be smaller than a pixel.
+fn Instrument.thumbnail(d:Instrument) -> Vec<ui.PaintRect> {
+    let marks:Vec<ui.PaintRect> = []
+    let k = std.f32.min(96.0/d.width,48.0/d.height)
+    let x = 55.0-d.width*k*0.5
+    let y = 29.0-d.height*k*0.5
+    for r in d.rects {
+        if r.at.w < 3.0 || r.at.h < 3.0 || r.at.w*r.at.h < 64.0 { continue }
+        let a = scaled_rect(r.at,k)
+        let at = ui.Rect.new(x+a.x,y+a.y,a.w,a.h)
+        marks.push(ui.PaintRect { at,radius:r.radius*k,border_w:r.border_w*k,..r })
+    }
+    marks
+}
+
+priv fn instrument_markings(mut v:ui.View<Msg>, d:Instrument, k:f32) {
+    for mark in d.rects {
+        let _ = v.paint_rect(ui.PaintRect { at:scaled_rect(mark.at,k),radius:mark.radius*k,border_w:mark.border_w*k,..mark })
+    }
+    for label in d.labels {
+        let m = label.mark
+        let _ = v.paint_text(label.text,ui.PaintText {
+            at:scaled_rect(m.at,k),font:ui.Font { size_pt:m.font.size_pt*k,..m.font },..m })
+    }
+    if k == 1.0 { v.tris(d.lines.view_of()) }
+    else {
+        let lines = d.lines.clone()
+        for t in mut lines {
+            let factor = std.simd.f32x2.splat(k); t.a = t.a * factor; t.b = t.b * factor; t.c = t.c * factor
+        }
+        v.tris(lines.view_of())
+    }
+}
+
+priv fn instrument_buttons(mut v:ui.View<Msg>, d:Instrument, k:f32) {
+    for i in 0..d.keys.len() {
+        let control = d.keys[i]
+        let r = scaled_rect(control.at,k)
+        let at = ui.Insets { left:r.x,top:r.y,right:0.0,bottom:0.0 }
+        v.col_ix(i,ui.Box { w:.Fixed { pt:r.x+r.w },h:.Fixed { pt:r.y+r.h },pad:at }) { mut v =>
+            let action = control.action
+            let st = v.style(ui.Style {
+                font:ui.Font.sized(0.0,0u8),pad:ui.Insets.zero(),radius:2.5,
+                color:.Some(ui.Color.clear()),bg:.Some(ui.Color.clear()),
+                hover_bg:.Some(enamel(0xffffff,0.11)),pressed_bg:.Some(enamel(0xffb565,0.28)),
+                focus_for:v.scope_id().child("hit"),
+            })
+            v.button_box("hit",control.title,.Fill,.Fill,st,Msg.Surface { action })
+            if action is .Control { voice,index,choice,flip,.. } {
+                let horizontal = control.motion is .Horizontal { .. }
+                let distance = match control.motion {
+                    .Vertical { travel } | .Horizontal { travel } => travel*k,
+                    .Rotary => 145.0f32,
+                }
+                let mx = control.at.x + control.at.w * 0.5
+                let my = control.at.y + control.at.h * 0.5
+                v.on_input(|move e:ui.InputEvent| -> ui.Reply<Msg> {
+                    let x = if horizontal { e.rect.x+e.x } else { -e.rect.y-e.y }
+                    let ev:SliderEv = match e.kind {
+                        .Down { button,clicks } => {
+                            if button == .Right || (button == .Left && e.mods.ctrl) {
+                                return .Send(Msg.Surface { action:.ContextMenu { voice,index,x:mx,y:my } })
+                            }
+                            if button != .Left { return .Pass }
+                            if clicks >= 2 { .Release } else { .Grab { x } }
+                        },
+                        .Move => .Drag { x, fine:e.mods.shift, travel:distance },
+                        .Up { button } => if button == .Left { .Drop } else { return .Send(Msg.Nothing) },
+                        .Cancel => .Drop,
+                        .Key { key,.. } => match key {
+                            .Left | .Down => .Step { dir:-1,fine:e.mods.shift },
+                            .Right | .Up => .Step { dir:1,fine:e.mods.shift },
+                            .Enter => .Accept,
+                            _ => return .Pass,
+                        },
+                        _ => return .Pass,
+                    }
+                    .Send(Msg.Surface { action:.Control { voice,index,choice,flip,ev } })
+                })
+            } else if action is .Bend { .. } {
+                v.on_input(|move e:ui.InputEvent| -> ui.Reply<Msg> {
+                    let amount = if e.rect.w > e.rect.h { 2.0*e.x/std.f32.max(e.rect.w,1.0)-1.0 }
+                        else { 1.0-2.0*e.y/std.f32.max(e.rect.h,1.0) }
+                    let act:SurfaceAction = match e.kind {
+                        .Down { .. } => .Bend { amount,begin:true },
+                        .Move => .Bend { amount },
+                        .Cancel => .Bend { finish:true,cancel:true },
+                        .Up { .. } => .Bend { finish:true },
+                        _ => return .Pass,
+                    }
+                    .Send(Msg.Surface { action:act })
+                })
+            } else if action is .Gesture { .. } {
+                v.on_input(|move e:ui.InputEvent| -> ui.Reply<Msg> {
+                    let x = std.f64.clamp((e.x/std.f32.max(1.0,e.rect.w)).to_f64(),0.0,1.0)
+                    let y = std.f64.clamp(1.0-(e.y/std.f32.max(1.0,e.rect.h)).to_f64(),0.0,1.0)
+                    let act:SurfaceAction = match e.kind {
+                        .Down { button:.Left,clicks } => .Gesture { x,y,begin:true,reset:clicks >= 2 },
+                        .Move => .Gesture { x,y },
+                        .Cancel | .Up { .. } => .Gesture { finish:true },
+                        _ => return .Pass,
+                    }
+                    .Send(Msg.Surface { action:act })
+                })
+            } else if action is .Vowel { .. } {
+                let vx_idx = d.control("vowel_x")
+                let vy_idx = d.control("vowel_y")
+                let voice = d.selected
+                let mx = control.at.x + control.at.w * 0.5
+                let my = control.at.y + control.at.h * 0.5
+                v.on_input(|move e:ui.InputEvent| -> ui.Reply<Msg> {
+                    let x = (e.x/std.f32.max(1.0,e.rect.w)).to_f64()
+                    let y = 1.0-(e.y/std.f32.max(1.0,e.rect.h)).to_f64()
+                    let act:SurfaceAction = match e.kind {
+                        .Down { button,clicks } => {
+                            if button == .Right || (button == .Left && e.mods.ctrl) {
+                                if vx_idx is .Some(ix) {
+                                    return .Send(Msg.Surface { action:.ContextMenu { voice,index:ix,second:vy_idx,x:mx,y:my } })
+                                }
+                                return .Pass
+                            }
+                            if button != .Left { return .Pass }
+                            .Vowel { x,y,begin:true,reset:clicks >= 2 }
+                        },
+                        .Move => .Vowel { x,y },
+                        .Cancel | .Up { .. } => .Vowel { finish:true },
+                        _ => return .Pass,
+                    }
+                    .Send(Msg.Surface { action:act })
+                })
+            } else {
+                v.on_input(|move e:ui.InputEvent| -> ui.Reply<Msg> {
+                    match e.kind {
+                        .Down { .. } | .Key { key:.Enter,.. } => .Send(Msg.Surface { action }),
+                        .Up { .. } => .Send(Msg.Nothing),
+                        _ => .Pass,
+                    }
+                })
+            }
+        }
+    }
+}
+
+priv fn instrument_button(mut v:ui.View<Msg>, key:str, text:str, w:f32, action:SurfaceAction, live:bool = false) {
+    let st = v.style(ui.Style {
+        font:ui.Font.sized(12.0,ui.FACE_MEDIUM),pad:ui.Insets { left:3.0,top:6.0,right:3.0,bottom:4.0 },text_align:.Some(.Center),radius:5.0,
+        color:.Some(enamel(if live { 0x22190f } else { 0xe9e6df })),
+        bg:.Some(enamel(if live { 0xffae5c } else { 0x343538 })),
+        hover_bg:.Some(enamel(if live { 0xffc386 } else { 0x47494c })),
+        focus_for:v.scope_id().child(key),
+    })
+    v.button_box(key,text,.Fixed { pt:w },.Fixed { pt:27.0 },st,Msg.Surface { action })
+}
+
+priv fn instrument_strip(mut v:ui.View<Msg>, s:State, d:Instrument) {
+    let preset = d.voices[d.selected]
+    let dirty = d.dirty()
+    let multi = d.slots.len() > 1
+    let compact = s.panel.width < 902.0
+    v.row("bar",ui.Box { h:.Fixed { pt:INSTRUMENT_BAR },align:.Center,gap:5.0,
+        pad:ui.Insets { left:12.0,top:0.0,right:12.0,bottom:0.0 },style:fill_st(mut v,enamel(0x1d1e20)) }) { mut v =>
+        if multi { instrument_button(mut v,"slot","Sound ›",61.0,.Slot) }
+        instrument_button(mut v,"prev","‹",26.0,.Step { next:false })
+        let star = if dirty { " •" } else { "" }
+        instrument_button(mut v,"patch","${preset.label}${star}  ▾",if compact { 156.0 } else { 205.0 },.Browser)
+        instrument_button(mut v,"next","›",26.0,.Step { next:true })
+        if d.listen { instrument_button(mut v,"listen","Audition",71.0,.Audition { midi:default_key(d) }) }
+        else { instrument_button(mut v,"listen","Unmute",71.0,.Monitor) }
+        if retake.instruments.modulation_available(preset.id) {
+            instrument_button(mut v,"matrix",if d.matrix { "Panel" } else { "Matrix" },55.0,.Matrix,d.matrix)
+        }
+        let hint = if d.saving { "Rendering…" } else if !d.readout.is_empty() { d.readout.clone() }
+            else if d.replaces() { "Replace ${panel_name(d.replacement_source())}" }
+            else if dirty && multi { "Edited sounds · ${d.patch_edits().len()}" }
+            else if compact { "" } else { d.family.clone() }
+        v.text_box("hint",hint,.Fill,.Hug,v.style(ui.Style { color:.Some(enamel(0xd0cdc6)),font:ui.Font.sized(11.5,ui.FACE_MEDIUM),text_align:.Some(.Center) }))
+        if !retake.engine.factory_hit(preset.id) && !compact {
+            instrument_button(mut v,"down","−",24.0,.Octave { up:false })
+            v.text("oct","Oct ${d.octave}",text_st(mut v,11.0,enamel(0xcecdca)))
+            instrument_button(mut v,"up","+",24.0,.Octave { up:true })
+        }
+        instrument_button(mut v,"factory","Reset",52.0,.Factory)
+        if dirty {
+            instrument_button(mut v,"revert","Revert",55.0,.Revert)
+            instrument_button(mut v,"apply",if d.replaces() { "Replace" } else { "Apply" },61.0,.Apply,true)
+        } else {
+            v.text_box("saved",if preset.saved.is_empty() { "Factory" } else { "Saved" },.Fixed { pt:57.0 },.Hug,
+                v.style(ui.Style { color:.Some(enamel(0xb9b8b2)),font:ui.Font.sized(11.5,ui.FACE_MEDIUM),text_align:.Some(.Center) }))
+        }
+    }
+}
+
+priv fn patch_menu(mut v:ui.View<Msg>, d:Instrument, height:f32) {
+    let backdrop = v.style(ui.Style { overlay:true,blocks_input:true,bg:.Some(enamel(0x000000,0.36)) })
+    v.stack("outside",ui.Box { w:.Fill,h:.Fill,style:backdrop }) { mut v =>
+        v.rect("hit",ui.Box.fill())
+        v.on_click(Msg.Surface { action:.Browser })
+    }
+    let h = std.f32.min(height-20.0,d.voices.len().to_f32()*30.0+18.0)
+    v.col("offset",ui.Box { w:.Fill,h:.Fill,pad:ui.Insets { left:38.0,top:2.0,right:0.0,bottom:0.0 } }) { mut v =>
+        let menu = v.style(ui.Style { overlay:true,blocks_input:true,radius:8.0,bg:.Some(enamel(0x222326)),border:.Some(enamel(0x575955)),border_w:1.0 })
+        v.col("menu",ui.Box { w:.Fixed { pt:286.0 },h:.Fixed { pt:h },style:menu,pad:ui.Insets.all(8.0) }) { mut v =>
+            v.scroll("choices",ui.Box { w:.Fill,h:.Fill,gap:2.0 }) { mut v =>
+                for i in 0..d.voices.len() {
+                    let p = d.voices[i]
+                    let text = if p.saved != p.draft { "${p.label}   •" }
+                        else if d.slots.contains(p.id) { "${p.label}   ✓" } else { p.label.clone() }
+                    v.row_ix(i,ui.Box { w:.Fill,h:.Fixed { pt:28.0 } }) { mut v =>
+                        instrument_button(mut v,"item",text,262.0,.Select { index:i },d.selected == i)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn knob_context_menu(mut v:ui.View<Msg>, s:State, d:Instrument, menu:KnobMenu, k:f32, content_w:f32, content_h:f32) {
+    if menu.voice >= d.voices.len() || menu.index >= d.voices[menu.voice].controls.len() { return }
+    let p = d.voices[menu.voice]
+    let c = p.controls[menu.index]
+    let lane = s.panel.lane
+    let has_auto = has_param_automation(s,lane,p.id,c.name)
+    let has_second = menu.second is .Some(i2) && i2 < p.controls.len()
+    let has_second_auto = if menu.second is .Some(i2) && i2 < p.controls.len() {
+        has_param_automation(s,lane,p.id,p.controls[i2].name)
+    } else { false }
+    let rows = 2u64 + (if has_auto { 1u64 } else { 0 }) + (if has_second { 1u64 } else { 0 })
+    let mw = 216.0f32
+    let mh = 30.0 + rows.to_f32() * 30.0 + 12.0
+    let deck_x = std.f32.max(0.0,(content_w - d.width * k) * 0.5)
+    let deck_y = std.f32.max(0.0,(content_h - d.height * k) * 0.5)
+    let left = std.f32.clamp(deck_x + menu.x * k,8.0,std.f32.max(8.0,content_w - mw - 8.0))
+    let top = std.f32.clamp(deck_y + menu.y * k,8.0,std.f32.max(8.0,content_h - mh - 8.0))
+    let backdrop = v.style(ui.Style { overlay:true,blocks_input:true,bg:.Some(enamel(0x000000,0.22)) })
+    v.stack("ctx_outside",ui.Box { w:.Fill,h:.Fill,style:backdrop }) { mut v =>
+        v.rect("hit",ui.Box.fill())
+        v.on_click(Msg.Surface { action:.DismissMenu })
+    }
+    let clean_name = if c.name.ends_with("_hz") { c.name[0..c.name.len() - 3].clone() } else { c.name.clone() }
+    let heading = title(clean_name.replace("_"," "))
+    v.col("ctx_offset",ui.Box { w:.Fill,h:.Fill,pad:ui.Insets { left,top,right:0.0,bottom:0.0 } }) { mut v =>
+        let box_st = v.style(ui.Style { overlay:true,blocks_input:true,radius:8.0,bg:.Some(enamel(0x222326)),border:.Some(enamel(0x575955)),border_w:1.0 })
+        v.col("ctx_menu",ui.Box { w:.Fixed { pt:mw },h:.Fixed { pt:mh },style:box_st,pad:ui.Insets.all(8.0),gap:3.0 }) { mut v =>
+            v.text_box("title",heading,.Fill,.Fixed { pt:20.0 },v.style(ui.Style {
+                font:ui.Font.sized(11.0,ui.FACE_SEMIBOLD),color:.Some(enamel(0xb9b8b2)),pad:ui.Insets { left:6.0,top:2.0,right:4.0,bottom:2.0 },
+            }))
+            let add_label = if has_auto { "Show automation lane" } else { "Add automation lane" }
+            instrument_button(mut v,"add_auto",add_label,mw - 16.0,.AddAutomation { voice:menu.voice,index:menu.index },true)
+            if menu.second is .Some(i2) && i2 < p.controls.len() {
+                let s_label = if has_second_auto { "Show Vowel Y lane" } else { "Add Vowel Y lane" }
+                instrument_button(mut v,"add_auto_2",s_label,mw - 16.0,.AddAutomation { voice:menu.voice,index:i2 })
+            }
+            if has_auto {
+                instrument_button(mut v,"rem_auto","Remove automation",mw - 16.0,.RemoveAutomation { voice:menu.voice,index:menu.index })
+            }
+            instrument_button(mut v,"reset_ctrl","Reset to factory",mw - 16.0,.Control { voice:menu.voice,index:menu.index,ev:.Release })
+        }
+    }
+}
+
+fn draw_instrument(mut v:ui.View<Msg>, s:State, d:Instrument) {
+    if d.voices.is_empty() { return }
+    let h = std.f32.max(1.0,s.panel.height-INSTRUMENT_BAR)
+    let k = std.f32.min(s.panel.width/d.width,h/d.height)
+    v.col("instrument",ui.Box { w:.Fill,h:.Fill,style:fill_st(mut v,enamel(0x141517)) }) { mut v =>
+        instrument_strip(mut v,s,d)
+        v.stack("content",ui.Box { w:.Fill,h:.Fill }) { mut v =>
+            v.col("center",ui.Box { w:.Fill,h:.Fill,align:.Center,justify:.Center }) { mut v =>
+                v.stack("deck",ui.Box { w:.Fixed { pt:d.width*k }, h:.Fixed { pt:d.height*k } }) { mut v =>
+                    instrument_markings(mut v,d,k)
+                    instrument_buttons(mut v,d,k)
+                }
+            }
+            if d.browser { patch_menu(mut v,d,h) }
+            if d.context is .Some(menu) { knob_context_menu(mut v,s,d,menu,k,s.panel.width,h) }
+        }
+        v.key(.Escape,ui.Mods {},Msg.Surface { action:.Escape })
+        v.key(.Space,ui.Mods {},Msg.TogglePlay)
+        v.key(ch('z'),ui.Mods { cmd:true },Msg.Surface { action:.Undo })
+        v.key(ch('z'),ui.Mods { ctrl:true },Msg.Surface { action:.Undo })
+    }
+}
+
+/// Render through the same scene and window backend as the live editors.
+/// No song, trust, MIDI or audio device needed.
+fn instrument_shots(dir:str, only:str) -> u8 needs { ui.WindowHost,std.sys.Stdio } {
+    let s = new_state("")
+    let examples:Vec<str> = if only.is_empty() { panel_starters() } else { [only.clone()] }
+    for id in examples {
+        if !retake.instruments.has_panel(id) { say("Unknown instrument preset ${id}"); return 1u8 }
+        let d = Instrument.load(id,1,126.0,[])
+        if !d.unbound.is_empty() { say("Unbound control on ${id} · ${d.unbound[0]}"); return 1u8 }
+        for voice in d.voices {
+            for p in voice.controls {
+                if (p.at(p.position(p.factory))-p.factory).abs() > 0.000001 {
+                    say("Range error ${voice.id}.${p.name} ${p.factory} [${p.low}, ${p.high}]")
+                    return 1u8
+                }
+            }
+        }
+        let w = d.width
+        let h = d.height+INSTRUMENT_BAR
+        s.panel = Panel { width:w,height:h,active:true,instrument:.Some(move d) }
+        let sh = ui.Window.open(w,h,id,.Dark,.Headless {})
+        let scene = ui.Scene.new<Msg>(w,h)
+        scene.prefer(.Instant)
+        for _ in 0..3 {
+            scene.invalidate()
+            let frame = scene.step_host_with(s,mut sh,draw_plugin)
+            let _ = sh.present(mut scene,frame,false)
+        }
+        let path = "${dir}/${id}.png"
+        let ok = sh.screenshot(path)
+        say("${ok} ${path} · ${sh.core.fb.tris.len()} triangles")
+        sh.close()
+        if !ok { return 1u8 }
+    }
+    0u8
+}

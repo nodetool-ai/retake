@@ -231,3 +231,30 @@ test "trumpet takes advance across voices and rests and restart on all sound off
     p.event(144,60,0.7)
     assert p.brass_takes.state == first
 }
+
+priv fn gesture_take(patch:u64,name:str,value:f64) -> Vec<f32> {
+    let hit=strike(0,7200,57.0,0.78)
+    hit.model=patch
+    hit.trigger.sound=if patch==25 { "rt_grand_piano" } else { "rt_trumpet" }
+    if !name.is_empty() { hit.trigger.settings.push(retake.song.Setting {name:name.clone(),value}) }
+    let lane=retake.engine.Lane {audio:Vec.filled<f32>(30720,0.0),notes:[]}
+    let .Some(player)=Player.open(patch.to_i32()) else { assert false; return [] }
+    mix_player(mut player,patch,[move hit],"keys",mut lane)
+    move lane.audio
+}
+
+test "concert gestures preserve factory output and change the shared physical player" {
+    for patch in [25u64,6,7,8,24] {
+        let reference=gesture_take(patch,"",0.0)
+        let names:Vec<str> = if patch==25 { ["bright","expression","soft","sustain","sostenuto"] }
+            else { ["pressure","bright","place","expression"] }
+        for axis in names {
+            let key="gesture.${axis}"
+            let factory=if axis=="bright" || axis=="expression" || axis=="pressure" { 1.0f64 } else { 0.0f64 }
+            assert gesture_take(patch,key,factory)==reference
+            let changed=gesture_take(patch,key,1.0-factory)
+            assert changed!=reference
+            for sample in changed { assert sample.is_finite() }
+        }
+    }
+}

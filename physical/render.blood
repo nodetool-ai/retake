@@ -30,8 +30,33 @@ priv fn reset_controls(mut p: Player, dropped: u64) {
     if (dropped & (1u64 << 11)) != 0 { p.event(176,74,1.0) }
 }
 
+// Panel overrides use the same concert controls as recorded MIDI. Omitting
+// factory values preserves the original unfiltered CC74 bypass path.
+priv fn gesture_cc(name:str) -> u64 {
+    match name {
+        "gesture.pressure" => 2, "gesture.bright" => 74, "gesture.place" => 1,
+        "gesture.expression" => 11, "gesture.sustain" => 64, "gesture.sostenuto" => 66,
+        "gesture.soft" => 67, _ => 128,
+    }
+}
+
+priv fn gesture_lane(t:retake.engine.Trigger,name:str) -> u64 {
+    let n=t.sound.len()
+    if name.len()<=n+1 || !name.starts_with(t.sound) || !name[n..name.len()].starts_with(".gesture.") { return 128 }
+    gesture_cc(name[n+1..name.len()])
+}
+
 priv fn controls(mut p: Player, t: retake.engine.Trigger, seconds: f64, mut active: u64) {
     let next: u64 = 0
+    for setting in t.settings {
+        let cc=gesture_cc(setting.name)
+        if cc==128 || !setting.value.is_finite() { continue }
+        let initial=if cc==2 || cc==11 || cc==74 { 1.0f64 } else { 0.0f64 }
+        let value=std.f64.clamp(setting.value,0.0,1.0)
+        if value==initial { continue }
+        p.event(176,cc.to_i32(),value)
+        if cc_bit(cc) is .Some(bit) { next=next | (1u64<<bit) }
+    }
     for lane in t.controls {
         let v = lane.at(seconds)
         if lane.name == "pitch_bend" {
@@ -44,7 +69,7 @@ priv fn controls(mut p: Player, t: retake.engine.Trigger, seconds: f64, mut acti
             let cc = lane.cc ?? match lane.name {
                 "mod" => 1u64, "breath" => 2, "volume" => 7, "pan" => 10,
                 "expression" => 11, "sustain" => 64, "sostenuto" => 66, "soft" => 67,
-                "resonance" => 71, "cutoff" => 74, _ => 128,
+                "resonance" => 71, "cutoff" => 74, _ => gesture_lane(t,lane.name),
             }
             if cc < 128 {
                 p.event(176,cc.to_i32(),v)
@@ -118,6 +143,9 @@ pub fn mix_player(mut p: Player, patch: u64, hits: Vec<retake.engine.Hit>, id: s
                 last = key.hit
                 controls(mut p,hits[last].trigger,0.0,mut active)
                 p.event(144,key.midi.to_i32(),key.velocity)
+                // A fixed sostenuto setting captures this chord. A recorded
+                // pedal instead captures only the keys down at its rising edge.
+                if patch==25 { p.capture_fixed(hits[last].trigger,key.midi.to_i32()) }
                 owner[key.midi] = key.hit+1
             } else if owner[key.midi] == key.hit+1 {
                 p.event(128,key.midi.to_i32(),0.0)

@@ -29,7 +29,32 @@ pub fn console_layout(width: f32, height: f32, lanes: u64, page: u64, learn: boo
 }
 
 pub fn console_geometry(s: State) -> ConsoleLayout {
-    console_layout(s.win_w,layout_of(s).body_h,lane_count(s),s.mix_page,s.midi_learn)
+    let lanes = lane_count(s)
+    let g = console_layout(s.win_w,layout_of(s).body_h,lanes,s.mix_page,s.midi_learn)
+    // Keep a full bank at the right edge, including after a resize.
+    g.count = std.num.min(lanes,g.capacity)
+    g.start = std.num.min(s.mix_first ?? g.start,lanes-g.count)
+    g
+}
+
+fn scroll_console(mut s: State, delta: f32, precise: bool) {
+    if !s.console || delta == 0.0 || s.grip.is_some() || s.insert_drag.is_some() ||
+        s.insert_menu.is_some() || s.typing.is_some() { return }
+    let g = console_geometry(s)
+    if g.last == 0 { return }
+    if !precise || delta*s.mix_wheel < 0.0 { s.mix_wheel = 0.0 }
+    // Accumulate small trackpad events. A wheel notch moves one channel.
+    let stride = g.width*0.5
+    s.mix_wheel += if precise { delta } else if delta < 0.0 { -stride } else { stride }
+    let steps = (s.mix_wheel.abs()/stride).to_u64()
+    if steps == 0 { return }
+    let last = lane_count(s)-g.capacity
+    let first = if delta < 0.0 { g.start-std.num.min(g.start,steps) }
+        else { std.num.min(g.start+steps,last) }
+    if first == g.start { s.mix_wheel = 0.0; return }
+    s.mix_wheel -= steps.to_f32()*stride*if delta < 0.0 { -1.0 } else { 1.0 }
+    s.mix_first = .Some(first)
+    s.mix_page = first/g.capacity
 }
 
 pub fn ConsoleLayout.x(g: ConsoleLayout, lane: u64) -> f32 {
@@ -210,6 +235,24 @@ fn wide_key(mut v: ui.View<Msg>, key: str, label: str, p: Palette, move m: Msg) 
     v.button_box(key,label,.Fixed { pt: 72.0 },.Fixed { pt: 24.0 },st,m)
 }
 
+/// A press selects the track. A double press shows it in the timeline.
+priv fn strip_name(mut v: ui.View<Msg>, p: Palette, name: str, lane: u64, size: f32, h: f32) {
+    let font = ui.Font.sized(size,ui.FACE_SEMIBOLD)
+    if lane == MASTER {
+        v.text_box("name",name,.Fill,.Fixed { pt: h },v.style(ui.Style { font,color: .Some(p.text) }))
+        return
+    }
+    let st = v.style(ui.Style { font,color: .Some(p.text),bg: .Some(ui.Color.clear()),hover_bg: .Some(p.track),
+        radius: 3.0,pad: ui.Insets.zero(),text_align: .Some(ui.TextAlign.Left),focus_for: v.scope_id().child("name") })
+    v.button_box("name",name,.Fill,.Fixed { pt: h },st,Msg.PickStrip { lane,go: false })
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Down { button: _,clicks } => .Send(Msg.PickStrip { lane,go: clicks >= 2 }),
+            _ => .Pass,
+        }
+    })
+}
+
 fn console_strip(mut v: ui.View<Msg>, s: State, p: Palette, g: ConsoleLayout, lane: u64, live: u64) {
     let master = lane == MASTER
     let is_bus = !master && s.cur is .Some(t) && bus_lane(t, lane)
@@ -218,7 +261,9 @@ fn console_strip(mut v: ui.View<Msg>, s: State, p: Palette, g: ConsoleLayout, la
     let hue = if master { p.text } else { lane_hue(p,lane) }
     let id = lane_id(s,lane)
     let names = s.mix.chain(id)
+    let chosen = !master && strip_lane(s) == .Some(lane)
     let bg = if master { ui.Color.mix_srgb(p.panel,p.text,0.04) }
+        else if chosen { p.fill }
         else if is_bus { ui.Color.mix_srgb(p.panel,hue,0.06) }
         else { p.panel }
     v.col_ix(lane,ui.Box { w: .Fixed { pt: width },h: .Fill,style: fill_st(mut v,bg) }) { mut v =>
@@ -238,8 +283,31 @@ fn console_strip(mut v: ui.View<Msg>, s: State, p: Palette, g: ConsoleLayout, la
                 v.text("number","${lane+1}",text_st(mut v,12.0,p.muted))
             }
             let name = if master { "Master" } else { lane_name(s,lane) }
-            v.text_box("name",name,.Fill,.Hug,v.style(ui.Style { font: ui.Font.sized(14.0,ui.FACE_SEMIBOLD),color: .Some(p.text) }))
-            if !grp.is_empty() {
+            let label = if master || is_bus { "" } else { sound_caption(s,lane,displayed_sound(s,lane)) }
+            if label.is_empty() {
+                strip_name(mut v,p,name,lane,14.0,20.0)
+            } else {
+                v.col("labels",ui.Box { w: .Fill,h: .Fixed { pt: 28.0 } }) { mut v =>
+                    strip_name(mut v,p,name,lane,12.5,15.0)
+                    v.row("detail",ui.Box { w: .Fill,h: .Fixed { pt: 13.0 },gap: 2.0,align: .Center }) { mut v =>
+                        if s.cur is .Some(view) && audio_lane(view,lane) {
+                            v.text_box("instrument",label,.Fill,.Hug,text_st(mut v,10.5,p.muted))
+                        } else {
+                            let st = v.style(ui.Style { font: ui.Font.sized(10.5,ui.FACE_MEDIUM),color: .Some(p.accent),bg: .Some(ui.Color.clear()),
+                                hover_bg: .Some(p.fill),pad: ui.Insets.zero(),text_align: .Some(ui.TextAlign.Left) })
+                            if can_open_instrument(s,lane) {
+                                v.button_box("instrument","${label} ↗",.Fill,.Fill,st,Msg.OpenInstrument { lane })
+                                v.button_box("presets","▾",.Fixed { pt:17.0 },.Fill,st,Msg.VoicePicker { lane,instruments:false })
+                            } else {
+                                v.button_box("instrument","${label} ▾",.Fill,.Fill,st,Msg.VoicePicker { lane,instruments: false })
+                            }
+                        }
+                        if !grp.is_empty() { v.text("grp","→ ${grp}",text_st(mut v,9.0,p.muted)) }
+                        v.spacer("end",.Fixed { pt: 3.0 },.Hug)
+                    }
+                }
+            }
+            if label.is_empty() && !grp.is_empty() {
                 v.text("grp","→ ${grp}",text_st(mut v,9.5,p.muted))
                 v.spacer("b",.Fixed { pt: 3.0 },.Hug)
             }
@@ -278,16 +346,16 @@ pub fn console_view(mut v: ui.View<Msg>, s: State, p: Palette) {
             } else {
                 v.spacer("a",.Fixed { pt: 6.0 },.Hug)
                 v.text("label","Inserts",text_st(mut v,12.0,p.muted))
-                for i in 0..retake.mixer.INSERT_PLUGINS {
+                for i in 0..6u64 {
                     let plugin = retake.mixer.plugin_at(i)
                     insert_handle(mut v,"add${i}",plugin.label(),64.0,p,p.text,Origin { kind: plugin })
                 }
-                if s.win_w >= 1100.0 { v.text("help","Drag to insert  ·  Option-drag to copy",text_st(mut v,12.0,p.muted)) }
+                if s.win_w >= 1100.0 { v.text("help","+ for all effects  ·  Option-drag to copy",text_st(mut v,12.0,p.muted)) }
                 v.spacer("gap",.Fill,.Hug)
                 midi_learn_pill(mut v,s,p)
             }
             if g.last > 0 {
-                text_button(mut v,"prev","‹",30.0,p.text,p,Msg.MixPage { page: if g.start == 0 { 0 } else { g.start/g.capacity-1 } })
+                text_button(mut v,"prev","‹",30.0,p.text,p,Msg.MixPage { page: if g.start == 0 { 0 } else { (g.start-1)/g.capacity } })
                 v.text("range","${g.start+1}–${g.start+g.count} of ${lane_count(s)}",text_st(mut v,11.0,p.muted))
                 text_button(mut v,"next","›",30.0,p.text,p,Msg.MixPage { page: std.num.min(g.last,g.start/g.capacity+1) })
             }
@@ -302,6 +370,18 @@ pub fn console_view(mut v: ui.View<Msg>, s: State, p: Palette) {
             v.spacer("gap",.Fill,.Hug)
             console_strip(mut v,s,p,g,MASTER,g.count)
         }
+    }
+    if g.last > 0 {
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+            match e.kind {
+                .Wheel { dx, dy, precise } => {
+                    if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .Pass }
+                    let delta = if dx.abs() >= dy.abs() { dx } else if e.mods.shift || !precise { dy } else { return .Pass }
+                    .Send(Msg.MixScroll { delta, precise })
+                },
+                _ => .Pass,
+            }
+        })
     }
     insert_overlay(mut v,s,p,g)
 }

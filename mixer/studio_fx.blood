@@ -1,0 +1,343 @@
+/// A stereo processor per strip. Prepare all switchable algorithms on the
+/// control thread so selecting a program cannot allocate in the audio callback.
+namespace retake.mixer
+
+pub const FX_COUNT: u64 = 32
+
+/// Program order is part of the mixer.json format.
+pub fn fx_labels(mode: u64) -> (str,str,str) {
+    match mode {
+        0 => ("Tape Echo","TIME","FEEDBACK"),
+        1 => ("Chorus","DEPTH","WIDTH"),
+        2 => ("Steel Plate","DECAY","DAMPING"),
+        3 => ("Spring","DECAY","DRIP"),
+        4 => ("Grains","DELAY","SCATTER"),
+        5 => ("Spectral Blur","BLUR","DECAY"),
+        6 => ("Pitch","INTERVAL","DETUNE"),
+        7 => ("Phaser","SPEED","DEPTH"),
+        8 => ("Auto Pan","SPEED","DEPTH"),
+        9 => ("Bitcrusher","BITS","DOWNSAMPLE"),
+        10 => ("Formant","VOWEL","RESONANCE"),
+        11 => ("Resonator","ROOT","DECAY"),
+        12 => ("Vocoder","CARRIER","FORMANT"),
+        13 => ("Talkbox","CARRIER","BRIGHTNESS"),
+        14 => ("De-hum","50 / 60 HZ","SELECTIVITY"),
+        15 => ("De-harsh","DEPTH","SHARPNESS"),
+        16 => ("De-plosive","SENSITIVITY","CUTOFF"),
+        17 => ("De-wind","SENSITIVITY","REDUCTION"),
+        18 => ("Leveler","TARGET","SPEED"),
+        19 => ("Room","DECAY","DAMPING"),
+        20 => ("Hall","DECAY","DAMPING"),
+        21 => ("Tile Chamber","DECAY","WARMTH"),
+        22 => ("Shimmer","DECAY","OCTAVE"),
+        23 => ("Gated Verb","HOLD","RELEASE"),
+        24 => ("Reverse Bloom","RISE","RELEASE"),
+        25 => ("Binaural","AZIMUTH","ELEVATION"),
+        26 => ("Orbit","RATE","SPAN"),
+        27 => ("Flyby","RATE","SPAN"),
+        28 => ("Maida Vale","PREDELAY","DAMPING"),
+        29 => ("St Margaret’s","PREDELAY","DAMPING"),
+        30 => ("Guildhall","PREDELAY","DAMPING"),
+        31 => ("Heslington","PREDELAY","DAMPING"),
+        _ => ("Unknown","A","B"),
+    }
+}
+
+struct InsertVoice {
+    source: u64 = 0
+    values: [f32;16] = [0.0f32;16]
+    blend: Ramp = Ramp.at(0.0)
+    feed: Ramp = Ramp.at(1.0)
+    frame: u64 = 0
+}
+
+struct StudioFx {
+    voices: Vec<InsertVoice> = []
+    space: SpaceFx = SpaceFx {}
+    mode: u64 = 0
+    pending: u64 = 0
+    a: f32 = -1.0
+    b: f32 = -1.0
+    applied_a: f32 = -1.0
+    applied_b: f32 = -1.0
+    frame: u64 = 0
+    blend: Ramp = Ramp.at(0.0)
+    feed: Ramp = Ramp.at(1.0)
+    fade: Ramp = Ramp.at(1.0)
+    io: sounds.StereoBlock = sounds.StereoBlock {}
+    key: sounds.StereoBlock = sounds.StereoBlock {}
+    cut_db: f32 = 0.0
+    meter: sounds.Meter = sounds.Meter {}
+    tape_echo: sounds.TapeEcho = sounds.TapeEcho.new(sounds.TapeEchoSpec {})
+    spatial_chorus: observed.SpatialChorus = observed.SpatialChorus.new(sounds.SpatialChorusSpec {})
+    steel_plate: sounds.SteelPlate = sounds.SteelPlate.new(sounds.SteelPlateSpec {})
+    spring_tank: sounds.SpringTank = sounds.SpringTank.new(sounds.SpringTankSpec {})
+    granular_delay: sounds.GranularDelay = sounds.GranularDelay.new(sounds.GranularDelaySpec {})
+    spectral_blur: sounds.SpectralBlur = sounds.SpectralBlur.new(sounds.SpectralBlurSpec {})
+    pitch_shifter: sounds.PitchShifter = sounds.PitchShifter.new(sounds.PitchShifterSpec {})
+    phaser: sounds.Phaser = sounds.Phaser.new(sounds.PhaserSpec {})
+    auto_pan: observed.AutoPan = observed.AutoPan.new(sounds.AutoPanSpec {})
+    bitcrusher: sounds.Bitcrusher = sounds.Bitcrusher.new(sounds.BitcrusherSpec {})
+    formant_filter: sounds.FormantFilter = sounds.FormantFilter.new(sounds.FormantFilterSpec {})
+    modal_resonator: sounds.ModalResonator = sounds.ModalResonator.new(sounds.ModalResonatorSpec {})
+    live_vocoder: observed.LiveVocoder = observed.LiveVocoder.new(sounds.LiveVocoderSpec {})
+    live_talkbox: sounds.LiveTalkbox = sounds.LiveTalkbox.new(sounds.LiveTalkboxSpec {})
+    live_de_hum: sounds.LiveDeHum = sounds.LiveDeHum.new(sounds.LiveDeHumSpec {})
+    live_de_harsh: sounds.LiveDeHarsh = sounds.LiveDeHarsh.new(sounds.LiveDeHarshSpec {})
+    live_de_plosive: sounds.LiveDePlosive = sounds.LiveDePlosive.new(sounds.LiveDePlosiveSpec {})
+    live_de_wind: observed.LiveDeWind = observed.LiveDeWind.new(sounds.LiveDeWindSpec {})
+    live_leveler: observed.LiveLeveler = observed.LiveLeveler.new(sounds.LiveLevelerSpec {})
+}
+
+fn StudioFx.new() -> StudioFx {
+    let f = StudioFx {}
+    for _ in 0..FX_COUNT { f.voices.push(InsertVoice {}) }
+    let spec = sounds.StreamSpec { rate: sounds.SampleRate.studio(), seed: 163 }
+    f.space.prepare(spec)
+    f.tape_echo.prepare(spec)
+    f.spatial_chorus.prepare(spec)
+    f.steel_plate.prepare(spec)
+    f.spring_tank.prepare(spec)
+    f.granular_delay.prepare(spec)
+    f.spectral_blur.prepare(spec)
+    f.pitch_shifter.prepare(spec)
+    f.phaser.prepare(spec)
+    f.auto_pan.prepare(spec)
+    f.bitcrusher.prepare(spec)
+    f.formant_filter.prepare(spec)
+    f.modal_resonator.prepare(spec)
+    f.live_vocoder.prepare(spec)
+    f.live_talkbox.prepare(spec)
+    f.live_de_hum.prepare(spec)
+    f.live_de_harsh.prepare(spec)
+    f.live_de_plosive.prepare(spec)
+    f.live_de_wind.prepare(spec)
+    f.live_leveler.prepare(spec)
+    move f
+}
+
+fn StudioFx.apply(mut f: StudioFx, reset: bool) {
+    let a = f.a
+    let b = f.b
+    f.applied_a = a
+    f.applied_b = b
+    match f.mode {
+        0 => {
+            f.tape_echo.set_spec(sounds.TapeEchoSpec { time_ms: 40.0+520.0*a, feedback: 0.88*b, mix: 1.0 })
+            if reset { f.tape_echo.reset(163) }
+        },
+        1 => {
+            f.spatial_chorus.set_spec(sounds.SpatialChorusSpec { depth: a, width: b*1.5, mix: 1.0 })
+            if reset { f.spatial_chorus.reset(163) }
+        },
+        2 => {
+            f.steel_plate.set_spec(sounds.SteelPlateSpec { t60_low_s: 0.4+4.0*a, t60_high_s: (0.4+4.0*a)*(1.0-0.8*b), damp_hz: 9000.0-8000.0*b })
+            if reset { f.steel_plate.reset(163) }
+        },
+        3 => {
+            f.spring_tank.set_spec(sounds.SpringTankSpec { t60_s: 0.3+3.4*a, drip: b })
+            if reset { f.spring_tank.reset(163) }
+        },
+        4 => {
+            f.granular_delay.set_spec(sounds.GranularDelaySpec { delay_ms: 50.0+600.0*a, grain_ms: 55.0+95.0*b, pos_jitter_ms: 150.0*b, reverse_prob: b*b, pitch_jitter_st: 2.0*b, mix: 1.0 })
+            if reset { f.granular_delay.reset(163) }
+        },
+        5 => {
+            f.spectral_blur.set_spec(sounds.SpectralBlurSpec { blur: a, decay_s: 0.1+4.0*b, mix: 1.0 })
+            if reset { f.spectral_blur.reset(163) }
+        },
+        6 => {
+            f.pitch_shifter.set_spec(sounds.PitchShifterSpec { mode: .StereoDetune, semitones: (24.0*a-12.0).round(), detune_cents: 28.0*b, mix: 1.0 })
+            if reset { f.pitch_shifter.reset(163) }
+        },
+        7 => {
+            f.phaser.set_spec(sounds.PhaserSpec { rate_hz: 0.07+3.0*a*a, depth: b, mix: 1.0 })
+            if reset { f.phaser.reset(163) }
+        },
+        8 => {
+            f.auto_pan.set_spec(sounds.AutoPanSpec { rate_hz: 0.07+6.0*a*a, depth: b })
+            if reset { f.auto_pan.reset(163) }
+        },
+        9 => {
+            f.bitcrusher.set_spec(sounds.BitcrusherSpec { bits: 3.0+13.0*a, downsample: 1.0+20.0*b*b, mix: 1.0 })
+            if reset { f.bitcrusher.reset(163) }
+        },
+        10 => {
+            f.formant_filter.set_spec(sounds.FormantFilterSpec { vowel: 4.0*a, resonance: b, mix: 1.0 })
+            if reset { f.formant_filter.reset(163) }
+        },
+        11 => {
+            f.modal_resonator.set_spec(sounds.ModalResonatorSpec { root_hz: 55.0*std.f32.pow(8.0,a), decay_s: 0.1+2.6*b, mix: 1.0 })
+            if reset { f.modal_resonator.reset(163) }
+        },
+        12 => {
+            f.live_vocoder.set_spec(sounds.LiveVocoderSpec { carrier_hz: 55.0*std.f32.pow(8.0,a), formant_shift_st: 24.0*b-12.0 })
+            if reset { f.live_vocoder.reset(163) }
+        },
+        13 => {
+            f.live_talkbox.set_spec(sounds.LiveTalkboxSpec { carrier_hz: 55.0*std.f32.pow(8.0,a), brightness: b })
+            if reset { f.live_talkbox.reset(163) }
+        },
+        14 => {
+            f.live_de_hum.set_spec(sounds.LiveDeHumSpec { base_hz: if a < 0.5 { 50.0 } else { 60.0 }, q: 8.0+36.0*b })
+            if reset { f.live_de_hum.reset(163) }
+        },
+        15 => {
+            f.live_de_harsh.set_spec(sounds.LiveDeHarshSpec { depth: a, sharpness: b })
+            if reset { f.live_de_harsh.reset(163) }
+        },
+        16 => {
+            f.live_de_plosive.set_spec(sounds.LiveDePlosiveSpec { sensitivity: a, cutoff_hz: 70.0+160.0*b })
+            if reset { f.live_de_plosive.reset(163) }
+        },
+        17 => {
+            f.live_de_wind.set_spec(sounds.LiveDeWindSpec { sensitivity: a, reduction_db: b*30.0 })
+            if reset { f.live_de_wind.reset(163) }
+        },
+        18 => {
+            f.live_leveler.set_spec(sounds.LiveLevelerSpec { target_lufs: -30.0+20.0*a, speed: b })
+            if reset { f.live_leveler.reset(163) }
+        },
+        _ => f.space.apply(f.mode,a,b,reset),
+    }
+    if reset { f.frame = 0 }
+}
+
+fn StudioFx.tune(mut f: StudioFx, c: Controls, lane: u64, first: bool) {
+    f.pending = setting(c,lane,.FxMode,0).to_u64()
+    f.a = setting(c,lane,.FxA,0) * 0.01
+    f.b = setting(c,lane,.FxB,0) * 0.01
+    f.blend.aim(setting(c,lane,.FxMix,0)*0.01,SMOOTH_FRAMES)
+    if first {
+        f.mode = f.pending
+        f.blend.snap()
+        f.fade = Ramp.at(1.0)
+        f.apply(true)
+    } else if f.pending != f.mode {
+        f.fade.aim(0.0,SMOOTH_FRAMES)
+    } else {
+        f.fade.aim(1.0,SMOOTH_FRAMES)
+        if f.a != f.applied_a || f.b != f.applied_b { f.apply(false) }
+    }
+}
+
+/// A delay enabled mid-note would otherwise repeat a discontinuity later,
+/// after the bypass ramp has already completed.
+fn StudioFx.start_feed(mut f: StudioFx) {
+    f.feed = Ramp.at(0.0)
+    f.feed.aim(1.0,SMOOTH_FRAMES)
+}
+
+/// Keep the host sample-synchronous. The sub-block API advances one frame
+/// within a 64-frame quantum, including its denormal and meter boundaries.
+fn StudioFx.step(mut f: StudioFx, l: f32, r: f32) -> (f32,f32) {
+    let amount = f.blend.next()*f.fade.next()
+    if f.fade.cur == 0.0 && f.pending != f.mode {
+        f.mode = f.pending
+        f.apply(true)
+        f.start_feed()
+        f.fade.aim(1.0,SMOOTH_FRAMES)
+    }
+    let frame = f.frame
+    f.frame += 1
+    let gain = f.feed.next()
+    // The legacy macros share three networks across their mutually exclusive programs.
+    let mode = match f.mode { 20 => 19u64, 24 => 23u64, 27 => 26u64, _ => f.mode }
+    f.run_processor(mode,frame,gain,amount,l,r)
+}
+
+fn StudioFx.tune_insert(mut f:StudioFx,c:Controls,lane:u64,mode:u64,first:bool,wake:bool) {
+    let base = first_param(mode)
+    let end = first_param(mode+1)-1
+    let master = lane == MAX_LANES
+    let changed = first || wake
+    for at in base+1..end {
+        let x = c.get(lane,parameter(at,master))
+        let j = at-base-1
+        if x != f.voices[mode].values[j] {
+            f.voices[mode].values[j] = x
+            changed = true
+        }
+    }
+    if mode == 10 || mode == 12 || mode == 13 {
+        let source = c.get(lane,parameter(end-1,master)).to_u64()
+        f.voices[mode].source = if source <= c.lane_count.load(.Acquire).to_u64() { source } else { 0 }
+    }
+    f.voices[mode].blend.aim(c.get(lane,parameter(end,master))*0.01,SMOOTH_FRAMES)
+    if first || wake {
+        f.voices[mode].blend.snap()
+        f.voices[mode].frame = 0
+        f.voices[mode].feed = Ramp.at(if first { 1.0 } else { 0.0 })
+        f.voices[mode].feed.aim(1.0,SMOOTH_FRAMES)
+    }
+    if changed {
+        let values = f.voices[mode].values
+        f.configure_processor(mode,values,first || wake)
+    }
+}
+
+fn StudioFx.step_insert(mut f:StudioFx,mode:u64,l:f32,r:f32,keys:[f32],i:u64) -> (f32,f32) {
+    let frame = f.voices[mode].frame
+    if mode == 10 || mode == 12 || mode == 13 {
+        let source = f.voices[mode].source
+        let k = (source*MAX_BLOCK_FRAMES+i)*2
+        f.key.l[frame%64] = if source == 0 { l } else { keys[k] }
+        f.key.r[frame%64] = if source == 0 { r } else { keys[k+1] }
+    }
+    f.voices[mode].frame += 1
+    let gain = f.voices[mode].feed.next()
+    let amount = f.voices[mode].blend.next()
+    // The scratch meter is shared across inserts. Isolate its current 16-frame
+    // bin before this sample, then snapshot it before another insert runs.
+    if mode >= 15 && mode <= 18 {
+        let bin = (frame%64)/16
+        f.meter.gr_db[bin] = 0.0
+        let result = f.run_processor(mode,frame,gain,amount,l,r)
+        f.cut_db = if amount > 0.0 { f.meter.gr_db[bin] } else { 0.0 }
+        return result
+    }
+    f.run_processor(mode,frame,gain,amount,l,r)
+}
+
+fn StudioFx.run_processor(mut f:StudioFx,mode:u64,frame:u64,gain:f32,amount:f32,l:f32,r:f32) -> (f32,f32) {
+    let i = frame % 64
+    let ctx = sounds.ProcessContext { frame: frame-i, lo: i, hi: i+1 }
+    if i == 0 { f.meter.clear() }
+    f.io.l[i] = l*gain
+    f.io.r[i] = r*gain
+    match mode {
+        0 => f.tape_echo.process(ctx,f.key,mut f.io,mut f.meter),
+        1 => f.spatial_chorus.process(ctx,f.key,mut f.io,mut f.meter),
+        2 => {
+            let (x,y) = f.steel_plate.step_stereo(l*gain,r*gain)
+            f.io.l[i] = x
+            f.io.r[i] = y
+        },
+        3 => {
+            let (x,y) = f.spring_tank.step_stereo(l*gain,r*gain)
+            f.io.l[i] = x
+            f.io.r[i] = y
+        },
+        4 => f.granular_delay.process(ctx,f.key,mut f.io,mut f.meter),
+        5 => f.spectral_blur.process(ctx,f.key,mut f.io,mut f.meter),
+        6 => f.pitch_shifter.process(ctx,f.key,mut f.io,mut f.meter),
+        7 => f.phaser.process(ctx,f.key,mut f.io,mut f.meter),
+        8 => f.auto_pan.process(ctx,f.key,mut f.io,mut f.meter),
+        9 => f.bitcrusher.process(ctx,f.key,mut f.io,mut f.meter),
+        10 => f.formant_filter.process(ctx,f.key,mut f.io,mut f.meter),
+        11 => f.modal_resonator.process(ctx,f.key,mut f.io,mut f.meter),
+        12 => f.live_vocoder.process(ctx,f.key,mut f.io,mut f.meter),
+        13 => f.live_talkbox.process(ctx,f.key,mut f.io,mut f.meter),
+        14 => f.live_de_hum.process(ctx,f.key,mut f.io,mut f.meter),
+        15 => f.live_de_harsh.process(ctx,f.key,mut f.io,mut f.meter),
+        16 => f.live_de_plosive.process(ctx,f.key,mut f.io,mut f.meter),
+        17 => f.live_de_wind.process(ctx,f.key,mut f.io,mut f.meter),
+        18 => f.live_leveler.process(ctx,f.key,mut f.io,mut f.meter),
+        _ => f.space.process(mode,ctx,f.key,mut f.io,mut f.meter),
+    }
+    if amount == 0.0 { return (l,r) }
+    let x = f.io.l[i]
+    let y = f.io.r[i]
+    if !x.is_finite() || !y.is_finite() { return (l,r) }
+    (l + (x-l)*amount, r + (y-r)*amount)
+}

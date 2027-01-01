@@ -1,0 +1,74 @@
+/// A control is described once, next to its patch field. The editor reads these
+/// ranges and defaults. The render path applies the same bounds to song data.
+namespace retake.instruments
+
+pub struct Parameter {
+    pub name: str
+    pub factory: f64
+    pub low: f64 = 0.0
+    pub high: f64 = 1.0
+    pub step: f64 = 0.0
+    pub logarithmic: bool = false
+}
+
+pub fn Parameter.limit(p: Parameter, n: f64) -> f64 {
+    if !n.is_finite() { return p.factory }
+    let val = std.f64.clamp(n,p.low,p.high)
+    if p.step > 0.0 { p.low + ((val-p.low)/p.step).round()*p.step } else { val }
+}
+
+pub fn Parameter.position(p: Parameter, n: f64) -> f64 {
+    let val = std.f64.clamp(n,p.low,p.high)
+    if p.logarithmic { std.f64.log2(val/p.low) / std.f64.log2(p.high/p.low) }
+    else { (val-p.low)/(p.high-p.low) }
+}
+
+pub fn Parameter.at(p: Parameter, pos: f64) -> f64 {
+    let t = std.f64.clamp(pos,0.0,1.0)
+    if p.logarithmic { p.limit(p.low * (t * std.f64.log2(p.high/p.low) * 0.6931471805599453).exp()) }
+    else { p.limit(p.low+(p.high-p.low)*t) }
+}
+
+struct Binding {
+    inspect: bool = false
+    params: Vec<Parameter> = []
+    settings: Vec<retake.song.Setting> = []
+}
+
+fn Binding.value(mut b: Binding, key: str, initial: f64, lo: f64 = 0.0, hi: f64 = 1.0, log: bool = false, step: f64 = 0.0) -> f64 {
+    if b.inspect {
+        b.params.push(Parameter { name:key.clone(),factory:initial,low:lo,high:hi,logarithmic:log,step })
+    } else {
+        for setting in b.settings {
+            if setting.name == key {
+                let param = Parameter { name:"",factory:initial,low:lo,high:hi,logarithmic:log,step }
+                return param.limit(setting.value)
+            }
+        }
+    }
+    initial
+}
+
+fn Binding.switch_value(mut b: Binding, key: str, initial: bool) -> bool {
+    b.value(key, if initial { 1.0 } else { 0.0 },0.0,1.0,false,1.0) > 0.5
+}
+
+fn Binding.choice(mut b: Binding, key: str, initial: i64, high: i64, low: i64 = 0, step: i64 = 1) -> i64 {
+    b.value(key,initial.to_f64(),low.to_f64(),high.to_f64(),false,step.to_f64()).to_i64()
+}
+
+/// Empty for external sample libraries, song-local instruments.
+pub fn has_panel(sound:str) -> bool {
+    if sound.starts_with("rt_bs_") { return blood_sound.has_panel(sound) }
+    physical_panel(sound) || (sound.starts_with("rt_") && program(sound).is_some())
+}
+
+pub fn panel_controls(sound: str) -> Vec<Parameter> {
+    if sound.starts_with("rt_bs_") { return blood_sound.panel_controls(sound) }
+    if physical_panel(sound) { return physical_controls(sound) }
+    let .Some(pr) = program(sound) else { return [] }
+    let b = Binding { inspect:true }
+    let _ = pr.bind(mut b)
+    if modulation_available(sound) { modulation_controls(mut b.params) }
+    b.params
+}

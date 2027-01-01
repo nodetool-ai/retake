@@ -111,6 +111,11 @@ priv fn Valve.step(mut s: Valve, mouth: f64, bias: f64, area: f64,
 }
 
 pub fn brass(t: retake.engine.Trigger, kind: Horn, p: Air) -> retake.engine.Sound {
+    let pressure=retake.instruments.PhysicalAxis.new(t,"gesture.pressure",1.0,2)
+    let place=retake.instruments.PhysicalAxis.new(t,"gesture.place",0.0,1)
+    let bright=retake.instruments.PhysicalAxis.new(t,"gesture.bright",1.0)
+    let tuned_air=p
+    tuned_air.cutoff*=0.25+0.75*bright.at(t,0.0)
     let out = retake.engine.Sound.new_capped(t.gate + 0.32, t.max_frames)
     let table = tube_modes(kind)
     let open_hz = match kind { .Trumpet => 116.54, .Tuba => 29.135, .Trombone => 58.27, .FrenchHorn => 43.65 }
@@ -130,7 +135,7 @@ pub fn brass(t: retake.engine.Trigger, kind: Horn, p: Air) -> retake.engine.Soun
         let bell = retake.instruments.Biquad {}
         bell.set_bandpass(p.formant, 1.65)
         let dc = retake.instruments.DcBlocker.new(25.0)
-        let tone = retake.instruments.OnePole.new(p.cutoff)
+        let tone = retake.instruments.OnePole.new(tuned_air.cutoff)
         let rng = retake.engine.Rng.new(retake.instruments.mix_seed(t.seed, rank+1))
         let spit = Contact.new(target, p.formant*1.6, 0.065)
         let direct: f64 = 0.0
@@ -141,16 +146,18 @@ pub fn brass(t: retake.engine.Trigger, kind: Horn, p: Air) -> retake.engine.Soun
         let old_spacing = from / old_slot
         for i in 0..out.frames() {
             let time = i.to_f64()/RATE
-            let hz = pitch(t, target, time, p.rate, p.cents, p.glide)
+            if i%16==0 && bright.index.is_some() { tone.set(p.cutoff*(0.25+0.75*bright.at(t,time))) }
+            let bend=retake.instruments.physical_bend(t,time,place,p.rate)
+            let hz = pitch_at(target,t.from_hz,bend,time,p.rate,p.cents,p.glide)
             let tongue = 1.0 - (-time/0.003).exp()
-            let breath = (1.0 - 0.26*(-time/p.attack).exp()) * release(time, t.gate, 0.18)
+            let breath = (1.0 - 0.26*(-time/p.attack).exp()) * release(time, t.gate, 0.18)*(0.65+0.35*pressure.at(t,time))
             if i % 8 == 0 {
                 let spacing = target/slot.to_f64()
                 let tube = if kind is .Trombone {
-                    pitch(t, target, time, 0.0, 0.0, p.glide)/slot.to_f64()
+                    pitch_at(target,t.from_hz,bend,time,0.0,0.0,p.glide)/slot.to_f64()
                 } else {
                     let motion = (-time/0.006).exp()
-                    (spacing + (old_spacing-spacing)*motion) * std.f64.exp2(t.pitch_bend(time)/6.0)
+                    (spacing + (old_spacing-spacing)*motion) * std.f64.exp2(bend/6.0)
                 }
                 // End correction for the lowest slots under lip loading.
                 let correction = std.f64.clamp(1.0 - 0.35/target + 0.002, 0.973, 1.0)

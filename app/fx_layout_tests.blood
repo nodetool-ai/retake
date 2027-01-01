@@ -1,0 +1,76 @@
+namespace retake.app
+
+test "effect layout reaches every processor setting across conditional rows" {
+    let s = loaded()
+    for mode in 0..retake.mixer.FX_COUNT {
+        let kind = retake.mixer.plugin_at(10+mode)
+        s.panel = Panel { active:true,lane:0,slot:retake.mixer.Slot { kind } }
+        let all:Set<u64> = Set.new()
+        for alternate in [false,true] {
+            if alternate {
+                if mode == 10 {
+                    s.mix.set_by_hand("bass",fx_param(mode,"tempo_sync"),1.0)
+                    s.mix.set_by_hand("bass",fx_param(mode,"key"),1.0)
+                }
+                if mode == 12 || mode == 13 {
+                    s.mix.set_by_hand("bass",fx_param(mode,"carrier"),if mode == 12 { 6.0 } else { 4.0 })
+                }
+            }
+            let a = fx_layout(s,mode)
+            assert a.picture == fx_picture_kind(mode)
+            assert !a.main.is_empty()
+            let once:Set<u64> = Set.new()
+            let rows = a.more.clone()
+            rows.push(a.main.clone())
+            rows.push(a.keys.clone())
+            for row in rows {
+                assert row.len() <= 4
+                for c in row {
+                    assert retake.mixer.plugin_of(c) == .Some(kind)
+                    assert c != kind.power(false)
+                    assert once.insert(c.index()) || (mode == 14 && c == fx_param(14,"base_hz"))
+                    let _ = all.insert(c.index())
+                    assert !c.spec().title.is_empty()
+                    for i in 0..fx_choices(c).len() {
+                        let v = fx_choice_value(c,i)
+                        assert v == c.spec().clamp(v)
+                        assert fx_parse(c,std.text.ascii_lower_str(c.spec().format(v))) == .Some(v)
+                    }
+                }
+            }
+        }
+        assert all.len()+1 == kind.size()
+    }
+}
+
+test "effect layout keeps mask and frequency bounds local to the strip" {
+    let s = loaded()
+    let heads = fx_param(0,"head_mask")
+    s.mix.set_by_hand("bass",heads,4.0)
+    assert fx_limit_at(s,0,heads,0.0,0) == 4.0
+    assert fx_limit_at(s,0,heads,3.0,0) == 3.0
+    let low = fx_param(15,"lo_hz")
+    let high = fx_param(15,"hi_hz")
+    s.mix.set_by_hand("bass",high,5000.0)
+    assert fx_limit_at(s,0,low,9000.0,0) == 5000.0
+    assert fx_parse(high,"8 khz") == .Some(8000.0)
+    assert fx_parse(fx_param(0,"mix"),"25%") == .Some(25.0)
+    assert fx_parse(fx_param(10,"vowel"),"e → i 50%") == .Some(1.5)
+}
+
+test "effect layout accepts displayed factory values and endpoints" {
+    for mode in 0..retake.mixer.FX_COUNT {
+        let kind = retake.mixer.plugin_at(10+mode)
+        let .Parameter { at,.. } = kind.power(false) else { assert false; return }
+        for i in at..at+kind.size() {
+            let c = retake.mixer.Control.Parameter { at:i,master:true }
+            let spec = c.spec()
+            for value in [spec.min,spec.default,spec.max] {
+                let text = spec.format(value)
+                let parsed = parse_value(c,text)
+                assert parsed.is_some()
+                assert spec.format(parsed ?? spec.default) == text
+            }
+        }
+    }
+}

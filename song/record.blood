@@ -65,7 +65,7 @@ priv fn pattern_text(p: Pattern) -> str {
     "${out}\n    }"
 }
 
-priv fn add_pattern_text(text: str, p: Pattern) -> str fails { SongError } {
+fn add_pattern_text(text: str, p: Pattern) -> str fails { SongError } {
     let b: [u8] = text
     let .Some(open) = member(text, skip_blank(b, 0), "patterns") else { fail problem("song.json", "patterns", "there is no patterns array") }
     let close = value_end(b, open)
@@ -78,7 +78,7 @@ priv fn add_pattern_text(text: str, p: Pattern) -> str fails { SongError } {
     splice(text, (open, close), "[${lead}${std.text.join(lines, between)}${tail}]")
 }
 
-priv fn remove_pattern_text(text: str, name: str) -> str fails { SongError } {
+fn remove_pattern_text(text: str, name: str) -> str fails { SongError } {
     let song = decode_json<Song>("song.json", text)?
     let .Some(idx) = song.pattern_index(name) else { return text.clone() }
     // Keep the pattern if any remaining placement still references it.

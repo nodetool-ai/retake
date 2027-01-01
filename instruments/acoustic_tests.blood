@@ -1,0 +1,138 @@
+namespace retake.instruments.blood_sound
+
+priv fn acoustic_trigger(sound:str) -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound:sound.clone(),gate:0.24,hz:[retake.song.pitch_hz(probe_midi_of(sound).to_f64())],
+        gain:0.77,seed:42,beat:0.5,max_frames:19680,from_hz:0.0,vowel:"",
+    }
+}
+
+priv fn acoustic_lane(t:retake.engine.Trigger) -> Vec<f32> {
+    let hit = retake.engine.Hit {
+        model:WHOLE_LANE_MODEL,trigger:t.clone(),mono:false,
+        event:retake.song.Event {
+            id:"a/1",lane:"a",sound:t.sound.clone(),at:"1.1.1",beat:retake.song.Beats { beats:0.0 },
+            start_frame:0,end_frame:11520,pitch:.None,level:retake.song.Db { db:0.0 },
+            source:"song.json:1",instrument_source:.None,
+        },
+    }
+    let lane = retake.engine.Lane { audio:Vec.filled<f32>(t.max_frames*2,0.0),notes:[] }
+    assert mix_lane(t.sound,[hit],"a",mut lane,120.0)
+    lane.audio.clone()
+}
+
+priv fn verify_acoustic(sound:str) -> str {
+    let .Some(id) = catalog_id(sound) else { return "missing sound" }
+    let params = acoustic_controls(sound)
+    assert !params.is_empty() && params.len() == panel_labels(sound).len()
+    let names:Set<str> = Set.new()
+    let silent = ""
+    let t = acoustic_trigger(sound)
+    let base = play_catalog(id,t)
+    let section = section_info(id).is_some()
+    let lane:Vec<f32> = if section { [] } else { acoustic_lane(t) }
+    for p in params {
+        assert names.insert(p.name.clone())
+        assert retake.song.is_param_controller("${sound}.${p.name}")
+        let value = p.at(if p.position(p.factory) > 0.5 { 0.08 } else { 0.92 })
+        if p.name.starts_with("gesture.") { value = if p.name == "gesture.velocity" || p.factory == 1.0 { 0.2 } else { 1.0 } }
+        if p.name == "players" { value = p.factory+1.0 }
+        t.settings = [retake.song.Setting { name:p.name.clone(),value }]
+        let changed = play_catalog(id,t)
+        if !audible_difference(base.samples.view_of(),changed.samples.view_of()) {
+            silent.push(" ${sound}.${p.name}:preview")
+        }
+        if !section && !audible_difference(lane.view_of(),acoustic_lane(t).view_of()) {
+            silent.push(" ${sound}.${p.name}:lane")
+        }
+        t.settings = []
+        t.controls = [retake.engine.ControlLane {
+            name:"${sound}.${p.name}",cc:.None,times:[0.0],values:[p.position(value)],
+        }]
+        if !audible_difference(base.samples.view_of(),play_catalog(id,t).samples.view_of()) {
+            silent.push(" ${sound}.${p.name}:automation")
+        }
+        t.controls = []
+    }
+    silent
+}
+
+test "acoustic controls change the dry preview and lane for bow breath piano and section" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ids:Vec<str> = ["rt_bs_solo_violin","rt_bs_french_horn","rt_bs_close_grand","rt_bs_section_strings"]
+        let failures = std.tasks.par_map(ids,{ sound => verify_acoustic(sound) })
+        for line in failures {
+            if !line.is_empty() { std.sys.Stdio.eprintln(line); assert false }
+        }
+    }
+}
+
+test "acoustic exhaustive response sweep" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("RETAKE_ACOUSTIC_SWEEP") != .Some("1") { return }
+        let ids:Vec<str> = []
+        for item in catalog_items() {
+            if item.family != "Studio Synths" { ids.push(item.sound.clone()) }
+        }
+        let failures = std.tasks.par_map(ids,{ sound => verify_acoustic(sound) })
+        let success = true
+        for line in failures {
+            if !line.is_empty() { std.sys.Stdio.eprintln(line); success = false }
+        }
+        assert success
+    }
+}
+
+test "acoustic phrase plays through the final change and respects the cap" {
+    for id in ["rt_bs_solo_violin","rt_bs_french_horn","rt_bs_close_grand","rt_bs_section_strings"] {
+        let t = acoustic_trigger(id)
+        t.max_frames = 26000
+        let phrase = acoustic_phrase(t)
+        assert phrase.frames() == t.max_frames
+        let energy = 0.0
+        for i in 20000..t.max_frames {
+            let v = phrase.samples[i*2].to_f64()
+            energy += v*v
+        }
+        assert energy.is_finite() && energy > 0.001
+    }
+}
+
+test "acoustic sostenuto catches only keys down on pedal press and releases them" {
+    let t = acoustic_trigger("rt_bs_close_grand")
+    t.controls = [retake.engine.ControlLane { name:"sostenuto",cc:.Some(66),times:[0.0,0.12,0.58],values:[0.0,1.0,0.0] }]
+    assert piano_capture("close_grand",t,0.24,false,2.0) == 0.58
+    assert piano_capture("close_grand",t,0.08,false,2.0) == 0.08
+    assert piano_capture("close_grand",t,0.72,false,2.0) == 0.72
+    t.controls[0].values[0] = 1.0
+    assert piano_capture("close_grand",t,0.24,false,2.0) == 0.24
+    assert piano_capture("close_grand",t,0.24,true,2.0) == 0.58
+}
+
+test "acoustic full paths distinguish two Mix dials in the same patch" {
+    let t = acoustic_trigger("rt_bs_steel_drum")
+    t.settings = [retake.song.Setting { name:"fx.0.eq.mix",value:0.0 }]
+    let eq = play_catalog("steel_drum",t)
+    t.settings = [retake.song.Setting { name:"fx.1.comp.mix",value:0.0 }]
+    let comp = play_catalog("steel_drum",t)
+    assert audible_difference(eq.samples.view_of(),comp.samples.view_of())
+    t.settings = []
+    t.controls = [retake.engine.ControlLane { name:"rt_bs_steel_drum.fx.0.eq.mix",cc:.None,times:[0.0],values:[0.0] }]
+    let automated = play_catalog("steel_drum",t)
+    assert !audible_difference(eq.samples.view_of(),automated.samples.view_of())
+}
+
+test "acoustic signed bend has a neutral center and distinct directions" {
+    let t = acoustic_trigger("rt_bs_solo_violin")
+    let bare = play_catalog("solo_violin",t)
+    t.controls = [retake.engine.ControlLane { name:"pitch_bend",cc:.None,times:[0.0],values:[0.0] }]
+    let centered = play_catalog("solo_violin",t)
+    assert !audible_difference(bare.samples.view_of(),centered.samples.view_of())
+    t.controls[0].values[0] = -1.0
+    let low = play_catalog("solo_violin",t)
+    t.controls[0].values[0] = 1.0
+    let high = play_catalog("solo_violin",t)
+    assert audible_difference(low.samples.view_of(),centered.samples.view_of())
+    assert audible_difference(high.samples.view_of(),centered.samples.view_of())
+    assert audible_difference(low.samples.view_of(),high.samples.view_of())
+}

@@ -690,6 +690,9 @@ test "joined steps keep the ends and the corners of a shape, and drop what a str
     // A change of shade stays visible on a straight note.
     let shades: Vec<f32> = [0.0, 0.0, 1.0, 1.0, 1.0]
     assert joined(xs, [5.0, 5.0, 5.0, 5.0, 5.0], [9.0, 9.0, 9.0, 9.0, 9.0], shades, 0.5).len() > 2
+    // Unshaded curves simplify to the geometric tolerance instead of a fixed shade step.
+    let bend: Vec<f32> = [10.0, 11.0, 12.0, 11.0, 10.0]
+    assert joined(xs, bend.clone(), bend, [], 2.5) == [0u64, 4]
 }
 
 test "a frame over the triangle limit joins more steps, and only where the limit exists" {
@@ -1291,20 +1294,20 @@ test "Plugin windows target the selected lane or master, type a value and undo" 
     assert s.mix.value("kick", .CompOn) == 1.0 && s.mix.value("bass", .CompOn) == 0.0
     update(mut s, Msg.Type { lane: 1, control: .Key })
     panel_step(mut w,mut sh,s)
-    assert w.rect_of(rack_field_id(.Key)).is_some()
+    assert w.rect_of(panel_field_id(s,.Key)).is_some()
     update(mut s, Msg.TypeText { text: "Bass" })
     update(mut s, Msg.TypeDone { apply: true })
     assert s.mix.value("kick", .Key) == 1.0
     update(mut s, Msg.Undo)
     assert s.mix.value("kick", .Key) == 0.0
-    for page in 1..8u64 {
-        show_panel(mut s,MASTER,retake.mixer.plugin_at(page-1))
+    for page in 0..retake.mixer.Plugin.Reverb.index()+1 {
+        show_panel(mut s,MASTER,retake.mixer.plugin_at(page))
         panel_step(mut w,mut sh,s)
     }
     show_panel(mut s,1,.Sat)
     update(mut s, Msg.Type { lane: 1, control: .SatMode })
     panel_step(mut w,mut sh,s)
-    assert w.rect_of(rack_field_id(.SatMode)).is_some()
+    assert w.rect_of(panel_field_id(s,.SatMode)).is_some()
     update(mut s, Msg.TypeText { text: "Tube" })
     update(mut s, Msg.TypeDone { apply: true })
     assert s.mix.value("kick", .SatMode) == 1.0
@@ -1315,7 +1318,7 @@ test "Plugin windows target the selected lane or master, type a value and undo" 
     show_panel(mut s,MASTER,.Finish)
     update(mut s, Msg.Type { lane: MASTER, control: .Trim })
     panel_step(mut w,mut sh,s)
-    assert w.rect_of(rack_field_id(.Trim)).is_some()
+    assert w.rect_of(panel_field_id(s,.Trim)).is_some()
     update(mut s, Msg.TypeText { text: "-2 dB" })
     update(mut s, Msg.TypeDone { apply: true })
     assert s.mix.value("", .Trim) == -2.0
@@ -1324,7 +1327,7 @@ test "Plugin windows target the selected lane or master, type a value and undo" 
     show_panel(mut s,MASTER,.Eq)
     update(mut s, Msg.Type { lane: 0, control: .MasterBand4Gain })
     panel_step(mut w,mut sh,s)
-    assert w.rect_of(rack_field_id(.MasterBand4Gain)).is_some()
+    assert w.rect_of(panel_field_id(s,.MasterBand4Gain)).is_some()
     update(mut s, Msg.TypeText { text: "-3 dB" })
     update(mut s, Msg.TypeDone { apply: true })
     assert s.mix.value("", .MasterBand4Gain) == -3.0
@@ -1375,21 +1378,34 @@ test "Plugin dials honor held release, agent suggestion accept, discrete control
     show_panel(mut s,MASTER,.Eq)
     panel_step(mut w,mut sh,s)
 
-    // Panel order matches DSP chain: FINISH is panel 3, SAT is panel 4, LIMITER is panel 5.
+    // Panel order matches DSP chain: FINISH is panel 3, SAT is panel 4, AMP is panel 5, FX is panel 6, LIMITER is panel 7.
     show_panel(mut s,MASTER,.Finish)
     update(mut s, Msg.Type { lane: MASTER, control: .Trim })
     panel_step(mut w,mut sh,s)
-    assert w.rect_of(ui.key("plugin").index(3).index(1).index(retake.mixer.Control.Trim.index()).child("field")).is_some()
+    assert w.rect_of(ui.key("plugin").index(3).index(0).index(retake.mixer.Control.Trim.index()).child("field")).is_some()
     update(mut s, Msg.TypeDone { apply: false })
     show_panel(mut s,MASTER,.Sat)
     update(mut s, Msg.Type { lane: MASTER, control: .MasterSatOut })
     panel_step(mut w,mut sh,s)
-    assert w.rect_of(ui.key("plugin").index(4).index(1).index(retake.mixer.Control.MasterSatOut.index()).child("field")).is_some()
+    assert w.rect_of(ui.key("plugin").index(4).index(0).index(retake.mixer.Control.MasterSatOut.index()).child("field")).is_some()
     update(mut s, Msg.TypeDone { apply: false })
+    show_panel(mut s,MASTER,.Amp)
+    update(mut s, Msg.Type { lane: MASTER, control: .MasterAmpOut })
+    panel_step(mut w,mut sh,s)
+    assert w.rect_of(ui.key("plugin").index(5).child("details").index(1).index(retake.mixer.Control.MasterAmpOut.index()).child("field")).is_some()
+    update(mut s, Msg.TypeDone { apply: false })
+    show_panel(mut s,MASTER,.Fx)
+    update(mut s, Msg.Type { lane: MASTER, control: .MasterFxMode })
+    panel_step(mut w,mut sh,s)
+    assert w.rect_of(panel_field_id(s,.MasterFxMode)).is_some()
+    update(mut s, Msg.TypeText { text: "Grains" })
+    update(mut s, Msg.TypeDone { apply: true })
+    assert s.mix.value("", .MasterFxMode) == 4.0
+    update(mut s, Msg.Undo)
     show_panel(mut s,MASTER,.Limiter)
     update(mut s, Msg.Type { lane: MASTER, control: .Ceiling })
     panel_step(mut w,mut sh,s)
-    assert w.rect_of(ui.key("plugin").index(5).index(0).index(retake.mixer.Control.Ceiling.index()).child("field")).is_some()
+    assert w.rect_of(panel_field_id(s,.Ceiling)).is_some()
     update(mut s, Msg.TypeDone { apply: false })
 
     // Hold MasterDepth and verify its OTT slot reports it, then accept an agent suggestion on the dial.
@@ -1428,9 +1444,9 @@ test "Plugin dials honor held release, agent suggestion accept, discrete control
     update(mut s, Msg.Undo)
     assert s.mix.entry("", .MasterDepth).held && s.mix.value("", .MasterDepth) == 80.0
 
-    // Discrete SHAPE pill sets Bell in one click and SIDECHAIN steps to Lane 1.
+    // Discrete SHAPE pill sets Bell in one click and the SIDECHAIN menu selects Lane 1.
     show_panel(mut s,MASTER,.Eq)
-    let bell_id = top.index(0).index(0).index(retake.mixer.Control.MasterBand1Shape.index()).child("shape_box").child("pills").child("s1")
+    let bell_id = top.index(0).child("keys").index(retake.mixer.Control.MasterBand1Shape.index()).child("choices").child("s1")
     panel_step(mut w,mut sh,s)
     let .Some(b) = w.rect_of(bell_id) else { assert false; return }
     w.input_with(mut s, ui.Input.Down { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 }, draw_plugin, on)
@@ -1439,10 +1455,15 @@ test "Plugin dials honor held release, agent suggestion accept, discrete control
 
     show_panel(mut s,MASTER,.Comp)
     panel_step(mut w,mut sh,s)
-    let sc_next = top.index(2).index(1).index(retake.mixer.Control.MasterKey.index()).child("key_box").child("next")
-    let .Some(sn) = w.rect_of(sc_next) else { assert false; return }
-    w.input_with(mut s, ui.Input.Down { x: sn.x + sn.w * 0.5, y: sn.y + sn.h * 0.5 }, draw_plugin, on)
-    w.input_with(mut s, ui.Input.Up { x: sn.x + sn.w * 0.5, y: sn.y + sn.h * 0.5 }, draw_plugin, on)
+    let comp = top.index(2)
+    for id in [comp.child("more"),comp.child("details").index(1).index(retake.mixer.Control.MasterKey.index()).child("menu"),comp.child("choices").index(1).child("pick")] {
+        panel_step(mut w,mut sh,s)
+        let .Some(sn) = w.rect_of(id) else { assert false; return }
+        let x = sn.x+sn.w*0.5
+        let y = sn.y+sn.h*0.5
+        w.input_with(mut s,ui.Input.Down { x,y },draw_plugin,on)
+        w.input_with(mut s,ui.Input.Up { x,y },draw_plugin,on)
+    }
     assert s.mix.value("", .MasterKey) == 1.0 && s.mix.entry("", .MasterKey).held
 
     show_panel(mut s,MASTER,.Eq)

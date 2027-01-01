@@ -71,11 +71,11 @@ pub fn Pipe.start(mut pipe: Pipe, seed: u64) {
     pipe.v = 0.0
 }
 
-pub fn Pipe.tick(mut pipe: Pipe, target: f64, time: f64, gate: f64, bend: f64, from_hz: f64) -> Frame {
+pub fn Pipe.tick(mut pipe: Pipe, target: f64, time: f64, gate: f64, bend: f64, from_hz: f64, breath:f64=1.0) -> Frame {
     let p = pipe.p
     let hz = pitch_at(target, from_hz, bend, time, p.rate, p.cents, p.glide)
     let period = RATE / hz
-    let pressure = (1.0 - (-time / p.attack).exp()) * release(time, gate, 0.22)
+    let pressure = (1.0 - (-time / p.attack).exp()) * release(time, gate, 0.22)*breath
     let turbulence = pipe.rng.noise() * p.noise
     let returning = match p.mouth {
         .Vessel => 0.0,
@@ -110,17 +110,24 @@ pub fn Pipe.tick(mut pipe: Pipe, target: f64, time: f64, gate: f64, bend: f64, f
 }
 
 pub fn blown(t: retake.engine.Trigger, p: Air) -> retake.engine.Sound {
+    let pressure=retake.instruments.PhysicalAxis.new(t,"gesture.pressure",1.0,2)
+    let place=retake.instruments.PhysicalAxis.new(t,"gesture.place",0.0,1)
+    let bright=retake.instruments.PhysicalAxis.new(t,"gesture.bright",1.0)
+    let tuned_air=p
+    tuned_air.cutoff*=0.25+0.75*bright.at(t,0.0)
     let out = retake.engine.Sound.new_capped(t.gate + 0.22, t.max_frames)
     let notes = retake.instruments.trigger_pitches(t, 293.66)
     let order = voice_order(notes)
-    let pipe = Pipe.new(p)
+    let pipe = Pipe.new(tuned_air)
     for rank in 0..order.len() {
         let k = order[rank]
         let voice = Voice.new(t, k, notes[k], false)
         pipe.start(retake.instruments.mix_seed(t.seed, rank+1))
         for i in 0..out.frames() {
             let time = i.to_f64() / RATE
-            let frame = pipe.tick(notes[k], time, t.gate, t.pitch_bend(time), t.from_hz)
+            if i%16==0 && bright.index.is_some() { pipe.tone.set(p.cutoff*(0.25+0.75*bright.at(t,time))) }
+            let bend=retake.instruments.physical_bend(t,time,place,p.rate)
+            let frame = pipe.tick(notes[k], time, t.gate, bend, t.from_hz,pressure.at(t,time))
             voice.write(mut out, i, frame)
             if k == 0 { out.trace("pressure", "", i, frame.level) }
         }

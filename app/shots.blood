@@ -28,7 +28,7 @@ pub fn settle(mut s: State, events: std.sync.Channel<IoEvent>, cmds: std.sync.Ch
 priv fn snap(mut s: State, mut sh: ui.Window, mut w: ui.Scene<Msg>, controls: retake.mixer.Controls, path: str)
     needs { ui.WindowHost, std.sys.Stdio }
 {
-    let values: [ui.LiveBox; 33] = [ui.LiveBox { fill: ui.Color.clear() }; 33]
+    let values: [ui.LiveBox; 49] = [ui.LiveBox { fill: ui.Color.clear() }; 49]
     for _ in 0..3u64 {
         w.invalidate()
         let kind = w.step_host_with(s, mut sh, draw)
@@ -354,6 +354,7 @@ priv fn roll_shots(mut s: State, mut sh: ui.Window, mut w: ui.Scene<Msg>, contro
 
 /// Shows the state the song folder is in, and variations of it.
 pub fn shots(o: Options, dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    if dir == "effect-panels" || dir.ends_with("/effect-panels") { return effect_panel_shots(dir) }
     let sh = ui.Window.open(o.width, o.height, "Retake", .Dark, ui.SurfaceMode.Headless {})
     if !sh.is_open() { return 2u8 }
     let w = ui.Scene.new<Msg>(o.width, o.height)
@@ -379,6 +380,44 @@ pub fn shots(o: Options, dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.
         if s.cur is .Some(t) { s.pos = t.seconds() * 0.42 }
         s.lufs = -14.2
         snap(mut s, mut sh, mut w, controls, "${dir}/default.png")
+        update(mut s, Msg.TrackMenu)
+        snap(mut s, mut sh, mut w, controls, "${dir}/add-all.png")
+        update(mut s, Msg.TrackGroup { group:.Synths })
+        snap(mut s, mut sh, mut w, controls, "${dir}/add-synths.png")
+        update(mut s, Msg.TrackGroup { group:.Acoustic })
+        snap(mut s, mut sh, mut w, controls, "${dir}/add-acoustic.png")
+        update(mut s, Msg.TrackAcoustic { family:.Pianos })
+        snap(mut s, mut sh, mut w, controls, "${dir}/add-acoustic-pianos.png")
+        s.dark = false
+        snap(mut s, mut sh, mut w, controls, "${dir}/add-acoustic-light.png")
+        s.dark = o.dark ?? true
+        update(mut s, Msg.TrackFilter { query: "grand" })
+        snap(mut s, mut sh, mut w, controls, "${dir}/add-search.png")
+        update(mut s, Msg.TrackFilter { query: "" })
+        update(mut s, Msg.TrackGroup { group:.Machines })
+        snap(mut s, mut sh, mut w, controls, "${dir}/add-drums.png")
+        update(mut s, Msg.TrackSub { sub:.Studio })
+        snap(mut s, mut sh, mut w, controls, "${dir}/add-drums-acoustic.png")
+        update(mut s, Msg.Close)
+        if s.cur is .Some(view) {
+            for i in 0..view.lane_ids.len() {
+                if bus_lane(view,i) || audio_lane(view,i) || chosen_sound(s,i).is_empty() { continue }
+                update(mut s, Msg.OpenLane { lane: i })
+                snap(mut s, mut sh, mut w, controls, "${dir}/channel-sounds.png")
+                update(mut s, Msg.VoicePicker { lane: i, instruments: true })
+                snap(mut s, mut sh, mut w, controls, "${dir}/instruments.png")
+                update(mut s, Msg.VoiceFilter { query: "rhodes" })
+                snap(mut s, mut sh, mut w, controls, "${dir}/instruments-search.png")
+                update(mut s, Msg.VoiceFilter { query: "" })
+                update(mut s, Msg.VoiceFamily { family: "Studio Pianos" })
+                snap(mut s, mut sh, mut w, controls, "${dir}/presets-pianos.png")
+                update(mut s, Msg.VoiceFamily { family: voice_family(chosen_sound(s,i)) })
+                snap(mut s, mut sh, mut w, controls, "${dir}/presets.png")
+                update(mut s, Msg.Close)
+                update(mut s, Msg.OpenLane { lane: i })
+                break
+            }
+        }
         if lane_count(s) > 1 {
             update(mut s, Msg.DeleteMenu)
             snap(mut s, mut sh, mut w, controls, "${dir}/delete-track.png")
@@ -620,6 +659,7 @@ fn mixer_shots(song: State, move set: retake.mixer.LaneSet, dir: str)
     }
     s.pos += 3.0
     s.rack_levels = [c.momentary_lufs(),c.integrated_lufs(),retake.mixer.gain_to_db(c.master_peak()),s.panel.meters.limiter]
+    update(mut s, Msg.PickStrip { lane: 2, go: false })
     let sh = ui.Window.open(s.win_w,s.win_h,"Mixer",.Dark,.Headless {})
     let w = ui.Scene.new<Msg>(s.win_w,s.win_h)
     w.prefer(.Instant)
@@ -646,7 +686,7 @@ fn mixer_shots(song: State, move set: retake.mixer.LaneSet, dir: str)
     small.close()
     s.panel.active = true
     s.panel.band = 1
-    for i in 0..7u64 {
+    for i in 0..retake.mixer.Plugin.Reverb.index()+1 {
         let kind = retake.mixer.plugin_at(i)
         let lane = if i == 0 || i == 2 { 2u64 } else { MASTER }
         let slot = retake.mixer.Slot { kind,inst: if i == 2 { 1 } else { 0 } }

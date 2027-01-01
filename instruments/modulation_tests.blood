@@ -1,0 +1,98 @@
+namespace retake.instruments
+
+priv fn matrix_trigger() -> retake.engine.Trigger {
+    retake.engine.Trigger {
+        sound:"rt_moog_bass", gate:0.32, gain:0.75, hz:[110.0],
+        from_hz:0.0, vowel:"", seed:42, beat:0.5,
+    }
+}
+
+test "modulation matrix preserves dry settings and all eight default macros change the voice" {
+    let t = matrix_trigger()
+    let .Some(dry) = play_builtin(t) else { assert false; return }
+    t.settings = [retake.song.Setting { name:"mod_sine_hz",value:0.75 }]
+    let .Some(idle) = play_builtin(t) else { assert false; return }
+    assert dry.samples == idle.samples
+    for k in 1..9u64 {
+        t.settings = [retake.song.Setting { name:"mod_macro_${k}",value:0.8 }]
+        let .Some(edited) = play_builtin(t) else { assert false; return }
+        assert dry.frames() == edited.frames()
+        let delta = 0.0
+        for j in 0..dry.samples.len() {
+            let wet = edited.samples[j].to_f64()
+            assert wet.is_finite() && wet.abs() < 1.0
+            delta += (wet-dry.samples[j].to_f64()).abs()
+        }
+        assert delta > 0.1
+    }
+}
+
+test "modulation matrix resolves the last route and follows CC1 and automation within notes" {
+    let t = matrix_trigger()
+    t.settings = [
+        retake.song.Setting { name:"mod_16_source",value:14.0 },
+        retake.song.Setting { name:"mod_16_target",value:7.0 },
+        retake.song.Setting { name:"mod_16_depth",value:-1.0 },
+    ]
+    t.controls = [retake.engine.ControlLane { name:"modulation",cc:.Some(1), times:[0.0,0.12,0.18],values:[0.0,0.0,1.0] }]
+    let .Some(wheel) = play_builtin(t) else { assert false; return }
+    t.settings = [retake.song.Setting { name:"mod_8_depth",value:-1.0 }]
+    t.controls = [retake.engine.ControlLane { name:"rt_moog_bass.mod_macro_8",cc:.None, times:[0.0,0.12,0.18],values:[0.0,0.0,1.0] }]
+    let .Some(curve) = play_builtin(t) else { assert false; return }
+    assert wheel.samples == curve.samples
+    let start = 0.0
+    let end = 0.0
+    for i in 0..4800u64 {
+        start += curve.samples[i*2].to_f64().abs()
+        end += curve.samples[(i+10000)*2].to_f64().abs()
+    }
+    assert start > 1.0 && end < 0.001
+}
+
+test "modulation matrix LFO changes pan during sustain and resets for each hit" {
+    let t = matrix_trigger()
+    t.settings = [
+        retake.song.Setting { name:"mod_9_depth",value:1.0 },
+        retake.song.Setting { name:"mod_sine_hz",value:4.0 },
+    ]
+    let .Some(a) = play_builtin(t) else { assert false; return }
+    let .Some(b) = play_builtin(t) else { assert false; return }
+    assert a.samples == b.samples
+    let early = 0.0
+    let late = 0.0
+    for i in 0..1000u64 {
+        let j = (2500+i)*2
+        let k = (8500+i)*2
+        early += (a.samples[j+1].abs()-a.samples[j].abs()).to_f64()
+        late += (a.samples[k+1].abs()-a.samples[k].abs()).to_f64()
+    }
+    assert early > 0.1 && late < -0.1
+}
+
+test "modulation matrix follows key, envelope and velocity and sums assigned routes" {
+    let t = matrix_trigger()
+    t.velocities = [64]
+    t.settings = [
+        retake.song.Setting { name:"mod_12_target",value:6.0 },
+        retake.song.Setting { name:"mod_12_depth",value:1.0 },
+        retake.song.Setting { name:"mod_13_target",value:6.0 },
+        retake.song.Setting { name:"mod_13_depth",value:-1.0 },
+        retake.song.Setting { name:"mod_11_target",value:7.0 },
+        retake.song.Setting { name:"mod_11_depth",value:-0.8 },
+    ]
+    let probe = retake.engine.Sound.new(0.1)
+    for x in mut probe.samples { x = 0.25 }
+    apply_modulation(t,mut probe)
+    // 110 Hz is MIDI 45, so net balance is (64 - 45) / 127.
+    assert (probe.samples[0] - 0.25*(1.0-19.0/127.0)).abs() < 0.00001
+    assert probe.samples[1] == 0.25 && probe.samples[8001] < 0.06
+}
+
+test "modulation matrix bypasses idle routes even above the soft knee" {
+    let t = matrix_trigger()
+    t.settings = [retake.song.Setting { name:"mod_1_depth",value:0.1 }]
+    let probe = retake.engine.Sound.new(0.01)
+    for x in mut probe.samples { x = 0.96 }
+    apply_modulation(t,mut probe)
+    for x in probe.samples { assert x == 0.96 }
+}

@@ -11,6 +11,8 @@ pub struct ClipDrag {
     pub x: f32
     /// The time under the pointer at the press.
     pub t: f32
+    pub across: i64 = 0
+    pub blocked: bool = false
     pub moving: bool = false
     /// Option/Alt held: copy the clips instead of moving them.
     pub copying: bool = false
@@ -57,7 +59,7 @@ pub fn place_of(c: ClipView) -> retake.song.ClipPlace {
 }
 
 pub fn clip_edit_copy(e: retake.song.ClipEdit) -> retake.song.ClipEdit {
-    retake.song.ClipEdit { removed: [retake.song.clip_copy(c) for c in e.removed], added: [retake.song.clip_copy(c) for c in e.added], restore: e.restore.clone() }
+    retake.song.ClipEdit { transfers:e.transfers.clone(), undo_transfers:e.undo_transfers, removed: [retake.song.clip_copy(c) for c in e.removed], added: [retake.song.clip_copy(c) for c in e.added], restore: e.restore.clone() }
 }
 
 priv fn view_of_place(t: TakeView, c: retake.song.ClipPlace, loop_bars: u64) -> ClipView {
@@ -102,6 +104,9 @@ priv fn after_edits(t: TakeView, lane: u64, edits: Vec<retake.song.ClipEdit>, ex
         }
     }
     for e in edits {
+        for tr in e.transfers {
+            if lane < t.lane_ids.len() && tr.lane == t.lane_ids[lane] { loops.insert(tr.name.clone(),tr.bars) }
+        }
         for gone in e.removed {
             for i in 0..list.len() {
                 if !retake.song.same_clip(place_of(list[i]), gone) { continue }
@@ -285,6 +290,46 @@ priv fn limited(t: TakeView, d: ClipDrag, by: i64) -> i64 {
     std.num.max(std.num.min(by, std.num.max(high, 0)), std.num.min(low, 0))
 }
 
+pub fn ClipDrag.destination(d:ClipDrag,lane:u64) -> u64 {
+    (lane.to_i64()+d.across).to_u64()
+}
+
+priv fn track_offset(s:State,t:TakeView,d:ClipDrag,y:f32) -> Option<i64> {
+    if d.zone != .Head { return .Some(0) }
+    let lay = layout_of(s)
+    let heights = strip_heights(s)
+    for i in lay.first_lane..lay.after_lane {
+        let top = lane_top(lay,heights,i)
+        if y < top || y >= top+lay.row_h { continue }
+        let offset = i.to_i64()-d.clips[0].lane.to_i64()
+        if offset == 0 { return .Some(0) }
+        for m in d.clips {
+            let at = m.lane.to_i64()+offset
+            if at < 0 || at >= t.clips.len().to_i64() || at >= t.lane_ids.len().to_i64() { return .None }
+            if bus_lane(t,at.to_u64()) || audio_lane(t,at.to_u64()) != audio_lane(t,m.lane) { return .None }
+        }
+        return .Some(offset)
+    }
+    .None
+}
+
+priv fn transfer_name(s:State,t:TakeView,edit:retake.song.ClipEdit,source:str,lane:str) -> str {
+    let taken:Set<str> = Set.new()
+    for p in t.patterns { let _ = taken.insert(p.name.clone()) }
+    for list in t.clips { for c in list { let _ = taken.insert(c.pattern.clone()) } }
+    for p in s.rec_patterns { let _ = taken.insert(p.name.clone()) }
+    for pending in s.clip_pending { for tr in pending.edit.transfers { let _ = taken.insert(tr.name.clone()) } }
+    for tr in edit.transfers {
+        if tr.source == source && tr.lane == lane { return tr.name.clone() }
+        let _ = taken.insert(tr.name.clone())
+    }
+    let base = "${source} · ${lane}"
+    if !taken.contains(base) { return base }
+    let n = 2u64
+    while taken.contains("${base} ${n}") { n += 1 }
+    "${base} ${n}"
+}
+
 /// The edit that puts the clips at their new places. What lies under them is cut away.
 /// When `copying` is true, the original clips stay unless the copy lands on them.
 priv fn clip_change(s: State, t: TakeView, d: ClipDrag, by: i64, copying: bool) -> (retake.song.ClipEdit, u64) {
@@ -294,12 +339,25 @@ priv fn clip_change(s: State, t: TakeView, d: ClipDrag, by: i64, copying: bool) 
     // The clip under the pointer is first, so the note of the take names it.
     for m in d.clips {
         if !copying { edit.removed.push(place_of(m.clip)) }
-        edit.added.push(shifted(m.clip, d.zone, by))
+        let place = shifted(m.clip,d.zone,by)
+        if d.across != 0 {
+            let id = t.lane_ids[d.destination(m.lane)]
+            let name = transfer_name(s,t,edit,m.clip.pattern,id)
+            let known = false
+            for tr in edit.transfers { if tr.name == name { known = true } }
+            if !known {
+                edit.transfers.push(retake.song.ClipTransfer {
+                    source:m.clip.pattern.clone(),name:name.clone(),lane:id.clone(),bars:std.num.max(1,m.clip.loop_bars),
+                })
+            }
+            place.pattern = name
+        }
+        edit.added.push(place)
     }
     for lane in 0..t.clips.len() {
         let mine: Vec<retake.song.ClipPlace> = [place_of(m.clip) for m in d.clips if m.lane == lane]
-        if mine.is_empty() { continue }
-        let new: Vec<retake.song.ClipPlace> = [shifted(m.clip, d.zone, by) for m in d.clips if m.lane == lane]
+        let new: Vec<retake.song.ClipPlace> = [shifted(m.clip, d.zone, by) for m in d.clips if d.destination(m.lane) == lane]
+        if new.is_empty() { continue }
         for c in after_edits(t, lane, kept, s.rec_patterns) {
             if c.bars == 0 { continue }
             if !copying {
@@ -329,18 +387,21 @@ priv fn select_clip(mut s: State, t: TakeView, d: ClipDrag, by: i64) {
         let off = by.to_f32() * t.bar_s()
         let start = std.f32.max(r.start + off, 0.0)
         let end = std.f32.max(r.end + off, start)
-        s.select = .Some(Select { start, end, lane: r.lane })
+        let lane:Option<u64> = if r.lane.is_some() { .Some(d.destination(d.clips[0].lane)) } else { Option<u64>.None }
+        s.select = .Some(Select { start, end, lane })
         return
     }
     let now = view_of_place(t, shifted(d.clips[0].clip, d.zone, by), 1)
-    s.select = .Some(Select { start: now.start, end: now.end, lane: .Some(d.clips[0].lane) })
+    s.select = .Some(Select { start: now.start, end: now.end, lane: .Some(d.destination(d.clips[0].lane)) })
 }
 
 /// True if the move belonged to a clip drag.
-pub fn drag_clip(mut s: State, x: f32, w: f32) -> bool {
+pub fn drag_clip(mut s: State, x: f32, y:f32, w: f32) -> bool {
     let .Some(d) = s.clip_drag.take() else { return false }
     let .Some(t) = s.cur else { return true }
-    if !d.moving && (x - d.x).abs() <= DRAG_START {
+    let target = track_offset(s,t,d,y)
+    let across = target ?? 0i64
+    if !d.moving && across == 0 && target.is_some() && (x - d.x).abs() <= DRAG_START {
         s.clip_drag = .Some(d)
         return true
     }
@@ -350,10 +411,22 @@ pub fn drag_clip(mut s: State, x: f32, w: f32) -> bool {
     let far = std.f32.min(bars.abs(), 10000.0).to_u64().to_i64()
     let by = limited(t, d, if bars < 0.0 { 0 - far } else { far })
     let copying = d.zone == .Head && s.keys.opt
-    if by != d.by || copying != d.copying || (by != 0 && d.edit is .None) {
+    if target.is_none() {
+        d.edit = .None
+        d.blocked = true
+        d.across = 0
+        d.by = 0
+        d.cuts = 0
+        select_clip(mut s,t,d,0)
+        s.clip_drag = .Some(d)
+        return true
+    }
+    if d.blocked || across != d.across || by != d.by || copying != d.copying || (by != 0 && d.edit is .None) {
+        d.blocked = false
+        d.across = across
         d.by = by
         d.copying = copying
-        if by == 0 {
+        if by == 0 && across == 0 {
             d.edit = .None
             d.cuts = 0
         } else {
@@ -649,7 +722,7 @@ pub fn cancel_clip(mut s: State) {
     let .Some(d) = s.clip_drag.take() else { return }
     s.grab = .None
     let .Some(t) = s.cur else { return }
-    if d.moving { select_clip(mut s, t, d, 0) }
+    if d.moving { d.across = 0; select_clip(mut s, t, d, 0) }
 }
 
 /// Cmd+Z of a clip edit: the old lines come back, if the new ones are still there.
@@ -658,7 +731,7 @@ pub fn clips_back(mut s: State, seq: u64, e: retake.song.ClipEdit) {
     let now: Vec<retake.song.ClipPlace> = []
     let edits: Vec<retake.song.ClipEdit> = [clip_edit_copy(p.edit) for p in s.clip_pending]
     for lane in 0..t.clips.len() { for c in after_edits(t, lane, edits, s.rec_patterns) { now.push(place_of(c)) } }
-    let back = retake.song.ClipEdit { removed: [retake.song.clip_copy(c) for c in e.added], added: [retake.song.clip_copy(c) for c in e.removed] }
+    let back = retake.song.ClipEdit { transfers:e.transfers.clone(), undo_transfers:if e.transfers.is_empty() { .None } else { .Some(true) }, removed: [retake.song.clip_copy(c) for c in e.added], added: [retake.song.clip_copy(c) for c in e.removed] }
     if retake.song.rearrange(now, back) is .None {
         s.notice = "That clip changed since. It cannot go back."
         return
@@ -673,6 +746,7 @@ pub fn clips_back(mut s: State, seq: u64, e: retake.song.ClipEdit) {
 /// "bar 5 to 7", "6 bars to 4 bars", and how many clips under it lose a part.
 pub fn clip_drag_words(d: ClipDrag) -> str {
     if !d.moving { return "" }
+    if d.blocked { return "Drop on a compatible track" }
     let c = d.clips[0].clip
     let to = shifted(c, d.zone, d.by)
     let what = match d.zone {
@@ -685,5 +759,42 @@ pub fn clip_drag_words(d: ClipDrag) -> str {
         },
         _ => "${c.bars} ${if c.bars == 1 { "bar" } else { "bars" }} to ${to.bars}",
     }
+    if d.across != 0 {
+        let action = if d.copying { "Copy" } else { "Move" }
+        what = "${action} to track ${d.destination(d.clips[0].lane)+1}, bar ${to.bar}"
+    }
     if d.cuts == 0 { what } else { "${what}. Cuts ${d.cuts} ${if d.cuts == 1 { "clip" } else { "clips" }}." }
+}
+
+/// Until the rendered take arrives, borrow the source pattern's shapes for
+/// transferred clips. Do not edit the source notes via the preview.
+fn preview_clips(s:State,t:TakeView,lane:u64,clips:Vec<ClipView>) -> Vec<Block> {
+    let blocks = laid_out(t,lane,clips)
+    let edits = waiting(s)
+    let aliases:Map<str,str> = Map.new()
+    for e in edits {
+        for tr in e.transfers {
+            let original = aliases.lookup(tr.source) ?? tr.source.clone()
+            aliases.insert(tr.name.clone(),original)
+        }
+    }
+    if aliases.len() == 0 { return blocks }
+    for c in clips {
+        let .Some(original) = aliases.lookup(c.pattern) else { continue }
+        let .Some((from,_)) = pattern_target(t,original) else { continue }
+        let copy = view_copy(c)
+        copy.pattern = original
+        let shapes = laid_out(t,from,[copy])
+        for b in move shapes {
+            if b.note == NO_NOTE { continue }
+            b.note = NO_NOTE
+            b.id = ""
+            if lane < t.lane_sounds.len() && !t.lane_sounds[lane].is_empty() && !t.lane_sounds[lane].contains(b.sound) {
+                b.sound = t.lane_sounds[lane][0].clone()
+            }
+            blocks.push(move b)
+        }
+    }
+    sort_blocks(mut blocks)
+    blocks
 }

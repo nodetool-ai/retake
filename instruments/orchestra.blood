@@ -1,0 +1,143 @@
+namespace retake.instruments.blood_sound
+
+priv fn sections() -> Vec<CatalogItem> {
+    let out:Vec<CatalogItem> = []
+    for (name,label,family,key,blurb) in [
+        ("strings","Full Strings","Studio Strings",60u64,"Cellos, violas and violins divided by register"),
+        ("violins","Violin Section","Studio Strings",69u64,"Eight independent violin bows"),
+        ("violas","Viola Section","Studio Strings",57u64,"Six violas for inner parts"),
+        ("cellos","Cello Section","Studio Strings",48u64,"Six bowed cellos"),
+        ("brass","Orchestral Brass","Studio Brass & Sax",55u64,"Tuba, trombones, French horns and trumpets"),
+        ("horns","French Horn Section","Studio Brass & Sax",55u64,"Four French horns"),
+        ("trumpets","Trumpet Section","Studio Brass & Sax",65u64,"Three open trumpets"),
+        ("low_brass","Low Brass","Studio Brass & Sax",45u64,"Tuba and trombones"),
+        ("winds","Full Woodwinds","Studio Winds",62u64,"Bassoons, clarinets, oboes and flutes"),
+        ("flutes","Flute Section","Studio Winds",72u64,"Three concert flutes"),
+        ("clarinets","Clarinet Section","Studio Winds",60u64,"Paired clarinets"),
+        ("double_reeds","Double Reeds","Studio Winds",58u64,"Bassoons and oboes"),
+        ("tutti","Orchestral Tutti","Studio Strings",60u64,"Strings, brass and woodwinds together"),
+    ] {
+        out.push(CatalogItem { sound:"rt_bs_section_${name}",id:"section_${name}",label:label.clone(),family:family.clone(),probe_midi:key,blurb:blurb.clone() })
+    }
+    out
+}
+
+priv fn section_info(id:str) -> Option<CatalogItem> {
+    if id.starts_with("section_") {
+        for item in move sections() { if item.id == id { return .Some(move item) } }
+    }
+    .None
+}
+
+priv fn section_controls(id:str) -> Vec<retake.instruments.Parameter> {
+    let size:f64 = match id {
+        "section_tutti" => 16.0, "section_strings" => 12.0,
+        "section_brass" | "section_winds" | "section_violins" => 8.0,
+        "section_violas" | "section_cellos" => 6.0,
+        "section_flutes" | "section_trumpets" => 3.0, "section_clarinets" => 2.0,
+        _ => 4.0,
+    }
+    [
+        retake.instruments.Parameter { name:"players",low:2.0,high:24.0,factory:size,step:1.0 },
+        retake.instruments.Parameter { name:"stagger_ms",low:0.0,high:80.0,factory:if size >= 6.0 { 24.0 } else { 12.0 } },
+        retake.instruments.Parameter { name:"spread_cents",low:0.0,high:18.0,factory:if size >= 6.0 { 6.0 } else { 4.0 } },
+        retake.instruments.Parameter { name:"width",low:0.0,high:1.0,factory:0.78 },
+        retake.instruments.Parameter { name:"length",low:0.1,high:1.2,factory:1.0 },
+        retake.instruments.Parameter { name:"dynamics",low:0.1,high:1.5,factory:1.0 },
+        retake.instruments.Parameter { name:"gain_db",low:-24.0,high:6.0,factory:0.0 },
+    ]
+}
+
+// Overlap adjacent instruments in their shared registers.
+priv fn chair_model(id:str, hz:f64, seat:u64) -> str {
+    match id {
+        "section_violins" => "solo_violin", "section_violas" => "viola", "section_cellos" => "bowed_cello",
+        "section_horns" => "french_horn", "section_trumpets" => "trumpet",
+        "section_low_brass" => if hz < 80.0 || (hz < 200.0 && seat%4 == 0) { "tuba" } else { "trombone" },
+        "section_flutes" => "concert_flute", "section_clarinets" => "clarinet",
+        "section_double_reeds" => if hz < 230.0 || (hz < 350.0 && seat%2 == 0) { "bassoon" } else { "oboe" },
+        "section_brass" => {
+            if hz < 85.0 || (hz < 155.0 && seat%4 == 0) { "tuba" }
+            else if hz < 130.0 || (hz < 260.0 && seat%2 == 0) { "trombone" }
+            else if hz < 210.0 || (hz < 450.0 && seat%2 == 1) { "french_horn" }
+            else { "trumpet" }
+        },
+        "section_winds" => {
+            if hz < 150.0 || (hz < 320.0 && seat%4 == 0) { "bassoon" }
+            else if hz < 235.0 || (hz < 600.0 && seat%4 == 1) { "clarinet" }
+            else if hz < 262.0 || (hz < 720.0 && seat%4 == 2) { "oboe" }
+            else { "concert_flute" }
+        },
+        _ => {
+            if hz < 131.0 || (hz < 260.0 && seat%3 == 0) { "bowed_cello" }
+            else if hz < 196.0 || (hz < 445.0 && seat%3 == 1) { "viola" }
+            else { "solo_violin" }
+        },
+    }
+}
+
+priv fn play_section(item:CatalogItem,t:retake.engine.Trigger) -> retake.engine.Sound {
+    let params = section_controls(item.id)
+    let values:Vec<f64> = []
+    for c in params { values.push(score_value(t,c.name,c.factory,c.low,c.high).to_f64()) }
+    let players = values[0].round().to_u64()
+    let stagger = values[1]*48.0
+    let spread = values[2]
+    let width = values[3]
+    let gate = std.f64.max(0.03,t.gate*values[4])
+    let dynamics = values[5]
+    let gain = std.f64.pow(10.0,values[6]/20.0)
+    let notes = retake.instruments.trigger_pitches(t,retake.song.pitch_hz(item.probe_midi.to_f64()))
+    let order:Vec<u64> = []
+    for i in 0..notes.len() { order.push(i) }
+    order.sort_by { a,b => notes[a].cmp(notes[b]) }
+    let peak = 1u64
+    for v in t.velocities { peak = std.num.max(peak,v) }
+    let count = std.num.max(notes.len(),players)
+    let out = retake.engine.Sound.new_capped(gate+1.38,t.max_frames)
+    let scale = gain/count.to_f64().sqrt()
+    for i in 0..count {
+        // Round-robin divisi keeps chord tones present even with a small section.
+        let rank = i%notes.len()
+        let j = order[rank]
+        let desk = i/notes.len()
+        let family = if item.id == "section_tutti" {
+            match (desk+rank)%4 { 1 => "section_winds", 3 => "section_brass", _ => "section_strings" }
+        } else { item.id.clone() }
+        let model = chair_model(family,notes[j],if item.id == "section_tutti" { desk/4+rank } else { desk+rank })
+        let seed = retake.instruments.mix_seed(t.seed,i+1)
+        let rng = retake.engine.Rng.new(seed)
+        let delay = if i == 0 { 0u64 } else { (rng.unit()*std.f64.min(stagger,gate*16800.0)).to_u64() }
+        if delay >= out.frames() { continue }
+        let cents = (2.0*(i.to_f64()+rng.unit())/count.to_f64()-1.0)*spread
+        let hz = notes[j]*std.f64.pow(2.0,cents/1200.0)
+        let rel = if j < t.velocities.len() { t.velocities[j].to_f64()/peak.to_f64() } else { 1.0 }
+        let part = play_catalog(model,retake.engine.Trigger {
+            sound:"rt_bs_${model}",hz:[hz],velocities:[],settings:[],seed,
+            gate:gate*(0.97+0.03*rng.unit()),gain:t.gain*dynamics*rel*(0.94+0.12*rng.unit()),
+            max_frames:out.frames()-delay,..t.clone()
+        })
+        let pan = width*(2.0*i.to_f64()/(count-1).to_f64()-1.0)
+        // Match the dry families at the same velocity before seating them.
+        let trim = match model {
+            "solo_violin" | "viola" | "bowed_cello" => 1.3,
+            "concert_flute" | "clarinet" | "oboe" | "bassoon" => 0.78,
+            _ => 1.0,
+        }
+        let l = scale*trim*(1.0-pan).sqrt()
+        let r = scale*trim*(1.0+pan).sqrt()
+        for k in 0..std.num.min(part.frames(),out.frames()-delay) {
+            let mono = (part.samples[k*2]+part.samples[k*2+1]).to_f64()*0.5
+            out.samples[(k+delay)*2] += (mono*l).to_f32()
+            out.samples[(k+delay)*2+1] += (mono*r).to_f32()
+        }
+    }
+    for x in mut out.samples { x = retake.instruments.soft_knee_limit(x.to_f64(),0.46,0.68).to_f32() }
+    for i in 0..out.frames() {
+        if i%retake.engine.TRACE_EVERY == 0 {
+            out.trace("level","",i,std.f32.max(out.samples[i*2].abs(),out.samples[i*2+1].abs()).to_f64())
+            for j in 0..notes.len() { out.trace_note(j,"pitch","Hz",i,notes[j]) }
+        }
+    }
+    out
+}

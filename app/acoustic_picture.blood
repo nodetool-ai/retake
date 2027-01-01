@@ -1,0 +1,311 @@
+/// The drawings show a performance model. Live marks come from the actual
+/// sounding pitches. They are never a generated signal or a simulated meter.
+namespace retake.app
+
+fn acoustic_picture(mut d:Instrument,a:AcousticLayout,notes:Vec<u64>) {
+    if a.section { acoustic_seats(mut d,notes); return }
+    match a.family {
+        .Bowed => acoustic_strings(mut d,a,notes,true),
+        .Plucked => acoustic_strings(mut d,a,notes,false),
+        .Brass => acoustic_bell(mut d,a,notes),
+        .Winds => acoustic_column(mut d,a,notes),
+        .Piano => acoustic_dampers(mut d,notes),
+        .Mallets => acoustic_bars(mut d,a,notes),
+        .Voices => acoustic_vowels(mut d,notes),
+    }
+}
+
+priv fn sounding_x(a:AcousticLayout,m:u64) -> f32 {
+    std.f32.clamp((m.to_f32()-a.lo.to_f32())/(a.hi-a.lo).to_f32(),0.0,1.0)
+}
+
+priv fn sound_mark(mut d:Instrument,x:f32,y:f32) {
+    d.disc(x,y,12.0,d.accent,0.18)
+    d.disc(x,y,6.0,d.accent)
+    d.disc(x,y,2.4,ACOUSTIC_DARK)
+}
+
+priv fn acoustic_strings(mut d:Instrument,a:AcousticLayout,notes:Vec<u64>,bowed:bool) {
+    let sound=d.voices[d.selected].id
+    let strings=if sound.ends_with("erhu") {2u64} else if bowed || sound.ends_with("bass") {4u64} else {6u64}
+    let fretless=sound.contains("harp") || sound.contains("psaltery") || sound.contains("koto") || sound.contains("pizzicato")
+    // Fingerboard, bridge and tailpiece.
+    d.box(58.0,95.0,364.0,96.0,0x293039,6.0)
+    d.box(58.0,95.0,6.0,96.0,ACOUSTIC_PAPER,2.0,0.85)
+    d.box(484.0,86.0,10.0,114.0,d.accent,3.0,0.8)
+    d.box(544.0,102.0,40.0,82.0,0x313942,12.0)
+    if !bowed && !fretless {
+        for j in 1..22u64 {
+            let f=j.to_f32()
+            let x=64.0+425.0*(1.0-std.f32.pow(0.5,f/12.0))
+            d.box(x,95.0,1.0,96.0,ACOUSTIC_HINT,0.0,0.60)
+            if j==3 || j==5 || j==7 || j==9 || j==15 || j==17 { d.disc(x-8.0,143.0,2.8,ACOUSTIC_PAPER,0.70) }
+            if j==12 { for off in [-16.0f32,16.0] { d.disc(x-6.0,143.0+off,2.8,ACOUSTIC_PAPER,0.70) } }
+        }
+    }
+    for i in 0..strings {
+        let f=i.to_f32()/(strings-1).to_f32()
+        let y=108.0+70.0*f
+        d.box(45.0,y-0.7,516.0,1.0+f*1.6,ACOUSTIC_PAPER,0.6,0.74)
+        d.disc(564.0,y,3.6,d.accent)
+        d.disc(47.0,y,3.1,ACOUSTIC_HINT)
+    }
+    if bowed {
+        let weight=d.position("gesture.pressure")
+        let x=445.0+17.0*d.position("gesture.bright")
+        d.stroke(x-13.0,72.0,x+12.0,215.0,5.0+weight*3.0,ACOUSTIC_PAPER,0.80)
+        d.stroke(x-22.0,71.0,x+3.0,215.0,4.0,d.accent)
+        d.stroke(x-22.0,72.0,x-12.0,72.0,6.0,d.accent)
+        d.stroke(x+2.0,205.0,x+13.0,205.0,17.0,d.accent)
+    }
+    for m in notes {
+        let step=if bowed {7u64} else {5u64}
+        let delta=std.num.max(a.lo,m)-a.lo
+        let course=std.num.min(strings-1,delta/step)
+        let x=64.0+425.0*(1.0-std.f32.pow(0.5,(delta-course*step).to_f32()/12.0))
+        sound_mark(mut d,x,178.0-70.0*course.to_f32()/(strings-1).to_f32())
+    }
+}
+
+priv fn acoustic_bell(mut d:Instrument,a:AcousticLayout,notes:Vec<u64>) {
+    let mute=d.voices[d.selected].id.ends_with("muted_trumpet")
+    let metal=d.accent
+    // Folded tubing with a flared bell. The mute is drawn only for the
+    // actual muted patch. The open instrument has no notional mute knob.
+    if d.voices[d.selected].id.contains("horn") {
+        // Circular bore and three rotary valves before the bell branch.
+        for i in 0..3u64 {
+            let r=72.0-i.to_f32()*13.0
+            d.outline(244.0-r,143.0-r,2.0*r,2.0*r,metal,r,7.0,0.92-i.to_f32()*0.16)
+        }
+        d.box(244.0,70.5,65.0,7.0,metal,3.0)
+        d.outline(277.0,70.5,72.0,73.0,metal,34.0,6.0)
+        d.box(87.0,108.0,147.0,7.0,metal,3.0)
+        d.box(72.0,102.0,18.0,19.0,ACOUSTIC_PAPER,4.0)
+        d.box(242.0,133.0,77.0,12.0,metal,6.0)
+        for i in 0..3u64 {
+            let x=217.0+25.0*i.to_f32()
+            d.disc(x,139.0,12.0,metal)
+            d.disc(x,139.0,8.5,0xa27b42)
+            d.box(x-2.0,139.0,4.0,32.0,ACOUSTIC_PAPER,2.0)
+            d.box(x-7.5,164.0,15.0,8.0,metal,4.0)
+        }
+    } else {
+        d.outline(112.0,107.0,267.0,86.0,metal,42.0,8.0,0.48)
+        d.outline(139.0,125.0,213.0,50.0,metal,25.0,5.0,0.72)
+        d.box(74.0,102.0,252.0,13.0,metal,3.0)
+        d.box(57.0,96.0,24.0,25.0,ACOUSTIC_PAPER,6.0)
+        for i in 0..3u64 {
+            let x=202.0+i.to_f32()*41.0
+            d.box(x+6.0,85.0,6.0,32.0,ACOUSTIC_PAPER,2.0)
+            d.box(x-3.0,82.0,24.0,7.0,metal,3.0)
+            d.box(x,99.0,18.0,103.0,metal,5.0)
+            d.box(x+4.0,102.0,3.0,94.0,ACOUSTIC_PAPER,1.0,0.52)
+        }
+    }
+    for i in 0..105u64 {
+        let f=i.to_f32()/104.0
+        let radius=8.0+6.0*f+54.0*f*f*f*f
+        let x=305.0+1.84*i.to_f32()
+        d.box(x,140.0-radius,2.2,2.0*radius,metal,0.0,0.54+0.35*f)
+        d.box(x,140.0-radius*0.68,2.2,0.27*radius,ACOUSTIC_PAPER,0.0,0.57)
+    }
+    d.box(492.0,69.0,14.0,142.0,metal,7.0)
+    if mute {
+        for i in 0..50u64 {
+            let h=8.0+0.58*i.to_f32()
+            d.box(478.0+i.to_f32(),140.0-h,1.5,2.0*h,ACOUSTIC_HINT)
+        }
+        d.box(526.0,102.0,9.0,76.0,ACOUSTIC_PAPER,3.0)
+    }
+    for m in notes {
+        let x=539.0+39.0*sounding_x(a,m)
+        let span=21.0+41.0*sounding_x(a,m)
+        for i in 0..36u64 {
+            let t=i.to_f32()/18.0-1.0
+            d.disc(x+12.0*(1.0-t*t),140.0+t*span,1.8,d.accent)
+        }
+    }
+}
+
+priv fn acoustic_column(mut d:Instrument,a:AcousticLayout,notes:Vec<u64>) {
+    d.box(58.0,126.0,503.0,42.0,0x36434a,17.0)
+    d.box(47.0,135.0,47.0,24.0,d.accent,7.0)
+    d.box(551.0,111.0,24.0,72.0,d.accent,7.0)
+    d.box(102.0,137.0,439.0,20.0,d.accent,7.0,0.12)
+    for i in 0..9u64 {
+        let x=123.0+48.0*i.to_f32()
+        d.box(x-3.0,106.0,6.0,26.0,ACOUSTIC_HINT,2.0)
+        d.disc(x,105.0,11.0,ACOUSTIC_RULE)
+        d.disc(x,105.0,8.0,ACOUSTIC_HINT)
+        d.disc(x,105.0,5.0,ACOUSTIC_DARK)
+        d.disc(x,147.0,6.0,ACOUSTIC_DARK)
+    }
+    for m in notes {
+        let length=428.0-348.0*sounding_x(a,m)
+        for i in 0..90u64 {
+            let t=i.to_f32()/89.0
+            d.disc(95.0+length*t,147.0-12.0*std.f32.sin(t*9.424778),1.6,d.accent)
+        }
+        sound_mark(mut d,95.0+length,147.0)
+    }
+}
+
+fn piano_pedal(key:str) -> bool {
+    key=="gesture.soft" || key=="gesture.sostenuto" || key=="gesture.sustain"
+}
+
+priv fn acoustic_dampers(mut d:Instrument,notes:Vec<u64>) {
+    let sustain=d.value("gesture.sustain")>0.5 || d.live_cc[64]>0.5
+    for i in 0..36u64 {
+        let x=43.0+15.4*i.to_f32()
+        let struck=false
+        for n in notes { if (n+12)%36==i {struck=true} }
+        let lift=if struck || sustain {9.0f32} else {0.0f32}
+        let h=if struck {21.0f32} else {28.0f32}
+        for j in 0..3u64 {
+            d.box(x+3.0+j.to_f32()*3.0,75.0,0.9,62.0,if struck {d.accent} else {0xc8a272u32},0.0,0.78)
+        }
+        d.box(x,94.0-lift,13.0,19.0,if struck {d.accent} else {0x697480u32},2.0)
+        d.box(x,110.0-lift,13.0,4.0,0x71413c,1.0)
+        d.box(x+5.0,114.0-lift,3.0,22.0+lift,ACOUSTIC_HINT)
+        d.box(x,137.0,13.0,h,if struck {d.accent} else {ACOUSTIC_PAPER},2.0)
+    }
+    let pedals:Vec<(str,str,u64)>=[]
+    for entry in [("gesture.soft","Soft",67u64),("gesture.sostenuto","Sostenuto",66u64),("gesture.sustain","Sustain",64u64)] {
+        if d.control(entry.0).is_some() { pedals.push(entry.clone()) }
+    }
+    for i in 0..pedals.len() {
+        let key=pedals[i].0
+        let live=d.live_cc[pedals[i].2]>0.5
+        let on=d.value(key)>0.5 || live
+        let x=320.0+149.0*(i.to_f32()+0.5-pedals.len().to_f32()*0.5)
+        d.box(x-67.0,179.0,134.0,36.0,if on {d.accent} else {ACOUSTIC_RULE},7.0)
+        let ink=if on {ACOUSTIC_DARK} else {d.ink}
+        d.box(x-52.0,185.0,11.0,23.0,ink,5.0)
+        d.box(x-49.0,188.0,5.0,if on {5.0} else {13.0},if on {d.accent} else {ACOUSTIC_RULE},2.0)
+        d.print(x+9.0,197.0,90.0,pedals[i].1,12.0,ink,ui.FACE_MEDIUM)
+        if d.is_automated(key) { d.auto_dot(x+54.0,186.0) }
+        d.bind_at(key,x-67.0,179.0,134.0,36.0,.Some(if d.value(key)>0.5 {0.0} else {1.0}))
+    }
+}
+
+priv fn acoustic_bars(mut d:Instrument,a:AcousticLayout,notes:Vec<u64>) {
+    let id=d.voices[d.selected].id
+    let head=id.ends_with("taiko") || id.ends_with("gong") || id.ends_with("timpani") || id.ends_with("drum")
+        || id.ends_with("handpan") || id.ends_with("bowl") || id.contains("mug")
+    if head {
+        d.disc(320.0,142.0,78.0,ACOUSTIC_RULE)
+        d.disc(320.0,142.0,72.0,d.accent,0.24)
+        for i in 0..12u64 {
+            let t=i.to_f32()*0.5235988
+            d.disc(320.0+75.0*t.cos(),142.0+75.0*t.sin(),2.0,d.ink)
+        }
+        for m in notes {
+            let r=16.0+49.0*sounding_x(a,m)
+            d.outline(320.0-r,142.0-r,2.0*r,2.0*r,d.accent,r,1.6)
+        }
+        d.stroke(466.0,83.0,341.0,136.0,4.0,0xe3b486)
+        d.disc(330.0,141.0,13.0,if notes.is_empty() {d.ink} else {d.accent})
+        return
+    }
+    for y in [119.0f32,172.0] { d.box(39.0,y,561.0,5.0,ACOUSTIC_RULE,2.5) }
+    for i in 0..25u64 {
+        let active=false
+        for m in notes { if (sounding_x(a,m)*24.0).round().to_u64()==i { active=true } }
+        let h=134.0-2.7*i.to_f32()
+        let x=48.0+i.to_f32()*22.0
+        d.box(x,145.0-h*0.5,18.0,h,d.accent,3.0,if active {1.0} else {0.50})
+        for side in [-1.0f32,1.0] { d.disc(x+9.0,145.0+side*h*0.29,2.0,ACOUSTIC_DARK) }
+        if active { d.disc(x+9.0,145.0,5.0,d.ink) }
+    }
+}
+
+priv fn acoustic_vowels(mut d:Instrument,notes:Vec<u64>) {
+    let x=d.gesture_x.to_f32()
+    let y=d.gesture_y.to_f32()
+    for i in 0..31u64 {
+        for j in 0..7u64 {
+            let u=i.to_f32()/30.0
+            let v=j.to_f32()/6.0
+            let r=std.f32.max(0.0,1.0-((x-u)*(x-u)+(y-v)*(y-v)).sqrt()*3.2)
+            d.disc(80.0+480.0*u,185.0-83.0*v,1.8+r*2.7,d.accent,0.28+0.65*r)
+        }
+    }
+    for i in 0..3u64 {
+        let left=80.0+i.to_f32()*240.0
+        d.print(left,81.0,56.0,["OH","AH","EH"][i],13.0,d.accent)
+        d.print(left,207.0,56.0,["OO","MM","EE"][i],13.0,d.accent)
+    }
+    let cx=80.0+x*480.0
+    let cy=185.0-83.0*y
+    sound_mark(mut d,cx,cy)
+    for i in 0..std.num.min(notes.len(),8u64) {
+        let t=i.to_f32()*0.7853982
+        d.disc(cx+t.cos()*17.0,cy+t.sin()*17.0,2.7,d.ink)
+    }
+}
+
+priv fn seat_color(instrument:str) -> u32 {
+    match instrument {
+        "solo_violin"=>0xefb779,"viola"=>0xe88970,"bowed_cello"=>0xc384ad,
+        "trumpet"=>0xf6de85,"trombone"=>0xbf964b,"tuba"=>0xe18552,"french_horn"=>0xe9a954,
+        "concert_flute"=>0x8dd3be,"oboe"=>0x8dc5ea,"clarinet"=>0x8a9cd8,_=>0x70b0aa,
+    }
+}
+
+priv fn acoustic_seats(mut d:Instrument,notes:Vec<u64>) {
+    let p=d.voices[d.selected]
+    let players=d.value("players").round().to_u64()
+    let count=std.num.max(players,notes.len())
+    let width=d.position("width")
+    let edge=218.0*width
+    // Keep x equal to the actual equal-power pan coordinate, even when
+    // collapsed to mono. Use extra rows and smaller dots as seats converge.
+    let gap=2.0*edge/(count-1).to_f32()
+    let rows=std.num.min(count,std.num.max((count+7)/8,std.f32.ceil(18.0/std.f32.max(0.1,gap)).to_u64()))
+    let row_space=std.f32.min(22.0,78.0/rows.to_f32())
+    let radius=std.f32.min(7.7,0.4*row_space)
+    let names:Vec<str>=[]
+    d.box(77.0,127.0,486.0,1.0,ACOUSTIC_RULE)
+    d.box(319.5,75.0,1.0,101.0,ACOUSTIC_RULE)
+    for j in 0..2u64 {
+        let sign=if j==0 {-1.0f32} else {1.0f32}
+        let x=320.0+sign*(edge+12.0)
+        d.box(x-1.0,84.0,2.0,85.0,d.accent,1.0,0.40)
+        d.box(x-3.0,113.0,6.0,27.0,d.accent,3.0)
+        d.bind_at("width",x-12.0,78.0,24.0,97.0,.None,j==0,.Horizontal {travel:218.0})
+    }
+    d.print(51.0,127.0,21.0,"L",12.0,ACOUSTIC_HINT)
+    d.print(589.0,127.0,21.0,"R",12.0,ACOUSTIC_HINT)
+    for i in 0..count {
+        let rank=i%std.num.max(1u64,notes.len())
+        let desk=i/std.num.max(1u64,notes.len())
+        let pitch=if notes.is_empty() { retake.instruments.blood_sound.probe_midi_of(p.id) } else {notes[rank]}
+        let model=retake.instruments.blood_sound.section_player(p.id,retake.song.pitch_hz(pitch.to_f64()),rank,desk)
+        if !names.contains(model) { names.push(model.clone()) }
+        let pan=2.0*i.to_f32()/(count-1).to_f32()-1.0
+        let x=320.0+edge*pan
+        let arc=std.f32.max(0.0,28.0-5.0*rows.to_f32())
+        let y=128.0+arc*(0.5-pan*pan)+row_space*((i%rows).to_f32()-(rows.to_f32()-1.0)*0.5)
+        let ink=seat_color(model)
+        d.disc(x,y,radius*1.14,ACOUSTIC_DARK)
+        d.disc(x,y,radius,ink)
+        if !notes.is_empty() { d.disc(x,y,radius*0.36,d.ink) }
+    }
+    let w=std.f32.min(110.0,548.0/names.len().to_f32())
+    for i in 0..std.num.min(6u64,names.len()) {
+        let x=320.0+(i.to_f32()-std.num.min(names.len(),6u64).to_f32()*0.5)*w
+        let label=match names[i] { "solo_violin"=>"Violin","bowed_cello"=>"Cello","french_horn"=>"Horn","concert_flute"=>"Flute",_=>title(names[i]) }
+        d.disc(x+10.0,72.0,4.0,seat_color(names[i]))
+        d.print(x+20.0,72.0,w-20.0,label,11.0,ACOUSTIC_HINT,ui.FACE_MEDIUM,.Left)
+    }
+    d.print(320.0,198.0,90.0,"${players} players",13.0,d.ink,ui.FACE_MEDIUM)
+    for j in 0..2u64 {
+        let x=if j==0 {236.0f32} else {374.0f32}
+        d.box(x,183.0,30.0,30.0,ACOUSTIC_RULE,5.0)
+        d.print(x+15.0,198.0,30.0,if j==0 {"−"} else {"+"},17.0,d.ink)
+        d.bind_at("players",x,183.0,30.0,30.0,.Some(players.to_f64()+if j==0 {-1.0} else {1.0}))
+    }
+    d.print(593.0,238.0,130.0,"Width   ${(width*100.0).round().to_u64()}%",12.0,ACOUSTIC_HINT,ui.FACE_MEDIUM,.Right)
+}

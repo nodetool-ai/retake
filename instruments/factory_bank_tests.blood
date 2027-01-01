@@ -1,0 +1,32 @@
+namespace retake.instruments
+
+test "factory bank exposes playable panel and live presets" {
+    let ids: Set<str> = Set.new()
+    for info in builtin_sounds() {
+        let id = info.sound
+        if id.starts_with("rt_moog_") { assert moogx_patch(id).is_some() }
+        else if id.starts_with("rt_juno_") { assert junox_patch(id).is_some() }
+        else if id.starts_with("rt_tb303_") { assert tb303_patch(id).is_some() }
+        else { continue }
+        assert !ids.contains(id)
+        let _ = ids.insert(id.clone())
+        let controls = panel_controls(id)
+        assert !controls.is_empty()
+        for p in controls {
+            assert p.factory.is_finite() && p.factory >= p.low && p.factory <= p.high
+        }
+        let t = retake.engine.Trigger {
+            sound:id.clone(), hz:[130.8128], gate:0.18, gain:0.83,
+            from_hz:0.0, vowel:"", seed:39, beat:0.5,
+        }
+        if move play_builtin(t) is .Some(s) {
+            let peak = 0.0
+            for x in s.samples {
+                assert x.to_f64().is_finite()
+                peak = std.f64.max(peak,x.to_f64().abs())
+            }
+            assert peak > 0.0001 && peak < 1.0
+        } else { assert false }
+    }
+    assert ids.len() >= 51
+}

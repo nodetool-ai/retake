@@ -19,21 +19,32 @@ pub struct Tract {
     radiation: retake.instruments.Biquad, dc: retake.instruments.DcBlocker,
 }
 
-pub fn Tract.new(hz: f64, seed: u64, vowel: str) -> Tract {
-    let area = areas(vowel)
-    let reflection: [f64; 7] = [0.0; 7]
-    for j in 0..7 { reflection[j] = (area[j]-area[j+1])/(area[j]+area[j+1]) }
-    // Radiated volume flow scales with the lip opening. Narrow vowels
-    // build up pressure and otherwise saturate Voice.mix.
-    let gain = 0.015 * area[7] * std.f64.clamp((300.0/hz).sqrt(), 0.72, 1.6)
-    // Dampen the high-frequency images before radiation and reflection.
-    let radiation = retake.instruments.Biquad {}
-    radiation.set_lowpass(4100.0, 0.707)
-    Tract { target: hz, gain, reflection, rng: retake.engine.Rng.new(seed),
-        radiation, dc: retake.instruments.DcBlocker.new(85.0) }
+pub fn Tract.new(hz: f64, seed: u64, vowel: str, place:f64=0.0, bright:f64=1.0) -> Tract {
+    let tract=Tract {target:hz,gain:0.0,reflection:[0.0;7],rng:retake.engine.Rng.new(seed),
+        radiation:retake.instruments.Biquad {}, dc:retake.instruments.DcBlocker.new(85.0)}
+    tract.shape(vowel,place,bright)
+    move tract
 }
 
-pub fn Tract.tick(mut v: Tract, i: u64, gate: f64, bend: f64) -> retake.instruments.chimerax.Frame {
+fn Tract.shape(mut v:Tract,vowel:str,place:f64,bright:f64) {
+    let area = areas(vowel)
+    if place>0.0 {
+        let vowels=["a","e","i","o","u"]
+        let index=std.num.min((place*4.0).to_u64(),3u64)
+        let a=areas(vowels[index])
+        let b=areas(vowels[index+1])
+        let mix=place*4.0-index.to_f64()
+        for i in 0..8u64 { area[i]=a[i]+mix*(b[i]-a[i]) }
+    }
+    for j in 0..7 { v.reflection[j] = (area[j]-area[j+1])/(area[j]+area[j+1]) }
+    // Radiated volume flow scales with the lip opening. Narrow vowels
+    // build up pressure and otherwise saturate Voice.mix.
+    v.gain = 0.015 * area[7] * std.f64.clamp((300.0/v.target).sqrt(), 0.72, 1.6)
+    // Dampen the high-frequency images before radiation and reflection.
+    v.radiation.set_lowpass(4100.0*(0.45+0.55*bright), 0.707)
+}
+
+pub fn Tract.tick(mut v: Tract, i: u64, gate: f64, bend: f64, breath:f64=1.0) -> retake.instruments.chimerax.Frame {
     let time = i.to_f64() / 48000.0
     let hz = retake.instruments.chimerax.pitch_at(v.target, 0.0, bend, time, 5.4, 13.0, 0.0)
     let env = (1.0 - (-time/0.048).exp()) * retake.instruments.chimerax.release(time, gate, 0.32)
@@ -43,7 +54,7 @@ pub fn Tract.tick(mut v: Tract, i: u64, gate: f64, bend: f64) -> retake.instrume
     let index = i % 3
     let lips = v.right[index+21]
     let aspiration = 0.045 + 0.26*(-time/0.059).exp()
-    let input = env*(pulse + aspiration*v.rng.noise()) + 0.78*v.left[index]
+    let input = env*(pulse*(0.35+0.65*breath) + aspiration*v.rng.noise()) + 0.78*v.left[index]
     let forward = v.right[index]
     v.right[index] = input
     for j in 0..7 {
@@ -64,12 +75,19 @@ pub fn play(t: retake.engine.Trigger) -> retake.engine.Sound {
     let out = retake.engine.Sound.new_capped(t.gate + 0.32, t.max_frames)
     let notes = retake.instruments.trigger_pitches(t, 220.0)
     let order = retake.instruments.chimerax.voice_order(notes)
+    let place=retake.instruments.PhysicalAxis.new(t,"gesture.place",0.0,1)
+    let bright=retake.instruments.PhysicalAxis.new(t,"gesture.bright",1.0)
+    let pressure=retake.instruments.PhysicalAxis.new(t,"gesture.pressure",1.0,2)
     for rank in 0..order.len() {
         let k = order[rank]
         let voice = retake.instruments.chimerax.Voice.new(t, k, notes[k], false)
-        let tract = Tract.new(notes[k], retake.instruments.mix_seed(t.seed, rank+1), t.vowel)
+        let tract = Tract.new(notes[k], retake.instruments.mix_seed(t.seed, rank+1), t.vowel,place.at(t,0.0),bright.at(t,0.0))
         for i in 0..out.frames() {
-            let frame = tract.tick(i, t.gate, t.pitch_bend(i.to_f64()/48000.0))
+            let time=i.to_f64()/48000.0
+            if i%16==0 && (place.index.is_some() || bright.index.is_some()) {
+                tract.shape(t.vowel,place.at(t,time),bright.at(t,time))
+            }
+            let frame = tract.tick(i, t.gate, t.pitch_bend(time),pressure.at(t,time))
             voice.write(mut out, i, frame)
         }
     }

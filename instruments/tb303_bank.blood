@@ -1,0 +1,43 @@
+namespace retake.instruments.tb303
+
+pub fn soft_square() -> Tb303Patch {
+    Tb303Patch {
+        wave: 1, cutoff: 245.0, resonance: 0.14,
+        env_mod: 0.24, decay: 0.81, accent: 0.31, drive: 0.85,
+        output_gain: 0.41,
+    }
+}
+
+pub fn pin_drop() -> Tb303Patch {
+    Tb303Patch {
+        cutoff: 470.0, resonance: 0.84, env_mod: 0.83, accent: 0.91,
+        decay: 0.18, drive: 0.98,
+        output_gain: 0.86,
+    }
+}
+
+pub fn long_arc() -> Tb303Patch {
+    Tb303Patch {
+        cutoff: 265.0, resonance: 0.65, env_mod: 0.74,
+        decay: 1.55, slide_on: true, slide_tau: 0.132, accent: 0.48,
+        output_gain: 0.72,
+    }
+}
+
+pub fn square_glide() -> Tb303Patch {
+    Tb303Patch {
+        wave: 1, cutoff: 425.0, resonance: 0.34,
+        env_mod: 0.59, decay: 0.32, slide_on: true,
+        slide_tau: 0.023, drive: 1.36, accent: 0.82,
+        output_gain: 0.27,
+    }
+}
+
+pub fn hot_step() -> Tb303Patch {
+    Tb303Patch {
+        cutoff: 710.0, resonance: 0.76, env_mod: 0.62,
+        decay: 0.27, accented: false, accent: 0.96,
+        drive: 1.7,
+        output_gain: 0.47,
+    }
+}

@@ -86,9 +86,9 @@ pub fn lucky_man_lead() -> Patch {
 pub fn funky_worm_bass() -> Patch {
     Patch {
         glide_on: true, glide_time: 0.18, decay_switch: false,
-        osc1_range: 2, osc1_wave: 2,
-        osc2_range: 2, osc2_wave: 3, osc2_freq: 0.06,
-        osc3_range: 1, osc3_wave: 0, osc3_freq: 0.0, osc3_kbd_ctrl: true,
+        osc1_range: 3, osc1_wave: 2,
+        osc2_range: 3, osc2_wave: 3, osc2_freq: 0.06,
+        osc3_range: 2, osc3_wave: 0, osc3_freq: 0.0, osc3_kbd_ctrl: true,
         mix_osc1_vol: 0.86, mix_osc1_on: true,
         mix_osc2_vol: 0.66, mix_osc2_on: true,
         mix_osc3_vol: 0.48, mix_osc3_on: true,
@@ -120,9 +120,9 @@ pub fn sub_bass_1971() -> Patch {
 pub fn cp3_overload_growl() -> Patch {
     Patch {
         glide_on: true, glide_time: 0.14, decay_switch: true,
-        osc1_range: 2, osc1_wave: 2,
-        osc2_range: 2, osc2_wave: 3, osc2_freq: 0.13,
-        osc3_range: 1, osc3_wave: 2, osc3_freq: -0.10, osc3_kbd_ctrl: true,
+        osc1_range: 3, osc1_wave: 2,
+        osc2_range: 3, osc2_wave: 3, osc2_freq: 0.13,
+        osc3_range: 2, osc3_wave: 2, osc3_freq: -0.10, osc3_kbd_ctrl: true,
         mix_osc1_vol: 0.94, mix_osc1_on: true,
         mix_osc2_vol: 0.90, mix_osc2_on: true,
         mix_osc3_vol: 0.76, mix_osc3_on: true,

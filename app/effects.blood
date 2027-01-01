@@ -5,9 +5,15 @@ namespace retake.app
 pub const MASTER: u64 = retake.mixer.MAX_LANES
 
 @derive(Eq)
-pub struct Target { pub id: str, pub slot: retake.mixer.Slot }
+pub struct Target { pub id: str, pub slot: retake.mixer.Slot, pub instrument:bool = false }
 pub struct Relocate { pub from: Target, pub to: Target }
-pub struct WindowTarget { pub token: u64, pub target: Target, pub raise: bool = true }
+pub struct WindowTarget {
+    pub token: u64
+    pub target: Target
+    pub raise: bool = true
+    /// Only the source identity is shared with the studio. The window owns the edits.
+    draft_source: str = ""
+}
 
 pub fn Target.lane(t: Target, s: State) -> Option<u64> {
     if t.id.is_empty() { return .Some(MASTER) }
@@ -18,19 +24,38 @@ pub fn Target.lane(t: Target, s: State) -> Option<u64> {
 }
 
 pub fn Target.exists(t: Target, s: State) -> bool {
+    if t.instrument {
+        let .Some(lane) = t.lane(s) else { return false }
+        return has_instrument(s,lane)
+    }
     if t.slot.kind == .Unavailable || t.lane(s).is_none() { return false }
-    if t.slot.kind.index() >= retake.mixer.INSERT_PLUGINS { return t.id.is_empty() }
+    if !t.slot.kind.is_insert() { return t.id.is_empty() }
     s.mix.chain(t.id).contains(t.slot.name())
 }
 
 pub fn Target.title(t: Target, s: State) -> str {
-    let name = if t.id.is_empty() { "Master" } else { lane_name(s,t.lane(s) ?? MASTER) }
+    let lane = t.lane(s) ?? MASTER
+    let name = if t.id.is_empty() { "Master" } else { lane_name(s,lane) }
+    // Imported tracks can share a display name. AppKit raises an editor by
+    // its window title, so disambiguate those tracks by their stable IDs.
+    if lane != MASTER && s.cur is .Some(view) {
+        let duplicate = name == "Master"
+        for i in 0..view.lane_names.len() {
+            if i != lane && view.lane_names[i] == name { duplicate = true; break }
+        }
+        if duplicate { name = "${name} [${t.id}]" }
+    }
+    if t.instrument { return "${name} · ${voice_family(chosen_sound(s,lane))}" }
     "${name} · ${t.slot.title()}"
 }
 
 pub fn open_plugin(mut s: State, lane: u64, slot: retake.mixer.Slot) {
     if lane != MASTER && lane >= lane_count(s) { return }
     let target = Target { id: lane_id(s,lane), slot }
+    open_target(mut s, target)
+}
+
+fn open_target(mut s:State, move target:Target) {
     if !target.exists(s) { return }
     for i in 0..s.windows.len() {
         if s.windows[i].target == target { s.windows[i].raise = true; return }
@@ -64,11 +89,18 @@ pub fn apply_chain(mut s: State, patches: Vec<retake.mixer.StripPatch>, follow: 
 }
 
 pub struct Panel {
+    pub instrument:Option<Instrument> = .None
+    pub height:f32 = 0.0
     pub active: bool = false
     pub close: bool = false
     pub lane: u64 = MASTER
     pub slot: retake.mixer.Slot = retake.mixer.Slot { kind: .Eq }
     pub width: f32 = 460.0
+    pub pending_length: Option<(retake.mixer.Control,f32)> = .None
+    pub more: bool = false
+    pub more_seen: Vec<u64> = []
+    pub menu: Option<retake.mixer.Control> = .None
+    pub fx_drag: Option<FxDrag> = .None
     pub band: u64 = 0
     pub band_moved: bool = false
     pub band_drag: Option<BandDrag> = .None
@@ -79,7 +111,7 @@ pub struct Panel {
 }
 
 pub fn panel_height(kind: retake.mixer.Plugin) -> f32 {
-    match kind { .Eq => 358.0, .Ott => 392.0, .Comp => 404.0, .Finish => 324.0, .Sat => 404.0, .Limiter => 324.0, _ => 240.0 }
+    if kind == .Fx { 476.0 } else { 378.0 }
 }
 
 struct Editor {
@@ -89,30 +121,51 @@ struct Editor {
     panel: Panel
     title: str
     typing: Option<Typing> = .None
+    offscreen: bool = false
+    desired: f32 = 0.0
     last: u64 = 0
 }
 
-fn Editor.open(w: WindowTarget, s: State, background: bool) -> Editor needs { ui.WindowHost } {
+fn Editor.open(w: WindowTarget, mut s: State, offscreen: bool) -> Editor needs { ui.WindowHost } {
     let title = w.target.title(s)
-    let height = panel_height(w.target.slot.kind)
-    let theme: ui.tokens.Theme = if s.dark { .Dark } else { .Light }
-    let mode: ui.SurfaceMode = if background { .FloatingPanel { focus: .NoKey, ignores_mouse: true } }
-        else { .Standard { min_w_pt: 410.0, min_h_pt: height } }
-    let host = ui.Window.open(460.0,height,title,theme,mode)
     let panel = Panel { active: true, lane: w.target.lane(s) ?? MASTER, slot: w.target.slot }
-    Editor { token: w.token, host, scene: ui.Scene.new<Msg>(460.0,height), panel, title }
+    let height = panel_height(w.target.slot.kind)
+    let width = 460.0f32
+    let minimum = 410.0f32
+    let min_h = height
+    if w.target.instrument {
+        let d = open_kept_instrument(mut s,panel.lane)
+        height = d.height + INSTRUMENT_BAR
+        width = d.width
+        minimum = 720.0
+        min_h = 316.0
+        panel.instrument = .Some(move d)
+    }
+    panel.width = width
+    panel.height = height
+    let theme: ui.tokens.Theme = if s.dark { .Dark } else { .Light }
+    let mode: ui.SurfaceMode = if offscreen { .Headless { scale:.Scale1x } }
+        else { .Standard { min_w_pt: minimum, min_h_pt: min_h } }
+    let host = ui.Window.open(width,height,title,theme,mode)
+    Editor { token: w.token, offscreen, host, scene: ui.Scene.new<Msg>(width,height), panel, title }
 }
 
 fn Editor.poll(mut e: Editor, mut s: State, target: Target, raise: bool, c: retake.mixer.Controls, now: u64) -> (bool,bool)
     needs { ui.WindowHost, Background }
 {
-    if !e.host.is_open() { return (false,true) }
     let lane = target.lane(s) ?? MASTER
+    if !e.host.is_open() {
+        if target.instrument && e.panel.instrument.take() is .Some(d) {
+            keep_instrument_on_close(mut s,lane,move d)
+        }
+        return (false,true)
+    }
     let title = target.title(s)
     if title != e.title || lane != e.panel.lane || target.slot != e.panel.slot {
         let _ = e.host.set_title(title)
         e.title = title
-        e.panel = Panel { active: true, lane, slot: target.slot, width: e.panel.width }
+        if target.instrument { e.panel.lane = lane }
+        else { e.panel = Panel { active: true, lane, slot: target.slot, width: e.panel.width } }
         e.typing = .None
         e.last = 0
     }
@@ -129,17 +182,49 @@ fn Editor.poll(mut e: Editor, mut s: State, target: Target, raise: bool, c: reta
     let typing = std.mem.replace(mut s.typing,e.typing.take())
     let focus = s.focus.take()
     let input = false
+    if target.instrument && sync_instrument(mut s,lane) { e.last = 0 }
     for i in 0..n {
         let ev = events[i]
-        if ev.kind == ui.engine.EV_RESIZE { s.panel.width = ev.a.to_f32()/16.0 }
+        if ev.kind == ui.engine.EV_RESIZE {
+            s.panel.width = ev.a.to_f32()/16.0
+            s.panel.height = ev.b.to_f32()/16.0
+        }
         if ev.kind != ui.engine.EV_TICK { input = true }
         if !e.host.route_event_with(ev,mut e.scene,mut s,draw_plugin,on) { s.panel.close = true }
         if s.panel.close { break }
     }
-    if !s.panel.close && (input || e.last == 0 || now-e.last >= 33000000) {
+    if target.instrument && s.panel.instrument is .Some(d) && d.family == "Orchestra" {
+        let desired = d.height+INSTRUMENT_BAR
+        if desired != e.desired {
+            if s.panel.height != desired { e.host.set_logical_size(s.panel.width.to_u32(),desired.to_u32()) }
+            e.desired = desired
+            input = true
+        }
+    }
+    if !target.instrument && !s.panel.close && target.slot.kind != .Fx && (input || e.last == 0 || now-e.last >= 33000000) {
+        let layout = rack_layout(s)
+        let flags = rack_flags(s,layout)
+        for ix in flags { if !s.panel.more_seen.contains(ix) { s.panel.more = true } }
+        s.panel.more_seen = flags
+        let rows = if s.panel.more { layout.more.len() } else { 0u64 }
+        let desired = panel_height(target.slot.kind)+80.0*rows.to_f32()
+        if desired != e.desired {
+            let height = desired
+            if !e.offscreen && rows > 0 {
+                let title_bytes:[u8] = e.title
+                let room = Background.plugin_room(title_bytes).to_f32()
+                // Leave at least one usable row even if the user parked the title near the bottom.
+                height = std.f32.min(desired,std.f32.max(room,panel_height(target.slot.kind)+80.0))
+            }
+            if height != s.panel.height { e.host.set_logical_size(s.panel.width.to_u32(),height.to_u32()) }
+            e.desired = desired
+            input = true
+        }
+    }
+    if !s.panel.close && (input || e.last == 0 || (!target.instrument && now-e.last >= 33000000)) {
         if e.last == 0 || now-e.last >= 33000000 {
             e.last = now
-            if s.playing {
+            if s.playing && !target.instrument {
                 c.read_plugin(mut s.panel.meters,lane,target.slot)
                 let i = s.panel.history_pos
                 s.panel.comp_history[i] = s.panel.meters.comp
@@ -151,24 +236,38 @@ fn Editor.poll(mut e: Editor, mut s: State, target: Target, raise: bool, c: reta
         let frame = e.scene.step_host_with(s,mut e.host,draw_plugin)
         let _ = e.host.present(mut e.scene,frame,true)
     }
+    if s.panel.close && target.instrument {
+        if s.panel.instrument.take() is .Some(d) {
+            keep_instrument_on_close(mut s,lane,move d)
+        }
+    }
     e.typing = std.mem.replace(mut s.typing,typing)
     s.focus = focus
     e.panel = std.mem.replace(mut s.panel,old)
     (!e.panel.close,input)
 }
 
+fn keep_open_instruments(mut editors: Vec<Editor>, mut s: State) {
+    for i in 0..editors.len() {
+        let lane = editors[i].panel.lane
+        if editors[i].panel.instrument.take() is .Some(d) {
+            keep_instrument_on_close(mut s,lane,move d)
+        }
+    }
+}
+
 fn close_editors(mut editors: Vec<Editor>) needs { ui.WindowHost } {
     for i in 0..editors.len() { editors[i].host.close() }
 }
 
-fn poll_editors(mut editors: Vec<Editor>, mut s: State, c: retake.mixer.Controls, now: u64, background: bool) -> bool
+fn poll_editors(mut editors: Vec<Editor>, mut s: State, c: retake.mixer.Controls, now: u64, offscreen: bool) -> bool
     needs { ui.WindowHost, Background }
 {
     if editors.is_empty() && s.windows.is_empty() { return false }
     prune_windows(mut s)
     let changed = false
-    let active: [bool;68] = [false;68]
-    let eq: [bool;68] = [false;68]
+    let active: [bool;132] = [false;132]
+    let eq: [bool;132] = [false;132]
     let i = 0u64
     while i < s.windows.len() {
         let w = s.windows[i].clone()
@@ -176,11 +275,10 @@ fn poll_editors(mut editors: Vec<Editor>, mut s: State, c: retake.mixer.Controls
         while j < editors.len() && editors[j].token != w.token { j += 1 }
         let existing = j < editors.len()
         if !existing {
-            editors.push(Editor.open(w,s,background))
-            if background { Background.order_back() }
+            editors.push(Editor.open(w,mut s,offscreen))
         }
         s.windows[i].raise = false
-        let (keep,input) = editors[j].poll(mut s,w.target,existing && w.raise && !background,c,now)
+        let (keep,input) = editors[j].poll(mut s,w.target,existing && w.raise && !offscreen,c,now)
         if input { changed = true }
         if !keep {
             if i < s.windows.len() && s.windows[i].token == w.token {
@@ -188,6 +286,7 @@ fn poll_editors(mut editors: Vec<Editor>, mut s: State, c: retake.mixer.Controls
             }
             continue
         }
+        if w.target.instrument { i += 1; continue }
         let k = (w.target.lane(s) ?? MASTER)*retake.mixer.INSTANCES+w.target.slot.inst
         active[k] = true
         if w.target.slot.kind == .Eq { eq[k] = true }
@@ -203,6 +302,6 @@ fn poll_editors(mut editors: Vec<Editor>, mut s: State, c: retake.mixer.Controls
             try { let _ = editors.remove(j)? } catch { std.NotFound {} => { break } }
         }
     }
-    for k in 0..68u64 { c.monitor_plugin(k/4,k%4,active[k],eq[k]) }
+    for k in 0..active.len() { c.monitor_plugin(k/4,k%4,active[k],eq[k]) }
     changed
 }

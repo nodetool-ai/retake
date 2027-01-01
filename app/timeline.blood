@@ -277,8 +277,9 @@ fn dot(mut tris: Vec<ui.engine.TriInst>, x: f32, y: f32, r: f32, ink: ui.Color) 
 /// What the drag changes, above the dragged note.
 priv fn drag_label(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, t: TakeView, span: Span) {
     if s.clip_drag is .Some(c) && s.select is .Some(sel) && c.moving {
-        if !lay.shows(c.clips[0].lane) { return }
-        let top = lane_top(lay, strip_heights(s), c.clips[0].lane)
+        let track = c.destination(c.clips[0].lane)
+        if !lay.shows(track) { return }
+        let top = lane_top(lay, strip_heights(s), track)
         label_at(mut v, p, lay.time_w, clip_drag_words(c), span.x(if c.zone == .Right { sel.end } else { sel.start }, lay.time_w), top - 26.0)
         return
     }

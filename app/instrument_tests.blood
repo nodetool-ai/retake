@@ -1,0 +1,1154 @@
+namespace retake.app
+
+priv fn instrument_state(id:str) -> State {
+    let s = loaded()
+    let .Some(t) = s.cur.take() else { return s }
+    t.lane_sounds = [[id.clone()],["rt_808_bd","rt_808_sd"]]
+    s.cur = .Some(move t)
+    let d = load_instrument(s,0)
+    s.panel = Panel { width:d.width,height:d.height+INSTRUMENT_BAR,active:true,lane:0,instrument:.Some(move d) }
+    s
+}
+
+test "Instrument panel ranges include all shipped settings and round trip" {
+    let seen = 0u64
+    let bad:Vec<str> = []
+    for voice in retake.instruments.builtin_sounds() {
+        let params = retake.instruments.panel_controls(voice.sound)
+        assert !params.is_empty() == retake.instruments.has_panel(voice.sound)
+        if params.is_empty() { continue }
+        seen += 1
+        let names:Set<str> = Set.new()
+        for p in params {
+            assert p.low < p.high && (!p.logarithmic || p.low > 0.0)
+            assert names.insert(p.name.clone())
+            if (p.at(p.position(p.factory))-p.factory).abs() > 0.000001 {
+                bad.push("${voice.sound}.${p.name} ${p.factory}")
+            }
+        }
+    }
+    assert bad == []
+    assert seen >= 250
+}
+
+test "Instrument panel starters cover every program once and fit the native window" {
+    let ids:Set<str> = Set.new()
+    let sounds:Set<str> = Set.new()
+    let errors:Vec<str> = []
+    for group in [TrackGroup.Synths,TrackGroup.Machines] {
+        let templates = panel_templates(group)
+        assert templates.len() == if group == .Synths { 20u64 } else { 12u64 }
+        for tpl in templates {
+            assert ids.insert(tpl.id.clone())
+            assert !tpl.sounds.is_empty() && (tpl.sounds.len() > 1) == (group == .Machines)
+            let d = Instrument.load(tpl.sounds[0],1,120.0,[])
+            d.slots = tpl.sounds.clone()
+            assert d.family == tpl.label && !d.dirty()
+            if d.family == "Modern drums" || d.family == "DRUMX" {
+                assert d.voices.len() == if d.family == "DRUMX" { 9u64 } else { 16u64 }
+                for pad in 0..d.voices.len() {
+                    let slot = drum_index(tpl.sounds.view_of(),36+pad)
+                    assert native_pad(tpl.sounds[slot]) == pad+1 && d.voices[pad].id == tpl.sounds[slot]
+                }
+            }
+            for id in tpl.sounds { assert d.find(id).is_some() }
+            for i in 0..d.voices.len() {
+                d.select(i)
+                d.rebuild()
+                let id = d.voices[i].id
+                assert sounds.insert(id.clone())
+                assert !d.labels.is_empty() && !d.keys.is_empty()
+                for missing in d.unbound {
+                    let name = "${d.family} · ${missing}"
+                    if !errors.contains(name) { errors.push(name) }
+                }
+                let controls = 0u64
+                let plays = 0u64
+                for k in d.keys {
+                    if k.at.x < -0.5 || k.at.y < -0.5 || k.at.x+k.at.w > d.width+0.5 ||
+                        k.at.y+k.at.h > d.height+0.5 || k.at.w <= 0.0 || k.at.h <= 0.0 {
+                        if errors.len() < 12 { errors.push("${id} · ${k.title} (${k.at.x},${k.at.y})") }
+                    }
+                    match k.action {
+                        .Control { voice,index,.. } => {
+                            assert voice < d.voices.len() && index < d.voices[voice].controls.len()
+                            controls += 1
+                        },
+                        .Audition { .. } => plays += 1,
+                        .Select { index,.. } => { assert index < d.voices.len(); plays += 1 },
+                        _ => {},
+                    }
+                }
+                if (controls < 3 && d.family != "Orchestra") || plays == 0 { errors.push("${id} · ${controls} controls, ${plays} keys") }
+            }
+        }
+    }
+    for info in retake.instruments.builtin_sounds() {
+        if retake.instruments.has_panel(info.sound) && !sounds.contains(info.sound) { errors.push(info.sound.clone()) }
+    }
+    assert errors == []
+}
+
+// Each render includes the note and release. Split the catalog so even a
+// debug build checks every factory program within the per-test time limit.
+priv fn check_auditions(first:u64, end:u64) {
+    let s = loaded()
+    let quiet:Vec<str> = []
+    let starters = panel_starters()
+    for model in first..end {
+        let d = Instrument.load(starters[model],1,120.0,[])
+        for i in 0..d.voices.len() {
+            d.select(i)
+            audition(mut s,mut d,default_key(d),1.0)
+            let .Some(t) = s.audition.take() else { assert false; return }
+            assert t.sound == d.voices[i].id && t.hz.is_empty() == retake.engine.factory_hit(t.sound)
+            let samples = audition_samples(t)
+            let peak = 0.0f32
+            for x in samples {
+                assert x.is_finite() && x.abs() <= 0.721
+                peak = std.f32.max(peak,x.abs())
+            }
+            if peak < 0.0001 { quiet.push(t.sound.clone()) }
+            assert samples.len() >= 2 && samples[samples.len()-1] == 0.0
+            if t.sound == "rt_808_bd" {
+                t.settings = [retake.song.Setting { name:"level",value:0.0 }]
+                let muted = audition_samples(t)
+                for x in muted { assert x == 0.0 }
+            }
+        }
+    }
+    assert quiet == []
+}
+
+test "Instrument panel auditions from TR-808 to MOOGX respond to level edits" {
+    check_auditions(0,5)
+}
+
+test "Instrument panel auditions from PROPHET-X to Jupiter-8" {
+    check_auditions(5,10)
+}
+
+test "Instrument panel auditions from LinnDrum to OB-Xa" {
+    check_auditions(10,15)
+}
+
+test "Instrument panel auditions from CR-78 to Drumtraks" {
+    check_auditions(15,20)
+}
+
+test "Instrument panel auditions from Solina to DRUMX" {
+    check_auditions(20,25)
+}
+
+test "Instrument panel auditions from modern drums through the remaining programs" {
+    check_auditions(25,30)
+}
+
+test "Studio Synths auditions cover polyphonic, modern and Score engines" {
+    let d = Instrument.load("rt_bs_pd_glass_keys",1,120.0,[])
+    assert d.voices.len() == 42
+    check_auditions(30,panel_starters().len())
+}
+
+test "Instrument panel player fades a retrigger, retires old data and respects panic" {
+    let retired = std.sync.Channel<RetiredBuf>.new(8)
+    let player = AuditionPlayer {}
+    let buffer:Vec<f32> = Vec.filled(512,0.0f32)
+    player.play(Vec.filled(2048,0.5f32),retired)
+    player.mix(mut buffer.items.slice_mut(0,512))
+    assert buffer[0] == 0.5 && buffer[511] == 0.5
+    player.play(Vec.filled(1024,0.4f32),retired)
+    let mix:Vec<f32> = Vec.filled(512,0.0f32)
+    player.mix(mut mix.items.slice_mut(0,512))
+    assert mix[0] > 0.89 && mix[200] < mix[0] && mix[480] == 0.4 && mix[511] == 0.4
+    player.play(Vec.filled(1024,0.8f32),retired)
+    assert retired.try_recv() is .Ok(old) && old.samples.len() == 2048
+    player.stop()
+    player.mix(mut mix.items.slice_mut(0,512))
+    assert mix[511] == 0.4
+    std.sync.Channel.close_drain(move retired) { move item => let _ = item }
+}
+
+test "Instrument panel launchers in the track header, channel and mixer open the same window" {
+    let w = ui.Scene.open<Msg>(64,1440.0,900.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let s = with_clips()
+    let .Some(t) = s.cur.take() else { assert false; return }
+    t.lane_sounds = [["rt_moog_bass"],["rt_808_bd"]]
+    s.cur = .Some(move t)
+    let body = ui.key("root").child("body")
+    let main = body.child("row").child("main")
+    let header = main.child("upper").child("cols").child("mixer").index(0).child("name").child("body").child("n").child("device").child("open")
+    let channel = main.child("lower").child("channel").index(0).child("who_col").child("who").child("open")
+    let strip = body.child("console").child("strips").index(0).child("title").child("labels").child("detail").child("instrument")
+    for (i,key) in [(0u64,header),(1,channel),(2,strip)] {
+        if i == 1 { update(mut s,.OpenLane { lane:0 }) }
+        if i == 2 { update(mut s,.Mixer) }
+        step(mut w,mut sh,s)
+        let .Some(r) = w.rect_of(key) else { assert false; return }
+        assert r.w > 24.0 && r.h >= 10.0
+        click(mut w,mut s,r.x+r.w*0.5,r.y+r.h*0.5)
+        assert !s.track_menu && s.windows.len() == 1 && s.windows[0].target.instrument && s.windows[0].raise
+        assert s.windows[0].target.title(s) == "Bass · MOOGX"
+        s.windows[0].raise = false
+    }
+}
+
+test "Instrument panel drum machine tab adds a full 808 and opens it when the take arrives" {
+    let w = ui.Scene.open<Msg>(64,1100.0,740.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let s = with_clips()
+    let base = ui.key("root").child("body").child("track_at").child("tracks")
+    update(mut s,.TrackMenu)
+    for key in [base.child("groups").child("synths"),base.child("groups").child("machines"),
+        base.child("machines").index(0).child("tpl").child("hit")] {
+        step(mut w,mut sh,s)
+        let .Some(r) = w.rect_of(key) else { assert false; return }
+        click(mut w,mut s,r.x+r.w*0.5,r.y+r.h*0.5)
+    }
+    assert !s.track_menu && s.auto_arm_lane == .Some("tr-808")
+    let .Io { cmd:.Track { hand } } = s.out[s.out.len()-1] else { assert false; return }
+    let lane = hand.edit.lane.clone()
+    assert lane.sounds.len() == 16 && lane.sounds[0] == "rt_808_bd"
+    for (k,sound) in [(36u64,"rt_808_bd"),(38,"rt_808_sd"),(39,"rt_808_cp"),(63,"rt_808_hc")] {
+        assert lane.sounds[drum_index(lane.sounds.view_of(),k)] == sound
+    }
+    let .Some(t) = s.cur else { assert false; return }
+    let view = t.clone()
+    view.take += 1
+    view.lane_ids.push(lane.id.clone())
+    view.lane_names.push(lane.name.clone())
+    view.lane_sounds = [["sub"],["kick"],lane.sounds.clone()]
+    view.blocks.push([])
+    view.clips.push([])
+    view.peaks.push(0.0)
+    apply_event(mut s,.Takes { cur:.Some(move view),offer:.None,viewing:0 })
+    assert s.armed == .Some(2u64) && s.windows.len() == 1 && s.windows[0].target.id == lane.id
+    assert s.windows[0].target.instrument
+}
+
+test "Instrument panel opens once per lane, follows its identity and closes when removed" {
+    let s = instrument_state("rt_juno_strings")
+    update(mut s,.OpenInstrument { lane:0 })
+    update(mut s,.OpenInstrument { lane:1 })
+    assert s.windows.len() == 2 && s.windows[0].target.title(s) == "Bass · JUNO-X"
+    let token = s.windows[0].token
+    s.windows[0].raise = false
+    update(mut s,.OpenInstrument { lane:0 })
+    assert s.windows.len() == 2 && s.windows[0].token == token && s.windows[0].raise
+    let .Some(t) = s.cur.take() else { assert false; return }
+    t.lane_ids = ["kick","bass"]
+    t.lane_names = ["Beat","Bass"]
+    t.lane_sounds = [["rt_808_bd"],["rt_juno_strings"]]
+    s.cur = .Some(move t)
+    assert s.windows[0].target.lane(s) == .Some(1u64)
+    assert s.windows[1].target.title(s) == "Beat · TR-808"
+    let .Some(t2) = s.cur.take() else { assert false; return }
+    t2.lane_ids = ["kick"]
+    s.cur = .Some(move t2)
+    prune_windows(mut s)
+    assert s.windows.len() == 1 && s.windows[0].target.id == "kick"
+}
+
+test "Instrument panel titles distinguish identically named tracks playing the same synth" {
+    let s = loaded()
+    let .Some(t) = s.cur.take() else { assert false; return }
+    t.lane_names = ["Keys","Keys"]
+    t.lane_sounds = [["rt_juno_strings"],["rt_juno_strings"]]
+    s.cur = .Some(move t)
+    for lane in [0u64,1,1] { update(mut s,.OpenInstrument { lane }) }
+    assert s.windows.len() == 2 && s.windows[0].target.title(s) != s.windows[1].target.title(s)
+    assert s.windows[0].target.title(s) == "Keys [bass] · JUNO-X"
+    assert s.windows[1].target.title(s) == "Keys [kick] · JUNO-X"
+}
+
+test "Instrument panel applies two assigned drums as one edit, keeps the selected pad and can undo the take" {
+    let s = instrument_state("rt_moog_bass")
+    let drum = load_instrument(s,1)
+    let kick = drum.find("rt_808_bd") ?? 999
+    let snare = drum.find("rt_808_sd") ?? 999
+    s.panel = Panel { lane:1,active:true,instrument:.Some(move drum) }
+    for voice in [kick,snare] {
+        update(mut s,.Surface { action:.Select { index:voice } })
+        let .Some(d) = s.panel.instrument else { assert false; return }
+        let .Some(index) = d.control("tune") else { assert false; return }
+        update(mut s,.Surface { action:.Control { voice,index,ev:.Step { dir:1,fine:false } } })
+    }
+    assert s.panel.instrument is .Some(d) && !d.replaces() && d.patch_edits().len() == 2
+    let .Some(changed) = s.cur.take() else { assert false; return }
+    changed.take += 1
+    s.cur = .Some(move changed)
+    assert sync_instrument(mut s,1)
+    assert s.panel.instrument is .Some(d) && d.selected == snare && d.patch_edits().len() == 2
+    update(mut s,.Surface { action:.Apply })
+    assert s.undo.len() == 1 && s.track_pending.len() == 1
+    let .Io { cmd:.Track { hand } } = s.out[s.out.len()-1] else { assert false; return }
+    let .Some(c) = hand.edit.voice else { assert false; return }
+    assert c.source == c.target && c.patches.len() == 2
+    assert c.patches[0].sound == "rt_808_bd" && c.patches[1].sound == "rt_808_sd"
+    let sequence = hand.seq
+    let .Some(t) = s.cur.take() else { assert false; return }
+    t.take += 1
+    t.lane_patches = [[],c.patches.clone()]
+    s.cur = .Some(move t)
+    hand_done(mut s,sequence,"")
+    assert sync_instrument(mut s,1)
+    assert s.panel.instrument is .Some(d) && d.selected == snare && !d.dirty() && d.changes.is_empty()
+    update(mut s,.Surface { action:.Undo })
+    let .Io { cmd:.Track { hand:back } } = s.out[s.out.len()-1] else { assert false; return }
+    assert back.restores == .Some(sequence) && !back.edit.add
+}
+
+test "Instrument panel previews unassigned hits until replace, and retains drafts after a failed save" {
+    let s = instrument_state("rt_808_bd")
+    let .Some(d) = s.panel.instrument else { assert false; return }
+    let .Some(clap) = d.find("rt_808_cp") else { assert false; return }
+    update(mut s,.Surface { action:.Select { index:clap } })
+    assert s.undo.is_empty() && s.track_pending.is_empty()
+    assert s.audition is .Some(t) && t.sound == "rt_808_cp" && t.hz.is_empty()
+    update(mut s,.Surface { action:.Apply })
+    let .Io { cmd:.Track { hand } } = s.out[s.out.len()-1] else { assert false; return }
+    assert hand.edit.voice is .Some(c) && c.source == "rt_808_bd" && c.target == "rt_808_cp"
+    hand_done(mut s,hand.seq,"test error")
+    assert sync_instrument(mut s,0)
+    assert s.undo.is_empty() && s.panel.instrument is .Some(p) && p.dirty() && !p.saving
+    update(mut s,.Surface { action:.Revert })
+    assert s.panel.instrument is .Some(p) && !p.dirty()
+}
+
+test "Instrument panel edits two assigned synths in place without merging their note references" {
+    let s = instrument_state("rt_moog_bass")
+    let .Some(t) = s.cur.take() else { assert false; return }
+    t.lane_sounds[0] = ["rt_moog_bass","rt_moog_lead"]
+    s.cur = .Some(move t)
+    let d = load_instrument(s,0)
+    let .Some(voice) = d.find("rt_moog_lead") else { assert false; return }
+    s.panel.instrument = .Some(move d)
+    update(mut s,.Surface { action:.Select { index:voice } })
+    let .Some(lead) = s.panel.instrument else { assert false; return }
+    assert !lead.replaces() && !lead.dirty()
+    let .Some(index) = lead.control("lfo_rate") else { assert false; return }
+    update(mut s,.Surface { action:.Control { voice,index,ev:.Step { dir:1,fine:false } } })
+    update(mut s,.Surface { action:.Apply })
+    let .Io { cmd:.Track { hand } } = s.out[s.out.len()-1] else { assert false; return }
+    let .Some(c) = hand.edit.voice else { assert false; return }
+    assert c.source == c.target && c.patches.len() == 1
+    assert c.patches[0].sound == "rt_moog_lead"
+}
+
+test "Instrument panel follows a secondary sound replacement without switching the armed track" {
+    let s = instrument_state("rt_moog_bass")
+    let .Some(first) = s.cur.take() else { assert false; return }
+    first.lane_sounds[0] = ["rt_moog_bass","rt_juno_strings"]
+    s.cur = .Some(move first)
+    s.panel.instrument = .Some(load_instrument(s,0))
+    s.armed = .Some(1u64)
+    update(mut s,.Surface { action:.Slot })
+    assert sync_instrument(mut s,0)
+    assert chosen_sound(s,0) == "rt_juno_strings" && s.armed == .Some(1u64)
+    update(mut s,.Surface { action:.Select { index:2 } })
+    update(mut s,.Surface { action:.Apply })
+    let .Some(original) = s.cur else { assert false; return }
+    let after = original.clone()
+    let restore = original.clone()
+    after.take = 2
+    after.lane_sounds[0][1] = "rt_juno_pad"
+    apply_event(mut s,.Takes { cur:.Some(move after),offer:.None,viewing:0 })
+    assert sync_instrument(mut s,0)
+    assert s.panel.instrument is .Some(d) && d.source == "rt_juno_pad" && !d.dirty()
+    apply_event(mut s,.Takes { cur:.Some(move restore),offer:.None,viewing:0 })
+    assert sync_instrument(mut s,0)
+    assert chosen_sound(s,0) == "rt_juno_strings"
+}
+
+test "Instrument panel bass variations replace the bass drum even after selecting the snare" {
+    let s = instrument_state("rt_808_bd")
+    s.armed_sound.insert("kick","rt_808_sd")
+    let drum = load_instrument(s,1)
+    let .Some(sub) = drum.find("rt_808_bd_sub") else { assert false; return }
+    s.panel = Panel { lane:1,active:true,instrument:.Some(move drum) }
+    update(mut s,.Surface { action:.Select { index:sub } })
+    update(mut s,.Surface { action:.Apply })
+    let .Io { cmd:.Track { hand } } = s.out[s.out.len()-1] else { assert false; return }
+    assert hand.edit.voice is .Some(c) && c.source == "rt_808_bd" && c.target == "rt_808_bd_sub"
+}
+
+test "Instrument panel 303 slides start at the last connected pitch and the timing marks only change the lights" {
+    let s = instrument_state("rt_tb303_acid_squelch")
+    let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    panel_step(mut w,mut sh,s)
+    let .Some(t) = s.cur else { assert false; return }
+    let tempo = t.tempo
+    // Time Mode, two disconnected pitches, Slide, two connected pitches, a rest.
+    for (x,y,at) in [(741.0f32,273.0f32,0.0f32),(183.0,363.0,1.0),(236.0,363.0,1.1),
+                     (797.0,361.0,2.0),(183.0,363.0,3.0),(289.0,363.0,3.1),(236.0,363.0,4.0)] {
+        s.clock = at
+        let _ = sync_instrument(mut s,0)
+        w.input_with(mut s,.Down { x,y:INSTRUMENT_BAR+y },draw_plugin,on)
+        w.input_with(mut s,.Up { x,y:INSTRUMENT_BAR+y },draw_plugin,on)
+        panel_step(mut w,mut sh,s)
+        if at == 0.0 {
+            assert s.panel.instrument is .Some(d) && d.scale == 2 && !d.dirty()
+        } else if at == 2.0 {
+            assert s.panel.instrument is .Some(d) && d.value("slide_on") == 1.0
+        } else {
+            let .Some(note) = s.audition.take() else { assert false; return }
+            if x == 289.0 {
+                assert note.from_hz == retake.song.pitch_hz(36.0) && note.hz[0] == retake.song.pitch_hz(40.0)
+                let connected = audition_samples(note)
+                note.from_hz = 0.0
+                assert connected != audition_samples(note)
+            } else { assert note.from_hz == 0.0 }
+        }
+    }
+    s.playing = true
+    s.pos = 60.01/tempo
+    let _ = sync_instrument(mut s,0)
+    assert s.panel.instrument is .Some(d) && d.step == 6
+    assert s.cur is .Some(take) && take.tempo == tempo && s.undo.is_empty()
+}
+
+test "Instrument panel 808 printed positions select their corresponding drum at reduced size" {
+    let s = instrument_state("rt_808_bd")
+    let k = 0.70f32
+    s.panel.width *= k
+    s.panel.height = INSTRUMENT_BAR+(s.panel.height-INSTRUMENT_BAR)*k
+    let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    panel_step(mut w,mut sh,s)
+    for (left,top,id) in [(222.0f32,103.0f32,"rt_808_rs"),(178.0,138.0,"rt_808_lt"),(266.0,138.0,"rt_808_cy")] {
+        let x = left*k
+        let y = INSTRUMENT_BAR+top*k
+        w.input_with(mut s,.Down { x,y },draw_plugin,on)
+        w.input_with(mut s,.Up { x,y },draw_plugin,on)
+        assert s.audition.take() is .Some(t) && t.sound == id
+        panel_step(mut w,mut sh,s)
+    }
+    assert s.undo.is_empty() && s.track_pending.is_empty()
+}
+
+test "Instrument panel 909 shares the selected hat level but keeps separate decay knobs" {
+    let s = instrument_state("rt_909_oh")
+    let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    for (x,top,id,name) in [(923.0f32,194.0f32,"rt_909_oh","level"),(867.0,252.0,"rt_909_ch","decay")] {
+        panel_step(mut w,mut sh,s)
+        let y = INSTRUMENT_BAR+top
+        w.input_with(mut s,.Down { x,y },draw_plugin,on)
+        w.input_with(mut s,.Move { x,y:y+27.0 },draw_plugin,on)
+        w.input_with(mut s,.Up { x,y:y+27.0 },draw_plugin,on)
+        let .Some(d) = s.panel.instrument else { assert false; return }
+        let p = d.voices[d.selected]
+        assert p.id == id && p.draft.len() == 1 && p.draft[0].name == name
+    }
+    assert s.undo.is_empty()
+}
+
+test "Instrument panel pitch lever previews a bent note then returns to center without editing the patch" {
+    let s = instrument_state("rt_juno_pad")
+    let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    panel_step(mut w,mut sh,s)
+    w.input_with(mut s,.Down { x:99.0,y:INSTRUMENT_BAR+452.0 },draw_plugin,on)
+    w.input_with(mut s,.Move { x:155.0,y:INSTRUMENT_BAR+452.0 },draw_plugin,on)
+    w.input_with(mut s,.Up { x:155.0,y:INSTRUMENT_BAR+452.0 },draw_plugin,on)
+    assert s.audition is .Some(t) && (t.hz[0]-retake.song.pitch_hz(62.0)).abs() < 0.001
+    assert s.panel.instrument is .Some(p) && p.bend == 0.0 && !p.dirty()
+    update(mut s,.Surface { action:.Audition { midi:60 } })
+    assert s.audition is .Some(t) && (t.hz[0]-retake.song.pitch_hz(60.0)).abs() < 0.001
+}
+
+test "Instrument panel choir field drags both vowel parameters at small size as one undo" {
+    let s = instrument_state("rt_choir_aah")
+    let k = 0.7f32
+    s.panel.width *= k
+    s.panel.height = INSTRUMENT_BAR+(s.panel.height-INSTRUMENT_BAR)*k
+    let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    panel_step(mut w,mut sh,s)
+    w.input_with(mut s,.Down { x:80.0*k,y:INSTRUMENT_BAR+142.0*k },draw_plugin,on)
+    w.input_with(mut s,.Move { x:352.9*k,y:INSTRUMENT_BAR+245.25*k },draw_plugin,on)
+    w.input_with(mut s,.Up { x:352.9*k,y:INSTRUMENT_BAR+245.25*k },draw_plugin,on)
+    let .Some(d) = s.panel.instrument else { assert false; return }
+    assert (d.value("vowel_x")-0.90).abs() < 0.01 && (d.value("vowel_y")-0.25).abs() < 0.01
+    assert d.changes.len() == 1 && !d.vowel_drag
+    update(mut s,.Surface { action:.Undo })
+    assert s.panel.instrument is .Some(p) && !p.dirty()
+}
+
+test "Instrument panel pointer travel follows Solina sliders and inverted organ drawbars after resizing" {
+    for k in [1.0f32,0.70] {
+        for organ in [true,false] {
+            let s = instrument_state(if organ { "rt_organ_jazz" } else { "rt_solina_classic_ensemble_strings" })
+            s.panel.width *= k
+            s.panel.height = INSTRUMENT_BAR+(s.panel.height-INSTRUMENT_BAR)*k
+            let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+            let sh = ui.FakeShell {}
+            w.prefer(.Instant)
+            panel_step(mut w,mut sh,s)
+            let .Some(d) = s.panel.instrument else { assert false; return }
+            let id = if organ { "drawbar_0" } else { "crescendo" }
+            let before = d.position(id)
+            let delta = if before > 0.5 { -0.25f32 } else { 0.25 }
+            let x = k*(if organ { 458.0 } else { 472.0+96.0*(before-0.5) })
+            let y = INSTRUMENT_BAR+k*(if organ { 117.0+72.0*before } else { 140.0 })
+            let u = x+if organ { 0.0 } else { delta*96.0*k }
+            let v = y+if organ { delta*72.0*k } else { 0.0 }
+            w.input_with(mut s,.Down { x,y },draw_plugin,on)
+            w.input_with(mut s,.Move { x:u,y:v },draw_plugin,on)
+            w.input_with(mut s,.Up { x:u,y:v },draw_plugin,on)
+            assert s.panel.instrument is .Some(p) && (p.position(id)-before-delta).abs() < 0.005 && p.changes.len() == 1
+        }
+    }
+}
+
+test "Instrument panel fine mode can change mid drag and undo restores the entire gesture" {
+    let s = instrument_state("rt_808_bd")
+    let .Some(d) = s.panel.instrument else { assert false; return }
+    let .Some(index) = d.control("pan") else { assert false; return }
+    let voice = d.selected
+    let before = d.position("pan")
+    for ev in [SliderEv.Grab { x:12.0 },.Drag { x:42.0,fine:false,travel:100.0 },
+        .Drag { x:52.0,fine:true,travel:100.0 },.Drop] {
+        update(mut s,.Surface { action:.Control { voice,index,ev } })
+    }
+    assert s.panel.instrument is .Some(p) && (p.position("pan")-before-0.31).abs() < 0.001 && p.changes.len() == 1
+    update(mut s,.Surface { action:.Undo })
+    assert s.panel.instrument is .Some(p) && !p.dirty()
+}
+
+test "Instrument panel scale rows follow the transport independently of the song and draft" {
+    for (id,top,height,first) in [("rt_808_bd",394.0f32,56.0f32,1u64),("rt_909_bd",378.0,58.0,2),("rt_606_bd",261.0,77.0,2)] {
+        let s = instrument_state(id)
+        let .Some(t) = s.cur else { assert false; return }
+        let tempo = t.tempo
+        let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        panel_step(mut w,mut sh,s)
+        let y = INSTRUMENT_BAR+top+height/8.0
+        w.input_with(mut s,.Down { x:468.0,y },draw_plugin,on)
+        w.input_with(mut s,.Up { x:468.0,y },draw_plugin,on)
+        assert s.panel.instrument is .Some(p) && p.scale == first && !p.dirty()
+        s.playing = true
+        s.pos = 60.01/tempo
+        assert sync_instrument(mut s,0)
+        let expected = if first == 1 { 3u64 } else { 6u64 }
+        assert s.panel.instrument is .Some(p) && p.step == expected
+        assert s.cur is .Some(take) && take.tempo == tempo && s.undo.is_empty()
+    }
+}
+
+test "Instrument panel DR-110 shows the current page of hit times without changing the song" {
+    let s = instrument_state("rt_dr110_bd")
+    let .Some(t) = s.cur.take() else { assert false; return }
+    t.lane_sounds[0] = ["rt_dr110_bd","rt_dr110_sd"]
+    t.blocks[0] = [
+        Block { start:0.0,len:0.1,sound:"rt_dr110_bd",at:"",source:"" },
+        Block { start:0.62,len:0.1,sound:"rt_dr110_sd",at:"",source:"" },
+        Block { start:1.99,len:0.1,sound:"rt_dr110_sd",at:"",source:"" },
+    ]
+    index_blocks(mut t.blocks[0])
+    s.cur = .Some(move t)
+    assert sync_instrument(mut s,0)
+    let .Some(first) = s.panel.instrument else { assert false; return }
+    let .Some(snare) = first.find("rt_dr110_sd") else { assert false; return }
+    assert first.pattern_dots[0] && first.pattern_dots[snare*16+5] && !first.pattern_dots[snare*16]
+    assert !sync_instrument(mut s,0)
+    s.pos = 2.2
+    assert sync_instrument(mut s,0)
+    let .Some(next) = s.panel.instrument else { assert false; return }
+    assert next.pattern_dots[snare*16] && !next.pattern_dots[0] && !next.pattern_dots[snare*16+5]
+    assert !next.dirty() && s.undo.is_empty()
+}
+
+test "Instrument panel sampler keypad and function table address the same wheel at 70 percent" {
+    let s = instrument_state("rt_sampler_break")
+    let k = 0.70f32
+    s.panel.width *= k
+    s.panel.height = INSTRUMENT_BAR+(s.panel.height-INSTRUMENT_BAR)*k
+    let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    panel_step(mut w,mut sh,s)
+    for (x,y,n) in [(415.0f32,243.0f32,0u64),(740.0,191.0,7),(632.0,296.0,10)] {
+        w.input_with(mut s,.Down { x:x*k,y:INSTRUMENT_BAR+y*k },draw_plugin,on)
+        w.input_with(mut s,.Up { x:x*k,y:INSTRUMENT_BAR+y*k },draw_plugin,on)
+        assert s.panel.instrument is .Some(d) && !d.dirty() && d.page == n
+        panel_step(mut w,mut sh,s)
+    }
+    let a = 1021.0*k
+    let b = INSTRUMENT_BAR+103.0*k
+    w.input_with(mut s,.Down { x:a,y:b },draw_plugin,on)
+    w.input_with(mut s,.Move { x:a,y:b+20.0 },draw_plugin,on)
+    w.input_with(mut s,.Up { x:a,y:b+20.0 },draw_plugin,on)
+    let .Some(d) = s.panel.instrument else { assert false; return }
+    assert d.dirty() && d.page == 10 && d.value("filter_cutoff") < 13500.0
+    assert d.voices[0].draft.len() == 1 && d.voices[0].draft[0].name == "filter_cutoff"
+}
+
+test "Instrument panel preset browser blocks the keys underneath and chooses a new program" {
+    let s = instrument_state("rt_juno_strings")
+    let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let top = ui.key("instrument")
+    let patch = top.child("bar").child("patch")
+    let item = top.child("content").child("offset").child("menu").child("choices").index(2).child("item")
+    panel_step(mut w,mut sh,s)
+    for key in [patch,item,patch] {
+        let .Some(box) = w.rect_of(key) else { assert false; return }
+        let x = box.x+box.w*0.5
+        let y = box.y+box.h*0.5
+        w.input_with(mut s,.Down { x,y },draw_plugin,on)
+        w.input_with(mut s,.Up { x,y },draw_plugin,on)
+        panel_step(mut w,mut sh,s)
+    }
+    assert s.panel.instrument is .Some(d) && d.browser && d.selected == 2 && d.replaces()
+    assert s.audition.take() is .Some(t) && t.sound == "rt_juno_pad"
+    w.input_with(mut s,.Down { x:515.0,y:421.0 },draw_plugin,on)
+    w.input_with(mut s,.Up { x:515.0,y:421.0 },draw_plugin,on)
+    assert s.audition.is_none() && s.panel.instrument is .Some(d) && !d.browser
+    assert s.undo.is_empty()
+}
+
+test "Instrument panel routes black keys, white keys, drags and switches through the actual view at two sizes" {
+    for k in [1.0f32,0.70] {
+        let s = instrument_state("rt_juno_strings")
+        s.panel.width *= k
+        s.panel.height = INSTRUMENT_BAR+(s.panel.height-INSTRUMENT_BAR)*k
+        let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        panel_step(mut w,mut sh,s)
+        for (x,y,midi) in [(202.0f32,310.0f32,37u64),(193.0,427.0,36)] {
+            w.input_with(mut s,.Down { x:x*k,y:INSTRUMENT_BAR+y*k },draw_plugin,on)
+            w.input_with(mut s,.Up { x:x*k,y:INSTRUMENT_BAR+y*k },draw_plugin,on)
+            let .Some(t) = s.audition.take() else { assert false; return }
+            assert t.sound == "rt_juno_strings" && t.hz.len() == 1
+            assert (t.hz[0]-retake.song.pitch_hz(midi.to_f64())).abs() < 0.001
+            panel_step(mut w,mut sh,s)
+        }
+        let x = 597.0*k
+        let y = INSTRUMENT_BAR+167.0*k
+        w.input_with(mut s,.Down { x,y },draw_plugin,on)
+        w.input_with(mut s,.Move { x,y:y-30.0*k },draw_plugin,on)
+        w.input_with(mut s,.Up { x,y:y-30.0*k },draw_plugin,on)
+        assert s.panel.instrument is .Some(d) && d.value("vcf_freq") > 0.7 && d.dirty() && d.changes.len() == 1
+        assert s.undo.is_empty()
+        panel_step(mut w,mut sh,s)
+        w.input_with(mut s,.Down { x:969.0*k,y:INSTRUMENT_BAR+170.0*k },draw_plugin,on)
+        w.input_with(mut s,.Up { x:969.0*k,y:INSTRUMENT_BAR+170.0*k },draw_plugin,on)
+        assert s.panel.instrument is .Some(d) && d.value("chorus_mode") == 0.0 && d.changes.len() == 2
+        update(mut s,.Surface { action:.Undo })
+        update(mut s,.Surface { action:.Undo })
+        assert s.panel.instrument is .Some(d) && !d.dirty()
+        panel_step(mut w,mut sh,s)
+        w.input_with(mut s,.Down { x:1150.0*k,y:INSTRUMENT_BAR+191.0*k },draw_plugin,on)
+        w.input_with(mut s,.Up { x:1150.0*k,y:INSTRUMENT_BAR+191.0*k },draw_plugin,on)
+        assert s.audition.take() is .Some(t) && t.sound == "rt_juno_pad"
+        assert s.panel.instrument is .Some(d) && d.selected == 2
+    }
+}
+
+test "Instrument panel live spec tracks edits, preset previews and multi-family saved patches" {
+    let s = instrument_state("rt_juno_strings")
+    let .Some(t) = s.cur.take() else { assert false; return }
+    t.lane_sounds[0] = ["rt_juno_strings", "rt_prophet_brass"]
+    t.lane_patches = [[retake.song.SoundPatch {
+        sound: "rt_prophet_brass",
+        params: [retake.song.Setting { name: "filter_cutoff", value: 0.25 }],
+    }], []]
+    s.cur = .Some(move t)
+    s.panel.instrument = .Some(load_instrument(s, 0))
+    let .Some(clean) = s.panel.instrument else { assert false; return }
+    assert instrument_live_spec(s, 0, clean).is_none()
+
+    // Editing JUNO filter produces a live spec while preserving PROPHET's saved patch on the same lane.
+    let .Some(idx) = clean.control("vcf_freq") else { assert false; return }
+    update(mut s, .Surface { action: .Control { voice: clean.selected, index: idx, ev: .Step { dir: -1, fine: false } } })
+    let .Some(edited) = s.panel.instrument else { assert false; return }
+    let .Some(spec1) = instrument_live_spec(s, 0, edited) else { assert false; return }
+    assert spec1.replace_from.is_empty() && spec1.patches.len() == 2
+    let kept_prophet = false
+    for p in spec1.patches { if p.sound == "rt_prophet_brass" && p.params[0].value == 0.25 { kept_prophet = true } }
+    assert kept_prophet
+
+    // Selecting an unassigned JUNO preset populates live replace_from -> replace_to before clicking Replace.
+    let .Some(pad) = edited.find("rt_juno_pad") else { assert false; return }
+    update(mut s, .Surface { action: .Select { index: pad } })
+    let .Some(preview) = s.panel.instrument else { assert false; return }
+    let .Some(spec2) = instrument_live_spec(s, 0, preview) else { assert false; return }
+    assert spec2.replace_from == "rt_juno_strings" && spec2.replace_to == "rt_juno_pad" && spec2.hash != spec1.hash
+
+    // Reverting clears the live spec back to None.
+    update(mut s, .Surface { action: .Revert })
+    let .Some(reverted) = s.panel.instrument else { assert false; return }
+    assert instrument_live_spec(s, 0, reverted).is_none()
+}
+
+test "Instrument panel live worker renders bit-identical drafts and updates mixer output in realtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp()
+        defer drop_dir(dir)
+        let song_json = "{\"format\":1,\"name\":\"Live Test\",\"engine_version\":\"0.1.0\",\"tempo\":120,\"beats_per_bar\":4,\"sections\":[{\"name\":\"A\",\"bars\":1}],\"lanes\":[{\"id\":\"drums\",\"name\":\"TR-808\",\"sounds\":[\"rt_808_bd\",\"rt_808_sd\"]},{\"id\":\"keys\",\"name\":\"JUNO-X\",\"sounds\":[\"rt_juno_strings\"]}],\"patterns\":[{\"name\":\"d\",\"lane\":\"drums\",\"bars\":1,\"notes\":[{\"at\":\"1.1.1\",\"len\":1,\"sound\":\"rt_808_bd\"},{\"at\":\"1.2.1\",\"len\":1,\"sound\":\"rt_808_sd\"}]},{\"name\":\"k\",\"lane\":\"keys\",\"bars\":1,\"notes\":[{\"at\":\"1.1.1\",\"len\":4,\"pitch\":\"C4 E4 G4\"}]}],\"arrangement\":[{\"pattern\":\"d\",\"bar\":1},{\"pattern\":\"k\",\"bar\":1}]}"
+        try { retake.song.atomic_write_text(retake.song.song_path(dir), song_json)? } catch { _ => { assert false; return } }
+
+        // 1. Live window render with mutated 808 kick level = 0 silences kick while keeping snare identical.
+        let mute_bd = LivePatchSpec {
+            take: 1, gen: 1, slot: 0, lane_idx: 0, lane_id: "drums",
+            patches: [retake.song.SoundPatch { sound: "rt_808_bd", params: [retake.song.Setting { name: "level", value: 0.0 }] }],
+        }
+        let live_drums = render_live_lane_for_test(dir, mute_bd, 0u64, 48000u64)
+        assert live_drums.len() == 48000 * 2
+        // First 200 ms (before snare at beat 2 = 0.5 s) is completely silent.
+        let kick_peak = 0.0f32
+        for i in 0..9600u64 { kick_peak = std.f32.max(kick_peak, live_drums[i * 2].abs()) }
+        assert kick_peak == 0.0
+        // Snare at 0.5 s (frame 24000) still sounds clearly.
+        let snare_peak = 0.0f32
+        for i in 24000..30000u64 { snare_peak = std.f32.max(snare_peak, live_drums[i * 2].abs()) }
+        assert snare_peak > 0.05
+
+        // 2. Live render matches engine's full render_lane_rings bit-for-bit on the base keys stem.
+        let base_keys = render_live_lane_for_test(dir, LivePatchSpec {
+            take: 1, gen: 1, slot: 0, lane_idx: 1, lane_id: "keys",
+        }, 0u64, 96000u64)
+        let loaded = try { retake.song.load_song(dir)? } catch { _ => { assert false; return } }
+        let infos = retake.instruments.builtin_sounds()
+        let sources: Vec<str> = Vec.filled(infos.len(), "")
+        let all_hits = try { retake.engine.plan(loaded, infos, sources)? } catch { _ => { assert false; return } }
+        let kit = LiveKit {}
+        let expected_lane = retake.engine.render_lane_rings(kit, all_hits, "keys", loaded.song.length().frames() + retake.engine.TAIL_FRAMES, false)
+        assert base_keys.len() == 96000 * 2 && expected_lane.audio.len() >= base_keys.len()
+        for i in 0..base_keys.len() { assert base_keys[i] == expected_lane.audio[i] }
+
+        // 3. Worker + real Mixer integration: Patch changes live mixer output, Clear smoothly restores base.
+        let ids: Vec<str> = ["drums", "keys"]
+        let controls = retake.mixer.Controls.new()
+        controls.apply(retake.mixer.default_state(ids.view_of()), ids.view_of())
+        controls.play()
+        let silence = Vec.filled<f32>(96000 * 2, 0.0f32)
+        let set_live = retake.mixer.LaneSet { frames: 96000, lanes: [silence.clone(), base_keys.clone()], kicks: [], trim_db: 0.0 }
+        let set_ref = retake.mixer.LaneSet { frames: 96000, lanes: [silence, base_keys], kicks: [], trim_db: 0.0 }
+        let mixer = retake.mixer.Mixer.new(move set_live)
+        let ref_mixer = retake.mixer.Mixer.new(move set_ref)
+        mixer.start_at(controls, 0)
+        ref_mixer.start_at(controls, 0)
+
+        let cmds = std.sync.Channel<LiveRenderCmd>.new(0)
+        let to_audio = std.sync.Channel<LiveLaneMsg>.new(0)
+        scope {
+            let worker = fork { live_instrument_worker(dir, controls, cmds, to_audio) }
+            let dark_juno = LivePatchSpec {
+                take: 1, gen: 1, slot: 0, lane_idx: 1, lane_id: "keys",
+                patches: [retake.song.SoundPatch { sound: "rt_juno_strings", params: [retake.song.Setting { name: "vcf_freq", value: 0.05 }] }],
+            }
+            let _ = cmds.try_send(.Patch { spec: dark_juno })
+            let got_update = false
+            for _ in 0..200u64 {
+                while to_audio.try_recv() is .Ok(msg) {
+                    if msg is .Update { lane, data, crossfade } && lane == 1 && !data.samples.is_empty() {
+                        let _ = mixer.put_live_lane(lane, move data, crossfade)
+                        got_update = true
+                    }
+                }
+                if got_update { break }
+                try { std.tasks.sleep(std.time.millis(10))? } catch { _ => {} }
+            }
+            assert got_update
+
+            let out_live = Vec.filled<f32>(4800 * 2, 0.0f32)
+            let out_ref = Vec.filled<f32>(4800 * 2, 0.0f32)
+            retake.mixer.process(mut mixer, controls, mut out_live.items.slice_mut(0, out_live.len()))
+            retake.mixer.process(mut ref_mixer, controls, mut out_ref.items.slice_mut(0, out_ref.len()))
+            let max_diff = 0.0f32
+            for i in 1200..4800u64 {
+                max_diff = std.f32.max(max_diff, (out_live[i * 2] - out_ref[i * 2]).abs())
+            }
+            assert max_diff > 0.02
+
+            let _ = cmds.try_send(.Clear { lane: 1, smooth: true, only_slot: .None })
+            let got_clear = false
+            for _ in 0..100u64 {
+                while to_audio.try_recv() is .Ok(msg) {
+                    if msg is .Clear { lane, smooth, only_slot } && lane == 1 && smooth {
+                        let _ = mixer.clear_live_lane(lane, smooth, only_slot)
+                        got_clear = true
+                    }
+                }
+                if got_clear { break }
+                try { std.tasks.sleep(std.time.millis(5))? } catch { _ => {} }
+            }
+            assert got_clear
+            let _ = cmds.try_send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move cmds) { move item => let _ = item }
+        std.sync.Channel.close_drain(move to_audio) { move item => let _ = item }
+    }
+}
+
+test "Instrument panel live worker coalesces rapid drags and serves two open editors simultaneously" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp()
+        defer drop_dir(dir)
+        let song_json = "{\"format\":1,\"name\":\"Dual Live\",\"engine_version\":\"0.1.0\",\"tempo\":120,\"beats_per_bar\":4,\"sections\":[{\"name\":\"A\",\"bars\":2}],\"lanes\":[{\"id\":\"drums\",\"name\":\"TR-808\",\"sounds\":[\"rt_808_bd\",\"rt_808_sd\"]},{\"id\":\"bass\",\"name\":\"MOOGX\",\"sounds\":[\"rt_moog_bass\"]}],\"patterns\":[{\"name\":\"d\",\"lane\":\"drums\",\"bars\":2,\"notes\":[{\"at\":\"1.1.1\",\"len\":1,\"sound\":\"rt_808_bd\"},{\"at\":\"1.2.1\",\"len\":1,\"sound\":\"rt_808_sd\"},{\"at\":\"2.1.1\",\"len\":1,\"sound\":\"rt_808_bd\"}]},{\"name\":\"b\",\"lane\":\"bass\",\"bars\":2,\"notes\":[{\"at\":\"1.1.1\",\"len\":8,\"pitch\":\"C2\"},{\"at\":\"2.1.1\",\"len\":8,\"pitch\":\"G1\"}]}],\"arrangement\":[{\"pattern\":\"d\",\"bar\":1},{\"pattern\":\"b\",\"bar\":1}]}"
+        try { retake.song.atomic_write_text(retake.song.song_path(dir), song_json)? } catch { _ => { assert false; return } }
+
+        let controls = retake.mixer.Controls.new()
+        let cmds = std.sync.Channel<LiveRenderCmd>.new(0)
+        let to_audio = std.sync.Channel<LiveLaneMsg>.new(0)
+        let final_bass_spec = LivePatchSpec {
+            take: 1, gen: 1, slot: 0, lane_idx: 1, lane_id: "bass",
+            patches: [retake.song.SoundPatch { sound: "rt_moog_bass", params: [retake.song.Setting { name: "filter_cutoff", value: 0.90 }] }],
+        }
+        let expected_bass = render_live_lane_for_test(dir, final_bass_spec.clone(), 0u64, 48000u64)
+
+        scope {
+            let worker = fork { live_instrument_worker(dir, controls, cmds, to_audio) }
+            // Burst 6 rapid knob positions on lane 1 plus an edit on lane 0 simultaneously.
+            for step in 1..7u64 {
+                let v = step.to_f64() * 0.15
+                let _ = cmds.try_send(.Patch { spec: LivePatchSpec {
+                    take: 1, gen: 1, slot: 0, lane_idx: 1, lane_id: "bass",
+                    patches: [retake.song.SoundPatch { sound: "rt_moog_bass", params: [retake.song.Setting { name: "filter_cutoff", value: v }] }],
+                } })
+            }
+            let _ = cmds.try_send(.Patch { spec: LivePatchSpec {
+                take: 1, gen: 1, slot: 0, lane_idx: 0, lane_id: "drums",
+                patches: [retake.song.SoundPatch { sound: "rt_808_bd", params: [retake.song.Setting { name: "level", value: 0.0 }] }],
+            } })
+
+            let got_drums = false
+            let latest_bass: Vec<f32> = []
+            let bass_updates = 0u64
+            for _ in 0..300u64 {
+                while to_audio.try_recv() is .Ok(msg) {
+                    if msg is .Update { lane, data, .. } {
+                        if lane == 0 && !data.samples.is_empty() { got_drums = true }
+                        if lane == 1 && !data.samples.is_empty() {
+                            latest_bass = data.samples
+                            bass_updates += 1
+                        }
+                    }
+                }
+                if got_drums && latest_bass.len() >= 48000 * 2 {
+                    // Verify the latest bass buffer matches the final dragged value (0.90) bit-for-bit across the Phase 1 window.
+                    let matches = true
+                    for i in 0..48000 * 2u64 {
+                        if latest_bass[i] != expected_bass[i] { matches = false; break }
+                    }
+                    if matches { break }
+                }
+                try { std.tasks.sleep(std.time.millis(10))? } catch { _ => {} }
+            }
+            assert got_drums && !latest_bass.is_empty() && bass_updates <= 6
+            for i in 0..48000 * 2u64 { assert latest_bass[i] == expected_bass[i] }
+
+            let _ = cmds.try_send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move cmds) { move item => let _ = item }
+        std.sync.Channel.close_drain(move to_audio) { move item => let _ = item }
+    }
+}
+
+test "Instrument panel lights polyphonic keys, octave-folded 303 notes, drum hits and armed live MIDI" {
+    // 1. Polyphonic JUNO-X 5-note chord lights all 5 keys during playback and clears after note end.
+    let s = instrument_state("rt_juno_strings")
+    let .Some(t) = s.cur.take() else { assert false; return }
+    t.notes = [NoteInfo {
+        pattern: "p", lane: "bass", sound: "rt_juno_strings", swing: 0.0, total: 16.0,
+        value: retake.song.Note { at: "1.1.1", len: 4.0, sound: .None, pitch: .Some("C3 Eb3 G3 Bb3 D4"), level: .None, from: .None, vowel: .None, shift: .None },
+    }]
+    t.blocks[0] = [Block { start: 0.0, len: 0.5, sound: "rt_juno_strings", at: "1.1.1", source: "", note: 0 }]
+    index_blocks(mut t.blocks[0])
+    s.cur = .Some(move t)
+    s.playing = true
+    s.pos = 0.2
+    assert sync_instrument(mut s, 0)
+    let .Some(d) = s.panel.instrument else { assert false; return }
+    for midi in [48u64, 51, 55, 58, 62] { assert d.key_down(midi) }
+    assert !d.key_down(60)
+    s.pos = 0.8
+    assert sync_instrument(mut s, 0)
+    assert s.panel.instrument is .Some(d2) && !d2.key_down(48)
+
+    // 2. Armed live MIDI lights keys even when paused.
+    s.playing = false
+    s.armed = .Some(0u64)
+    on_midi_event(mut s, MidiMsg { status: 0x90u8, d1: 60u8, d2: 100u8 })
+    assert sync_instrument(mut s, 0)
+    assert s.panel.instrument is .Some(dm) && dm.key_down(60)
+    on_midi_event(mut s, MidiMsg { status: 0x80u8, d1: 60u8, d2: 0u8 })
+    assert sync_instrument(mut s, 0)
+    assert s.panel.instrument is .Some(dm2) && !dm2.key_down(60)
+
+    // 3. TB-303 folds low Ab1 (MIDI 32) onto Ab2 (MIDI 44) and lights octave-down indicator.
+    let s303 = instrument_state("rt_tb303_acid_squelch")
+    let .Some(t3) = s303.cur.take() else { assert false; return }
+    t3.notes = [NoteInfo {
+        pattern: "p", lane: "bass", sound: "rt_tb303_acid_squelch", swing: 0.0, total: 16.0,
+        value: retake.song.Note { at: "1.1.1", len: 2.0, sound: .None, pitch: .Some("Ab1"), level: .None, from: .None, vowel: .None, shift: .None },
+    }]
+    t3.blocks[0] = [Block { start: 0.0, len: 0.25, sound: "rt_tb303_acid_squelch", at: "1.1.1", source: "", note: 0 }]
+    index_blocks(mut t3.blocks[0])
+    s303.cur = .Some(move t3)
+    s303.playing = true
+    s303.pos = 0.05
+    assert sync_instrument(mut s303, 0)
+    let .Some(d3) = s303.panel.instrument else { assert false; return }
+    assert d3.key_lit(44, 36, 48) && d3.has_key_below(36) && !d3.has_key_above(48)
+
+    // 4. TR-808 simultaneous kick + snare + clap lights all 3 drum voices at once.
+    let s808 = instrument_state("rt_808_bd")
+    let .Some(t8) = s808.cur.take() else { assert false; return }
+    t8.lane_sounds[0] = ["rt_808_bd", "rt_808_sd", "rt_808_cp"]
+    t8.blocks[0] = [
+        Block { start: 0.0, len: 0.2, sound: "rt_808_bd", at: "1.1.1", source: "" },
+        Block { start: 0.0, len: 0.2, sound: "rt_808_sd", at: "1.1.1", source: "" },
+        Block { start: 0.0, len: 0.2, sound: "rt_808_cp", at: "1.1.1", source: "" },
+    ]
+    index_blocks(mut t8.blocks[0])
+    s808.cur = .Some(move t8)
+    s808.playing = true
+    s808.pos = 0.05
+    assert sync_instrument(mut s808, 0)
+    let .Some(d8) = s808.panel.instrument else { assert false; return }
+    assert d8.voice_lit("rt_808_bd") && d8.voice_lit("rt_808_sd") && d8.voice_lit("rt_808_cp") && !d8.voice_lit("rt_808_ch")
+}
+
+test "Instrument panel animates automated knobs, opens right-click context menu, and edits inline automation lanes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = instrument_state("rt_tb303_acid_squelch")
+        let .Some(t) = s.cur.take() else { assert false; return }
+        t.patterns = [PatternInfo { name: "acid", lane: "bass", bars: 2, controllers: [] }]
+        t.clips = [[ClipView { start: 0.0, end: 4.0, pattern: "acid", bar: 1, bars: 2, skip: 0, loop_bars: 2 }], []]
+        s.cur = .Some(move t)
+
+        // 1. Right-clicking the Cutoff knob on TB-303 opens the knob context menu.
+        let w = ui.Scene.open<Msg>(64, s.panel.width, s.panel.height)
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        panel_step(mut w, mut sh, s)
+        // Find Cutoff knob center from panel keys.
+        let .Some(d0) = s.panel.instrument else { assert false; return }
+        let .Some(cut_idx) = d0.control("cutoff") else { assert false; return }
+        let kx = 0.0f32
+        let ky = 0.0f32
+        for pk in d0.keys {
+            if pk.action is .Control { index, .. } && index == cut_idx {
+                kx = pk.at.x + pk.at.w * 0.5
+                ky = INSTRUMENT_BAR + pk.at.y + pk.at.h * 0.5
+                break
+            }
+        }
+        assert kx > 0.0 && ky > INSTRUMENT_BAR
+        let rclick = ui.engine.HostEvent {
+            kind: ui.engine.EV_DOWN,
+            mods: 1u32 << ui.engine.BUTTON_SHIFT,
+            a: (kx * 16.0).round().to_i32(),
+            b: (ky * 16.0).round().to_i32(),
+            t_ns: 1000u64,
+        }
+        let rclick_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, t_ns: 2000u64, ..rclick }
+        let _ = ui.engine.dispatch_host_event_with(rclick, mut w, mut s, draw_plugin, on)
+        let _ = ui.engine.dispatch_host_event_with(rclick_up, mut w, mut s, draw_plugin, on)
+        assert s.panel.instrument is .Some(dm) && dm.context is .Some(menu) && menu.index == cut_idx
+
+        // 2. Clicking "Add automation lane" in the context menu adds an inline automation lane under track 0.
+        panel_step(mut w, mut sh, s)
+        let add_btn = ui.key("instrument").child("content").child("ctx_offset").child("ctx_menu").child("add_auto")
+        let .Some(box) = w.rect_of(add_btn) else { assert false; return }
+        w.input_with(mut s, .Down { x: box.x + box.w * 0.5, y: box.y + box.h * 0.5 }, draw_plugin, on)
+        w.input_with(mut s, .Up { x: box.x + box.w * 0.5, y: box.y + box.h * 0.5 }, draw_plugin, on)
+        assert s.panel.instrument is .Some(da) && da.context.is_none() && da.is_automated("cutoff")
+        assert s.auto_lanes.len() == 1 && s.auto_lanes[0].ctrl_name == "rt_tb303_acid_squelch.cutoff"
+        assert strip_heights(s)[0] == AUTO_LANE_H
+
+        // 3. Main studio timeline draws cleanly offscreen with the inline automation lane open.
+        let main_w = ui.Scene.open<Msg>(64, s.win_w, s.win_h)
+        let main_sh = ui.FakeShell {}
+        main_w.prefer(.Instant)
+        step(mut main_w, mut main_sh, s)
+
+        // 4. Dragging breakpoints on the inline automation lane shapes the curve, animates the knob, and queues an AutomationEdit.
+        let lay = layout_of(s)
+        let span = shown_span(s)
+        let x_start = span.x(0.0, lay.time_w)
+        let x_end = span.x(4.0, lay.time_w)
+        update(mut s, .AutoLane { action: .Down { lane: 0, auto_idx: 0, x: x_start, y: AUTO_LANE_H - 8.0, clicks: 1, shift: false } })
+        update(mut s, .AutoLane { action: .Move { lane: 0, auto_idx: 0, x: x_start, y: AUTO_LANE_H - 8.0, shift: false } })
+        update(mut s, .AutoLane { action: .Up })
+        update(mut s, .AutoLane { action: .Down { lane: 0, auto_idx: 0, x: x_end, y: 8.0, clicks: 1, shift: false } })
+        update(mut s, .AutoLane { action: .Move { lane: 0, auto_idx: 0, x: x_end, y: 8.0, shift: false } })
+        update(mut s, .AutoLane { action: .Up })
+        // Check that AutomationEdit with param was queued.
+        let saw_auto_io = false
+        for act in s.out {
+            if act is .Io { cmd: .Automation { edit, .. } } && edit.param == .Some("rt_tb303_acid_squelch.cutoff") {
+                saw_auto_io = true
+            }
+        }
+        assert saw_auto_io
+
+        // 5. Moving playhead from start (low cutoff) to end (high cutoff) moves the TB-303 Cutoff knob automatically!
+        s.pos = 0.1
+        assert sync_instrument(mut s, 0)
+        let .Some(d_low) = s.panel.instrument else { assert false; return }
+        let p_low = d_low.position("cutoff")
+        s.pos = 3.8
+        assert sync_instrument(mut s, 0)
+        let .Some(d_hi) = s.panel.instrument else { assert false; return }
+        let p_hi = d_hi.position("cutoff")
+        assert p_low < 0.25 && p_hi > 0.75
+
+        // 6. Verify automated cutoff actually changes rendered audio between early (dark) and late (bright) notes!
+        let dir = temp()
+        defer drop_dir(dir)
+        let song_json = "{\"format\":1,\"name\":\"Auto Audio\",\"engine_version\":\"0.1.0\",\"tempo\":120,\"beats_per_bar\":4,\"sections\":[{\"name\":\"A\",\"bars\":1}],\"lanes\":[{\"id\":\"bass\",\"name\":\"TB-303\",\"sounds\":[\"rt_tb303_acid_squelch\"]}],\"patterns\":[{\"name\":\"acid\",\"lane\":\"bass\",\"bars\":1,\"notes\":[{\"at\":\"1.1.1\",\"len\":2,\"pitch\":\"C2\"},{\"at\":\"1.3.1\",\"len\":2,\"pitch\":\"C2\"}]}],\"arrangement\":[{\"pattern\":\"acid\",\"bar\":1}]}"
+        try { retake.song.atomic_write_text(retake.song.song_path(dir), song_json)? } catch { _ => { assert false; return } }
+        let sweep_ctrl = retake.song.Controller {
+            name: "rt_tb303_acid_squelch.cutoff",
+            cc: .None,
+            points: [
+                retake.song.ControlPoint { beat: 0.0, value: 0.05 },
+                retake.song.ControlPoint { beat: 2.0, value: 0.95 },
+            ],
+        }
+        let spec = LivePatchSpec {
+            take: 1, gen: 1, slot: 0, lane_idx: 0, lane_id: "bass",
+            controllers: [("acid", [sweep_ctrl])],
+        }
+        let audio = render_live_lane_for_test(dir, spec, 0u64, 96000u64)
+        // Compute high-frequency energy (first-difference RMS) on note 1 (dark, 0..0.25s) vs note 2 (bright, 1.0..1.25s).
+        let hf1 = 0.0f64
+        let hf2 = 0.0f64
+        for i in 1..12000u64 {
+            let d1 = (audio[i * 2] - audio[(i - 1) * 2]).to_f64()
+            let d2 = (audio[(48000 + i) * 2] - audio[(48000 + i - 1) * 2]).to_f64()
+            hf1 += d1 * d1
+            hf2 += d2 * d2
+        }
+        assert hf2 > hf1 * 2.5
+
+        // 7. Removing automation clears the inline lane and automation indicator.
+        update(mut s, .Surface { action: .RemoveAutomation { voice: 0, index: cut_idx } })
+        assert s.auto_lanes.is_empty() && strip_heights(s)[0] == 0.0
+        assert s.panel.instrument is .Some(d_clean) && !d_clean.is_automated("cutoff")
+    }
+}
+
+test "Instrument panel sweeps sustained chord cutoff mid-note and maps legacy MIDI CC 74 to VCF" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Legacy MIDI CC 74 ("cutoff") animates JUNO-X's vcf_freq knob during playback.
+        let s = instrument_state("rt_juno_strings")
+        let .Some(t) = s.cur.take() else { assert false; return }
+        t.patterns = [PatternInfo {
+            name: "pad", lane: "bass", bars: 1,
+            controllers: [retake.song.Controller {
+                name: "cutoff", cc: .Some(74),
+                points: [
+                    retake.song.ControlPoint { beat: 0.0, value: 0.1 },
+                    retake.song.ControlPoint { beat: 4.0, value: 0.9 },
+                ],
+            }],
+        }]
+        t.clips = [[ClipView { start: 0.0, end: 2.0, pattern: "pad", bar: 1, bars: 1, skip: 0, loop_bars: 1 }], []]
+        s.cur = .Some(move t)
+        s.pos = 0.05
+        assert sync_instrument(mut s, 0)
+        let .Some(d1) = s.panel.instrument else { assert false; return }
+        assert d1.is_automated("vcf_freq") && d1.position("vcf_freq") < 0.2
+        s.pos = 1.9
+        assert sync_instrument(mut s, 0)
+        let .Some(d2) = s.panel.instrument else { assert false; return }
+        assert d2.position("vcf_freq") > 0.8
+
+        // 2. Single sustained JUNO-X chord sweeps bright across its hold when vcf_freq is automated.
+        let dir = temp()
+        defer drop_dir(dir)
+        let song_json = "{\"format\":1,\"name\":\"Pad Sweep\",\"engine_version\":\"0.1.0\",\"tempo\":120,\"beats_per_bar\":4,\"sections\":[{\"name\":\"A\",\"bars\":1}],\"lanes\":[{\"id\":\"keys\",\"name\":\"JUNO-X\",\"sounds\":[\"rt_juno_strings\"]}],\"patterns\":[{\"name\":\"pad\",\"lane\":\"keys\",\"bars\":1,\"notes\":[{\"at\":\"1.1.1\",\"len\":16,\"pitch\":\"C3 E3 G3\"}]}],\"arrangement\":[{\"pattern\":\"pad\",\"bar\":1}]}"
+        try { retake.song.atomic_write_text(retake.song.song_path(dir), song_json)? } catch { _ => { assert false; return } }
+        let sweep = retake.song.Controller {
+            name: "rt_juno_strings.vcf_freq", cc: .None,
+            points: [
+                retake.song.ControlPoint { beat: 0.0, value: 0.05 },
+                retake.song.ControlPoint { beat: 4.0, value: 0.95 },
+            ],
+        }
+        let spec = LivePatchSpec {
+            take: 1, gen: 1, slot: 0, lane_idx: 0, lane_id: "keys",
+            controllers: [("pad", [sweep])],
+        }
+        let audio = render_live_lane_for_test(dir, spec, 0u64, 96000u64)
+        let hf_early = 0.0f64
+        let hf_late = 0.0f64
+        for i in 12000..24000u64 {
+            let d = (audio[i * 2] - audio[(i - 1) * 2]).to_f64()
+            hf_early += d * d
+        }
+        for i in 72000..84000u64 {
+            let d = (audio[i * 2] - audio[(i - 1) * 2]).to_f64()
+            hf_late += d * d
+        }
+        assert hf_late > hf_early * 3.0
+    }
+}
+
+test "Instrument panel modulation matrix opens, edits a macro, persists the voice and undoes" {
+    let s = instrument_state("rt_juno_strings")
+    let w = ui.Scene.open<Msg>(64,s.panel.width,s.panel.height)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    panel_step(mut w,mut sh,s)
+    let .Some(box) = w.rect_of(ui.key("instrument").child("bar").child("matrix")) else { assert false; return }
+    let x = box.x+box.w*0.5
+    let y = box.y+box.h*0.5
+    w.input_with(mut s,.Down { x,y },draw_plugin,on)
+    w.input_with(mut s,.Up { x,y },draw_plugin,on)
+    panel_step(mut w,mut sh,s)
+    assert s.panel.instrument is .Some(d) && d.matrix && d.unbound.is_empty() && !d.dirty()
+    let knob = 17.0f32+(s.panel.width-34.0)/20.0
+    let top = INSTRUMENT_BAR+48.0
+    w.input_with(mut s,.Down { x:knob,y:top },draw_plugin,on)
+    w.input_with(mut s,.Move { x:knob,y:top-50.0 },draw_plugin,on)
+    w.input_with(mut s,.Up { x:knob,y:top-50.0 },draw_plugin,on)
+    let .Some(edited) = s.panel.instrument else { assert false; return }
+    assert edited.dirty() && edited.value("mod_macro_1") > 0.3
+    let restored = Instrument.load("rt_juno_strings",1,120.0,edited.patch_edits())
+    assert restored.value("mod_macro_1") == edited.value("mod_macro_1")
+    update(mut s,.Surface { action:.Undo })
+    assert s.panel.instrument is .Some(d) && !d.dirty() && d.matrix
+    update(mut s,.Surface { action:.Matrix })
+    assert s.panel.instrument is .Some(d) && !d.matrix
+}
+
+test "Instrument panel modulation matrix controls fit each native synth faceplate" {
+    let bank = retake.instruments.builtin_sounds()
+    for sound in panel_starters() {
+        if !retake.instruments.modulation_available(sound) { continue }
+        let d = Instrument.from_bank(sound,1,120.0,[],bank.view_of())
+        d.matrix = true
+        d.rebuild()
+        assert d.unbound.is_empty()
+        let names:Set<str> = Set.new()
+        for k in d.keys {
+            assert k.at.x >= 0.0 && k.at.y >= 0.0
+            assert k.at.x+k.at.w <= d.width+0.1 && k.at.y+k.at.h <= d.height+0.1
+            if k.action is .Control { voice,index,.. } {
+                let _ = names.insert(d.voices[voice].controls[index].name.clone())
+            }
+        }
+        assert names.len() == 58
+    }
+}

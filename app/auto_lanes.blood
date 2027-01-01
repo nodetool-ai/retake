@@ -1,0 +1,776 @@
+/// Inline editable automation lanes directly under each track in the timeline.
+/// Right-clicking any instrument knob adds a lane here; dragging breakpoints updates
+/// both the instrument faceplate and playing audio in realtime, then commits an
+/// undoable `AutomationEdit` to `song.json`.
+namespace retake.app
+
+pub const AUTO_LANE_H: f32 = 48.0
+
+pub struct AutoLane {
+    pub lane_id: str
+    pub pattern: str
+    pub sound: str
+    pub param: str
+    pub ctrl_name: str
+    pub cc: Option<u64> = .None
+    pub title: str
+}
+
+pub struct AutoDrag {
+    pub lane: u64
+    pub auto_idx: u64
+    pub pattern: str
+    pub ctrl_name: str
+    pub cc: Option<u64> = .None
+    pub point_idx: u64
+    pub pat_beats: f64
+    pub clip_start_s: f32
+    pub clip_skip_beats: f64
+    pub clip_rep: u64
+    pub before: Option<retake.song.Controller>
+    pub last_y: f32 = 0.0
+    pub last_val: f64 = 0.5
+}
+
+pub struct AutoHover {
+    pub lane: u64
+    pub auto_idx: u64
+    pub value: f64
+    pub t: f32
+}
+
+pub struct PendingAutoSave {
+    pub lane_id: str
+    pub pattern: str
+    pub ctrl_name: str
+    pub cc: Option<u64> = .None
+    pub after: Option<retake.song.Controller>
+    pub saved_from_take: u64 = 0
+}
+
+@derive(Copy)
+pub enum AutoLaneAction {
+    Down { lane: u64, auto_idx: u64, x: f32, y: f32, clicks: u32, shift: bool }
+    Move { lane: u64, auto_idx: u64, x: f32, y: f32, shift: bool }
+    Up
+    Leave
+    Remove { auto_idx: u64 }
+}
+
+pub fn auto_key(pattern: str, ctrl_name: str) -> str { "${pattern}\n${ctrl_name}" }
+
+pub fn lane_auto_lanes(s: State, lane: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(t) = s.cur else { return out }
+    if lane >= t.lane_ids.len() { return out }
+    let id = t.lane_ids[lane]
+    for i in 0..s.auto_lanes.len() {
+        if s.auto_lanes[i].lane_id == id { out.push(i) }
+    }
+    out
+}
+
+/// The automation rows on the screen. They follow the selected track, unless the person pins them.
+pub fn auto_lane_count(s: State, lane: u64) -> u64 {
+    let chosen = lane < s.open.len() && s.open[lane]
+    if chosen || s.auto_open.contains(lane_id(s, lane)) { auto_lane_total(s, lane) } else { 0 }
+}
+
+/// All automation rows of a track, closed ones too.
+pub fn auto_lane_total(s: State, lane: u64) -> u64 {
+    let .Some(t) = s.cur else { return 0 }
+    if lane >= t.lane_ids.len() { return 0 }
+    let id = t.lane_ids[lane]
+    let n = 0u64
+    for a in s.auto_lanes { if a.lane_id == id { n += 1 } }
+    n
+}
+
+pub fn find_pattern_info(t: TakeView, name: str) -> Option<PatternInfo> {
+    for p in t.patterns {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+pub fn saved_controller_of(t: TakeView, pattern: str, ctrl_name: str, cc: Option<u64>) -> Option<retake.song.Controller> {
+    let .Some(p) = find_pattern_info(t, pattern) else { return .None }
+    for c in p.controllers {
+        let hit = match cc {
+            .Some(num) => retake.song.matches_target(c, num),
+            .None => c.cc.is_none() && c.name == ctrl_name,
+        }
+        if hit { return .Some(retake.song.controller_copy(c)) }
+    }
+    .None
+}
+
+/// Returns the active controller curve for `(pattern, ctrl_name)`, preferring live drafts over saved `song.json`.
+pub fn effective_controller(s: State, t: TakeView, pattern: str, ctrl_name: str, cc: Option<u64>) -> Option<retake.song.Controller> {
+    let key = auto_key(pattern, ctrl_name)
+    if s.auto_live.get_view(key) is .Some(entry) {
+        return match entry {
+            .Some(c) => .Some(retake.song.controller_copy(c)),
+            .None => .None,
+        }
+    }
+    saved_controller_of(t, pattern, ctrl_name, cc)
+}
+
+/// Returns the active controller list for `pattern` on `lane`, merging any live edits in `s.auto_live`.
+pub fn live_pattern_controllers(s: State, t: TakeView, lane_id: str) -> Vec<(str, Vec<retake.song.Controller>)> {
+    let out: Vec<(str, Vec<retake.song.Controller>)> = []
+    if s.auto_live.is_empty() { return out }
+    for p in t.patterns {
+        if p.lane != lane_id { continue }
+        let prefix = "${p.name}\n"
+        let touched = false
+        for al in s.auto_lanes {
+            if al.pattern == p.name && s.auto_live.contains(auto_key(p.name, al.ctrl_name)) { touched = true; break }
+        }
+        if !touched {
+            for ps in s.auto_pending_saves {
+                if ps.pattern == p.name && s.auto_live.contains(auto_key(p.name, ps.ctrl_name)) { touched = true; break }
+            }
+        }
+        if !touched {
+            for c in p.controllers {
+                if s.auto_live.contains("${prefix}${c.name}") { touched = true; break }
+            }
+        }
+        if !touched { continue }
+        let merged: Vec<retake.song.Controller> = []
+        let handled: Set<str> = Set.new()
+        for c in p.controllers {
+            let k = "${prefix}${c.name}"
+            if s.auto_live.get_view(k) is .Some(entry) {
+                let _ = handled.insert(c.name.clone())
+                if entry is .Some(next) { merged.push(retake.song.controller_copy(next)) }
+            } else {
+                merged.push(retake.song.controller_copy(c))
+            }
+        }
+        for al in s.auto_lanes {
+            if al.pattern != p.name || handled.contains(al.ctrl_name) { continue }
+            if s.auto_live.get_view(auto_key(p.name, al.ctrl_name)) is .Some(.Some(next)) {
+                let _ = handled.insert(al.ctrl_name.clone())
+                merged.push(retake.song.controller_copy(next))
+            }
+        }
+        for ps in s.auto_pending_saves {
+            if ps.pattern != p.name || handled.contains(ps.ctrl_name) { continue }
+            if s.auto_live.get_view(auto_key(p.name, ps.ctrl_name)) is .Some(.Some(next)) {
+                let _ = handled.insert(ps.ctrl_name.clone())
+                merged.push(retake.song.controller_copy(next))
+            }
+        }
+        out.push((p.name.clone(), merged))
+    }
+    out
+}
+
+/// Finds the pattern-local beat of `pos_s` inside the clip on `lane` covering `pos_s`.
+pub fn clip_local_beat(t: TakeView, lane: u64, pos_s: f32) -> Option<(str, f64)> {
+    if lane >= t.clips.len() { return .None }
+    let beat_s = t.beat_s().to_f64()
+    if beat_s <= 0.0 { return .None }
+    let bpb = std.num.max(t.beats_per_bar, 1u64).to_f64()
+    for c in t.clips[lane] {
+        if pos_s + 0.0001 >= c.start && pos_s < c.end + 0.0001 {
+            let pat_beats = std.num.max(c.loop_bars, 1u64).to_f64() * bpb
+            let rel_beats = std.f64.max(0.0, (pos_s - c.start).to_f64() / beat_s) + c.skip.to_f64() * bpb
+            let local = rel_beats - (rel_beats / pat_beats).floor() * pat_beats
+            return .Some((c.pattern.clone(), std.f64.clamp(local, 0.0, pat_beats)))
+        }
+    }
+    .None
+}
+
+/// Picks the best target pattern for adding/toggling automation on `lane`.
+pub fn target_pattern_for_lane(s: State, lane: u64) -> Option<PatternInfo> {
+    let .Some(t) = s.cur else { return .None }
+    if lane >= t.lane_ids.len() { return .None }
+    let lid = t.lane_ids[lane]
+    // 1. Selected clip on this lane.
+    let clips = selected_clips(s, t)
+    for sc in clips {
+        if sc.lane == lane && find_pattern_info(t, sc.clip.pattern) is .Some(p) { return .Some(p) }
+    }
+    // 2. Clip under the playhead on this lane.
+    if clip_local_beat(t, lane, s.pos) is .Some((pat, _)) {
+        if find_pattern_info(t, pat) is .Some(p) { return .Some(p) }
+    }
+    // 3. First clip placed on this lane.
+    if lane < t.clips.len() && !t.clips[lane].is_empty() {
+        if find_pattern_info(t, t.clips[lane][0].pattern) is .Some(p) { return .Some(p) }
+    }
+    // 4. First pattern declared for this lane.
+    for p in t.patterns {
+        if p.lane == lid { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn split_param_ctrl(name: str) -> Option<(str, str)> {
+    if !retake.song.is_param_controller(name) { return .None }
+    let split = name.split(".")[0].len()
+    .Some((name[0..split].clone(),name[split+1..name.len()].clone()))
+}
+
+priv fn pretty_auto_title(t: TakeView, lane: u64, sound: str, param: str) -> str {
+    let base = if param.ends_with("_hz") { param[0..param.len() - 3].clone() } else { param.clone() }
+    let clean = title(base.replace("_", " "))
+    let multi = lane < t.lane_sounds.len() && t.lane_sounds[lane].len() > 1
+    if multi && !sound.is_empty() {
+        let short = panel_name(sound)
+        if !short.is_empty() { return "${short} · ${clean}" }
+    }
+    clean
+}
+
+/// Formats a normalized 0..1 automation value in the instrument control's native units.
+pub fn format_auto_value(sound: str, param: str, norm: f64) -> str {
+    let n = std.f64.clamp(norm, 0.0, 1.0)
+    if !sound.is_empty() {
+        for c in retake.instruments.panel_controls(sound) {
+            if c.name == param {
+                let v = c.at(n)
+                return printed_value(voice_family(sound), c, v)
+            }
+        }
+    }
+    "${(n * 100.0).round().to_u64()}%"
+}
+
+/// Checks if `(sound, param)` currently has an active automation lane or saved controller on `lane`.
+pub fn has_param_automation(s: State, lane: u64, sound: str, param: str) -> bool {
+    let .Some(t) = s.cur else { return false }
+    if lane >= t.lane_ids.len() { return false }
+    let lid = t.lane_ids[lane]
+    let ctrl_name = "${sound}.${param}"
+    for a in s.auto_lanes {
+        if a.lane_id == lid && a.ctrl_name == ctrl_name { return true }
+    }
+    for p in t.patterns {
+        if p.lane != lid { continue }
+        if effective_controller(s, t, p.name, ctrl_name, .None).is_some() { return true }
+    }
+    false
+}
+
+/// Adds (or reveals) an inline editable automation lane for an instrument knob right under its track.
+pub fn add_param_automation_lane(mut s: State, lane: u64, sound: str, param: retake.instruments.Parameter, start_norm: f64) {
+    let .Some(t) = s.cur else { return }
+    if lane >= t.lane_ids.len() { return }
+    let .Some(pat) = target_pattern_for_lane(s, lane) else {
+        s.notice = "Add a pattern to ${lane_name(s, lane)} first."
+        return
+    }
+    let lid = t.lane_ids[lane].clone()
+    let ctrl_name = "${sound}.${param.name}"
+    let key = auto_key(pat.name, ctrl_name)
+    let _ = s.auto_hidden.remove(key)
+    let exists = false
+    for a in s.auto_lanes {
+        if a.lane_id == lid && a.pattern == pat.name && a.ctrl_name == ctrl_name { exists = true; break }
+    }
+    if !exists {
+        s.auto_lanes.push(AutoLane {
+            lane_id: lid,
+            pattern: pat.name.clone(),
+            sound: sound.clone(),
+            param: param.name.clone(),
+            ctrl_name: ctrl_name.clone(),
+            cc: .None,
+            title: pretty_auto_title(t, lane, sound, param.name),
+        })
+    }
+    // Seed an immediate flat live curve at the knob's current position if none exists yet.
+    if effective_controller(s, t, pat.name, ctrl_name, .None).is_none() {
+        let pat_beats = (std.num.max(pat.bars, 1u64) * std.num.max(t.beats_per_bar, 1u64)).to_f64()
+        let v = std.f64.clamp(start_norm, 0.0, 1.0)
+        let ctrl = retake.song.Controller {
+            name: ctrl_name.clone(),
+            cc: .None,
+            points: [
+                retake.song.ControlPoint { beat: 0.0, value: v },
+                retake.song.ControlPoint { beat: pat_beats, value: v },
+            ],
+        }
+        s.auto_live.insert(key, .Some(move ctrl))
+    }
+    let _ = s.auto_open.insert(t.lane_ids[lane].clone())
+    s.console = false
+    s.roll = .None
+    reveal_lane(mut s, lane)
+    s.notice = "Automation lane added: ${pretty_auto_title(t, lane, sound, param.name)}"
+}
+
+/// Removes an instrument parameter's automation lane and clears its saved controller from `song.json`.
+pub fn remove_param_automation_lane(mut s: State, lane: u64, sound: str, param: str) {
+    let .Some(t) = s.cur else { return }
+    if lane >= t.lane_ids.len() { return }
+    let lid = t.lane_ids[lane].clone()
+    let ctrl_name = "${sound}.${param}"
+    let kept: Vec<AutoLane> = []
+    let patterns: Vec<str> = []
+    for a in move std.mem.take(mut s.auto_lanes) {
+        if a.lane_id == lid && a.ctrl_name == ctrl_name {
+            if !patterns.contains(a.pattern) { patterns.push(a.pattern.clone()) }
+        } else {
+            kept.push(move a)
+        }
+    }
+    s.auto_lanes = move kept
+    for p in t.patterns {
+        if p.lane == lid && effective_controller(s, t, p.name, ctrl_name, .None).is_some() {
+            if !patterns.contains(p.name) { patterns.push(p.name.clone()) }
+        }
+    }
+    for pat_name in patterns {
+        let key = auto_key(pat_name, ctrl_name)
+        let _ = s.auto_hidden.insert(key.clone())
+        if saved_controller_of(t, pat_name, ctrl_name, .None).is_some() {
+            s.auto_live.insert(key, .None)
+            queue_auto_save(mut s, lid, pat_name, ctrl_name, .None, .None)
+        } else {
+            let _ = s.auto_live.remove(key)
+        }
+    }
+    let _ = flush_pending_auto_saves(mut s)
+    s.notice = "Removed ${pretty_auto_title(t, lane, sound, param)} automation"
+}
+
+/// Discovers any saved instrument parameter controllers in `s.cur` and opens their inline lanes.
+pub fn sync_saved_auto_lanes(mut s: State) {
+    let .Some(t) = s.cur else { return }
+    // Drop lanes whose track or pattern no longer exists.
+    let valid_lanes: Vec<AutoLane> = []
+    for a in move std.mem.take(mut s.auto_lanes) {
+        let ok_lane = false
+        for id in t.lane_ids { if id == a.lane_id { ok_lane = true; break } }
+        let ok_pat = find_pattern_info(t, a.pattern).is_some()
+        if ok_lane && ok_pat { valid_lanes.push(move a) }
+    }
+    s.auto_lanes = move valid_lanes
+    for lane in 0..t.lane_ids.len() {
+        let lid = t.lane_ids[lane]
+        for p in t.patterns {
+            if p.lane != lid { continue }
+            for c in p.controllers {
+                let .Some((sound, param)) = split_param_ctrl(c.name) else { continue }
+                let key = auto_key(p.name, c.name)
+                if s.auto_hidden.contains(key) { continue }
+                let exists = false
+                for a in s.auto_lanes {
+                    if a.lane_id == lid && a.pattern == p.name && a.ctrl_name == c.name { exists = true; break }
+                }
+                if !exists {
+                    s.auto_lanes.push(AutoLane {
+                        lane_id: lid.clone(),
+                        pattern: p.name.clone(),
+                        sound: sound.clone(),
+                        param: param.clone(),
+                        ctrl_name: c.name.clone(),
+                        cc: .None,
+                        title: pretty_auto_title(t, lane, sound, param),
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn queue_auto_save(
+    mut s: State, lane_id: str, pattern: str, ctrl_name: str, cc: Option<u64>,
+    move after: Option<retake.song.Controller>,
+) {
+    // Coalesce multiple edits targeting the same (pattern, ctrl_name).
+    for item in mut s.auto_pending_saves {
+        if item.pattern == pattern && item.ctrl_name == ctrl_name {
+            item.after = move after
+            item.saved_from_take = 0
+            return
+        }
+    }
+    s.auto_pending_saves.push(PendingAutoSave { lane_id: lane_id.clone(), pattern: pattern.clone(), ctrl_name: ctrl_name.clone(), cc, after })
+}
+
+/// Flushes queued inline automation saves into `song.json` and clears settled `auto_live` entries.
+pub fn flush_pending_auto_saves(mut s: State) -> bool {
+    let .Some(t) = s.cur else { return false }
+    let changed = false
+    // 1. Drop pending saves whose target state is already installed in `s.cur`.
+    let remaining: Vec<PendingAutoSave> = []
+    for item in move std.mem.take(mut s.auto_pending_saves) {
+        let saved = saved_controller_of(t, item.pattern, item.ctrl_name, item.cc)
+        let installed = match (saved, item.after) {
+            (.None, .None) => true,
+            (.Some(a), .Some(b)) => retake.song.same_controller(a, b),
+            _ => false,
+        }
+        if installed {
+            let _ = s.auto_live.remove(auto_key(item.pattern, item.ctrl_name))
+            changed = true
+        } else {
+            remaining.push(move item)
+        }
+    }
+    s.auto_pending_saves = move remaining
+
+    // 2. Submit at most one pending automation save when the worker is free.
+    let can_submit = s.automation_pending.is_empty() && s.recording.is_none() && s.viewing == 0 &&
+        !s.b_on && !s.history.busy && s.history.opening == 0 && s.energy.take == 0
+    if can_submit && !s.auto_pending_saves.is_empty() {
+        let pick: Option<(u64, retake.song.AutomationEdit)> = .None
+        for i in 0..s.auto_pending_saves.len() {
+            let item = s.auto_pending_saves[i]
+            if item.saved_from_take == t.take { continue }
+            let .Some(pat) = find_pattern_info(t, item.pattern) else { continue }
+            let beats = pat.bars * std.num.max(t.beats_per_bar, 1u64)
+            if beats == 0 { continue }
+            let before = saved_controller_of(t, item.pattern, item.ctrl_name, item.cc)
+            let param_opt: Option<str> = match item.cc { .Some(_) => .None, .None => .Some(item.ctrl_name.clone()) }
+            let edit = retake.song.AutomationEdit {
+                pattern: item.pattern.clone(),
+                lane: item.lane_id.clone(),
+                beats,
+                cc: item.cc ?? 0u64,
+                param: param_opt,
+                before,
+                after: item.after.clone(),
+            }
+            pick = .Some((i, move edit))
+            break
+        }
+        if pick is .Some((idx, edit)) {
+            s.auto_pending_saves[idx].saved_from_take = t.take
+            queue_curve(mut s, edit.clone())
+            remember_change(mut s, .Automation { seq: s.seq, edit })
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Maps a timeline x coordinate to a `(clip_start_s, clip_skip_beats, clip_rep, local_beat, pat_beats)` inside
+/// a matching clip for `pattern` on `lane`.
+priv fn clip_at_time_for_pattern(t: TakeView, lane: u64, pattern: str, time_s: f32) -> Option<(f32, f64, u64, f64, f64)> {
+    if lane >= t.clips.len() { return .None }
+    let beat_s = t.beat_s().to_f64()
+    if beat_s <= 0.0 { return .None }
+    let bpb = std.num.max(t.beats_per_bar, 1u64).to_f64()
+    let best: Option<(f32, ClipView)> = .None
+    for c in t.clips[lane] {
+        if c.pattern != pattern { continue }
+        let dist = if time_s < c.start { c.start - time_s } else if time_s > c.end { time_s - c.end } else { 0.0f32 }
+        if best is .None { best = .Some((dist, c.clone())) }
+        else if best is .Some((d, _)) && dist < d { best = .Some((dist, c.clone())) }
+    }
+    let .Some((_, clip)) = best else { return .None }
+    let pat_beats = std.num.max(clip.loop_bars, 1u64).to_f64() * bpb
+    let clamped_t = std.f32.clamp(time_s, clip.start, clip.end)
+    let skip_beats = clip.skip.to_f64() * bpb
+    let rel_beats = std.f64.max(0.0, (clamped_t - clip.start).to_f64() / beat_s) + skip_beats
+    let at_end = rel_beats > 0.0001 && clamped_t >= clip.end - 0.0005
+    let rep = if at_end { ((rel_beats - 0.0001) / pat_beats).floor().to_u64() } else { (rel_beats / pat_beats).floor().to_u64() }
+    let local = std.f64.clamp(rel_beats - rep.to_f64() * pat_beats, 0.0, pat_beats)
+    .Some((clip.start, skip_beats, rep, local, pat_beats))
+}
+
+priv fn auto_y_to_val(y: f32) -> f64 {
+    let pad = 6.0f32
+    let h = AUTO_LANE_H - 2.0 * pad
+    std.f64.clamp((1.0 - (y - pad) / h).to_f64(), 0.0, 1.0)
+}
+
+priv fn auto_val_to_y(v: f64) -> f32 {
+    let pad = 6.0f32
+    let h = AUTO_LANE_H - 2.0 * pad
+    pad + (1.0 - std.f64.clamp(v, 0.0, 1.0).to_f32()) * h
+}
+
+priv fn round_beat(b: f64) -> f64 { (b * 1000.0).round() / 1000.0 }
+priv fn round_val(v: f64) -> f64 { (std.f64.clamp(v, 0.0, 1.0) * 10000.0).round() / 10000.0 }
+
+/// Handles pointer interactions on an inline automation lane.
+pub fn auto_lane_action(mut s: State, action: AutoLaneAction) {
+    let .Some(t) = s.cur else { return }
+    let lay = layout_of(s)
+    let span = shown_span(s)
+    match action {
+        .Remove { auto_idx } => {
+            if auto_idx >= s.auto_lanes.len() { return }
+            let al = s.auto_lanes[auto_idx].clone()
+            let lane_opt: Option<u64> = .None
+            for i in 0..t.lane_ids.len() { if t.lane_ids[i] == al.lane_id { lane_opt = .Some(i); break } }
+            if lane_opt is .Some(l) { remove_param_automation_lane(mut s, l, al.sound, al.param) }
+        },
+        .Leave => {
+            if s.auto_drag.is_none() { s.auto_hover = .None }
+        },
+        .Down { lane, auto_idx, x, y, clicks, shift } => {
+            if auto_idx >= s.auto_lanes.len() { return }
+            let al = s.auto_lanes[auto_idx].clone()
+            let time_s = span.time(x, lay.time_w)
+            let .Some((clip_start_s, skip_beats, rep, local_beat, pat_beats)) = clip_at_time_for_pattern(t, lane, al.pattern, time_s) else { return }
+            let before = saved_controller_of(t, al.pattern, al.ctrl_name, al.cc)
+            let ctrl = effective_controller(s, t, al.pattern, al.ctrl_name, al.cc) ?? retake.song.Controller {
+                name: al.ctrl_name.clone(),
+                cc: al.cc,
+                points: [
+                    retake.song.ControlPoint { beat: 0.0, value: 0.5 },
+                    retake.song.ControlPoint { beat: pat_beats, value: 0.5 },
+                ],
+            }
+            let beat_s = t.beat_s().to_f64()
+            let rep_origin_s = clip_start_s + ((rep.to_f64() * pat_beats - skip_beats) * beat_s).to_f32()
+
+            // Hit-test existing breakpoints within 9 pt.
+            let hit_idx: Option<u64> = .None
+            let best_d = 9.5f32
+            for i in 0..ctrl.points.len() {
+                let pt = ctrl.points[i]
+                let px = span.x(rep_origin_s + (pt.beat * beat_s).to_f32(), lay.time_w)
+                let py = auto_val_to_y(pt.value)
+                let dx = x - px
+                let dy = y - py
+                let dist = (dx * dx + dy * dy).sqrt()
+                if dist < best_d { best_d = dist; hit_idx = .Some(i) }
+            }
+
+            if hit_idx is .Some(idx) {
+                if clicks >= 2 && ctrl.points.len() > 1 {
+                    // Double-click deletes interior points (or resets endpoint if > 1 point).
+                    try { let _ = ctrl.points.remove(idx)? } catch { _ => {} }
+                    let key = auto_key(al.pattern, al.ctrl_name)
+                    s.auto_live.insert(key, .Some(retake.song.controller_copy(ctrl)))
+                    queue_auto_save(mut s, al.lane_id, al.pattern, al.ctrl_name, al.cc, .Some(move ctrl))
+                    let _ = flush_pending_auto_saves(mut s)
+                    return
+                }
+                let val = ctrl.points[idx].value
+                s.auto_drag = .Some(AutoDrag {
+                    lane, auto_idx, pattern: al.pattern.clone(), ctrl_name: al.ctrl_name.clone(), cc: al.cc,
+                    point_idx: idx, pat_beats, clip_start_s, clip_skip_beats: skip_beats, clip_rep: rep,
+                    before, last_y: y, last_val: val,
+                })
+                s.auto_hover = .Some(AutoHover { lane, auto_idx, value: val, t: time_s })
+                return
+            }
+
+            // Insert a new breakpoint at (local_beat, val) in sorted beat order.
+            let val = round_val(auto_y_to_val(y))
+            let b = round_beat(std.f64.clamp(local_beat, 0.0, pat_beats))
+            let insert_at = 0u64
+            while insert_at < ctrl.points.len() && ctrl.points[insert_at].beat < b { insert_at += 1 }
+            // Avoid exact duplicate beat with an existing point: move existing instead.
+            if insert_at < ctrl.points.len() && (ctrl.points[insert_at].beat - b).abs() < 0.01 {
+                ctrl.points[insert_at].value = val
+            } else if insert_at > 0 && (b - ctrl.points[insert_at - 1].beat).abs() < 0.01 {
+                insert_at -= 1
+                ctrl.points[insert_at].value = val
+            } else {
+                ctrl.points.push(retake.song.ControlPoint { beat: b, value: val })
+                let k = ctrl.points.len() - 1
+                while k > insert_at { ctrl.points.swap(k, k - 1); k -= 1 }
+            }
+            let key = auto_key(al.pattern, al.ctrl_name)
+            s.auto_live.insert(key, .Some(retake.song.controller_copy(ctrl)))
+            s.auto_drag = .Some(AutoDrag {
+                lane, auto_idx, pattern: al.pattern.clone(), ctrl_name: al.ctrl_name.clone(), cc: al.cc,
+                point_idx: insert_at, pat_beats, clip_start_s, clip_skip_beats: skip_beats, clip_rep: rep,
+                before, last_y: y, last_val: val,
+            })
+            s.auto_hover = .Some(AutoHover { lane, auto_idx, value: val, t: time_s })
+        },
+        .Move { lane, auto_idx, x, y, shift } => {
+            if auto_idx >= s.auto_lanes.len() { return }
+            let time_s = span.time(x, lay.time_w)
+            if s.auto_drag.take() is .Some(drag) {
+                let key = auto_key(drag.pattern, drag.ctrl_name)
+                if effective_controller(s, t, drag.pattern, drag.ctrl_name, drag.cc) is .Some(ctrl) &&
+                    drag.point_idx < ctrl.points.len() {
+                    let beat_s = t.beat_s().to_f64()
+                    let rep_origin_s = drag.clip_start_s + ((drag.clip_rep.to_f64() * drag.pat_beats - drag.clip_skip_beats) * beat_s).to_f32()
+                    let raw_beat = if beat_s > 0.0 { (time_s - rep_origin_s).to_f64() / beat_s } else { ctrl.points[drag.point_idx].beat }
+                    let lo_b = if drag.point_idx > 0 { ctrl.points[drag.point_idx - 1].beat + 0.01 } else { 0.0 }
+                    let hi_b = if drag.point_idx + 1 < ctrl.points.len() { ctrl.points[drag.point_idx + 1].beat - 0.01 } else { drag.pat_beats }
+                    let new_beat = if lo_b <= hi_b { round_beat(std.f64.clamp(raw_beat, lo_b, hi_b)) } else { ctrl.points[drag.point_idx].beat }
+                    let new_val = if shift {
+                        let dy = (drag.last_y - y).to_f64() / (AUTO_LANE_H - 12.0).to_f64()
+                        round_val(drag.last_val + dy * 0.15)
+                    } else {
+                        round_val(auto_y_to_val(y))
+                    }
+                    ctrl.points[drag.point_idx].beat = new_beat
+                    ctrl.points[drag.point_idx].value = new_val
+                    drag.last_y = y
+                    drag.last_val = new_val
+                    s.auto_live.insert(key, .Some(move ctrl))
+                    s.auto_hover = .Some(AutoHover { lane: drag.lane, auto_idx: drag.auto_idx, value: new_val, t: time_s })
+                }
+                s.auto_drag = .Some(move drag)
+                return
+            }
+            // Hover readout along the curve.
+            let al = s.auto_lanes[auto_idx]
+            if clip_at_time_for_pattern(t, lane, al.pattern, time_s) is .Some((_, _, _, local_beat, _)) {
+                if effective_controller(s, t, al.pattern, al.ctrl_name, al.cc) is .Some(ctrl) {
+                    if retake.song.sample_controller(ctrl, local_beat) is .Some(v) {
+                        s.auto_hover = .Some(AutoHover { lane, auto_idx, value: v, t: time_s })
+                        return
+                    }
+                }
+            }
+            s.auto_hover = .None
+        },
+        .Up => {
+            let .Some(drag) = s.auto_drag.take() else { return }
+            if effective_controller(s, t, drag.pattern, drag.ctrl_name, drag.cc) is .Some(ctrl) {
+                let lid = if drag.lane < t.lane_ids.len() { t.lane_ids[drag.lane].clone() } else { "" }
+                if !lid.is_empty() {
+                    queue_auto_save(mut s, lid, drag.pattern, drag.ctrl_name, drag.cc, .Some(move ctrl))
+                    let _ = flush_pending_auto_saves(mut s)
+                }
+            }
+        },
+    }
+}
+
+/// Renders all editable inline automation lanes attached to `lane`.
+pub fn auto_lanes_view(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, t: TakeView, lane: u64, wide: f32) {
+    let idxs = lane_auto_lanes(s, lane)
+    if idxs.is_empty() { return }
+    let span = shown_span(s)
+    let plot_w = std.f32.min(std.f32.max(wide - 201.0, 1.0), lay.time_w)
+    let pad = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets { left: 16.0, top: 0.0, right: 6.0, bottom: 0.0 } })
+    let hue = lane_hue(p, lane)
+    let line_col = ui.Color.mix_srgb(hue, p.accent, 0.45)
+    let hi_fill = ui.Color.scale_alpha(line_col, 0.24)
+    let lo_fill = ui.Color.scale_alpha(line_col, 0.03)
+    let beat_s = t.beat_s().to_f64()
+    let bpb = std.num.max(t.beats_per_bar, 1u64).to_f64()
+
+    for r in 0..idxs.len() {
+        let auto_idx = idxs[r]
+        let al = s.auto_lanes[auto_idx]
+        let ctrl_opt = effective_controller(s, t, al.pattern, al.ctrl_name, al.cc)
+        let live_val: Option<f64> = if s.auto_hover is .Some(h) && h.auto_idx == auto_idx {
+            .Some(h.value)
+        } else if clip_local_beat(t, lane, s.pos) is .Some((pat, local_b)) && pat == al.pattern && ctrl_opt is .Some(c) {
+            retake.song.sample_controller(c, local_b)
+        } else if ctrl_opt is .Some(c) && !c.points.is_empty() {
+            .Some(c.points[0].value)
+        } else {
+            .None
+        }
+        let val_text = match live_val {
+            .Some(val) => format_auto_value(al.sound, al.param, val),
+            .None => "",
+        }
+        v.row_ix(100 + r, ui.Box { h: .Fixed { pt: AUTO_LANE_H }, gap: 0.0 }) { mut v =>
+            v.rect("hue", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: fill_st(mut v, line_col) })
+            v.row("label", ui.Box { w: .Fixed { pt: 196.0 }, h: .Fill, align: .Center, gap: 4.0, style: pad }) { mut v =>
+                v.col("text", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                    v.text("name", al.title.clone(), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.text) }))
+                    v.text("val", "${val_text}  ·  ${al.pattern}", text_st(mut v, 10.5, p.muted))
+                }
+                let del_st = v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.muted),
+                    bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.scale_alpha(p.red, 0.22)),
+                    radius: 4.0, pad: ui.Insets.zero(), text_align: .Some(.Center),
+                    focus_for: v.scope_id().child("remove"),
+                })
+                v.button_box("remove", "×", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }, del_st, Msg.AutoLane { action: .Remove { auto_idx } })
+            }
+            vline(mut v, "split", p)
+            v.col("plot", ui.Box { w: .Fixed { pt: plot_w }, h: .Fill, style: fill_st(mut v, p.track_bg) }) { mut v =>
+                v.rect("sizer", ui.Box { w: .Fill, h: .Fill })
+                let tris: Vec<ui.engine.TriInst> = []
+                grid_lines(mut tris, t, span, lay.time_w, 0.0, AUTO_LANE_H, ui.Color.scale_alpha(p.text, if p.dark { 0.02 } else { 0.05 }), ui.Color.scale_alpha(p.text, if p.dark { 0.055 } else { 0.12 }), s.join)
+                // Subtle midpoint guide & bottom border.
+                let mid_y = AUTO_LANE_H * 0.5
+                quad(mut tris, 0.0, mid_y, mid_y + 1.0, plot_w, mid_y, mid_y + 1.0, ui.Color.scale_alpha(p.line, 0.55))
+                quad(mut tris, 0.0, AUTO_LANE_H - 1.0, AUTO_LANE_H, plot_w, AUTO_LANE_H - 1.0, AUTO_LANE_H, p.line)
+
+                if ctrl_opt is .Some(ctrl) && !ctrl.points.is_empty() && lane < t.clips.len() && beat_s > 0.0 {
+                    let clip_bg = ui.Color.scale_alpha(line_col, 0.06)
+                    for clip in t.clips[lane] {
+                        if clip.pattern != al.pattern { continue }
+                        if clip.end <= span.t0 || clip.start >= span.t0 + span.dur { continue }
+                        let cx0 = std.f32.clamp(span.x(clip.start, lay.time_w), 0.0, plot_w)
+                        let cx1 = std.f32.clamp(span.x(clip.end, lay.time_w), 0.0, plot_w)
+                        if cx1 > cx0 { quad(mut tris, cx0, 1.0, AUTO_LANE_H - 1.0, cx1, 1.0, AUTO_LANE_H - 1.0, clip_bg) }
+
+                        let pat_beats = std.num.max(clip.loop_bars, 1u64).to_f64() * bpb
+                        let skip_beats = clip.skip.to_f64() * bpb
+                        let clip_beats = std.f64.max(0.0, (clip.end - clip.start).to_f64() / beat_s)
+                        let reps = ((skip_beats + clip_beats + pat_beats - 0.001) / pat_beats).floor().to_u64()
+                        for rep in 0..std.num.max(reps, 1u64) {
+                            let rep_origin_s = clip.start + ((rep.to_f64() * pat_beats - skip_beats) * beat_s).to_f32()
+                            let seg_start_s = std.f32.max(clip.start, rep_origin_s)
+                            let seg_end_s = std.f32.min(clip.end, rep_origin_s + (pat_beats * beat_s).to_f32())
+                            if seg_end_s <= seg_start_s || seg_end_s <= span.t0 || seg_start_s >= span.t0 + span.dur { continue }
+                            let xs: Vec<f32> = []
+                            let ys: Vec<f32> = []
+                            let start_lb = std.f64.max(0.0, (seg_start_s - rep_origin_s).to_f64() / beat_s)
+                            let end_lb = std.f64.min(pat_beats, (seg_end_s - rep_origin_s).to_f64() / beat_s)
+                            let v_start = retake.song.sample_controller(ctrl, start_lb) ?? ctrl.points[0].value
+                            xs.push(span.x(seg_start_s, lay.time_w))
+                            ys.push(auto_val_to_y(v_start))
+                            for pt in ctrl.points {
+                                if pt.beat <= start_lb + 0.0001 || pt.beat >= end_lb - 0.0001 { continue }
+                                let t_pt = rep_origin_s + (pt.beat * beat_s).to_f32()
+                                xs.push(span.x(t_pt, lay.time_w))
+                                ys.push(auto_val_to_y(pt.value))
+                            }
+                            let v_end = retake.song.sample_controller(ctrl, end_lb) ?? ctrl.points[ctrl.points.len() - 1].value
+                            xs.push(span.x(seg_end_s, lay.time_w))
+                            ys.push(auto_val_to_y(v_end))
+                            for k in 0..xs.len() - 1 {
+                                shaded(mut tris, xs[k], ys[k], AUTO_LANE_H - 1.0, xs[k + 1], ys[k + 1], AUTO_LANE_H - 1.0, hi_fill, lo_fill, hi_fill, lo_fill)
+                            }
+                            stroke(mut tris, xs, ys, 1.8, line_col)
+                            // Breakpoint dots.
+                            for pi in 0..ctrl.points.len() {
+                                let pt = ctrl.points[pi]
+                                if pt.beat < start_lb - 0.0001 || pt.beat > end_lb + 0.0001 { continue }
+                                let px = span.x(rep_origin_s + (pt.beat * beat_s).to_f32(), lay.time_w)
+                                if px < -4.0 || px > plot_w + 4.0 { continue }
+                                let py = auto_val_to_y(pt.value)
+                                let active_pt = s.auto_drag is .Some(d) && d.auto_idx == auto_idx && d.point_idx == pi && d.clip_rep == rep
+                                let r_dot = if active_pt { 5.2f32 } else { 3.4 }
+                                dot(mut tris, px, py, r_dot, line_col)
+                                dot(mut tris, px, py, r_dot * 0.48, p.bg)
+                            }
+                        }
+                    }
+                    // Live playhead dot on the curve.
+                    if clip_local_beat(t, lane, s.pos) is .Some((pat, local_b)) && pat == al.pattern {
+                        if retake.song.sample_controller(ctrl, local_b) is .Some(pv) {
+                            let hx = span.x(s.pos, lay.time_w)
+                            if hx >= 0.0 && hx <= plot_w {
+                                dot(mut tris, hx, auto_val_to_y(pv), 4.5, p.text)
+                            }
+                        }
+                    }
+                }
+                v.tris(tris.view_of())
+            }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Down { button, clicks } => if button == .Left {
+                        .Send(Msg.AutoLane { action: .Down { lane, auto_idx, x: e.x, y: e.y, clicks, shift: e.mods.shift } })
+                    } else { .Pass },
+                    .Move => .Send(Msg.AutoLane { action: .Move { lane, auto_idx, x: e.x, y: e.y, shift: e.mods.shift } }),
+                    .Up { button } => if button == .Left { .Send(Msg.AutoLane { action: .Up }) } else { .Pass },
+                    .Cancel => .Send(Msg.AutoLane { action: .Up }),
+                    .Leave => .Send(Msg.AutoLane { action: .Leave }),
+                    .Wheel { dx, dy, precise } => timeline_wheel(s, lay, e, dx, dy, precise),
+                    _ => .Pass,
+                }
+            })
+        }
+    }
+}

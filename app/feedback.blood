@@ -33,7 +33,7 @@ pub fn rack_signal(mut t: Vec<ui.engine.TriInst>, s: State, p: Palette, panel: u
             quad(mut t, cx + half - 0.7, 12.0, 116.0, cx + half + 0.7, 12.0, 116.0, ink)
             quad(mut t, cx - half - 0.7, 12.0, 116.0, cx - half + 0.7, 12.0, 116.0, ink)
         }
-    } else if panel == 2 || panel == 5 {
+    } else if panel == 2 || panel == 6 {
         // Operating point on the static transfer plot. The trace across the
         // top shows recent reduction independently of the input axis.
         let db = if panel == 2 { if on { s.panel.meters.detector } else { s.panel.meters.before } } else { s.panel.meters.after }

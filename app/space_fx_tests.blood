@@ -1,0 +1,211 @@
+namespace retake.app
+
+test "Space insert grid exposes every program in bounds and switches by pointer" {
+    let h = panel_height(.Fx)
+    let w = ui.Scene.open<Msg>(128,460.0,h)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let s = loaded()
+    show_panel(mut s,MASTER,.Fx)
+    panel_step(mut w,mut sh,s)
+    let grid = ui.key("plugin").index(6).child("programs")
+    for mode in 0..retake.mixer.FX_COUNT {
+        let found = false
+        for row in 0..8 {
+            if w.rect_of(grid.index(row).child("program${mode}")) is .Some(r) {
+                assert !found && r.w > 0.0 && r.h > 0.0
+                assert r.x >= 0.0 && r.x+r.w <= 460.0 && r.y >= 0.0 && r.y+r.h <= h
+                found = true
+                if mode == 31 || mode == 25 {
+                    let x = r.x+r.w*0.5
+                    let y = r.y+r.h*0.5
+                    w.input_with(mut s,ui.Input.Down { x,y },draw_plugin,on)
+                    w.input_with(mut s,ui.Input.Up { x,y },draw_plugin,on)
+                    assert s.mix.value("",.MasterFxMode) == mode.to_f32()
+                    panel_step(mut w,mut sh,s)
+                }
+            }
+        }
+        assert found
+    }
+    let bottom = ui.key("plugin").index(6).index(1).index(retake.mixer.Control.MasterFxB.index()).child("dial").child("hit")
+    let .Some(box) = w.rect_of(bottom) else { assert false; return }
+    assert box.y+box.h <= h
+}
+
+test "Space insert tails survive export on lane and master" {
+    let ids:Vec<str> = ["lead"]
+    let mix = retake.mixer.default_state(ids.view_of())
+    mix.set_by_hand("lead",.FxOn,1.0)
+    mix.set_by_hand("lead",.FxMode,20.0)
+    mix.set_by_hand("lead",.FxMix,100.0)
+    mix.set_by_hand("lead",.FxA,50.0)
+    let lane:Vec<f32> = Vec.filled(9600,0.0f32)
+    lane[9598] = 0.5
+    let set = retake.mixer.LaneSet { frames:4800,lanes:[lane],kicks:[],trim_db:0.0 }
+    let out = render_export(set,mix,ids.view_of(),120.0)
+    assert out.len() > 2*60000
+    let peak = 0.0f32
+    for i in 2*60000..out.len() { peak = std.f32.max(peak,out[i].abs()) }
+    assert peak > 0.00001585
+    let tail = export_tail(mix,ids.view_of(),120.0)
+    mix.set_by_hand("",.MasterFxOn,1.0)
+    mix.set_by_hand("",.MasterFxMode,31.0)
+    assert export_tail(mix,ids.view_of(),120.0) > tail
+    mix.set_by_hand("",.MasterFxMix,0.0)
+    assert export_tail(mix,ids.view_of(),120.0) == tail
+}
+
+test "individual insert windows fit every visible control on master at minimum width" {
+    let s = loaded()
+    for mode in 0..retake.mixer.FX_COUNT {
+        let kind = retake.mixer.plugin_at(10+mode)
+        show_panel(mut s,MASTER,kind)
+        s.panel.width = 410.0
+        let a = rack_layout(s)
+        for open in [false,true] {
+            s.panel.more = open
+            let h = panel_height(kind)+if open { a.more.len().to_f32()*80.0 } else { 0.0 }
+            s.panel.height = h
+            let w = ui.Scene.open<Msg>(128,410.0,h)
+            w.prefer(ui.MotionPref.Instant)
+            let sh = ui.FakeShell {}
+            panel_step(mut w,mut sh,s)
+            let root = ui.key("plugin").index(kind.index())
+            assert w.rect_of(root.child("programs")).is_none()
+            let ids:Vec<ui.Id> = []
+            for c in a.keys { ids.push(root.child("keys").index(s.panel.control(c).index())) }
+            for c in a.main { ids.push(root.index(0).index(s.panel.control(c).index())) }
+            if !a.more.is_empty() { ids.push(root.child("more")) }
+            for i in 0..a.more.len() {
+                for c in a.more[i] {
+                    let id = root.child("details").index(i+1).index(s.panel.control(c).index())
+                    if open { ids.push(id) } else { assert w.rect_of(id).is_none() }
+                }
+            }
+            let handles = fx_handles(s,386.0)
+            for i in 0..handles.len() {
+                ids.push(root.child("picture").child("graph").index(1000+i).child("handle"))
+            }
+            for id in ids {
+                let .Some(box) = w.rect_of(id) else { assert false; return }
+                assert box.y >= 0.0 && box.y+box.h <= h+0.5 && box.x >= 0.0 && box.x+box.w <= 410.5
+                assert box.w > 0.0 && box.h > 0.0
+            }
+        }
+    }
+}
+
+test "individual insert picture edits a stereo position in one undo and More tracks hidden locks" {
+    let s = loaded()
+    show_panel(mut s,MASTER,.Processor { mode:25 })
+    let w = ui.Scene.open<Msg>(128,460.0,378.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    panel_step(mut w,mut sh,s)
+    let root = ui.key("plugin").index(35)
+    let id = root.child("picture").child("graph").index(1000).child("handle")
+    let .Some(box) = w.rect_of(id) else { assert false; return }
+    let x = box.x+12.0
+    let y = box.y+12.0
+    let az = s.panel.control(fx_param(25,"azimuth_deg"))
+    let distance = s.panel.control(fx_param(25,"distance_m"))
+    let old_a = s.mix.value("",az)
+    let old_d = s.mix.value("",distance)
+    let before = s.undo.len()
+    w.input_with(mut s,ui.Input.Down { x,y },draw_plugin,on)
+    for dx in [14.0f32,26.0f32,40.0f32] {
+        w.input_with(mut s,ui.Input.Move { x:x+dx,y:y+4.0 },draw_plugin,on)
+        panel_step(mut w,mut sh,s)
+    }
+    w.input_with(mut s,ui.Input.Up { x:x+40.0,y:y+4.0 },draw_plugin,on)
+    assert s.mix.value("",az) != old_a && s.mix.value("",distance) != old_d
+    assert s.undo.len() == before+1
+    update(mut s,.Undo)
+    assert s.mix.value("",az) == old_a && s.mix.value("",distance) == old_d
+    let hidden = s.panel.control(fx_param(25,"room_mix"))
+    update(mut s,.RackSet { control:hidden,value:0.65 })
+    assert rack_expanded(s,rack_layout(s))
+    update(mut s,.RackMore)
+    assert !rack_expanded(s,rack_layout(s))
+    let prop = retake.mixer.no_proposals()
+    prop.master.insert(hidden.spec().key.clone(),0.42)
+    apply_event(mut s,.Proposals { proposals:prop })
+    assert rack_expanded(s,rack_layout(s))
+}
+
+test "individual insert menu adds Room directly with per-plugin undo" {
+    let s = loaded()
+    s.win_w = 860.0
+    s.win_h = 600.0
+    s.console = true
+    let w = ui.Scene.open<Msg>(68,860.0,600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let body = ui.key("root").child("body")
+    let slots = body.child("console").child("strips").index(0).child("slots")
+    let menu = body.child("menu_at").child("choices")
+    for key in [slots.index(0).child("line").child("empty"),menu.child("add29")] {
+        step(mut w,mut sh,s)
+        assert w.rect_of(menu.child("add6")).is_none()
+        let .Some(box) = w.rect_of(key) else { assert false; return }
+        let x = box.x+box.w/2.0
+        let y = box.y+box.h/2.0
+        w.input_with(mut s,ui.Input.Down { x,y },draw,on)
+        w.input_with(mut s,ui.Input.Up { x,y },draw,on)
+    }
+    assert s.mix.chain("bass") == ["room"]
+    let .Some(damp) = retake.mixer.find_control(.Lane,"room_damp") else { assert false; return }
+    update(mut s,Msg.RackSet { lane:0,control:damp,inst:0,value:0.91 })
+    assert s.mix.value("bass",damp) == 0.91
+    update(mut s,Msg.Undo)
+    assert s.mix.value("bass",damp) == damp.spec().default
+}
+
+test "individual insert measured room length previews only until release" {
+    let s = loaded()
+    show_panel(mut s,MASTER,.Processor { mode:28 })
+    let key = fx_param(28,"decay_scale")
+    let actual = s.panel.control(key)
+    let before = s.undo.len()
+    let handle = fx_handles(s,436.0)[1]
+    picture_start(mut s,handle,handle.x,handle.y,436.0)
+    picture_move(mut s,handle.x-34.0,handle.y,false)
+    let preview = panel_value(s,key)
+    assert preview < 1.0 && s.mix.value("",actual) == 1.0 && s.undo.len() == before
+    update(mut s,.PictureEnd)
+    assert s.mix.value("",actual) == preview && s.undo.len() == before+1
+    undo(mut s)
+    assert s.mix.value("",actual) == 1.0
+    slide(mut s,MASTER,actual,.Grab { x:100.0 })
+    slide(mut s,MASTER,actual,.Drag { x:20.0,fine:false,travel:160.0 })
+    assert s.mix.value("",actual) == 1.0 && panel_value(s,key) < 1.0
+    slide(mut s,MASTER,actual,.Drop)
+    assert s.mix.value("",actual) < 1.0 && s.undo.len() == before+1
+}
+
+test "individual insert shift pitch and spatial resets are single gestures" {
+    let s = loaded()
+    show_panel(mut s,MASTER,.Processor { mode:6 })
+    let h = fx_handles(s,436.0)[0]
+    let semis = fx_param(6,"semitones")
+    let cents = fx_param(6,"cents")
+    let initial = panel_value(s,semis)
+    picture_start(mut s,h,h.x,h.y,436.0)
+    picture_move(mut s,h.x,h.y-8.0,true)
+    assert panel_value(s,semis) == initial && panel_value(s,cents) == cents.spec().default+8.0
+    picture_move(mut s,h.x,h.y-22.0,false)
+    update(mut s,.PictureEnd)
+    undo(mut s)
+    assert panel_value(s,semis) == initial && panel_value(s,cents) == cents.spec().default
+    show_panel(mut s,MASTER,.Processor { mode:26 })
+    let polar = fx_handles(s,436.0)[0]
+    let az = fx_param(26,"azimuth_deg")
+    let distance = fx_param(26,"distance_m")
+    s.mix.set_by_hand("",s.panel.control(az),70.0)
+    s.mix.set_by_hand("",s.panel.control(distance),12.0)
+    update(mut s,.PictureReset { handle:polar })
+    assert panel_value(s,az) == az.spec().default && panel_value(s,distance) == distance.spec().default
+    undo(mut s)
+    assert panel_value(s,az) == 70.0 && panel_value(s,distance) == 12.0
+}

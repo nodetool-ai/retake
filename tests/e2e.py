@@ -50,7 +50,17 @@ def make_template(base):
     shutil.copytree(os.path.join(ROOT, "tests/how-low"), os.path.join(t, "songs/how-low"),
                     ignore=shutil.ignore_patterns("cache", ".retake"))
     members = json.dumps([*packages, "songs/how-low"])
-    write(os.path.join(t, "workspace.blood"), f'Workspace {{ members: {members}, toolchain: "0.0.25" }}\n')
+    write(os.path.join(t, "workspace.blood"), f'Workspace {{ members: {members}, toolchain: "0.0.29" }}\n')
+    # Extract only the `sounds` lock entry so isolated song/CLI templates do not carry `ui`.
+    root_lock = read(os.path.join(ROOT, "package.lock")).decode("utf-8")
+    sounds_entry = ""
+    start = root_lock.find('    LockedDep {\n      name: "sounds"')
+    if start != -1:
+        end = root_lock.find("\n    }", start)
+        if end != -1:
+            sounds_entry = root_lock[start:end + len("\n    }")]
+    if sounds_entry:
+        write(os.path.join(t, "package.lock"), f"Lock {{\n  deps: [\n{sounds_entry}\n  ]\n}}\n")
     build_env = dict(os.environ)
     if not build_env.get("BLOOD_CPU", "").strip():
         build_env["BLOOD_CPU"] = "native"
@@ -108,7 +118,7 @@ def pristine(song):
 class Copy:
     def __init__(self, base, template, name):
         self.root = os.path.join(base, name)
-        for part in [*RENDER_PACKAGES, "songs", "build/retake" + EXE, "build/appsim" + EXE]:
+        for part in [*RENDER_PACKAGES, "package.lock", "songs", "build/retake" + EXE, "build/appsim" + EXE]:
             src, dst = os.path.join(template, part), os.path.join(self.root, part)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             if os.path.isdir(src):
@@ -194,6 +204,59 @@ def samples(path):
     a = array.array("f")
     a.frombytes(read(path))
     return a
+
+
+def instrument_patches(c):
+    """A kit edit and a synth edit reach the renderer and prepared keys, then undo exactly."""
+    drums = dict(id="kit", name="Drums", sounds=["rt_808_bd", "rt_808_sd"])
+    keys = dict(id="keys", name="Keys", sounds=["rt_juno_strings"])
+    model = dict(format=1, name="Panel check", engine_version="0.1.0", tempo=120, beats_per_bar=4,
+                 sections=[dict(name="Check", bars=1)], lanes=[drums, keys],
+                 patterns=[dict(name="Hit", lane="kit", bars=1,
+                                notes=[dict(at="1.1.1", len=1), dict(at="1.3.1", len=1, sound="rt_808_sd")]),
+                           dict(name="Note", lane="keys", bars=1, notes=[dict(at="1.1.1", len=2, pitch="C4")])],
+                 arrangement=[dict(pattern=name, bar=1, times=1) for name in ("Hit", "Note")])
+    original = json.dumps(model, indent=2) + "\n"
+    write(c.path("song.json"), original)
+    request = c.path(".retake/hand.json")
+
+    def run(verb, *args):
+        done = sh([c.cli, verb, c.song, *args], env=c.env)
+        check(done.returncode == 0, done.stdout + done.stderr)
+
+    def edit(lane, name, value, restore=None):
+        source = lane["sounds"][0]
+        patches = [dict(sound=id_, params=[dict(name=name, value=value)]) for id_ in lane["sounds"]]
+        change = dict(add=restore is None, lane=lane, voice=dict(source=source, target=source, patches=patches))
+        if restore is not None:
+            change["restore"] = restore
+        write(request, json.dumps(dict(ops=[dict(Track=dict(edit=change))], keep=[1, 2, 3])))
+        run("hand", request)
+
+    def prepared(folder, silent):
+        run("prepare", "kit", "rt_808_bd", c.path(folder), "36", "37")
+        for key in ("36", "37"):
+            audio = samples(c.path(folder, key + ".f32"))
+            check(audio and any(audio) != silent, f"wrong level on {folder} key {key}")
+
+    write(request, "{}")
+    run("hand", request)
+    run("rebuild", "1")
+    check(any(samples(c.path("cache/001/kit.f32"))), "silent factory kit")
+    edit(drums, "level", 0.0)
+    muted = read(c.path("song.json")).decode()
+    check(c.load("song.json")["patterns"] == model["patterns"], "editing a kit changed the notes")
+    check(not any(samples(c.path("cache/002/kit.f32"))), "failed to apply both drum levels")
+    check(read(c.path("cache/002/keys.f32")) == read(c.path("cache/001/keys.f32")), "kit edit changed the synth")
+    prepared("muted", True)
+    edit(keys, "vcf_freq", 0.04)
+    check(read(c.path("cache/003/keys.f32")) != read(c.path("cache/002/keys.f32")), "filter edit had no effect")
+    check(read(c.path("cache/003/kit.f32")) == read(c.path("cache/002/kit.f32")), "filter edit changed the kit")
+    edit(keys, "vcf_freq", 0.04, muted)
+    check(read(c.path("song.json")) == muted.encode(), "synth undo lost the kit edit")
+    edit(drums, "level", 0.0, original)
+    check(read(c.path("song.json")) == original.encode(), "undo did not restore the original score")
+    prepared("factory", False)
 
 
 def track_restore(c):
@@ -756,7 +819,7 @@ def reach60(c):
     check("ok    reach: Changed: hats " in out, out)
     c.note("hats finale", "1.1.3", "hat", level=-14.1)  # one quiet note, 1 dB
     out = c.retake("check", code=1)
-    check("FAIL  reach" in out and "- hats at 31.1" in out, out)
+    check("FAIL  reach" in out and "- hats at 25.1" in out, out)
 
 
 def current_take(c):
@@ -1011,7 +1074,7 @@ def new_song(c):
         check(audio != samples(c.path("cache/001", lane + ".f32")), "old audio reused for " + lane)
 
 
-SCENARIOS = {"portable_takes": portable_takes, "track_restore": track_restore, "update": update, "new_song": new_song, "replay_cache": replay_cache, "scope_in_work": scope_in_work, "scope_wider": scope_wider, "scope_hand_between": scope_hand_between,
+SCENARIOS = {"instrument_patches": instrument_patches, "portable_takes": portable_takes, "track_restore": track_restore, "update": update, "new_song": new_song, "replay_cache": replay_cache, "scope_in_work": scope_in_work, "scope_wider": scope_wider, "scope_hand_between": scope_hand_between,
              "scope_narrower": scope_narrower, "scope_newer_change": scope_newer_change, "flow": flow, "held": held, "compile_error": compile_error,
              "bad_takes": bad_takes, "killed": killed, "safety": safety,
              "open": open_scenario, "live": live, "exact": exact, "reach": reach, "reach_scope": reach_scope,

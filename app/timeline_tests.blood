@@ -102,6 +102,49 @@ test "compact tracks always leave room for their automation with master and MIDI
         assert lane_top(l, heights, n) <= l.body_h - l.lower_h - 1.0
         assert curve_top(s, lane, 0).is_some()
     }
-    s.win_h = 1800.0
+    s.win_h = 3600.0
     assert layout_of(s).first_lane == 0 && layout_of(s).after_lane == n
+}
+
+test "a song with more than sixteen lanes loads, and the last lane scrolls into reach" {
+    provide { std.sys.Host } {
+        for n in [17u64, retake.mixer.MAX_LANES, retake.mixer.MAX_LANES + 1] {
+            let dir = temp()
+            defer drop_dir(dir)
+            song_fixture(dir)
+            let cache = retake.song.cache_dir(dir, 1)
+            let lanes = std.text.join(["{\"id\":\"p${i}\",\"name\":\"Part ${i + 1}\",\"file\":\"bass.f32\"}" for i in 0..n], ",")
+            put(std.path.join(cache, "render.json"), "{\"engine_version\":\"0.1.0\",\"sample_rate\":48000,\"frames\":192000,\"lanes\":[${lanes}]}")
+            let ids: Vec<str> = ["p${i}" for i in 0..n]
+            let loaded: Option<Loaded> = .None
+            try { loaded = .Some(load_take(dir, 1, retake.mixer.default_state(ids.view_of()))?) } catch { _ => {} }
+            if n > retake.mixer.MAX_LANES { assert loaded.is_none(); continue }
+            assert loaded is .Some(l) && l.view.lane_ids.len() == n
+        }
+    }
+    for n in [17u64, retake.mixer.MAX_LANES] {
+        let s = crowded(n)
+        let w = ui.Scene.open<Msg>(64, s.win_w, s.win_h)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.FakeShell {}
+        step(mut w, mut sh, s)
+        assert w.rect_of(lane_button_id(n - 1)).is_none()
+        w.input_with(mut s, ui.Input.Wheel { x: 450.0, y: 210.0, dx: 0.0, dy: 4000.0, precise: true }, draw, on)
+        step(mut w, mut sh, s)
+        let l = layout_of(s)
+        assert l.first_lane > 0 && l.after_lane == n
+        let .Some(header) = w.rect_of(lane_button_id(n - 1)) else { assert false; return }
+        assert header.y + header.h <= l.body_h - l.lower_h + 48.0
+        drag_lane(mut s, n - 1, 0.1, 0.7)
+        assert s.select is .Some(sel) && sel.lane == .Some(n - 1)
+        update(mut s, Msg.Solo { lane: n - 1 })
+        assert lane_audible(s, n - 1) && !lane_audible(s, 0)
+        update(mut s, Msg.Mute { lane: n - 1 })
+        assert !lane_audible(s, n - 1)
+        let out: [ui.LiveBox; 49] = [ui.LiveBox { fill: ui.Color.clear() }; 49]
+        assert out.len() == 1 + retake.mixer.MAX_LANES + 2 * WORK_MAX
+        assert live_values(s, palette(s.dark), retake.mixer.Controls.new(), mut out) == n + 1
+        w.input_with(mut s, ui.Input.Wheel { x: 450.0, y: 210.0, dx: 0.0, dy: -4000.0, precise: true }, draw, on)
+        assert layout_of(s).first_lane == 0
+    }
 }

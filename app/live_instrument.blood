@@ -1,0 +1,858 @@
+/// Realtime in-process instrument renderer for open editor windows.
+/// Renders the active playhead/loop window first in parallel (with per-hit caching so
+/// tweaking one drum voice skips unchanged hits), pushes a click-free per-lane override
+/// to the audio thread, then fills the rest of the lane in preemptible background batches.
+namespace retake.app
+
+priv const LIVE_WINDOW_BEHIND: u64 = 2400
+priv const LIVE_WINDOW_AHEAD: u64 = 48000
+priv const LIVE_SHORT_LOOP_MAX: u64 = 96000
+priv const LIVE_TAIL_PAD: u64 = 144000
+priv const LIVE_DRUM_TAIL_PAD: u64 = 72000
+priv const PHASE2_BATCH: u64 = 8
+priv const PHASE2_WORK_LIMIT: u64 = 144000
+priv const PHASE2_QUIET_NS: u64 = 65000000
+priv const HIT_CACHE_MAX: u64 = 2048
+
+/// Precomputed built-in synth/sampler banks reused across live renders and auditions.
+pub struct LiveKit {
+    pub wt_bank: Option<retake.instruments.fablesynth.Bank> = .None
+    pub grainy_bank: Option<retake.instruments.grainy.GrainyBank> = .None
+    pub sampler_bank: Option<retake.instruments.sampler.BuiltinBank> = .None
+    pub techno_bank: Option<retake.instruments.sampler.Bank> = .None
+    pub breakbeat_bank: Option<retake.instruments.sampler.Bank> = .None
+}
+
+pub fn LiveKit.ensure_sound(mut kit: LiveKit, sound: str) {
+    if (sound.starts_with("rt_wt_") || sound.starts_with("rt_bl1_")) && kit.wt_bank.is_none() {
+        kit.wt_bank = .Some(retake.instruments.fablesynth.Bank.new())
+    } else if sound.starts_with("rt_strata_") && kit.grainy_bank.is_none() {
+        kit.grainy_bank = retake.instruments.grainy_bank_for_sounds(["rt_strata_horizon", "rt_strata_glass"])
+    } else if sound.starts_with("rt_sampler_") && kit.sampler_bank.is_none() {
+        kit.sampler_bank = .Some(retake.instruments.sampler.BuiltinBank.new())
+    } else if sound.starts_with("rt_mt_") && kit.techno_bank.is_none() {
+        let bank = retake.instruments.techno.load([sound.clone()])
+        if !bank.names.is_empty() { kit.techno_bank = .Some(move bank) }
+    } else if sound.starts_with("rt_brk_") && kit.breakbeat_bank.is_none() {
+        let bank = retake.instruments.breakbeat.load([sound.clone()])
+        if !bank.names.is_empty() { kit.breakbeat_bank = .Some(move bank) }
+    }
+}
+
+impl retake.engine.Kit for LiveKit {
+    fn sounds(kit: LiveKit) -> Vec<retake.engine.SoundInfo> {
+        retake.instruments.builtin_sounds()
+    }
+
+    fn play(kit: LiveKit, t: retake.engine.Trigger) -> retake.engine.Sound {
+        retake.instruments.play_builtin_with_banks(
+            t, kit.grainy_bank, kit.wt_bank, kit.sampler_bank, kit.breakbeat_bank, kit.techno_bank,
+        ) ?? retake.engine.Sound.new(0.0)
+    }
+}
+
+/// Complete live draft snapshot for one track's open instrument window and/or live automation edits.
+pub struct LivePatchSpec {
+    pub take: u64
+    pub gen: u64
+    pub slot: u32
+    pub lane_idx: u64
+    pub lane_id: str
+    pub replace_from: str = ""
+    pub replace_to: str = ""
+    pub patches: Vec<retake.song.SoundPatch> = []
+    pub controllers: Vec<(str, Vec<retake.song.Controller>)> = []
+    pub hash: u64 = 0
+}
+
+pub enum LiveRenderCmd {
+    Patch { spec: LivePatchSpec }
+    Clear { lane: u64, smooth: bool, only_slot: Option<u32> = .None }
+    Stop
+}
+
+pub enum LiveLaneMsg {
+    Update { lane: u64, data: retake.mixer.LiveLane, crossfade: bool }
+    Clear { lane: u64, smooth: bool, only_slot: Option<u32> = .None }
+}
+
+/// Tracks the last live draft hash sent per lane so UI reconciliation emits commands only on changes.
+pub struct LiveTracker {
+    hashes: [u64; 32] = [0u64; 32]
+    slots: [u32; 32] = [0u32; 32]
+    takes: [u64; 32] = [0u64; 32]
+    active: [bool; 32] = [false; 32]
+}
+
+@overflow(wrap)
+priv fn fnv_u64(h: u64, v: u64) -> u64 { (h ^ v) * 1099511628211u64 }
+
+@overflow(wrap)
+priv fn fnv_str(h: u64, s: str) -> u64 {
+    let out = h
+    for b in std.bytes.of_str(s) { out = (out ^ b.to_u64()) * 1099511628211u64 }
+    fnv_u64(out, 0xffu64)
+}
+
+@overflow(wrap)
+priv fn controls_hash(controls: [retake.engine.ControlLane]) -> u64 {
+    let h = 14695981039346656037u64
+    for c in controls {
+        h = fnv_str(h, c.name)
+        h = fnv_u64(h, c.cc ?? 999u64)
+        let n = c.point_count()
+        h = fnv_u64(h, n)
+        for i in 0..n {
+            let (t, v) = c.point_at(i)
+            h = fnv_u64(h, t.to_bits())
+            h = fnv_u64(h, v.to_bits())
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn settings_hash(sound: str, settings: [retake.song.Setting], controls: [retake.engine.ControlLane] = []) -> u64 {
+    let h = fnv_str(14695981039346656037u64, sound)
+    for s in settings {
+        h = fnv_str(h, s.name)
+        h = fnv_u64(h, s.value.to_bits())
+    }
+    if !controls.is_empty() { h = fnv_u64(h, controls_hash(controls)) }
+    h
+}
+
+@overflow(wrap)
+priv fn spec_controllers_hash(controllers: [(str, Vec<retake.song.Controller>)]) -> u64 {
+    let h = 14695981039346656037u64
+    for entry in controllers {
+        h = fnv_str(h, entry.0)
+        for c in entry.1 {
+            h = fnv_str(h, c.name)
+            h = fnv_u64(h, c.cc ?? 999u64)
+            for pt in c.points {
+                h = fnv_u64(h, pt.beat.to_bits())
+                h = fnv_u64(h, pt.value.to_bits())
+            }
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn spec_hash(spec: LivePatchSpec) -> u64 {
+    let h = 14695981039346656037u64
+    h = fnv_u64(h, spec.take)
+    h = fnv_u64(h, spec.gen)
+    h = fnv_u64(h, spec.slot.to_u64())
+    h = fnv_str(h, spec.lane_id)
+    h = fnv_str(h, spec.replace_from)
+    h = fnv_str(h, spec.replace_to)
+    for p in spec.patches {
+        h = fnv_str(h, p.sound)
+        for param in p.params {
+            h = fnv_str(h, param.name)
+            h = fnv_u64(h, param.value.to_bits())
+        }
+    }
+    if !spec.controllers.is_empty() {
+        h = fnv_u64(h, spec_controllers_hash(spec.controllers.view_of()))
+    }
+    h
+}
+
+/// Builds a live patch spec for `lane` when its instrument editor has unapplied edits or a preset preview.
+pub fn instrument_live_spec(s: State, lane: u64, d: Instrument) -> Option<LivePatchSpec> {
+    if !d.dirty() { return .None }
+    let .Some(t) = s.cur else { return .None }
+    if lane >= t.lane_ids.len() || lane >= retake.mixer.MAX_LANES { return .None }
+    let replace_from = if d.replaces() { d.replacement_source() } else { "" }
+    let replace_to = if d.replaces() && d.selected < d.voices.len() { d.voices[d.selected].id.clone() } else { "" }
+    let patches: Vec<retake.song.SoundPatch> = []
+    let managed: Set<str> = Set.new()
+    for p in d.voices {
+        let _ = managed.insert(p.id.clone())
+        if p.draft.is_empty() { continue }
+        if d.slots.contains(p.id) || (!replace_to.is_empty() && p.id == replace_to) {
+            patches.push(retake.song.SoundPatch { sound: p.id.clone(), params: p.draft.clone() })
+        }
+    }
+    // Preserve saved patches for any sounds on this track from other instrument families.
+    if lane < t.lane_patches.len() {
+        for saved in t.lane_patches[lane] {
+            if !managed.contains(saved.sound) && saved.sound != replace_from && !saved.params.is_empty() {
+                patches.push(saved.clone())
+            }
+        }
+    }
+    let lid = t.lane_ids[lane].clone()
+    let controllers = live_pattern_controllers(s, t, lid)
+    let spec = LivePatchSpec {
+        take: t.take,
+        gen: t.gen,
+        slot: t.slot,
+        lane_idx: lane,
+        lane_id: lid,
+        replace_from,
+        replace_to,
+        patches,
+        controllers,
+    }
+    spec.hash = spec_hash(spec)
+    .Some(move spec)
+}
+
+/// Play the picker selection through the existing per-lane preview until the
+/// rendered take arrives. Never invoke a song's own code to make a preview.
+fn track_live_spec(s: State, t: TakeView, lane: u64) -> Option<LivePatchSpec> {
+    if lane >= t.lane_ids.len() || lane >= retake.mixer.MAX_LANES { return .None }
+    let lid = t.lane_ids[lane].clone()
+    let controllers = live_pattern_controllers(s, t, lid)
+    let replace_from = ""
+    let replace_to = ""
+    if voice_preview(s,t,lane) is .Some((source,target)) && can_render_builtin(source) && can_render_builtin(target) {
+        replace_from = source.clone()
+        replace_to = target.clone()
+    }
+    if controllers.is_empty() && replace_to.is_empty() { return .None }
+    let patches = if lane < t.lane_patches.len() { t.lane_patches[lane].clone() } else { [] }
+    let spec = LivePatchSpec {
+        take: t.take,
+        gen: t.gen,
+        slot: t.slot,
+        lane_idx: lane,
+        lane_id: lid,
+        replace_from,
+        replace_to,
+        patches,
+        controllers,
+    }
+    spec.hash = spec_hash(spec)
+    .Some(move spec)
+}
+
+/// Reconciles all open instrument windows (and kept closing drafts awaiting take render)
+/// with the live renderer, emitting updates only on changes.
+fn sync_live_editors(mut tracker: LiveTracker, editors: Vec<Editor>, s: State, out: std.sync.Channel<LiveRenderCmd>) {
+    let seen: [bool; 32] = [false; 32]
+    for i in 0..editors.len() {
+        let lane = editors[i].panel.lane
+        if lane >= retake.mixer.MAX_LANES { continue }
+        if editors[i].panel.instrument is .Some(d) {
+            if instrument_live_spec(s, lane, d) is .Some(spec) {
+                seen[lane] = true
+                if !tracker.active[lane] || tracker.hashes[lane] != spec.hash {
+                    tracker.active[lane] = true
+                    tracker.hashes[lane] = spec.hash
+                    tracker.slots[lane] = spec.slot
+                    tracker.takes[lane] = spec.take
+                    let _ = out.try_send(.Patch { spec })
+                }
+            }
+        }
+    }
+    if s.cur is .Some(t) {
+        let n = std.num.min(t.lane_ids.len(), retake.mixer.MAX_LANES)
+        for lane in 0..n {
+            if seen[lane] { continue }
+            let spec_opt: Option<LivePatchSpec> = if !s.kept_instruments.is_empty() && s.kept_instruments.get_view(t.lane_ids[lane]) is .Some(d) {
+                instrument_live_spec(s, lane, d)
+            } else {
+                .None
+            }
+            let final_spec: Option<LivePatchSpec> = match move spec_opt {
+                .Some(sp) => .Some(move sp),
+                .None => track_live_spec(s, t, lane),
+            }
+            if final_spec is .Some(spec) {
+                seen[lane] = true
+                if !tracker.active[lane] || tracker.hashes[lane] != spec.hash {
+                    tracker.active[lane] = true
+                    tracker.hashes[lane] = spec.hash
+                    tracker.slots[lane] = spec.slot
+                    tracker.takes[lane] = spec.take
+                    let _ = out.try_send(.Patch { spec })
+                }
+            }
+        }
+    }
+    let cur_take = match s.cur { .Some(t) => t.take, .None => 0u64 }
+    let cur_slot = match s.cur { .Some(t) => t.slot, .None => 0u32 }
+    for lane in 0..retake.mixer.MAX_LANES {
+        if tracker.active[lane] && !seen[lane] {
+            let old_slot = tracker.slots[lane]
+            let same_take = cur_take == tracker.takes[lane] && cur_slot == old_slot
+            tracker.active[lane] = false
+            tracker.hashes[lane] = 0
+            if same_take {
+                let _ = out.try_send(.Clear { lane, smooth: true, only_slot: .None })
+            } else {
+                // New take arrived on the other slot: clear only the superseded slot once crossfade finishes.
+                let _ = out.try_send(.Clear { lane, smooth: false, only_slot: .Some(old_slot) })
+            }
+        }
+    }
+}
+
+priv fn can_render_builtin(sound: str) -> bool {
+    if !sound.starts_with("rt_") { return false }
+    if sound == "rt_audio" || sound.starts_with("rt_sc_") || sound.starts_with("rt_nf_") || sound.starts_with("rt_th_") {
+        return false
+    }
+    true
+}
+
+priv struct PlannedHit {
+    hit: retake.engine.Hit
+    limit: u64
+    builtin: bool
+    orig_hash: u64
+}
+
+priv struct PlannedLane {
+    hits: Vec<PlannedHit> = []
+    all_builtin: bool = true
+    base_stem: Vec<f32> = []
+    base_loaded: bool = false
+    ctrl_hash: u64 = 0
+}
+
+priv struct PlannedTake {
+    take: u64 = 0
+    gen: u64 = 0
+    frames: u64 = 0
+    loaded: Option<retake.song.Loaded> = .None
+    infos: Vec<retake.engine.SoundInfo> = []
+    lanes: Map<str, PlannedLane> = Map.new()
+    mono_by_sound: Map<str, bool> = Map.new()
+}
+
+priv fn build_planned_lane(raw: Vec<retake.engine.Hit>, frames: u64, ctrl_hash: u64, move prev_base: Vec<f32>, prev_loaded: bool) -> PlannedLane {
+    let planned = PlannedLane { base_stem: prev_base, base_loaded: prev_loaded, ctrl_hash }
+    for k in 0..raw.len() {
+        let h = raw[k]
+        let start = h.event.start_frame
+        let limit = if start < frames { frames - start } else { 0u64 }
+        if h.mono {
+            let j = k + 1
+            while j < raw.len() && raw[j].event.start_frame <= start { j += 1 }
+            if j < raw.len() {
+                limit = std.num.min(limit, raw[j].event.start_frame - start + 144)
+            }
+        }
+        let builtin = can_render_builtin(h.trigger.sound)
+        if !builtin { planned.all_builtin = false }
+        let orig_hash = settings_hash(h.trigger.sound, h.trigger.settings.view_of(), h.trigger.controls.view_of())
+        planned.hits.push(PlannedHit { hit: h.clone(), limit, builtin, orig_hash })
+    }
+    planned
+}
+
+priv fn sync_lane_controllers(mut take: PlannedTake, mut lane: PlannedLane, spec: LivePatchSpec) {
+    let want_hash = if spec.controllers.is_empty() { 0u64 } else { spec_controllers_hash(spec.controllers.view_of()) }
+    if lane.ctrl_hash == want_hash { return }
+    let .Some(base_loaded) = take.loaded else { return }
+    let patched = base_loaded.clone()
+    if !spec.controllers.is_empty() {
+        for entry in spec.controllers {
+            for p in mut patched.song.patterns {
+                if p.name == entry.0 {
+                    p.controllers = [retake.song.controller_copy(c) for c in entry.1]
+                    break
+                }
+            }
+        }
+    }
+    let sources: Vec<str> = Vec.filled(take.infos.len(), "")
+    let all_hits = try { retake.engine.plan(patched, take.infos.clone(), sources)? } catch { _ => return }
+    let raw: Vec<retake.engine.Hit> = []
+    for h in move all_hits {
+        if h.event.lane == spec.lane_id { raw.push(move h) }
+    }
+    let prev_base = std.mem.take(mut lane.base_stem)
+    let prev_loaded = lane.base_loaded
+    lane = build_planned_lane(raw, take.frames, want_hash, move prev_base, prev_loaded)
+}
+
+priv fn PlannedTake.load(song_dir: str, take: u64, gen: u64) -> Option<PlannedTake> needs { std.sys.Fs } {
+    let own = retake.song.take_dir(song_dir, take)
+    let src_dir = if take > 0 && retake.song.file_exists(retake.song.song_path(own)) { own } else { song_dir.clone() }
+    let loaded = try { retake.song.load_song(src_dir)? } catch { _ => return .None }
+    let infos = retake.instruments.builtin_sounds()
+    let known: Set<str> = Set.new()
+    let mono_by_sound: Map<str, bool> = Map.new()
+    for info in infos {
+        let _ = known.insert(info.sound.clone())
+        mono_by_sound.insert(info.sound.clone(), info.mono)
+    }
+    // Add placeholders for song-local sounds so `plan` succeeds on songs with custom band.blood voices.
+    for lane in loaded.song.lanes {
+        for s in lane.sounds {
+            if !known.contains(s) {
+                let _ = known.insert(s.clone())
+                infos.push(retake.engine.SoundInfo { sound: s.clone(), file: "", symbol: "", mono: false })
+            }
+        }
+    }
+    let sources: Vec<str> = Vec.filled(infos.len(), "")
+    let hits = try { retake.engine.plan(loaded.clone(), infos.clone(), sources)? } catch { _ => return .None }
+    let frames = loaded.song.length().frames() + retake.engine.TAIL_FRAMES
+    let by_lane: Map<str, Vec<retake.engine.Hit>> = Map.new()
+    for lane in loaded.song.lanes { by_lane.insert(lane.id.clone(), []) }
+    for h in move hits {
+        let id = h.event.lane.clone()
+        let list = by_lane.remove(id) ?? []
+        list.push(move h)
+        by_lane.insert(id, move list)
+    }
+    let lanes: Map<str, PlannedLane> = Map.new()
+    for lane in loaded.song.lanes {
+        let raw = by_lane.remove(lane.id) ?? []
+        let empty: Vec<f32> = []
+        lanes.insert(lane.id.clone(), build_planned_lane(raw, frames, 0u64, move empty, false))
+    }
+    .Some(PlannedTake { take, gen, frames, loaded: .Some(move loaded), infos, lanes, mono_by_sound })
+}
+
+priv fn settings_for_sound(spec: LivePatchSpec, sound: str) -> Vec<retake.song.Setting> {
+    for p in spec.patches {
+        if p.sound == sound { return p.params.clone() }
+    }
+    []
+}
+
+priv fn effective_hit(ph: PlannedHit, idx: u64, all: [PlannedHit], frames: u64,
+    spec: LivePatchSpec, mono_by_sound: Map<str, bool>,
+) -> (retake.engine.Hit, u64, u64) {
+    let h = ph.hit.clone()
+    let limit = ph.limit
+    if !spec.replace_from.is_empty() && !spec.replace_to.is_empty() && h.trigger.sound == spec.replace_from {
+        h.trigger.sound = spec.replace_to.clone()
+        h.event.sound = spec.replace_to.clone()
+        // The event id includes the note's timing shift. The grid position
+        // alone would give the preview a different oscillator phase on save.
+        h.event.id = h.event.id.replace("/${spec.replace_from}@", "/${spec.replace_to}@")
+        h.trigger.seed = retake.engine.seed_of(h.event.id)
+        let new_mono = mono_by_sound.lookup(spec.replace_to) ?? h.mono
+        if new_mono != h.mono {
+            h.mono = new_mono
+            let start = h.event.start_frame
+            limit = if start < frames { frames - start } else { 0u64 }
+            if h.mono {
+                let j = idx + 1
+                while j < all.len() && all[j].hit.event.start_frame <= start { j += 1 }
+                if j < all.len() {
+                    limit = std.num.min(limit, all[j].hit.event.start_frame - start + 144)
+                }
+            }
+        }
+    }
+    h.trigger.settings = settings_for_sound(spec, h.trigger.sound)
+    let sh = settings_hash(h.trigger.sound, h.trigger.settings.view_of(), h.trigger.controls.view_of())
+    (move h, limit, sh)
+}
+
+priv fn hit_overlaps(ph: PlannedHit, w_start: u64, w_end: u64) -> bool {
+    let start = ph.hit.event.start_frame
+    if start >= w_end { return false }
+    let pad = if retake.engine.factory_hit(ph.hit.trigger.sound) { LIVE_DRUM_TAIL_PAD } else { LIVE_TAIL_PAD }
+    let est_end = std.num.min(start + ph.limit, ph.hit.event.end_frame + pad)
+    est_end > w_start
+}
+
+priv fn cache_key(lane_id: str, idx: u64, sh: u64) -> str { "${lane_id}:${idx}:${sh}" }
+
+priv fn add_hit_into(mut buf: Vec<f32>, w_start: u64, w_end: u64, hit_start: u64, samples: [f32], sign: f32) {
+    let hit_frames = samples.len() / 2
+    if hit_frames == 0 || hit_start >= w_end { return }
+    let hit_end = hit_start + hit_frames
+    if hit_end <= w_start { return }
+    let from = std.num.max(w_start, hit_start)
+    let to = std.num.min(w_end, hit_end)
+    for f in from..to {
+        let dst = (f - w_start) * 2
+        let src = (f - hit_start) * 2
+        buf[dst] += samples[src] * sign
+        buf[dst + 1] += samples[src + 1] * sign
+    }
+}
+
+priv struct HitCache {
+    entries: Map<str, Vec<f32>> = Map.new()
+    order: Vec<str> = []
+}
+
+priv fn HitCache.clear(mut c: HitCache) {
+    c.entries = Map.new()
+    c.order.clear()
+}
+
+priv fn HitCache.put(mut c: HitCache, key: str, move samples: Vec<f32>) {
+    if !c.entries.contains(key) {
+        if c.order.len() >= HIT_CACHE_MAX {
+            if (try c.order.remove(0)) is .Ok(evict) {
+                let _ = c.entries.remove(evict)
+            }
+        }
+        c.order.push(key.clone())
+    }
+    c.entries.insert(key.clone(), move samples)
+}
+
+/// Renders one lane slice `[w_start, w_end)` for `spec`, caching completed hits in `cache`
+/// and rendering uncached hits in parallel across worker threads. When `cap_to_window` is true,
+/// long notes/tails extending past `w_end` are truncated at `w_end + 144` for ultra-low Phase 1 latency
+/// while remaining bit-identical inside `[w_start, w_end)`.
+priv fn render_window(
+    mut kit: LiveKit, mut take: PlannedTake, mut cache: HitCache,
+    song_dir: str, spec: LivePatchSpec, w_start: u64, w_end: u64, cap_to_window: bool = false,
+) -> Vec<f32> needs { std.sys.Fs, std.tasks.Tasks } {
+    let buf: Vec<f32> = []
+    render_batch(mut kit, mut take, mut cache, song_dir, spec, w_start, w_end, cap_to_window, 0, std.u64.MAX, mut buf)
+    buf
+}
+
+// Keep the full hit list for mono cutoffs even when only mixing part of it.
+priv fn render_batch(
+    mut kit: LiveKit, mut take: PlannedTake, mut cache: HitCache,
+    song_dir: str, spec: LivePatchSpec, w_start: u64, w_end: u64, cap_to_window: bool,
+    first: u64, last: u64, mut buf: Vec<f32>,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    if w_end <= w_start { return }
+    let .Some(lane) = take.lanes.remove(spec.lane_id) else { return }
+    defer { take.lanes.insert(spec.lane_id.clone(), move lane) }
+    sync_lane_controllers(mut take, mut lane, spec)
+
+    // Ensure lazy synth/sampler banks are initialized before entering parallel workers.
+    for p in spec.patches { kit.ensure_sound(p.sound) }
+    if !spec.replace_to.is_empty() { kit.ensure_sound(spec.replace_to) }
+    for ph in lane.hits { if ph.builtin { kit.ensure_sound(ph.hit.trigger.sound) } }
+
+    let to_render: Vec<(str, retake.engine.Hit, u64, u64)> = []
+    let queued: Set<str> = Set.new()
+    let active_keys: Vec<(u64, str, Option<str>)> = []
+    for idx in first..std.num.min(last,lane.hits.len()) {
+        let ph = lane.hits[idx]
+        if !hit_overlaps(ph, w_start, w_end) { continue }
+        if !ph.builtin { continue }
+        let (eff, limit, sh) = effective_hit(ph, idx, lane.hits.view_of(), take.frames, spec, take.mono_by_sound)
+        if !lane.all_builtin && sh == ph.orig_hash { continue }
+        let hit_start = ph.hit.event.start_frame
+        let max_f = if cap_to_window && hit_start < w_end {
+            std.num.min(limit, (w_end - hit_start) + 144u64)
+        } else {
+            limit
+        }
+        let new_k = cache_key(spec.lane_id, idx, sh)
+        if !cache.entries.contains(new_k) && queued.insert(new_k.clone()) {
+            to_render.push((new_k.clone(), eff, limit, max_f))
+        }
+        let old_key: Option<str> = .None
+        if !lane.all_builtin {
+            let ok = cache_key(spec.lane_id, idx, ph.orig_hash)
+            let old_max = if cap_to_window && hit_start < w_end {
+                std.num.min(ph.limit, (w_end - hit_start) + 144u64)
+            } else {
+                ph.limit
+            }
+            if !cache.entries.contains(ok) && queued.insert(ok.clone()) {
+                to_render.push((ok.clone(), ph.hit.clone(), ph.limit, old_max))
+            }
+            old_key = .Some(ok)
+        }
+        active_keys.push((hit_start, new_k, old_key))
+    }
+
+    let partial: Map<str, Vec<f32>> = Map.new()
+    if !to_render.is_empty() {
+        let rendered = std.tasks.par_map(to_render, { item =>
+            let (samples, complete) = retake.engine.render_hit_upto(kit, item.1, item.2, item.3)
+            (item.0.clone(), samples, complete)
+        })
+        for triple in move rendered {
+            let (key, samples, complete) = move triple
+            if complete { cache.put(key, move samples) }
+            else { partial.insert(key, move samples) }
+        }
+    }
+
+    let len = (w_end - w_start) * 2
+    if first == 0 { buf = Vec.filled<f32>(len, 0.0f32) }
+    if first == 0 && !lane.all_builtin {
+        if !lane.base_loaded {
+            lane.base_loaded = true
+            let path = std.path.join(retake.song.cache_dir(song_dir, take.take), "${spec.lane_id}.f32")
+            try { lane.base_stem = retake.song.read_f32(path)? } catch { _ => {} }
+        }
+        let base_from = w_start * 2
+        let copy_n = if base_from < lane.base_stem.len() { std.num.min(len, lane.base_stem.len() - base_from) } else { 0u64 }
+        for i in 0..copy_n { buf[i] = lane.base_stem[base_from + i] }
+    }
+    for item in active_keys {
+        let (start, new_k, old_opt) = item
+        if old_opt is .Some(ok) {
+            if cache.entries.get_view(ok) is .Some(old_samples) {
+                add_hit_into(mut buf, w_start, w_end, start, old_samples.view_of(), -1.0f32)
+            } else if partial.get_view(ok) is .Some(old_samples) {
+                add_hit_into(mut buf, w_start, w_end, start, old_samples.view_of(), -1.0f32)
+            }
+        }
+        if cache.entries.get_view(new_k) is .Some(new_samples) {
+            add_hit_into(mut buf, w_start, w_end, start, new_samples.view_of(), 1.0f32)
+        } else if partial.get_view(new_k) is .Some(new_samples) {
+            add_hit_into(mut buf, w_start, w_end, start, new_samples.view_of(), 1.0f32)
+        }
+    }
+}
+
+priv fn est_hit_work(hit: retake.engine.Hit, limit: u64) -> u64 {
+    let pad = if retake.engine.factory_hit(hit.trigger.sound) { LIVE_DRUM_TAIL_PAD } else { LIVE_TAIL_PAD }
+    let gate_frames = if hit.event.end_frame > hit.event.start_frame { hit.event.end_frame - hit.event.start_frame } else { 0u64 }
+    let frames = std.num.min(limit, gate_frames + pad)
+    let voices = std.num.max(1u64, hit.trigger.hz.len())
+    frames * voices
+}
+
+/// Renders one preemptible, work-bounded batch of uncached hits for Phase 2 background fill.
+/// Returns true if every hit on `spec.lane_id` is now cached.
+priv fn warm_next_batch(
+    mut kit: LiveKit, mut take: PlannedTake, mut cache: HitCache,
+    spec: LivePatchSpec, pivot_frame: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let .Some(lane) = take.lanes.remove(spec.lane_id) else { return true }
+    defer { take.lanes.insert(spec.lane_id.clone(), move lane) }
+    sync_lane_controllers(mut take, mut lane, spec)
+
+    // Find first hit overlapping or after `pivot_frame`, then wrap around so current and upcoming audio warms first.
+    let n = lane.hits.len()
+    if n == 0 { return true }
+    let first = 0u64
+    while first < n && !hit_overlaps(lane.hits[first], pivot_frame, take.frames) { first += 1 }
+    let to_render: Vec<(str, retake.engine.Hit, u64)> = []
+    let queued: Set<str> = Set.new()
+    let work = 0u64
+    for step in 0..n {
+        let idx = (first + step) % n
+        let ph = lane.hits[idx]
+        if !ph.builtin { continue }
+        let (eff, limit, sh) = effective_hit(ph, idx, lane.hits.view_of(), take.frames, spec, take.mono_by_sound)
+        if !lane.all_builtin && sh == ph.orig_hash { continue }
+        let new_k = cache_key(spec.lane_id, idx, sh)
+        if !cache.entries.contains(new_k) && queued.insert(new_k.clone()) {
+            let cost = est_hit_work(eff, limit)
+            if !to_render.is_empty() && work + cost > PHASE2_WORK_LIMIT { break }
+            kit.ensure_sound(eff.trigger.sound)
+            to_render.push((new_k, eff, limit))
+            work += cost
+            if to_render.len() >= PHASE2_BATCH || work >= PHASE2_WORK_LIMIT { break }
+        }
+        if !lane.all_builtin {
+            let ok = cache_key(spec.lane_id, idx, ph.orig_hash)
+            if !cache.entries.contains(ok) && queued.insert(ok.clone()) {
+                let cost = est_hit_work(ph.hit, ph.limit)
+                if !to_render.is_empty() && work + cost > PHASE2_WORK_LIMIT { break }
+                kit.ensure_sound(ph.hit.trigger.sound)
+                to_render.push((ok, ph.hit.clone(), ph.limit))
+                work += cost
+                if to_render.len() >= PHASE2_BATCH || work >= PHASE2_WORK_LIMIT { break }
+            }
+        }
+    }
+    if to_render.is_empty() { return true }
+    let rendered = std.tasks.par_map(to_render, { item =>
+        (item.0.clone(), retake.engine.render_hit(kit, item.1, item.2))
+    })
+    for pair in move rendered {
+        let (key, samples) = move pair
+        cache.put(key, move samples)
+    }
+    false
+}
+
+priv fn immediate_window(pos: u64, loop_s: u64, loop_e: u64, total: u64) -> (u64, u64) {
+    if total == 0 { return (0u64, 0u64) }
+    let looping = loop_e > loop_s && loop_e - loop_s >= retake.mixer.CROSSFADE_FRAMES * 2
+    if looping && loop_e - loop_s <= LIVE_SHORT_LOOP_MAX {
+        return (std.num.min(loop_s, total), std.num.min(loop_e, total))
+    }
+    let w_start = if pos > LIVE_WINDOW_BEHIND { pos - LIVE_WINDOW_BEHIND } else { 0u64 }
+    let w_end = std.num.min(total, pos + LIVE_WINDOW_AHEAD)
+    if w_end <= w_start { (0u64, std.num.min(total, LIVE_WINDOW_AHEAD)) } else { (w_start, w_end) }
+}
+
+priv struct LaneJob {
+    spec: LivePatchSpec
+    next_hit: u64 = 0
+    replacement: Vec<f32> = []
+    phase1_done: bool = false
+    phase1_ns: u64 = 0
+    covered_start: u64 = 0
+    covered_end: u64 = 0
+    done: bool = false
+}
+
+priv fn apply_cmd(mut jobs: Map<u64, LaneJob>, move cmd: LiveRenderCmd, to_audio: std.sync.Channel<LiveLaneMsg>) -> bool {
+    match move cmd {
+        .Stop => true,
+        .Clear { lane, smooth, only_slot } => {
+            let _ = jobs.remove(lane)
+            let _ = to_audio.try_send(.Clear { lane, smooth, only_slot })
+            false
+        },
+        .Patch { spec } => {
+            let lane = spec.lane_idx
+            jobs.insert(lane, LaneJob { spec })
+            false
+        },
+    }
+}
+
+/// Background worker: renders live instrument drafts into per-lane mixer overrides.
+/// Sleeps at 0% CPU when idle; coalesces rapid knob drags; preempts full-song fill immediately.
+pub fn live_instrument_worker(
+    song_dir: str,
+    controls: retake.mixer.Controls,
+    cmds: std.sync.Channel<LiveRenderCmd>,
+    to_audio: std.sync.Channel<LiveLaneMsg>,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let kit = LiveKit {}
+    let plan = PlannedTake {}
+    let cache = HitCache {}
+    let jobs: Map<u64, LaneJob> = Map.new()
+
+    while true {
+        let stop = false
+        let any_pending = false
+        for lane in 0..retake.mixer.MAX_LANES {
+            if jobs.get_view(lane) is .Some(j) && !j.done { any_pending = true; break }
+        }
+        if !any_pending {
+            let .Ok(cmd) = (try cmds.recv()) else { return }
+            if apply_cmd(mut jobs, move cmd, to_audio) { return }
+        }
+        while cmds.try_recv() is .Ok(cmd) {
+            if apply_cmd(mut jobs, move cmd, to_audio) { stop = true; break }
+        }
+        if stop { return }
+
+        // Phase 1: prioritize any lane with a fresh knob/preset change.
+        let picked: Option<u64> = .None
+        for lane in 0..retake.mixer.MAX_LANES {
+            if jobs.get_view(lane) is .Some(j) && !j.phase1_done { picked = .Some(lane); break }
+        }
+        if picked is .Some(lane) {
+            let .Some(job) = jobs.remove(lane) else { continue }
+            if plan.take != job.spec.take || plan.gen != job.spec.gen || plan.frames == 0 {
+                cache.clear()
+                if PlannedTake.load(song_dir, job.spec.take, job.spec.gen) is .Some(loaded) {
+                    plan = move loaded
+                } else {
+                    continue
+                }
+            }
+            // Outside a partial preview the mixer falls back to the old voice.
+            // Build swaps in cancellable batches and publish once, so seeks,
+            // loop wraps and slow renders cannot bring that voice back.
+            if !job.spec.replace_to.is_empty() {
+                let frames = plan.frames
+                let .Some(planned) = plan.lanes.get_view(job.spec.lane_id) else { continue }
+                let count = planned.hits.len()
+                let end = std.num.min(count, job.next_hit + PHASE2_BATCH)
+                render_batch(mut kit, mut plan, mut cache, song_dir, job.spec, 0, frames, false,
+                    job.next_hit, end, mut job.replacement)
+                if end < count {
+                    job.next_hit = end
+                    jobs.insert(lane, move job)
+                } else if !job.replacement.is_empty() {
+                    let _ = to_audio.try_send(.Update {
+                        lane, data: retake.mixer.LiveLane { slot: job.spec.slot, start: 0, samples: move job.replacement },
+                        crossfade: true,
+                    })
+                }
+                continue
+            }
+            let pos = controls.position()
+            let (loop_s, loop_e) = controls.loop_range()
+            let (w_start, w_end) = immediate_window(pos, loop_s, loop_e, plan.frames)
+            let samples = render_window(mut kit, mut plan, mut cache, song_dir, job.spec, w_start, w_end, true)
+            if !samples.is_empty() {
+                let _ = to_audio.try_send(.Update {
+                    lane,
+                    data: retake.mixer.LiveLane { slot: job.spec.slot, start: w_start, samples },
+                    crossfade: true,
+                })
+            }
+            job.phase1_done = true
+            job.phase1_ns = std.perf.now_ns()
+            job.covered_start = w_start
+            job.covered_end = w_end
+            job.done = false
+            jobs.insert(lane, move job)
+            continue
+        }
+
+        // Phase 2: fill remaining hits in small work-bounded batches, staying ahead of playback.
+        // Pause briefly right after Phase 1 while runway is comfortable so rapid knob drags never block on Phase 2.
+        let fill_lane: Option<u64> = .None
+        for lane in 0..retake.mixer.MAX_LANES {
+            if jobs.get_view(lane) is .Some(j) && !j.done { fill_lane = .Some(lane); break }
+        }
+        if fill_lane is .Some(lane) {
+            let .Some(job) = jobs.remove(lane) else { continue }
+            if plan.take != job.spec.take || plan.gen != job.spec.gen || plan.frames == 0 { continue }
+            let pos = controls.position()
+            let runway_ok = pos >= job.covered_start && pos + 24000 < job.covered_end
+            let now = std.perf.now_ns()
+            if runway_ok && now - job.phase1_ns < PHASE2_QUIET_NS {
+                jobs.insert(lane, move job)
+                try { std.tasks.sleep(std.time.millis(5))? } catch { _ => {} }
+                continue
+            }
+            // If playback is approaching the edge of the active slice (or jumped), push a fresh window first.
+            if pos + 24000 >= job.covered_end || pos < job.covered_start {
+                let jumped = pos < job.covered_start || pos >= job.covered_end
+                let (loop_s, loop_e) = controls.loop_range()
+                let (w_start, w_end) = immediate_window(pos, loop_s, loop_e, plan.frames)
+                let samples = render_window(mut kit, mut plan, mut cache, song_dir, job.spec, w_start, w_end, true)
+                if !samples.is_empty() {
+                    let _ = to_audio.try_send(.Update {
+                        lane,
+                        data: retake.mixer.LiveLane { slot: job.spec.slot, start: w_start, samples },
+                        crossfade: jumped,
+                    })
+                }
+                job.covered_start = w_start
+                job.covered_end = w_end
+                jobs.insert(lane, move job)
+                continue
+            }
+            let all_ready = warm_next_batch(mut kit, mut plan, mut cache, job.spec, pos)
+            if all_ready {
+                let full = render_window(mut kit, mut plan, mut cache, song_dir, job.spec, 0u64, plan.frames, false)
+                if !full.is_empty() {
+                    let _ = to_audio.try_send(.Update {
+                        lane,
+                        data: retake.mixer.LiveLane { slot: job.spec.slot, start: 0u64, samples: full },
+                        crossfade: false,
+                    })
+                }
+                job.covered_start = 0
+                job.covered_end = plan.frames
+                job.done = true
+            } else {
+                jobs.insert(lane, move job)
+            }
+        }
+    }
+}
+
+/// Synchronous helper for tests and benchmarks: renders one live lane slice directly.
+pub fn render_live_lane_for_test(song_dir: str, spec: LivePatchSpec, w_start: u64, w_end: u64) -> Vec<f32>
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    let kit = LiveKit {}
+    let cache = HitCache {}
+    let .Some(plan) = PlannedTake.load(song_dir, spec.take, spec.gen) else { return [] }
+    let end = if w_end == 0 || w_end > plan.frames { plan.frames } else { w_end }
+    render_window(mut kit, mut plan, mut cache, song_dir, spec, w_start, end)
+}

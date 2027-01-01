@@ -31,7 +31,7 @@ fn lane_palette(s: State, p: Palette, lane: u64) -> Palette {
 /// One hue per mixer lane. Orange belongs to marks and locks.
 pub fn lane_hue(p: Palette, lane: u64) -> ui.Color {
     let hue = if p.dark {
-        match lane {
+        match lane % 16 {
             0 => rgb(51, 140, 237),
             1 => rgb(0, 168, 136),
             2 => rgb(152, 135, 239),
@@ -51,7 +51,7 @@ pub fn lane_hue(p: Palette, lane: u64) -> ui.Color {
             _ => rgb(138, 144, 160),
         }
     } else {
-        match lane {
+        match lane % 16 {
             0 => rgb(37, 125, 224),
             1 => rgb(0, 143, 121),
             2 => rgb(106, 76, 226),
@@ -70,6 +70,10 @@ pub fn lane_hue(p: Palette, lane: u64) -> ui.Color {
             15 => rgb(119, 95, 167),
             _ => rgb(111, 116, 128),
         }
+    }
+    // The second sixteen shift the first. Each step keeps all 32 apart and 3:1 from the background.
+    if lane >= 16 {
+        hue = if p.dark { ui.Color.mix_srgb(hue, p.text, 0.17) } else { ui.Color.mix_srgb(hue, rgb(255, 64, 191), 0.2) }
     }
     if !p.silenced { return hue }
     ui.Color.mix_srgb(if p.dark { rgb(106, 115, 131) } else { rgb(128, 136, 148) }, hue, 0.12)

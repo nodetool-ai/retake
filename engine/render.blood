@@ -39,15 +39,34 @@ priv fn ring(sound: Sound, n: u64) -> f64 {
     last.to_f64() / 48000.0
 }
 
-/// Applies recorded expression/volume/pan/cutoff/resonance MIDI controllers smoothly to a rendered note.
+priv fn param_sweep_range(c: ControlLane, gate: f64) -> (f64, f64) {
+    let v0 = std.f64.clamp(c.at(0.0), 0.0, 1.0)
+    let lo = v0
+    let hi = v0
+    let dur = std.f64.max(gate, 0.01)
+    for i in 1..17u64 {
+        let v = std.f64.clamp(c.at(dur * i.to_f64() / 16.0), 0.0, 1.0)
+        lo = std.f64.min(lo, v)
+        hi = std.f64.max(hi, v)
+    }
+    (lo, hi)
+}
+
+/// Applies recorded expression/volume/pan/cutoff/resonance MIDI controllers (and continuous
+/// intra-note sweeps of sustained instrument parameter curves) smoothly to a rendered note.
 /// Leaves notes untouched when none of those controllers are present.
-priv fn apply_controls(mut sound: Sound, controls: Vec<ControlLane>, n: u64) {
+priv fn apply_controls(mut sound: Sound, controls: Vec<ControlLane>, n: u64, sound_id: str = "", gate: f64 = 0.0) {
     if controls.is_empty() || n == 0 { return }
     let vol_i: Option<u64> = .None
     let exp_i: Option<u64> = .None
     let pan_i: Option<u64> = .None
     let cut_i: Option<u64> = .None
     let res_i: Option<u64> = .None
+    let pvol_i: Option<u64> = .None
+    let pvol_base: f64 = 1.0
+    let pcut_i: Option<u64> = .None
+    let pcut_peak: f64 = 1.0
+    let prefix = if sound_id.is_empty() { "" } else { "${sound_id}." }
     for i in 0..controls.len() {
         let c = controls[i]
         if c.cc == .Some(7) || c.name == "volume" { vol_i = .Some(i) }
@@ -55,14 +74,29 @@ priv fn apply_controls(mut sound: Sound, controls: Vec<ControlLane>, n: u64) {
         else if c.cc == .Some(10) || c.name == "pan" { pan_i = .Some(i) }
         else if c.cc == .Some(74) || c.name == "cutoff" { cut_i = .Some(i) }
         else if c.cc == .Some(71) || c.name == "resonance" { res_i = .Some(i) }
+        else if c.cc.is_none() && !prefix.is_empty() && c.name.starts_with(prefix) && c.point_count() > 1 {
+            let pname = c.name[prefix.len()..c.name.len()].clone()
+            if gate >= 0.35 && (pname == "cutoff" || pname == "vcf_freq" || pname == "filter_cutoff" || pname == "lpf_cutoff") {
+                let (lo, hi) = param_sweep_range(c, gate)
+                if hi - lo > 0.02 { pcut_i = .Some(i); pcut_peak = hi }
+            } else if pname == "output_gain" || pname == "level" || pname == "vca_level" || pname == "gain" {
+                let (lo, hi) = param_sweep_range(c, gate)
+                if hi - lo > 0.02 {
+                    pvol_i = .Some(i)
+                    pvol_base = std.f64.max(std.f64.clamp(c.at(0.0), 0.0, 1.0), 0.02)
+                }
+            }
+        }
     }
-    if vol_i is .None && exp_i is .None && pan_i is .None && cut_i is .None && res_i is .None { return }
+    if vol_i is .None && exp_i is .None && pan_i is .None && cut_i is .None && res_i is .None && pvol_i is .None && pcut_i is .None { return }
 
     let vol_cursor = if vol_i is .Some(k) { ControlCursor.new(controls[k]) } else { ControlCursor {} }
     let exp_cursor = if exp_i is .Some(k) { ControlCursor.new(controls[k]) } else { ControlCursor {} }
     let pan_cursor = if pan_i is .Some(k) { ControlCursor.new(controls[k]) } else { ControlCursor {} }
     let cut_cursor = if cut_i is .Some(k) { ControlCursor.new(controls[k]) } else { ControlCursor {} }
     let res_cursor = if res_i is .Some(k) { ControlCursor.new(controls[k]) } else { ControlCursor {} }
+    let pvol_cursor = if pvol_i is .Some(k) { ControlCursor.new(controls[k]) } else { ControlCursor {} }
+    let pcut_cursor = if pcut_i is .Some(k) { ControlCursor.new(controls[k]) } else { ControlCursor {} }
 
     // 5 ms 1-pole smoother prevents zipper noise on stepped MIDI CCs.
     let alpha: f64 = 1.0 - (-1.0f64 / (0.005 * 48000.0)).exp()
@@ -72,6 +106,7 @@ priv fn apply_controls(mut sound: Sound, controls: Vec<ControlLane>, n: u64) {
     let pan_cur: f64 = if pan_i is .Some(k) { std.f64.clamp(controls[k].at(0.0), 0.0, 1.0) } else { 0.5 }
     let cut_cur: f64 = if cut_i is .Some(k) { std.f64.clamp(controls[k].at(0.0), 0.0, 1.0) } else { 1.0 }
     let res_cur: f64 = if res_i is .Some(k) { std.f64.clamp(controls[k].at(0.0), 0.0, 1.0) } else { 0.0 }
+    let pcut_cur: f64 = if pcut_i is .Some(k) { std.f64.clamp(controls[k].at(0.0), 0.0, 1.0) } else { 1.0 }
 
     let last_cut = cut_cur
     let last_res = res_cur
@@ -85,6 +120,15 @@ priv fn apply_controls(mut sound: Sound, controls: Vec<ControlLane>, n: u64) {
     let sl = SvfState {}
     let sr = SvfState {}
 
+    let last_pcut = pcut_cur
+    let psvf_coeff = if pcut_i.is_some() {
+        SvfCoeff.new(80.0 * std.f64.pow(225.0, pcut_cur), 0.85)
+    } else {
+        SvfCoeff {}
+    }
+    let psl = SvfState {}
+    let psr = SvfState {}
+
     let last_pan = pan_cur
     let pan_ang0 = pan_cur * (std.f64.PI * 0.5)
     let pan_l = pan_ang0.cos() * 1.4142135623730951
@@ -95,10 +139,28 @@ priv fn apply_controls(mut sound: Sound, controls: Vec<ControlLane>, n: u64) {
         let g_tgt: f64 = 1.0
         if vol_i is .Some(k) { g_tgt = g_tgt * std.f64.clamp(vol_cursor.sample(controls[k], t_s), 0.0, 1.0) }
         if exp_i is .Some(k) { g_tgt = g_tgt * std.f64.clamp(exp_cursor.sample(controls[k], t_s), 0.0, 1.0) }
+        if pvol_i is .Some(k) {
+            let pv = std.f64.clamp(pvol_cursor.sample(controls[k], t_s), 0.0, 1.0)
+            g_tgt = g_tgt * std.f64.clamp(pv / pvol_base, 0.0, 4.0)
+        }
         g_cur += alpha * (g_tgt - g_cur)
 
         let l = sound.samples[i * 2].to_f64()
         let r = sound.samples[i * 2 + 1].to_f64()
+
+        if pcut_i is .Some(k) {
+            let pt = std.f64.clamp(pcut_cursor.sample(controls[k], t_s), 0.0, 1.0)
+            pcut_cur += alpha * (pt - pcut_cur)
+            if (pcut_cur - last_pcut).abs() > 1.0e-7 {
+                psvf_coeff = SvfCoeff.new(80.0 * std.f64.pow(225.0, pcut_cur), 0.85)
+                last_pcut = pcut_cur
+            }
+            let wl = psl.run(psvf_coeff, l).low
+            let wr = psr.run(psvf_coeff, r).low
+            let wet = std.f64.clamp((pcut_peak - pcut_cur) / 0.04, 0.0, 1.0)
+            l = l + wet * (wl - l)
+            r = r + wet * (wr - r)
+        }
 
         if cut_i.is_some() || res_i.is_some() {
             if cut_i is .Some(k) {
@@ -154,6 +216,8 @@ pub fn control_curves(controls: Vec<ControlLane>, existing: Vec<retake.song.Curv
     for c in existing { let _ = used.insert(c.name.clone()) }
     let out: Vec<retake.song.Curve> = []
     for ctrl in controls {
+        // Direct instrument parameter curves have their own editable automation lanes in the UI.
+        if ctrl.cc.is_none() && retake.song.is_param_controller(ctrl.name) { continue }
         let name = if used.contains(ctrl.name) { "midi_${ctrl.name}" } else { ctrl.name.clone() }
         let frames: Vec<u32> = []
         let values: Vec<f32> = []
@@ -172,6 +236,40 @@ pub fn control_curves(controls: Vec<ControlLane>, existing: Vec<retake.song.Curv
         }
     }
     out
+}
+
+/// Renders one hit up to `max_frames` (0 = full `limit`), returning `(samples, complete)`.
+/// When `complete` is false, the sound was truncated at `max_frames` (so the 144-frame end
+/// fade is withheld and samples remain bit-identical to the full render up to `max_frames - FADE`).
+pub fn render_hit_upto<K: Kit>(kit: K, hit: Hit, limit: u64, max_frames: u64) -> (Vec<f32>, bool) {
+    if limit == 0 { return ([], true) }
+    let cap = if max_frames > 0 && max_frames < limit { max_frames } else { limit }
+    let trigger = if hit.trigger.max_frames > 0 && hit.trigger.max_frames <= cap {
+        hit.trigger.clone()
+    } else {
+        Trigger { max_frames: cap, ..hit.trigger.clone() }
+    }
+    let sound = Kit.play(kit, trigger)
+    let raw = sound.frames()
+    let n = std.num.min(raw, cap)
+    let complete = cap >= limit || raw < cap
+    if n == 0 { return ([], true) }
+    apply_controls(mut sound, hit.trigger.controls, n, hit.trigger.sound, hit.trigger.gate)
+    let fade = if complete { std.num.min(n, FADE) } else { 0u64 }
+    let out = Vec.with_capacity<f32>(n * 2)
+    for i in 0..n {
+        let gain: f32 = if fade > 0 && i + fade >= n { (n - 1 - i).to_f64().to_f32() / fade.to_f64().to_f32() } else { 1.0 }
+        out.push(sound.samples[i * 2] * gain)
+        out.push(sound.samples[i * 2 + 1] * gain)
+    }
+    (out, complete)
+}
+
+/// Renders one hit into its own dry stereo buffer with mono cutoff, MIDI controllers,
+/// and the standard 144-frame end fade applied. Used by realtime instrument preview.
+pub fn render_hit<K: Kit>(kit: K, hit: Hit, limit: u64) -> Vec<f32> {
+    let (samples, _) = render_hit_upto(kit, hit, limit, limit)
+    samples
 }
 
 pub fn render_lane_rings<K: Kit>(kit: K, hits: Vec<Hit>, lane: str, frames: u64, separate_models: bool = false) -> Lane {
@@ -199,7 +297,7 @@ pub fn render_lane_rings<K: Kit>(kit: K, hits: Vec<Hit>, lane: str, frames: u64,
         }
         let sound = Kit.play(kit, trigger)
         let n = std.num.min(sound.frames(), limit)
-        apply_controls(mut sound, hit.trigger.controls, n)
+        apply_controls(mut sound, hit.trigger.controls, n, hit.trigger.sound, hit.trigger.gate)
         let curves = curves_of(sound.traces, hit.event.id, n)
         for cc in move control_curves(hit.trigger.controls, curves, hit.event.id, n) { curves.push(move cc) }
         notes.push(Played { hit: mine[k], ring_s: ring(sound, n), frames: n, curves })

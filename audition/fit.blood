@@ -1,0 +1,123 @@
+namespace retake.audition
+
+// Compare the same C3 and key-up window for every candidate. A short render
+// keeps the offline search bounded even on presets with multi-second tails.
+fn example(id: str, params: Vec<retake.song.Setting>) -> Option<sounds.AudioBuffer> {
+    let t = retake.engine.Trigger {
+        sound:id.clone(), hz:[retake.instruments.midi_to_hz(48.0)], gate:0.55,
+        gain:0.8, from_hz:0.0, vowel:"", seed:39, beat:0.5,
+        max_frames:48000, settings:params.clone(),
+    }
+    if move retake.instruments.play_builtin(t) is .Some(s) {
+        let out = sounds.AudioBuffer.silent(48000u32,48000)
+        for i in 0..std.num.min(out.samples.len(),s.samples.len()) { out.samples[i] = s.samples[i] }
+        return .Some(move out)
+    }
+    .None
+}
+
+fn settings(controls: [retake.instruments.Parameter], x: [f32]) -> Vec<retake.song.Setting> {
+    let result: Vec<retake.song.Setting> = []
+    for i in 0..controls.len() {
+        let p = controls[i]
+        result.push(retake.song.Setting { name:p.name.clone(), value:p.at(x[i].to_f64()) })
+    }
+    result
+}
+
+fn loss(ref_buf: sounds.AudioBuffer, candidate: sounds.AudioBuffer) -> f32 {
+    for s in candidate.samples {
+        if !s.is_finite() || s.abs() >= 1.0 { return 1.0e9 }
+    }
+    let report = sounds.verify.ear_score_mode(ref_buf,candidate,.Pitched)
+    if report.total is .Some(d) {
+        // The perceptual metric aligns levels. Penalize drift in factory gain too.
+        return (d + 0.025 * report.raw_level_delta_db.abs()).to_f32()
+    }
+    1.0e9
+}
+
+fn write_example(dir: str, name: str, buf: sounds.AudioBuffer) -> bool needs { std.sys.Fs } {
+    try {
+        let bytes = sounds.encode_wav_i24(buf)
+        let fd = std.sys.Fs.open(std.path.join(dir,name),.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,bytes.view_of())?
+        true
+    } catch { _ => { false } }
+}
+
+fn fit(id: str, reference: str, dir: str, method: str, names: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    for file in ["factory.wav","candidate.wav","fit.json"] {
+        if std.sys.Fs.exists(std.path.join(dir,file)) ?? true {
+            std.sys.Stdio.eprintln("Choose a fresh fit directory without ${file}")
+            return 1
+        }
+    }
+    if method != "de" && method != "cma" { return 2 }
+    let controls: Vec<retake.instruments.Parameter> = []
+    let specs: Vec<sounds.ParamSpec> = []
+    let init: Vec<f32> = []
+    for p in retake.instruments.panel_controls(id) {
+        for name in names {
+            if name != p.name || p.step > 0.0 || p.high <= p.low { continue }
+            let x = p.position(p.factory).to_f32()
+            specs.push(sounds.ParamSpec.new(p.name,x,0.0,1.0))
+            init.push(x)
+            controls.push(p.clone())
+            break
+        }
+    }
+    if controls.len() != names.len() || names.is_empty() || names.len() > 8 {
+        std.sys.Stdio.eprintln("Choose 1 to 8 distinct continuous controls for ${id}")
+        return 2
+    }
+    let ref_buf = match move read_clip(reference) {
+        .Some(b) => move b,
+        .None => { std.sys.Stdio.eprintln("Cannot decode ${reference}"); return 1 },
+    }
+    if ref_buf.sample_rate != 48000u32 || ref_buf.frames() != 48000 {
+        std.sys.Stdio.eprintln("Expected one second at 48 kHz, MIDI 48, gate 550 ms")
+        return 2
+    }
+    let before = match move example(id,[]) { .Some(b) => move b, .None => { return 1 } }
+    let initial = loss(ref_buf,before)
+    if initial >= 1.0e9 { std.sys.Stdio.eprintln("Invalid reference or factory render"); return 1 }
+    let best = initial
+    let best_params: Vec<retake.song.Setting> = []
+    let best_audio = before.clone()
+    let pop = 6u64
+    let gens = 6u64
+    let de = sounds.verify.DeOptimizer.new(specs.view_of(),init.view_of(),pop,gens,0.18,39)
+    let cma = sounds.verify.SepCmaEs.new(specs.view_of(),init.view_of(),pop,gens,0.18,39,[])
+    for gen in 0..gens {
+        let batch = if method == "de" { de.ask_batch() } else { cma.ask_batch() }
+        let losses: Vec<f32> = []
+        for x in batch {
+            let params = settings(controls.view_of(),x.view_of())
+            let score = 1.0e9f32
+            if move example(id,params) is .Some(b) {
+                score = loss(ref_buf,b)
+                if score < best {
+                    best = score
+                    best_params = params.clone()
+                    best_audio = move b
+                }
+            }
+            losses.push(score)
+        }
+        if method == "de" { let _ = de.tell_batch(losses.view_of()) }
+        else { let _ = cma.tell_batch(losses.view_of()) }
+        std.sys.Stdio.eprintln("Generation ${gen+1}/${gens}   best ${best}")
+    }
+    if !write_example(dir,"factory.wav",before) || !write_example(dir,"candidate.wav",best_audio) { return 1 }
+    let verdict = sounds.verify.judge(card(ref_buf,before),card(ref_buf,best_audio),sounds.verify.ParetoPolicy.pitched())
+    let summary = std.json.encode(verdict.summary())
+    let result = "{\"review\":${summary},\"sound\":${std.json.encode(id)},\"initial\":${initial},\"best\":${best},\"params\":${std.json.encode(best_params)}}"
+    try {
+        let fd = std.sys.Fs.open(std.path.join(dir,"fit.json"),.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,std.bytes.of_str(result))?
+        0
+    } catch { _ => { 1 } }
+}

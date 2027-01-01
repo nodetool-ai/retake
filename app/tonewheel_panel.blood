@@ -1,0 +1,71 @@
+namespace retake.app
+
+priv fn drawbar(mut d:Instrument, x:f32, i:u64) {
+    let labels = ["16′","5⅓′","8′","4′","2⅔′","2′","1⅗′","1⅓′","1′"]
+    let color = match i { 0 | 1 => 0x824a31u32, 4 | 6 | 7 => 0x303133u32, _ => 0xf3ebd7u32 }
+    let id = "drawbar_${i}"
+    let n = d.value(id).to_u64()
+    let y = 110.0+n.to_f32()*9.0
+    d.legend(x,87.0,labels[i],11.0,42.0)
+    d.box(x-13.0,98.0,26.0,107.0,0x050607,3.0)
+    d.box(x-8.5,102.0,17.0,y-88.0,0xbfb8aa,1.0)
+    for j in 0..n {
+        d.print(x,107.0+9.0*j.to_f32(),15.0,"${j+1}",7.8,0x222120)
+    }
+    d.cap(x-15.0,y-2.0,30.0,20.0,color)
+    d.box(x-12.0,y+3.0,24.0,2.4,0xffffff,1.0,0.18)
+    d.bind_at(id,x-17.5,98.0,35.0,109.0,.None,true,.Vertical { travel:72.0 })
+}
+
+priv fn organ_rocker(mut d:Instrument, x:f32, y:f32, id:str, label:str) {
+    let active = d.value(id) > 0.5
+    d.cap(x-18.0,y,36.0,42.0,0xe8e0ca,active)
+    d.box(x-16.0,y+if active { 3.0 } else { 23.0 },32.0,15.0,0x928975,1.0,0.44)
+    d.box(x-16.0,y+20.0,32.0,1.0,0x837961)
+    d.lamp(x,y-10.0,active,2.7)
+    d.legend(x,y+54.0,label,9.0)
+    d.bind_at(id,x-21.0,y-8.0,42.0,57.0,.Some(if active { 0.0 } else { 1.0 }))
+}
+
+fn panel_hammond(mut d:Instrument) {
+    let paper = 0xffe6adu32
+    let ebony = 0x201e1cu32
+    d.cheeks(1260.0,584.0,42.0,ebony)
+    d.ink = paper
+    d.accent = 0xe8994du32
+    d.wood(39.0,0.0,1182.0,61.0)
+    d.box(39.0,0.0,1182.0,61.0,0x2a140b,0.0,0.4)
+    d.box(44.0,19.5,1170.0,1.3,0xd7b77b)
+    d.box(44.0,40.5,1170.0,1.3,0xd7b77b)
+    d.print(630.0,30.0,490.0,"H A M M O N D   X",15.0,paper)
+    d.shade(46.0,63.0,1168.0,153.0,0x302924,0x121314)
+    for x in [57.0f32,1202.0] { for y in [73.0f32,202.0] { d.screw(x,y,true) } }
+    organ_rocker(mut d,94.0,101.0,"leslie_bypass","BYPASS")
+    d.knob(168.0,127.0,19.5,"vibrato_mode","VIBRATO",.Moog,7)
+    d.legend(168.0,161.0,["OFF","V1","C1","V2","C2","V3","C3"][d.value("vibrato_mode").to_u64()],11.0)
+    d.ink = 0xf8f2e7u32
+    d.selector(80.0,181.0,"leslie_speed",["STOP","SLOW","FAST"],48.0,0xe4ddca)
+    d.dials(258.0,116.0,66.0,14.4,"leslie_horn_level leslie_mic_dist leslie_stereo_width","HORN|DIST|WIDTH",.Moog)
+    d.dials(258.0,182.0,66.0,14.4,"key_click generator_age body_warmth","CLICK|AGE|BODY",.Moog)
+    d.box(433.0,68.0,371.0,143.0,0x111212,4.0)
+    for i in 0..9u64 { drawbar(mut d,458.0+i.to_f32()*40.0,i) }
+    d.ink = paper
+    for i in 0..4u64 {
+        let a = 846.0+i.to_f32()*52.0
+        organ_rocker(mut d,a,108.0,["perc_on","perc_soft","perc_fast","perc_third"][i],["PERC","SOFT","FAST","3RD"][i])
+    }
+    d.print(924.0,83.0,212.0,"P E R C U S S I O N",10.0,paper)
+    d.legend(877.0,193.0,"FOLDBACK",10.0)
+    d.selector(921.0,184.0,"lower_foldback",["OFF","ON"],42.0,0xe4ddca)
+    d.dials(1064.0,119.0,76.0,17.0,"drive output_gain","DRIVE|VOLUME",.Moog)
+    d.fader(1177.0,119.0,68.0,"swell","SWELL",0x362b26,17.0,false,true)
+    d.memories(1064.0,173.0,38.0,24.0,0xe4ddca)
+    for j in 0..2u64 {
+        let y = 222.0+169.0*j.to_f32()
+        let start = if j == 0 { 36u64 } else { 24u64 }
+        d.wood(45.0,y+149.0,1170.0,15.0)
+        d.piano(67.0,y,177.0,146.0,7,start-12,true)
+        d.piano(248.0,y,949.0,146.0,36,start)
+    }
+    d.wood(42.0,558.0,1176.0,26.0)
+}

@@ -40,7 +40,7 @@ fn Origin.valid(o: Origin, s: State) -> bool {
         let names = s.mix.chain(lane_id(s,lane))
         return k < names.len() && retake.mixer.slot_named(names[k]) == retake.mixer.Slot { kind: o.kind,inst: o.inst }
     }
-    o.kind.index() < retake.mixer.INSERT_PLUGINS
+    o.kind.is_insert()
 }
 
 fn insert_notice(mut s: State, text: str) {
@@ -167,7 +167,11 @@ pub fn insert_row(mut v: ui.View<Msg>, s: State, p: Palette, g: ConsoleLayout, l
                     text_button(mut v,"power",if on { "⏻" } else { "○" },24.0,ink,p,Msg.FxToggle { lane,control,inst: slot.inst })
                     if suggested { hint = 10.0; v.text_box("hint","○",.Fixed { pt: hint },.Hug,text_st(mut v,10.0,p.accent)) }
                 }
-                insert_handle(mut v,"name",slot.title(),width-12.0-hint-if slot.kind == .Unavailable { 48.0 } else { 72.0 },p,if on { p.text } else { p.muted },origin)
+                let label = if slot.kind == .Fx {
+                    let mode = retake.mixer.insert_control(lane == MASTER,.FxMode)
+                    mode.spec().format(s.mix.value(lane_id(s,lane),mode))
+                } else { slot.title() }
+                insert_handle(mut v,"name",label,width-12.0-hint-if slot.kind == .Unavailable { 48.0 } else { 72.0 },p,if on { p.text } else { p.muted },origin)
                 text_button(mut v,"options","⋯",24.0,p.muted,p,Msg.Insert { action: .Menu { menu: .Actions { origin } } })
                 text_button(mut v,"remove","×",24.0,p.muted,p,Msg.Insert { action: .Remove { lane,at: k } })
             }
@@ -178,7 +182,25 @@ pub fn insert_row(mut v: ui.View<Msg>, s: State, p: Palette, g: ConsoleLayout, l
 fn insert_choices(mut v: ui.View<Msg>, s: State, p: Palette, menu: InsertMenu) {
     match menu {
         .Add { lane,gap } => {
-            for i in 0..retake.mixer.INSERT_PLUGINS {
+            // The visual groups are independent of saved processor identities.
+            let order:[u64;38] = [
+                0,1,2,3,4,5,
+                29,30,31,12,13,32,33,34,
+                38,39,40,41,
+                35,36,37,
+                10,11,14,15,17,18,
+                16,19,20,21,22,23,
+                24,25,26,27,28,
+            ]
+            for n in 0..38u64 {
+                let heading = match n {
+                    6 => "REVERB", 14 => "MEASURED ROOMS", 18 => "SPATIAL",
+                    21 => "DELAY & MODULATION", 27 => "PITCH & COLOR", 33 => "REPAIR", _ => "",
+                }
+                if !heading.is_empty() {
+                    v.text_box("heading${n}",heading,.Fill,.Fixed { pt:22.0 },text_st(mut v,10.0,p.muted))
+                }
+                let i = order[n]
                 let kind = retake.mixer.plugin_at(i)
                 let c = kind.power(lane == MASTER)
                 let id = lane_id(s,lane)
@@ -245,7 +267,7 @@ pub fn insert_overlay(mut v: ui.View<Msg>, s: State, p: Palette, g: ConsoleLayou
         })
     }
     let (x,y,rows) = match menu {
-        .Add { lane,gap } => (g.x(lane),g.line(gap+1),retake.mixer.INSERT_PLUGINS),
+        .Add { lane,gap } => (g.x(lane),g.line(gap+1),12+retake.mixer.FX_COUNT),
         .Actions { origin } => {
             let (lane,at) = origin.source ?? (0u64,0u64)
             let up = if at > 0 { 1u64 } else { 0u64 }

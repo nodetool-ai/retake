@@ -1,0 +1,78 @@
+namespace retake.app
+
+fn panel_kr55(mut d:Instrument) {
+    d.width = 1002.0
+    d.height = 481.0
+    let navy = 0x252931u32
+    let paper = 0xf1dfacu32
+    let cream = 0xf0eddeu32
+    let black = 0x27282cu32
+    d.ink = paper
+    d.accent = 0xffc763u32
+    d.metal_edges(0xb7af97,0xa39b88,10.0)
+    d.shade(12.0,5.0,978.0,465.0,0xccc6af,0x948c7b)
+    d.box(28.0,23.0,946.0,422.0,0x675f52,13.0)
+    d.box(31.0,27.0,940.0,418.0,0xd4cbb1,11.0)
+    d.box(34.0,30.0,934.0,411.0,navy,9.0)
+    d.outline(34.0,30.0,934.0,411.0,0x1b1c20,9.0,3.0)
+    d.print(935.0,90.0,316.0,"RHYTHM   55",31.0,paper,ui.FACE_BOLD,.Right)
+    d.print(929.0,125.0,240.0,"KR-55    •    RETAKE",11.0,cream,ui.FACE_MEDIUM,.Right)
+    d.outline(74.0,36.0,531.0,110.0,paper,1.0,1.2)
+    d.box(74.0,126.0,531.0,1.0,paper)
+    d.legend(336.0,136.0,"INSTRUMENTS  VOLUME",9.0,160.0)
+    d.box(35.0,154.0,930.0,1.3,cream)
+    // The last three level knobs serve several sounds each. Select a
+    // member with its key below to trim it without changing the others.
+    let active = d.voices[d.selected].id
+    let group = match active {
+        "rt_kr55_oh" | "rt_kr55_cabasa" => 3u64,
+        "rt_kr55_lt" | "rt_kr55_ht" | "rt_kr55_conga" | "rt_kr55_bongo" => 4,
+        "rt_kr55_cb" | "rt_kr55_clave" => 5,
+        _ => 6
+    }
+    for i in 0..6u64 {
+        let id = ["bd","sd","cy","ch","tom","rs"][i]
+        let label = ["BASS DRUM","SNARE DRUM","CYMBAL","HI-HAT","TOM TOM","RIM SHOT"][i]
+        if group == i { d.current = d.selected } else { d.pick("rt_kr55_${id}") }
+        let x = 124.0+i.to_f32()*86.0
+        d.knob(x,66.0,17.0,"level",label,.Black,11,false)
+        if i >= 3 { d.legend(x,105.0,["CABASA","CONGA","COWBELL"][i-3],9.5) }
+        if i >= 4 { d.legend(x,115.0,if i == 4 { "BONGO" } else { "CLAVES" },9.5) }
+    }
+    d.current = d.selected
+    let ids = ["bd","sd","lt","tom","ht","ch","oh","cy","rs","conga","bongo","cb","clave","cabasa"]
+    let names = ["BASS","SNARE","LOW T","MID T","HIGH T","CLOSED","OPEN","CYMBAL","RIM","CONGA","BONGO","BELL","CLAVE","CABASA"]
+    for i in 0..ids.len() {
+        let x = 70.0+(i%7).to_f32()*65.5
+        let y = if i < 7 { 215.0f32 } else { 295.0 }
+        d.hit_key(x,y,54.0,53.0,"rt_kr55_${ids[i]}",names[i],black,1.0,i >= 7,7.0)
+        d.disc(x+27.0,y+26.0,19.5,0x151619)
+        d.disc(x+27.0,y+28.0,18.3,0x34363a)
+        d.disc(x+27.0,y+25.0,17.7,0x202126)
+        d.lamp(x+27.0,if i < 7 { 182.0 } else { 381.0 },active == "rt_kr55_${ids[i]}",3.0)
+    }
+    d.box(68.0,281.0,450.0,1.0,paper)
+    for y in [171.0f32,392.0] { d.box(68.0,y,450.0,1.0,paper) }
+    d.print(291.0,412.0,360.0,"P E R C U S S I O N",10.0,paper)
+    for i in 0..3u64 {
+        let y = 206.0+i.to_f32()*53.0
+        let color = [0xf89336u32,0xffe6a3,0x8bc441][i]
+        let label = ["A","B","C"][i]
+        let level = [1.0f64,0.75,0.5][i]
+        d.cap(550.0,y,46.0,46.0,color)
+        d.legend(536.0,y+23.0,label,11.0)
+        d.spot(548.0,y-1.0,50.0,48.0,label,.Audition { midi:36,strength:level })
+    }
+    d.legend(572.0,384.0,"STRIKE")
+    d.box(614.0,171.0,1.3,253.0,paper)
+    d.box(734.0,171.0,1.3,253.0,paper)
+    d.box(735.0,297.0,210.0,1.1,paper)
+    d.dials(674.0,226.0,110.0,24.0,"tune decay","TUNING|DECAY")
+    d.knob(894.0,226.0,24.0,"level","VOLUME")
+    d.knob(674.0,323.0,19.5,"tone","TONE")
+    d.dials(651.0,396.0,49.0,13.0,"accent pan","ACC|PAN")
+    d.transport_key(762.0,341.0,64.0,57.0,"RESET",black,false)
+    d.transport_key(864.0,341.0,64.0,57.0,"START / STOP",0xe5cc85)
+    d.lamp(839.0,313.0,d.step < 16,4.0)
+    for x in [49.0f32,951.0] { for y in [45.0f32,426.0] { d.screw(x,y) } }
+}

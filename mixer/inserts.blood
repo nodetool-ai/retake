@@ -273,6 +273,7 @@ fn EqBand.step(mut b: EqBand, l: f32, r: f32) -> (f32, f32) {
 struct Inserts {
     finish: Finishing = Finishing {}
     sat: Saturator = Saturator {}
+    amp: BassAmp = BassAmp {}
     block: BlockLevels = BlockLevels {}
     monitor: bool = false
     fft: bool = false

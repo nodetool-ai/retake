@@ -1018,22 +1018,30 @@ priv fn Voice.step(mut v: Voice, p: Tb303Patch, i: u64, gate: f64, bend: f64) ->
 /// One retriggerable 48 kHz voice. The circuit and host stage own only fixed-size state.
 pub struct Live {
     patch: Tb303Patch,
+    factory_accent: bool,
     voice: Voice,
     host: retake.instruments.circuit.HostStage,
 }
 
 pub fn Live.new(p: Tb303Patch) -> Live {
     Live {
-        patch: p,
+        factory_accent: p.accented, patch: p,
         voice: Voice.new(p, default_profile(), 65.406391, 0.0, 0, 0),
         host: retake.instruments.circuit.HostStage.new(0.0),
     }
 }
 
 /// Velocity maps to Trigger.gain. Supply the previous frequency to engage glide.
-pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64, from_hz: f64 = 0.0) {
+pub fn Live.start(mut s: Live, hz: f64, velocity: f64, seed: u64, from_hz: f64 = 0.0, midi_velocity: u64 = 0) {
+    s.patch.accented = s.factory_accent || midi_velocity >= 105 || velocity > 1.12
     s.voice = Voice.new(s.patch, default_profile(), hz, from_hz, seed, 0)
     s.host.gain = s.patch.output_gain * velocity
+}
+
+/// Only legato MIDI notes on slide-enabled patches inherit the held pitch.
+pub fn Live.start_midi(mut s: Live, hz: f64, velocity: f64, seed: u64, held_hz: f64) {
+    let from = if s.patch.slide_on { held_hz } else { 0.0 }
+    s.start(hz,velocity,seed,from,(velocity * 127.0).round().to_u64())
 }
 
 /// Age counts frames from onset. Gate is the key-up time in seconds (large
@@ -1059,10 +1067,15 @@ pub fn play_model_detailed(
     let n_frames = raw.frames()
     let agg_stats = retake.instruments.circuit.SolverStats {}
 
+    // Engage the TB-303 accent circuit when the panel/patch switch is on, OR on hot MIDI/song steps
+    // (velocity >= 105 or note level > +1.0 dB / gain > 1.12), matching MIDI-to-303 convention.
+    let vel_accented = (!t.velocities.is_empty() && t.velocities[0] >= 105) || t.gain > 1.12
+    let step_patch = Tb303Patch { accented:p.accented || vel_accented, ..p.clone() }
+
     for k in 0..n_voices {
         let voice = Voice.new(p, profile, pitches[k], t.from_hz, t.seed, k)
         for i in 0..n_frames {
-            let frame = voice.step(p, i, t.gate, 0.0)
+            let frame = voice.step(step_patch, i, t.gate, 0.0)
             let y_raw = frame.raw * norm
             let idx = i * 2
             raw.samples[idx] = raw.samples[idx] + y_raw.to_f32()

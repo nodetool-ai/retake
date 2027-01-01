@@ -48,26 +48,6 @@ uint64_t retake_gesture_take_smart(void) {
 double retake_gesture_x(void) { return at_x; }
 double retake_gesture_y(void) { return at_y; }
 
-// Test only (--probe-pinch): puts a real pinch event into the queue of this app.
-void retake_gesture_post_test(double magnification) {
-    @autoreleasepool {
-        CGEventRef c = CGEventCreate(NULL);
-        CGEventSetType(c, (CGEventType)29);
-        CGEventSetIntegerValueField(c, (CGEventField)110, 8);
-        CGEventSetDoubleValueField(c, (CGEventField)113, magnification);
-        CGEventSetIntegerValueField(c, (CGEventField)132, 2);
-        // In the middle of the window, as from a real pointer.
-        NSWindow *w = NSApp.windows.firstObject;
-        if (w) {
-            double top = NSScreen.screens.firstObject.frame.size.height;
-            CGEventSetLocation(c, CGPointMake(NSMidX(w.frame), top - NSMidY(w.frame)));
-        }
-        NSEvent *e = [NSEvent eventWithCGEvent:c];
-        if (e) [NSApp postEvent:e atStart:NO];
-        CFRelease(c);
-    }
-}
-
 // The pointer shapes that the UI library does not have: 1 open hand, 2 closed hand, 3 cross.
 // 0 gives the arrow back.
 void retake_gesture_cursor(uint64_t shape) {

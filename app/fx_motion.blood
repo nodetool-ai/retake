@@ -1,0 +1,241 @@
+namespace retake.app
+
+priv fn fx_radial(m:f32,limit:f32) -> f32 { 12.0+38.0*std.f32.ln(m*2.0)/std.f32.ln(limit*2.0) }
+
+fn fx_polar(s:State,w:f32,x:f32,y:f32) -> (f32,f32) {
+    let binaural=s.panel.slot.kind.index()==35
+    let dx=x-w*(if binaural {0.37f32} else {0.5f32})
+    let dy=64.0-y
+    let r=std.f32.sqrt(dx*dx+dy*dy)
+    let f=std.f32.clamp((r-12.0)/38.0,0.0,1.0)
+    (std.f32.atan2(dx,dy)*57.29578,0.5*std.f32.pow(if binaural {60.0} else {160.0},f))
+}
+
+fn FxSketch.field(mut g:FxSketch,display:retake.mixer.ProcessorDisplay) {
+    let v=g.values
+    let ears=g.mode==25
+    let x=(g.width+24.0)*(if ears {0.37f32} else {0.5f32})
+    let d=if ears {3u64} else {2u64}
+    let max=g.c(d).spec().max
+    let r=fx_radial(v[d],max)
+    let a=v[1]*0.017453293
+    let cs=std.f32.cos(a)
+    let sn=std.f32.sin(a)
+    for radius in [7.0f32,fx_radial(1.0,max),fx_radial(5.0,max),50.0] {
+        let xs:Vec<f32>=[]
+        let ys:Vec<f32>=[]
+        for i in 0..65u64 {
+            let rad=i.to_f32()*0.09817477
+            xs.push(x+radius*std.f32.sin(rad))
+            ys.push(64.0-radius*std.f32.cos(rad))
+        }
+        stroke(mut g.shapes,xs,ys,0.55,if radius<10.0 {g.ink} else {ui.Color.scale_alpha(g.faint,0.45)})
+    }
+    g.line(x-3.0,58.0,x,53.0,g.ink)
+    g.line(x,53.0,x+3.0,58.0,g.ink)
+    g.line(x,64.0,x+r*sn,64.0-r*cs,g.faint)
+    g.handle(x+r*sn,64.0-r*cs,1,d,0.0,0.0,false,true)
+    g.tag(x-73.0,58.0,"L")
+    g.tag(x+67.0,58.0,"R")
+    g.tag(x-124.0,14.0,"${number1(v[d])} m")
+    if ears {
+        let right=g.x(0.82)
+        let y=116.0-(v[2]+45.0)*104.0/135.0
+        g.line(right,12.0,right,116.0,g.faint)
+        g.line(right-26.0,81.33,right+7.0,81.33,g.faint)
+        g.line(right-26.0,81.33,right,y,g.ink)
+        g.handle(right,y,0,2,0.0,-1.0/104.0)
+        g.axis[2]="Use headphones."
+        g.tag(right+12.0,y-6.0,"${number1(v[2])}°")
+    } else if v[7]>0.5 {
+        let orbit=v[7]<1.5
+        let span=v[6]
+        let xs:Vec<f32>=[]
+        let ys:Vec<f32>=[]
+        for i in 0..65u64 {
+            let t=i.to_f32()/64.0
+            let across=span*(if orbit {std.f32.sin(t*6.2831853)} else {2.0*t-1.0})
+            let front=if orbit {v[d]*std.f32.cos(t*6.2831853)} else {v[d]}
+            // Map the whole path and the measured source to the same log radius.
+            let distance=std.f32.sqrt(across*across+front*front)
+            let scale=fx_radial(std.f32.min(distance,max),max)/distance
+            xs.push(x+scale*(across*cs+front*sn))
+            ys.push(64.0+scale*(across*sn-front*cs))
+        }
+        stroke(mut g.shapes,xs,ys,0.9,g.ink)
+        let j=if orbit {8u64} else {48u64}
+        let dir=std.f32.atan2(ys[j]-ys[j-1],xs[j]-xs[j-1])
+        for angle in [dir-0.6,dir+0.6] {
+            g.line(xs[j],ys[j],xs[j]-6.0*std.f32.cos(angle),ys[j]-6.0*std.f32.sin(angle),g.ink)
+        }
+        let edge=if orbit {16u64} else {64u64}
+        g.handle(xs[edge],ys[edge],6,0,1.0/120.0,0.0)
+        g.axis[2]=if orbit {"Orbit"} else if v[7]<2.5 {"Flyby"} else {"Pendulum"}
+    }
+    if display is .Motion {right,front,distance} {
+        let radius=fx_radial(std.f32.clamp(distance,0.5,max),max)
+        let px=x+radius*right
+        let py=64.0-radius*front
+        push_disc(mut g.shapes,px,py,8.5,24,g.live)
+        g.tag(x+84.0,56.0,"${number1(distance)} m")
+    }
+}
+
+fn fx_first_head(mask:f32,spacing:f32) -> f32 {
+    let ratios=fx_head_ratios(spacing)
+    if mask.to_u64() & 1 == 1 {1.0} else if mask.to_u64() & 2 == 2 {ratios[1]} else {ratios[2]}
+}
+
+priv fn fx_head_ratios(spacing:f32) -> [f32;3] {
+    match spacing.to_u64() { 1=>[1.0,2.0,3.0],2=>[1.0,1.5,2.25],_=>[1.0,1.5,2.0] }
+}
+
+fn FxSketch.taps(mut g:FxSketch,beat:f32,m:retake.mixer.RackMeters) {
+    let v=g.values
+    let tape=g.mode==0
+    let ms=if tape {3000.0f32} else {1600.0f32}
+    let k=g.width/ms
+    let t=beat
+    while t<ms {
+        g.line(12.0+t*k,12.0,12.0+t*k,116.0,ui.Color.scale_alpha(g.faint,0.4),0.9)
+        t+=beat
+    }
+    g.level(m.after)
+    if tape {
+        g.axis=["0","750","1500","2250","3000 ms"]
+        let (snap,name)=fx_note_time(v[1],beat)
+        let ratios=fx_head_ratios(v[10])
+        let first=fx_first_head(v[9],v[10])
+        let head=0u64
+        let rows=0u64
+        for i in 0..3u64 { if (v[9].to_u64() & (1u64<<i))!=0 { rows+=1 } }
+        let height=96.0/rows.to_f32()
+        for i in 0..3u64 {
+            if (v[9].to_u64() & (1u64<<i))==0 { continue }
+            let interval=v[1]*ratios[i]
+            let base=116.0-(rows-1-head).to_f32()*height
+            let level=height-6.0
+            let t=interval
+            while t<=ms {
+                let x=12.0+k*t
+                g.bar(x-1.5,base-level,x+1.5,base,ui.Color.scale_alpha(g.ink,0.83))
+                t+=interval
+                level=std.f32.min(height-4.0,level*v[2])
+            }
+            if head==0 { g.handle(12.0+k*interval,base-height+6.0,1,0,1.0/(k*860.0*first),0.0,true) }
+            if head+1==rows {
+                let x=12.0+std.f32.floor(ms/interval)*k*interval
+                g.handle(x,base-v[2]*height/1.15,0,2,0.0,-1.0/height)
+            }
+            head+=1
+        }
+        if std.f32.abs(v[1]-snap)<0.2 { g.axis[2]="${v[1].round().to_u64()} ms · ${name}" }
+        if v[2]>1.0 { g.status="Self-oscillates" }
+    } else {
+        g.axis=["0","400","800","1200","1600 ms"]
+        let x=12.0+k*v[1]
+        let scatter=k*v[6]
+        let y=64.0-1.7*v[4]
+        for i in 0..v[3].to_u64() {
+            let a=std.f32.clamp(x+scatter*std.f32.sin(2.4*i.to_f32())-k*v[2]*0.5,12.0,g.width+6.0)
+            let b=std.f32.min(g.width+12.0,a+k*v[2])
+            let h=std.f32.clamp(y+(6.0+1.7*v[5])*std.f32.cos(i.to_f32()*4.1),12.0,116.0)
+            let left=((i*37)%101).to_f32()<v[7]*101.0
+            g.line(a,h,b,h,g.faint,2.5)
+            let point=if left {a} else {b}
+            let tail=if left {a+3.0} else {b-3.0}
+            g.line(point,h,tail,h-3.0,g.ink)
+            g.line(point,h,tail,h+3.0,g.ink)
+        }
+        g.handle(x,y,1,0,1.0/(1190.0*k),0.0,true)
+        g.handle(x+scatter,y+24.0,6,0,1.0/(400.0*k),0.0)
+    }
+}
+
+fn FxSketch.cycle(mut g:FxSketch,display:retake.mixer.ProcessorDisplay) {
+    let v=g.values
+    let pan=g.mode==8
+    let depth=if pan {v[3]*v[4]} else {v[1]}
+    let phase=if pan {v[5]/360.0} else {0.0f32}
+    let shape=if pan {v[1].to_u64()} else {0u64}
+    let n=if pan {1u64} else {2u64}
+    let top=120.0f32
+    let peak=g.x(0.25)
+    for channel in 0..n {
+        let xs:Vec<f32>=[]
+        let ys:Vec<f32>=[]
+        for i in 0..161u64 {
+            let t=i.to_f32()/160.0
+            let f=t+phase
+            f-=std.f32.floor(f)
+            let y=if !pan {
+                let tri=1.0-4.0*std.f32.abs(f-0.5)
+                if channel==0 {tri} else {-tri}
+            } else { match shape {
+                1=>1.0-4.0*std.f32.abs(f+0.25-std.f32.floor(f+0.25)-0.5),
+                2=>1.0-2.0*f,
+                3=>2.0*f-1.0,
+                4=>if f<0.5 {1.0f32} else {-1.0f32},
+                5=>std.f32.sin(std.f32.floor(f*8.0)*3.94),
+                _=>std.f32.sin(f*6.2831853),
+            } }
+            xs.push(g.x(t))
+            ys.push(64.0-y*depth*48.0)
+            if channel==0 && ys[i]<top { top=ys[i]; peak=g.x(t) }
+        }
+        stroke(mut g.shapes,xs,ys,0.9,if channel==0 {g.ink} else {g.faint})
+    }
+    g.handle(if depth==0.0 {g.x(0.25)} else {peak},top,0,if pan {3} else {1},0.0,-1.0/48.0)
+    if pan {
+        g.handle(g.x(phase),112.0,5,0,1.0/g.width,0.0)
+        g.tag(16.0,8.0,"R")
+        g.tag(16.0,96.0,"L")
+    } else { g.tag(16.0,8.0,"L / R") }
+    if display is .Pan {phase:turn,pan:value} {
+        let x=g.x(turn)
+        g.line(x,12.0,x,116.0,ui.Color.scale_alpha(g.live,0.55),1.0)
+        push_disc(mut g.shapes,x,64.0-value*48.0,4.0,20,g.live)
+    }
+    if display is .Chorus {phase:turn} && v[3]>0.5 {
+        let x=g.x(turn)
+        g.line(x,12.0,x,116.0,g.live,1.8)
+        push_disc(mut g.shapes,x,12.0,3.0,16,g.live)
+    }
+    g.axis=["0°","90°","180°","270°","360°"]
+}
+
+fn FxSketch.transfer(mut g:FxSketch) {
+    let v=g.values
+    if g.mode==6 {
+        let split=if v[1]==2.0 {v[4]} else {0.0f32}
+        let shift=v[2]+v[3]*0.01
+        let y=std.f32.clamp(64.0-shift*52.0/24.0,12.0,116.0)
+        g.line(50.0,64.0,g.x(1.0),64.0,g.faint)
+        for i in 0..5u64 {
+            let label=["+24","+12","0","−12","−24"][i]
+            g.tag(16.0,6.0+26.0*i.to_f32(),label)
+        }
+        let offset=split*0.01*52.0/24.0
+        g.line(50.0,y-offset,g.x(1.0),y-offset,g.ink)
+        if split>0.0 {g.line(50.0,y+offset,g.x(1.0),y+offset,g.ink)}
+        g.handle(g.x(0.55),y,0,2,0.0,-1.0/104.0)
+        g.axis[2]="${number(shift)} st"
+        return
+    }
+    let xs:Vec<f32>=[]
+    let ys:Vec<f32>=[]
+    let crushed:Vec<f32>=[]
+    let step=v[2]/256.0
+    let levels=std.f32.pow(2.0,v[1])-1.0
+    for i in 0..257u64 {
+        let t=i.to_f32()/256.0
+        xs.push(g.x(t))
+        ys.push(64.0-46.0*std.f32.sin(t*6.2831853))
+        let held=std.f32.sin(std.f32.floor(t/step)*step*6.2831853)
+        crushed.push(110.0-92.0*std.f32.round((held+1.0)*0.5*levels)/levels)
+    }
+    stroke(mut g.shapes,xs,ys,0.6,g.faint)
+    stroke(mut g.shapes,xs,crushed,0.9,g.ink)
+    g.handle(g.x((v[2]-1.0)/63.0),116.0-(v[1]-1.0)*104.0/23.0,2,1,1.0/g.width,-1.0/104.0)
+    g.axis[2]=g.c(2).spec().format(v[2])
+}

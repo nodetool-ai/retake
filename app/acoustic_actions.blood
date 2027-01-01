@@ -1,0 +1,128 @@
+namespace retake.app
+
+fn acoustic_techniques(id:str) -> Vec<(str,str)> {
+    match id {
+        "rt_violin" | "rt_bs_solo_violin" | "rt_bs_pizzicato_strings" | "rt_bs_chamber_strings" | "rt_bs_section_strings" | "rt_bs_section_violins" =>
+            [("Arco","rt_bs_solo_violin"),("Chamber","rt_bs_chamber_strings"),("Section","rt_bs_section_strings"),("Pizzicato","rt_bs_pizzicato_strings"),("Violins","rt_bs_section_violins"),("Model","rt_violin")],
+        "rt_trumpet" | "rt_bs_trumpet" | "rt_bs_muted_trumpet" => [("Open","rt_bs_trumpet"),("Muted","rt_bs_muted_trumpet"),("Model","rt_trumpet")],
+        _ => [],
+    }
+}
+
+fn acoustic_position(mut d:Instrument) {
+    if d.gesture_active || d.selected >= d.voices.len() { return }
+    let a = acoustic_layout(d.voices[d.selected].id)
+    d.gesture_x = d.position(a.x_key).to_f64()
+    d.gesture_y = d.position(a.y_key).to_f64()
+    if a.x_cc < 128 && d.live_cc[a.x_cc] >= 0.0 && a.x_key.starts_with("gesture.") { d.gesture_x = d.live_cc[a.x_cc] }
+    if a.y_cc < 128 && d.live_cc[a.y_cc] >= 0.0 && a.y_key.starts_with("gesture.") { d.gesture_y = d.live_cc[a.y_cc] }
+}
+
+fn sync_performance(s:State,t:TakeView,lane:u64,mut d:Instrument) -> bool {
+    let values:[f64;128] = [-1.0;128]
+    let bend = 0.0f64
+    if s.playing && clip_local_beat(t,lane,s.pos) is .Some((pattern,beat)) {
+        for p in t.patterns {
+            if p.name != pattern { continue }
+            for c in p.controllers {
+                if retake.song.sample_controller(c,beat) is .Some(v) {
+                    if c.cc is .Some(cc) && cc < 128 { values[cc] = v }
+                    if c.name == "pitch_bend" { bend = v }
+                }
+            }
+        }
+    }
+    if s.armed == .Some(lane) && s.performance_lane == s.armed {
+        for cc in [1u64,2,11,64,66,67,74] {
+            if s.performance_cc[cc] >= 0.0 { values[cc] = s.performance_cc[cc] }
+        }
+        if s.performance_bend != 0.0 { bend = s.performance_bend }
+    }
+    if values == d.live_cc && bend == d.live_bend { return false }
+    d.live_cc = values
+    d.live_bend = bend
+    true
+}
+
+// Punch into the pattern under the playhead. Keep points outside the touched
+// span, including intervening points when recording across a loop boundary.
+fn save_gesture_axis(mut s:State,lane:u64,p:PanelVoice,key:str,points:Vec<(str,f64,f64,f64)>,vertical:bool) {
+    let .Some(t) = s.cur else { return }
+    if lane >= t.lane_ids.len() { return }
+    let name = "${p.id}.${key}"
+    let lid = t.lane_ids[lane]
+    let start = 0u64
+    while start < points.len() {
+        let pattern = points[start].0
+        let end = start+1
+        while end < points.len() && points[end].0 == pattern && points[end].1 >= points[end-1].1 { end += 1 }
+        let ctrl = effective_controller(s,t,pattern,name,.None) ?? retake.song.Controller { name:name.clone(),points:[] }
+        let curve:Vec<retake.song.ControlPoint> = []
+        let lo = points[start].1
+        let hi = points[end-1].1
+        for pt in ctrl.points { if pt.beat < lo-0.00001 { curve.push(pt.clone()) } }
+        for i in start..end {
+            let beat = points[i].1
+            let value = if vertical { points[i].3 } else { points[i].2 }
+            if i+1 < end && points[i+1].1-beat < 0.00001 { continue }
+            curve.push(retake.song.ControlPoint { beat,value })
+        }
+        for pt in ctrl.points { if pt.beat > hi+0.00001 { curve.push(pt.clone()) } }
+        ctrl.points = move curve
+        let path = auto_key(pattern,name)
+        let _ = s.auto_hidden.remove(path)
+        s.auto_live.insert(path,.Some(retake.song.controller_copy(ctrl)))
+        queue_auto_save(mut s,lid,pattern,name,.None,.Some(move ctrl))
+        let found = false
+        for al in s.auto_lanes { if al.pattern == pattern && al.ctrl_name == name { found = true; break } }
+        if !found {
+            s.auto_lanes.push(AutoLane { lane_id:lid.clone(),pattern:pattern.clone(),sound:p.id.clone(),
+                param:key.clone(),ctrl_name:name.clone(),cc:.None,title:title(key.replace("."," ").replace("_"," ")) })
+        }
+        start = end
+    }
+    let _ = s.auto_open.insert(lid.clone())
+}
+
+fn gesture_action(mut s:State,lane:u64,mut d:Instrument,x:f64,y:f64,begin:bool,finish:bool,reset:bool) {
+    let voice = d.selected
+    let a = acoustic_layout(d.voices[voice].id)
+    let ix = d.control(a.x_key)
+    let iy = d.control(a.y_key)
+    if begin {
+        d.gesture_active = true
+        d.gesture_points.clear()
+        d.writing_gesture = s.playing && !d.replaces() && s.recording.is_none() && s.viewing == 0 &&
+            !s.b_on && s.cur is .Some(t) && clip_local_beat(t,lane,s.pos).is_some() && !instrument_edit_blocked(mut s,mut d)
+        if !d.writing_gesture { d.remember(voice,d.voices[voice].draft.clone()) }
+    }
+    if !d.gesture_active { return }
+    if finish {
+        d.gesture_active = false
+        if d.writing_gesture {
+            if ix.is_some() { save_gesture_axis(mut s,lane,d.voices[voice],a.x_key,d.gesture_points,false) }
+            if iy.is_some() { save_gesture_axis(mut s,lane,d.voices[voice],a.y_key,d.gesture_points,true) }
+            d.gesture_points.clear()
+            d.writing_gesture = false
+            d.readout = "Gesture recorded"
+        } else if !s.playing { audition(mut s,mut d,default_key(d),1.0) }
+        return
+    }
+    d.gesture_x = x
+    d.gesture_y = y
+    for (index,norm) in [(ix,x),(iy,y)] {
+        if index is .Some(i) {
+            let c = d.voices[voice].controls[i].clone()
+            let v = if reset { c.factory } else { c.at(norm) }
+            if ix == index { d.gesture_x = c.position(v) } else { d.gesture_y = c.position(v) }
+            if !d.writing_gesture { d.voices[voice].set(c,v) }
+        }
+    }
+    if d.writing_gesture && s.cur is .Some(t) && clip_local_beat(t,lane,s.pos) is .Some((pattern,beat)) {
+        let n = d.gesture_points.len()
+        if n>0 && d.gesture_points[n-1].0 == pattern && (d.gesture_points[n-1].1-beat).abs() < 0.015625 {
+            d.gesture_points[n-1] = (pattern.clone(),beat,d.gesture_x,d.gesture_y)
+        } else { d.gesture_points.push((pattern.clone(),beat,d.gesture_x,d.gesture_y)) }
+        d.readout = "Recording gesture"
+    }
+}

@@ -1,0 +1,100 @@
+/// Editor keys render one dry note off the UI and audio threads. No transport,
+/// recording or prepared MIDI state is needed to hear an uncommitted patch.
+namespace retake.app
+
+fn audition_samples_with_kit(kit:LiveKit, t:retake.engine.Trigger) -> Vec<f32> {
+    let rendered:Option<retake.engine.Sound> = if t.preview_phrase {
+        .Some(performance_phrase(t))
+    } else {
+        retake.instruments.play_builtin_with_banks(
+            t,kit.grainy_bank,kit.wt_bank,kit.sampler_bank,kit.breakbeat_bank,kit.techno_bank,
+        )
+    }
+    let .Some(s) = move rendered else { return [] }
+    let frames = s.frames()
+    let peak = 0.0f32
+    for v in s.samples { if v.is_finite() { peak = std.f32.max(peak,v.abs()) } }
+    let trim = 0.72f32/std.f32.max(0.72,peak)
+    for i in 0..frames {
+        let a = trim*std.f32.min(1.0,(frames-1-i).to_f32()/240.0)
+        for j in i*2..i*2+2 {
+            let v = s.samples[j]
+            s.samples[j] = if v.is_finite() { v*a } else { 0.0 }
+        }
+    }
+    move s.samples
+}
+
+fn audition_samples(t:retake.engine.Trigger) -> Vec<f32> {
+    audition_samples_with_kit(LiveKit {}, t)
+}
+
+fn audition_worker(jobs:std.sync.Channel<Option<retake.engine.Trigger>>, ready:std.sync.Channel<PrepUpdate>) needs { std.tasks.Tasks } {
+    let kit = LiveKit {}
+    while true {
+        let .Ok(job) = (try jobs.recv()) else { return }
+        while jobs.try_recv() is .Ok(next) { job = move next }
+        let .Some(t) = move job else { return }
+        kit.ensure_sound(t.sound)
+        let samples = audition_samples_with_kit(kit, t)
+        if !samples.is_empty() { let _ = ready.try_send(.Audition { samples }) }
+    }
+}
+
+/// Keep the last five milliseconds of the previous strike to avoid a click
+/// on re-trigger. At most two buffers survive, including while transport is off.
+struct AuditionPlayer {
+    samples:Vec<f32> = []
+    tail:Vec<f32> = []
+    pos:u64 = 0
+    prev:u64 = 0
+}
+
+fn AuditionPlayer.stop(mut p:AuditionPlayer) {
+    p.pos = p.samples.len()
+    p.prev = p.tail.len()
+}
+
+fn AuditionPlayer.play(mut p:AuditionPlayer, move samples:Vec<f32>, retired:std.sync.Channel<RetiredBuf>) {
+    let previous = std.mem.replace(mut p.samples,move samples)
+    let old = std.mem.replace(mut p.tail,move previous)
+    if !old.is_empty() { let _ = retired.try_send(RetiredBuf { samples:move old }) }
+    p.prev = p.pos
+    p.pos = 0
+}
+
+fn AuditionPlayer.mix(mut p:AuditionPlayer, mut buf:[f32]) {
+    if p.pos >= p.samples.len() { return }
+    let n = std.num.min(buf.len(),p.samples.len()-p.pos)
+    for i in 0..n {
+        let v = p.samples[p.pos]
+        if p.pos < 480 && p.prev < p.tail.len() {
+            v += p.tail[p.prev]*(1.0-(p.pos/2).to_f32()/240.0)
+            p.prev += 1
+        }
+        buf[i] = std.f32.clamp(buf[i]+v,-0.98,0.98)
+        p.pos += 1
+    }
+}
+
+
+fn performance_phrase(t:retake.engine.Trigger) -> retake.engine.Sound {
+    if t.sound.starts_with("rt_bs_") { return retake.instruments.blood_sound.acoustic_phrase(t) }
+    // Local physical players have a per-note entry point. Overlap the three
+    // releases without changing the note preview or any track data.
+    let out = retake.engine.Sound.new_capped(2.0,t.max_frames)
+    let root = t.frequency(261.6256)
+    for i in 0..3u64 {
+        let start = 11040*i
+        if start >= out.frames() { break }
+        let hz = root*std.f64.exp2([0.0f64,2.0,5.0][i]/12.0)
+        let note = retake.engine.Trigger { preview_phrase:false,hz:[hz],gate:if i == 2 { 0.44 } else { 0.26 },
+            max_frames:out.frames()-start,seed:retake.instruments.mix_seed(t.seed,i+1),..t.clone() }
+        if retake.instruments.play_builtin(note) is .Some(played) {
+            for j in 0..std.num.min((out.frames()-start)*2,played.samples.len()) {
+                out.samples[start*2+j] += 0.75*played.samples[j]
+            }
+        }
+    }
+    move out
+}

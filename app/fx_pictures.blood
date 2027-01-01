@@ -1,0 +1,185 @@
+/// Coordinates are local to the 128 pt graph. One geometry pass produces
+/// both the visible marks and the drag bindings. Offsets count from power
+/// in mixer/processor_catalog. The editor resolves lane vs master.
+namespace retake.app
+
+@derive(Copy,Eq)
+struct FxHandle {
+    x:f32, y:f32
+    horizontal:Option<retake.mixer.Control> = .None
+    vertical:Option<retake.mixer.Control> = .None
+    dx:f32 = 0.0, dy:f32 = 0.0
+    polar:bool = false
+    linear:bool = false
+}
+
+struct FxSketch {
+    mode:u64, base:u64, width:f32, span:f32
+    values:[f32;18] = [0.0;18]
+    ink:ui.Color, faint:ui.Color, live:ui.Color
+    shapes:Vec<ui.engine.TriInst> = []
+    handles:Vec<FxHandle> = []
+    labels:Vec<(f32,f32,str)> = []
+    axis:[str;5] = ["","","","",""]
+    status:str = "Model"
+}
+
+fn FxSketch.c(g:FxSketch, i:u64) -> retake.mixer.Control { retake.mixer.control_at(g.base+i) }
+fn FxSketch.x(g:FxSketch, f:f32) -> f32 { 12.0+g.width*std.f32.clamp(f,0.0,1.0) }
+fn FxSketch.line(mut g:FxSketch, x:f32,y:f32,ex:f32,ey:f32, ink:ui.Color, weight:f32 = 1.4) {
+    stroke(mut g.shapes,[x,ex],[y,ey],0.5*weight,ink)
+}
+fn FxSketch.bar(mut g:FxSketch,x:f32,y:f32,ex:f32,ey:f32, ink:ui.Color) {
+    quad(mut g.shapes,x,y,ey,ex,y,ey,ink)
+}
+fn FxSketch.tag(mut g:FxSketch,x:f32,y:f32,word:str) {
+    g.labels.push((std.f32.clamp(x,4.0,g.width+18.0-word.len().to_f32()*6.0),std.f32.clamp(y,2.0,112.0),word.clone()))
+}
+fn FxSketch.handle(mut g:FxSketch,x:f32,y:f32,h:u64,v:u64,dx:f32,dy:f32,linear:bool=false,polar:bool=false) {
+    g.handles.push(FxHandle {x:std.f32.clamp(x,12.0,g.width+12.0),y:std.f32.clamp(y,12.0,116.0),
+        horizontal:if h==0 { .None } else { .Some(g.c(h)) },vertical:if v==0 { .None } else { .Some(g.c(v)) },
+        dx,dy,linear,polar })
+}
+fn FxSketch.level(mut g:FxSketch,db:f32) {
+    if db > -84.0 { g.bar(6.0,116.0-104.0*std.f32.clamp(1.0+db/84.0,0.0,1.0),9.0,116.0,g.live) }
+}
+
+priv fn fx_val(s:State,i:u64) -> f32 {
+    panel_value(s,retake.mixer.control_at(s.panel.slot.kind.power(false).index()+i))
+}
+
+fn fx_span(s:State) -> f32 {
+    if s.panel.fx_drag is .Some(d) { return d.span }
+    let .Processor { mode } = s.panel.slot.kind else { return 1.0 }
+    let length = match mode {
+        2 => std.f32.max(fx_val(s,1),fx_val(s,2))+0.001*fx_val(s,4),
+        3 => fx_val(s,1)+0.001*fx_val(s,7),
+        19 | 20 => fx_val(s,1)+0.001*fx_val(s,2),
+        21 => std.f32.max(fx_val(s,2),std.f32.max(fx_val(s,3),fx_val(s,4)))+0.001*fx_val(s,1),
+        22 => fx_val(s,7)+0.001*fx_val(s,6),
+        28 | 29 | 30 | 31 => fx_ir_duration(mode)+0.001*fx_val(s,1),
+        _ => 1.0,
+    }
+    let n=1.0f32
+    while n<length && n<32.0 { n*=2.0 }
+    n
+}
+
+priv fn fx_beat(s:State) -> f32 {
+    60000.0 / (if s.cur is .Some(t) { std.f32.max(1.0,t.tempo) } else { 120.0 })
+}
+
+priv fn fx_note_time(ms:f32,beat:f32) -> (f32,str) {
+    let beats:[f32;12]=[0.125,0.16666667,0.25,0.33333334,0.375,0.5,0.6666667,0.75,1.0,1.5,2.0,3.0]
+    let names:[str;12]=["1/32","1/16 triplet","1/16","1/8 triplet","dotted 1/16","1/8","1/4 triplet","dotted 1/8","1/4","dotted 1/4","1/2","dotted 1/2"]
+    let best=ms+10000.0
+    let name=""
+    for i in 0..12u64 {
+        let t=beat*beats[i]
+        if t>=40.0 && t<=900.0 && std.f32.abs(t-ms)<std.f32.abs(best-ms) { best=t; name=names[i].clone() }
+    }
+    (best,name)
+}
+
+fn fx_drag_value(s:State,c:retake.mixer.Control,pos:f32,fine:bool,w:f32) -> f32 {
+    let spec=c.spec()
+    let value=spec.from_position(pos)
+    let .Processor { mode } = s.panel.slot.kind else { return value }
+    let i=c.index()-s.panel.slot.kind.power(false).index()
+    if ((mode==0 || mode==4) && i==1) || ((mode==23 || mode==24) && (i==5 || i==6)) {
+        value=spec.clamp(spec.min+pos*(spec.max-spec.min))
+    }
+    if mode==0 && i==1 && !fine {
+        let (ms,_)=fx_note_time(value,fx_beat(s))
+        if std.f32.abs(ms-value)*(w-24.0)*fx_first_head(fx_val(s,9),fx_val(s,10))<=18000.0 { return ms }
+    }
+    if mode==15 && i==4 { return std.f32.min(value,fx_val(s,5)) }
+    if mode==15 && i==5 { return std.f32.max(value,fx_val(s,4)) }
+    value
+}
+
+priv fn fx_sketch(s:State,w:f32,p:Palette,on:bool) -> FxSketch {
+    let kind=s.panel.slot.kind
+    let g=FxSketch { mode:kind.index()-10,base:kind.power(false).index(),width:w-24.0,span:fx_span(s),
+        ink:if on { p.text } else { p.muted }, faint:p.muted, live:if on { signal_ink(p) } else { p.muted } }
+    for i in 1..kind.size() { g.values[i]=panel_value(s,g.c(i)) }
+    if g.mode<25 || g.mode>27 {
+        for i in 0..5u64 {
+            let y=12.0+i.to_f32()*26.0
+            g.line(12.0,y,w-12.0,y,ui.Color.scale_alpha(p.muted,0.16),0.8)
+        }
+    }
+    let meters=if s.playing { s.panel.meters } else { retake.mixer.RackMeters {} }
+    let display=if on { meters.processor } else { retake.mixer.ProcessorDisplay.Idle }
+    match fx_picture_kind(g.mode) {
+        .Taps => g.taps(fx_beat(s),meters),
+        .Cycle => g.cycle(display),
+        .Curve | .Pitch => g.transfer(),
+        .History => g.history(meters,display,s.still),
+        .Gate => g.gate(meters),
+        .Field => g.field(display),
+        .Tail => g.tail(meters),
+        .Spectrum => g.spectrum(meters,display),
+    }
+    g
+}
+
+fn fx_handles(s:State,w:f32) -> Vec<FxHandle> {
+    let g=fx_sketch(s,w,palette(true),true)
+    move g.handles
+}
+
+fn fx_picture(mut v:ui.View<Msg>,s:State,p:Palette,w:f32,on:bool) {
+    let g=fx_sketch(s,w,p,on)
+    draw_sketch(mut v,s,p,w,mut g)
+}
+
+fn draw_sketch(mut v:ui.View<Msg>,s:State,p:Palette,w:f32,mut g:FxSketch) {
+    if !g.status.is_empty() { g.tag(w-14.0-6.0*g.status.len().to_f32(),6.0,g.status) }
+    for h in g.handles {
+        let held=false
+        let suggested=false
+        for binding in [h.horizontal,h.vertical] {
+            if binding is .Some(c) {
+                let e=s.mix.entry(lane_id(s,s.panel.lane),s.panel.control(c),s.panel.slot.inst)
+                held=held || e.held
+                suggested=suggested || e.suggested.is_some()
+            }
+        }
+        let color=if held || suggested { p.accent } else { g.ink }
+        push_disc(mut g.shapes,h.x,h.y,7.0,24,p.bg)
+        push_disc(mut g.shapes,h.x,h.y,6.0,24,color)
+        if !held { push_disc(mut g.shapes,h.x,h.y,4.0,24,p.bg) }
+        if !held && !suggested { push_disc(mut g.shapes,h.x,h.y,1.8,12,color) }
+    }
+    let bg=v.style(ui.Style {bg:.Some(p.bg),radius:8.0,border:.Some(p.line),border_w:1.0})
+    v.col("picture",ui.Box {w:.Fixed {pt:w},h:.Fixed {pt:142.0}}) { mut v =>
+        v.stack("graph",ui.Box {w:.Fill,h:.Fixed {pt:128.0},style:bg}) { mut v =>
+            v.rect("plot",ui.Box.fill())
+            v.tris(g.shapes.view_of())
+            for i in 0..g.labels.len() {
+                let label=g.labels[i]
+                let pos=v.style(ui.Style {pad:ui.Insets {left:label.0,top:label.1,right:0.0,bottom:0.0}})
+                v.row_ix(i,ui.Box {w:.Hug,h:.Hug,style:pos}) { mut v =>
+                    v.decorative()
+                    let back=v.style(ui.Style {bg:.Some(ui.Color.scale_alpha(p.bg,0.92)),radius:2.0})
+                    v.row("back",ui.Box {w:.Hug,h:.Hug,style:back}) { mut v =>
+                        v.text("tag",label.2,text_st(mut v,10.0,g.ink))
+                    }
+                }
+            }
+            rack_targets(mut v,s,w,g.handles)
+        }
+        v.row("axis",ui.Box {w:.Fill,h:.Fixed {pt:14.0},align:.Center}) { mut v =>
+            let wide=g.axis[2].len()>15
+            for i in 0..5u64 {
+                if wide && (i==1 || i==3) { continue }
+                let span=if i==0 || i==4 { (w+24.0)/8.0 } else if wide { g.width*0.75 } else { g.width/4.0 }
+                v.row_ix(i,ui.Box {w:.Fixed {pt:span},h:.Fill,
+                    justify:if i==0 { .Start } else if i==4 { .End } else { .Center },align:.Center}) { mut v =>
+                    v.text("unit",g.axis[i],text_st(mut v,10.0,p.muted))
+                }
+            }
+        }
+    }
+}

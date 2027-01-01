@@ -1,0 +1,12 @@
+Package {
+    name: "retake.audition"
+    version: "0.1.0"
+    entry: "retake.audition.main"
+    deps: [
+        Dep { name: "retake.song" },
+        Dep { name: "retake.engine" },
+        Dep { name: "retake.instruments" },
+        Dep { name: "sounds", source: .Git { url: "https://github.com/anomalyco/blood-sound.git", branch: "main", path: "pkg/sounds" } },
+        Dep { name: "sounds.verify", source: .Git { url: "https://github.com/anomalyco/blood-sound.git", rev: "315f9acf23c5e8ce12971f5ca938ead7b6efa67b", path: "pkg/sounds/verify" } },
+    ]
+}

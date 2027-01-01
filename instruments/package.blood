@@ -1,5 +1,9 @@
 Package {
     name: "retake.instruments"
     version: "0.1.0"
-    deps: [Dep { name: "retake.engine" }]
+    deps: [
+        Dep { name: "retake.song" },
+        Dep { name: "retake.engine" },
+        Dep { name: "sounds", source: .Git { url: "https://github.com/anomalyco/blood-sound.git", branch: "main", path: "pkg/sounds" } },
+    ]
 }

@@ -16,27 +16,381 @@ pub struct TrackTemplate {
     pub id: str
     pub name: str
     pub sounds: Vec<str>
+    preview: Vec<ui.PaintRect> = []
+}
+
+@derive(Copy, Eq)
+pub enum TrackGroup { All, Synths, Acoustic, Machines }
+
+@derive(Copy, Eq)
+pub enum SubFilter { All, Panels, Studio }
+
+@derive(Copy, Eq)
+pub enum AcousticFamily {
+    All, Pianos, Keys, Guitars, Bass, Strings, Plucked, Brass, Winds, Mallets, Voices, Perc, Textures
+}
+
+@derive(Copy, Eq)
+pub enum VoiceCategory { All, Synths, Acoustic, Drums, Other }
+
+/// Precomputed catalog metadata for an acoustic/studio instrument row in Add Track.
+pub struct AcousticEntry {
+    pub id: str
+    pub label: str
+    pub subtitle: str
+    pub badge: str
+    pub sound: str
+    pub family: AcousticFamily
+    pub search: str
+}
+
+/// Precomputed unique voice entry for Change Sound.
+pub struct VoiceChoice {
+    pub id: str
+    pub name: str
+    pub family: str
+    pub subtitle: str
+    pub badge: str
+    pub category: VoiceCategory
+    pub search: str
+}
+
+/// Cached once on open so typing in either picker filters in O(N) with zero nested scans.
+pub struct PickerCatalog {
+    pub templates: Vec<TrackTemplate>
+    pub starters: Vec<TrackTemplate>
+    pub acoustic: Vec<AcousticEntry>
+    pub studio_synths: Vec<TrackTemplate>
+    pub drum_kits: Vec<TrackTemplate>
+    pub voices: Vec<VoiceChoice>
+}
+
+pub fn sound_display(sound: str) -> str {
+    if sound.starts_with("rt_") { factory_title(sound) } else { sound.clone() }
+}
+
+pub fn can_audition_sound(sound: str) -> bool {
+    sound.starts_with("rt_") && sound != "rt_audio"
+}
+
+priv fn truncate_text(text: str, w: f32, char_pt: f32) -> str {
+    let most = std.f32.floor(std.num.max(w, 0.0) / char_pt).to_u64()
+    if text.len() <= most { return text.clone() }
+    if most <= 3 { return "" }
+    let cut = utf8_floor(text, most - 1)
+    if cut == 0 { return "" }
+    let trimmed = text[0..cut].clone()
+    let end = cut
+    // Prefer trimming at a word boundary when close to the limit.
+    let back: u64 = 0
+    while end > 0 && back < 14 {
+        if trimmed.byte(end - 1) == 32u8 {
+            return "${trimmed[0..end - 1].trim()}…"
+        }
+        end -= 1
+        back += 1
+    }
+    "${trimmed.trim()}…"
+}
+
+/// Plays one dry preview note through Retake's background audition worker without touching the song.
+pub fn audition_picker_sound(mut s: State, sound: str) {
+    if !can_audition_sound(sound) { return }
+    let hit = retake.engine.factory_hit(sound)
+        || retake.instruments.blood_sound.is_drum_sound(sound)
+        || retake.instruments.blood_sound.is_sfx_sound(sound)
+    let midi: u64 = if hit {
+        36
+    } else if retake.instruments.blood_sound.is_catalog_sound(sound) {
+        retake.instruments.blood_sound.probe_midi_of(sound)
+    } else {
+        let fam = voice_family(sound)
+        let low_id = std.text.ascii_lower_str(sound.clone())
+        match fam {
+            "TB-303" | "BL-303" | "808 Bass" | "MOOGX" | "SH-101" => 40,
+            _ => if low_id.contains("bass") || low_id.contains("tuba") || low_id.contains("reese") || low_id.contains("sub") {
+                40
+            } else if low_id.contains("cello") || low_id.contains("trombone") || low_id.contains("french_horn") {
+                48
+            } else {
+                60
+            },
+        }
+    }
+    let hz: Vec<f64> = if hit { [] } else { [retake.song.pitch_hz(midi.to_f64())] }
+    let tempo = if s.cur is .Some(t) { t.tempo } else { 120.0 }
+    s.audition_sound = sound.clone()
+    s.audition = .Some(retake.engine.Trigger {
+        sound: sound.clone(),
+        settings: [],
+        gate: if hit { 0.28 } else { 0.45 },
+        hz,
+        from_hz: 0.0,
+        gain: 0.78,
+        vowel: "",
+        seed: retake.engine.seed_of(sound),
+        beat: 60.0 / std.f64.max(1.0, tempo.to_f64()),
+        max_frames: if retake.instruments.blood_sound.has_panel(sound) { 0 } else { 96000 },
+    })
+}
+
+/// Compact 28x26 audition icon button shared by Add Track, Change Sound, and SoundMenu.
+pub fn audition_icon_button(mut v: ui.View<Msg>, key: str, label: str, sound: str, active: bool, p: Palette) {
+    let fg = if active { p.text } else { p.muted }
+    let bg = if active { p.track } else { ui.Color.clear() }
+    let hover = if active { p.track } else { p.fill }
+    let bd = if active { p.track } else { p.line }
+    v.stack(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 26.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            color: .Some(ui.Color.clear())
+            bg: .Some(bg)
+            hover_bg: .Some(hover)
+            border: .Some(bd)
+            border_w: 1.0
+            radius: 6.0
+            pad: ui.Insets.zero()
+            focus_for: v.scope_id().child("btn")
+        })
+        v.button_box("btn", "Preview ${label}", .Fill, .Fill, st, Msg.AuditionSound { sound: sound.clone() })
+        v.row("glyph", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+            v.decorative()
+            v.text("ico", "▶", v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MEDIUM), color: .Some(fg) }))
+        }
+    }
+}
+
+priv fn picker_chip(mut v: ui.View<Msg>, key: str, label: str, w: f32, on: bool, p: Palette, move m: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        color: .Some(if on { p.text } else { p.muted })
+        bg: .Some(if on { p.track } else { p.fill })
+        hover_bg: .Some(if on { p.track } else { p.line })
+        border: .Some(if on { p.track } else { p.line })
+        border_w: 1.0
+        text_align: .Some(ui.TextAlign.Center)
+        radius: 6.0
+        pad: ui.Insets.zero()
+        focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 24.0 }, st, m)
+}
+
+priv fn search_bar(mut v: ui.View<Msg>, placeholder: str, query: str, p: Palette, voice_mode: bool) {
+    let fst = v.style(ui.Style {
+        font: ui.Font.sized(13.0, 0u8)
+        color: .Some(p.text)
+        bg: .Some(p.bg)
+        border: .Some(p.line)
+        border_w: 1.0
+        radius: 7.0
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 }
+    })
+    v.row("search", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        if voice_mode {
+            v.field("find", placeholder, query.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: fst }, { move text => Msg.VoiceFilter { query: text } })
+        } else {
+            v.field("find", placeholder, query.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: fst }, { move text => Msg.TrackFilter { query: text } })
+        }
+        if !query.is_empty() {
+            v.stack("clear", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
+                let st = v.style(ui.Style {
+                    font: ui.Font.sized(0.0, 0u8)
+                    color: .Some(ui.Color.clear())
+                    bg: .Some(p.fill)
+                    hover_bg: .Some(p.track)
+                    border: .Some(p.line)
+                    border_w: 1.0
+                    radius: 6.0
+                    pad: ui.Insets.zero()
+                    focus_for: v.scope_id().child("x")
+                })
+                let clear_msg = if voice_mode { Msg.VoiceFilter { query: "" } } else { Msg.TrackFilter { query: "" } }
+                v.button_box("x", "Clear search", .Fill, .Fill, st, move clear_msg)
+                v.row("ico", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                    v.decorative()
+                    v.text("t", "×", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.muted) }))
+                }
+            }
+        }
+    }
+}
+
+priv fn section_head(mut v: ui.View<Msg>, key: str, heading: str, meta: str, p: Palette) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 0.0 } })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center, style: pad }) { mut v =>
+        v.text("h", heading, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.muted) }))
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        if !meta.is_empty() {
+            v.text("m", meta, text_st(mut v, 11.0, p.muted))
+        }
+    }
+}
+
+priv fn acoustic_family_of(family: str) -> AcousticFamily {
+    match family {
+        "Studio Pianos" => .Pianos,
+        "Studio Keys" => .Keys,
+        "Studio Guitars" => .Guitars,
+        "Studio Bass" => .Bass,
+        "Studio Strings" => .Strings,
+        "Plucked & Harp" => .Plucked,
+        "Studio Brass & Sax" => .Brass,
+        "Studio Winds" => .Winds,
+        "Studio Mallets" => .Mallets,
+        "Studio Voices" => .Voices,
+        "Studio Percussion" => .Perc,
+        _ => .Textures,
+    }
+}
+
+priv fn physical_acoustic_family(id: str) -> AcousticFamily {
+    match id {
+        "grand_piano" => .Pianos,
+        "double_bass" => .Bass,
+        "violin" | "cello" => .Strings,
+        "trumpet" | "french_horn" | "trombone" | "tuba" | "tenor_sax" => .Brass,
+        "clarinet" | "wood_flute" | "shakuhachi" | "ocarina" => .Winds,
+        "marimba" | "glockenspiel" | "singing_bowl" | "handpan" => .Mallets,
+        "vocal_tract" => .Voices,
+        _ => .Perc,
+    }
+}
+
+priv fn acoustic_family_order(f: AcousticFamily) -> u64 {
+    match f {
+        .Pianos => 0, .Keys => 1, .Guitars => 2, .Bass => 3, .Strings => 4,
+        .Plucked => 5, .Brass => 6, .Winds => 7, .Mallets => 8, .Voices => 9,
+        .Perc => 10, .Textures => 11, .All => 12,
+    }
+}
+
+priv fn acoustic_family_key(f: AcousticFamily) -> str {
+    match f {
+        .All => "all", .Pianos => "pianos", .Keys => "keys", .Guitars => "guitars",
+        .Bass => "bass", .Strings => "strings", .Plucked => "plucked", .Brass => "brass",
+        .Winds => "winds", .Mallets => "mallets", .Voices => "voices", .Perc => "perc",
+        .Textures => "textures",
+    }
+}
+
+priv fn acoustic_family_label(f: AcousticFamily) -> str {
+    match f {
+        .All => "All", .Pianos => "Pianos", .Keys => "Keys", .Guitars => "Guitars",
+        .Bass => "Bass", .Strings => "Strings", .Plucked => "Plucked", .Brass => "Brass & Sax",
+        .Winds => "Winds", .Mallets => "Mallets", .Voices => "Voices", .Perc => "Percussion",
+        .Textures => "Textures",
+    }
+}
+
+priv fn voice_category_of(family: str) -> VoiceCategory {
+    match family {
+        "MOOGX" | "JUNO-X" | "PROPHET-X" | "SH-101" | "TB-303" | "BL-303" |
+        "MS-20" | "Jupiter-8" | "OB-Xa" | "Odyssey" | "Solina" | "WT-1" |
+        "DXXX" | "HammondX" | "CHOIRX" | "STRATA" | "808 Bass" | "Studio Synths" => .Synths,
+        "Studio Pianos" | "Studio Keys" | "Studio Guitars" | "Studio Bass" |
+        "Studio Strings" | "Plucked & Harp" | "Studio Brass & Sax" | "Studio Winds" |
+        "Studio Mallets" | "Studio Voices" | "Studio Percussion" | "Textures & Objects" |
+        "CHIMERAX" | "Cremona" => .Acoustic,
+        "TR-808" | "TR-909" | "TR-606" | "CR-78" | "DR-110" | "KR-55" |
+        "SDS-V" | "LinnDrum" | "DMX" | "Drumtraks" | "DRUMX" |
+        "Modern drums" | "Acoustic Drums" => .Drums,
+        _ => .Other,
+    }
+}
+
+priv fn voice_category_key(c: VoiceCategory) -> str {
+    match c { .All => "all", .Synths => "synths", .Acoustic => "acoustic", .Drums => "drums", .Other => "other" }
+}
+
+priv fn family_badge(family: str, sample_sound: str) -> str {
+    if !sample_sound.is_empty() && retake.instruments.has_panel(sample_sound) { return "Panel ↗" }
+    if sample_sound.starts_with("rt_bs_") { return "Studio" }
+    if family == "Cremona" || family == "CHIMERAX" { return "Physical" }
+    if family == "Song instruments" { return "Song" }
+    ""
+}
+
+priv fn short_studio_tag(family: str) -> str {
+    if family.starts_with("Studio ") { family[7..family.len()].clone() } else { family.clone() }
+}
+
+/// Synths start with one preset. Machine tracks include their entire pad
+/// layout, so tapping a different pad doesn't replace the previous hit.
+fn panel_templates(group: TrackGroup) -> Vec<TrackTemplate> {
+    let templates: Vec<TrackTemplate> = []
+    let bank = retake.instruments.builtin_sounds()
+    for starter in panel_starters() {
+        let drums = retake.engine.factory_hit(starter)
+        if drums != (group == .Machines) { continue }
+        let family = voice_family(starter)
+        let panel = Instrument.from_bank(starter,0,120.0,[],bank.view_of())
+        let sounds: Vec<str> = [starter.clone()]
+        if drums {
+            for entry in panel.voices {
+                let id = entry.id
+                if id != starter && id != "rt_808_bd_sub" && id != "rt_909_bd_punchy" { sounds.push(id.clone()) }
+            }
+        }
+        let model = match family {
+            "JUNO-X" => "JUNO-60", "MOOGX" => "Model D", "PROPHET-X" => "Prophet-5",
+            "DXXX" => "DX7", "HammondX" => "B-3", "Sampler" => "S950", _ => "",
+        }
+        let subtitle = if drums { "Kit · ${sounds.len()} sounds" }
+            else if model.is_empty() { panel_name(starter) }
+            else { "${model} · ${panel_name(starter)}" }
+        let slug = std.text.ascii_lower_str(family.replace(" ","_"))
+        let preview = panel.thumbnail()
+        templates.push(TrackTemplate { label:family.clone(),subtitle,id:slug,name:family,sounds,preview })
+    }
+    templates
+}
+
+priv fn physical_blurb(id: str) -> str {
+    match id {
+        "grand_piano" => "Waveguide concert grand with hammer felt and pedal resonance",
+        "violin" => "Bowed solo violin with Cremona spruce body resonance",
+        "cello" => "Warm bowed solo cello with resonant wooden body",
+        "double_bass" => "Deep bowed and plucked acoustic contrabass",
+        "trumpet" => "Physical lip-valve solo trumpet with expressive brightness",
+        "french_horn" => "Conical-bore horn with smooth bloom and warm midrange",
+        "trombone" => "Slide brass voice with rich low-mid projection",
+        "tuba" => "Deep orchestral brass foundation",
+        "clarinet" => "Single-reed cylindrical woodwind with hollow woody lows",
+        "tenor_sax" => "Physical reed saxophone with expressive breath dynamics",
+        "wood_flute" => "Breath-driven wooden flute with soft onset chiff",
+        "shakuhachi" => "End-blown Japanese bamboo flute with airy overblowing",
+        "ocarina" => "Pure Helmholtz-resonator clay vessel flute",
+        "vocal_tract" => "Formant waveguide vocal tract for sustained vowel lines",
+        "marimba" => "Warm rosewood concert marimba bars",
+        "glockenspiel" => "Bright metallic orchestral bells and bars",
+        "taiko" => "Resonant ceremonial taiko and orchestral timpani strikes",
+        "gong" => "Shimmering nonlinear bronze gong swell",
+        "singing_bowl" => "Slow-blooming bowed bronze overtones",
+        "handpan" => "Resonant tuned steel handpan overtones",
+        _ => "Physical model",
+    }
 }
 
 priv fn physical_track(id: str, label: str) -> TrackTemplate {
-    let family = if id == "violin" || id == "cello" || id == "double_bass" { "Cremona" } else { "CHIMERAX" }
     TrackTemplate {
-        label: label.clone(), subtitle: "${family} · physical model",
+        label: label.clone(), subtitle: physical_blurb(id),
         id: id.clone(), name: label.clone(), sounds: ["rt_${id}"],
     }
 }
 
 pub fn builtin_templates() -> Vec<TrackTemplate> {
-    [
+    let factory = retake.instruments.builtin_sounds()
+    let out: Vec<TrackTemplate> = [
         TrackTemplate {
             label: "Synth Bass", subtitle: "MOOGX · bass, growl, sub, reese",
             id: "synth_bass", name: "Synth Bass",
             sounds: ["rt_moog_bass", "rt_moog_growl", "rt_juno_sub", "rt_wt_reese"],
         },
         TrackTemplate {
-            label: "BL-1 Bass", subtitle: "FableSynth · acid, rubber, squelch, glide",
-            id: "bl1_bass", name: "BL-1 Bass",
-            sounds: ["rt_bl1_acid_line", "rt_bl1_rubber_sub", "rt_bl1_neon_squelch", "rt_bl1_808_glide"],
+            label: "BL-303 Bass", subtitle: "FableSynth · monophonic bass and acid",
+            id: "bl1_bass", name: "BL-303 Bass",
+            sounds: [item.sound.clone() for item in factory if item.sound.starts_with("rt_bl1_")],
         },
         TrackTemplate {
             label: "Analog Lead", subtitle: "MOOGX / PROPHET-X · lead, sync",
@@ -77,6 +431,118 @@ pub fn builtin_templates() -> Vec<TrackTemplate> {
                 "rt_sampler_wl_vocal", "rt_sampler_wl_drill", "rt_sampler_wl_brake",
                 "rt_sampler_wl_bubble", "rt_sampler_wl_outro",
             ],
+        },
+        TrackTemplate {
+            label: "Piston Kick", subtitle: "Neurofunk · Hard downbeat with a short sub tail",
+            id: "nf_piston_kick", name: "Piston Kick", sounds: ["rt_nf_piston_kick"],
+        },
+        TrackTemplate {
+            label: "Rivet Snare", subtitle: "Neurofunk · Dense drop backbeat",
+            id: "nf_rivet_snare", name: "Rivet Snare", sounds: ["rt_nf_rivet_snare"],
+        },
+        TrackTemplate {
+            label: "Alloy Snap", subtitle: "Neurofunk · Lighter intro backbeat",
+            id: "nf_alloy_snap", name: "Alloy Snap", sounds: ["rt_nf_alloy_snap"],
+        },
+        TrackTemplate {
+            label: "Arc Hat", subtitle: "Neurofunk · Bright open accent",
+            id: "nf_arc_hat", name: "Arc Hat", sounds: ["rt_nf_arc_hat"],
+        },
+        TrackTemplate {
+            label: "Relay Tick", subtitle: "Neurofunk · Short offbeat and ghost hits",
+            id: "nf_relay_tick", name: "Relay Tick", sounds: ["rt_nf_relay_tick"],
+        },
+        TrackTemplate {
+            label: "Coil Bass", subtitle: "Neurofunk · Smooth octave jumps",
+            id: "nf_coil_bass", name: "Coil Bass", sounds: ["rt_nf_coil_bass"],
+        },
+        TrackTemplate {
+            label: "Vacuum Bass", subtitle: "Neurofunk · Delayed swell under the kick",
+            id: "nf_vacuum_bass", name: "Vacuum Bass", sounds: ["rt_nf_vacuum_bass"],
+        },
+        TrackTemplate {
+            label: "Rotor Reese", subtitle: "Neurofunk · Sustained rolling low end",
+            id: "nf_rotor_reese", name: "Rotor Reese", sounds: ["rt_nf_rotor_reese"],
+        },
+        TrackTemplate {
+            label: "Clutch Growl", subtitle: "Neurofunk · Rasping midrange attack",
+            id: "nf_clutch_growl", name: "Clutch Growl", sounds: ["rt_nf_clutch_growl"],
+        },
+        TrackTemplate {
+            label: "Notch Bass", subtitle: "Neurofunk · Filtered bass dip",
+            id: "nf_notch_bass", name: "Notch Bass", sounds: ["rt_nf_notch_bass"],
+        },
+        TrackTemplate {
+            label: "Prism Stab", subtitle: "Neurofunk · Short pitched metal stab",
+            id: "nf_prism_stab", name: "Prism Stab", sounds: ["rt_nf_prism_stab"],
+        },
+        TrackTemplate {
+            label: "Laser Reply", subtitle: "Neurofunk · High syncopated response",
+            id: "nf_laser_reply", name: "Laser Reply", sounds: ["rt_nf_laser_reply"],
+        },
+        TrackTemplate {
+            label: "Tide Kick", subtitle: "Tropical House · Short round house kick",
+            id: "th_tide_kick", name: "Tide Kick", sounds: ["rt_th_tide_kick"],
+        },
+        TrackTemplate {
+            label: "Cay Snap", subtitle: "Tropical House · Dry backbeat snap",
+            id: "th_cay_snap", name: "Cay Snap", sounds: ["rt_th_cay_snap"],
+        },
+        TrackTemplate {
+            label: "Shell Hat", subtitle: "Tropical House · Bright offbeat hat",
+            id: "th_shell_hat", name: "Shell Hat", sounds: ["rt_th_shell_hat"],
+        },
+        TrackTemplate {
+            label: "Palm Shaker", subtitle: "Tropical House · Soft sixteenth shaker",
+            id: "th_palm_shaker", name: "Palm Shaker", sounds: ["rt_th_palm_shaker"],
+        },
+        TrackTemplate {
+            label: "Lagoon Bass", subtitle: "Tropical House · C2 to E2 with ducked attacks",
+            id: "th_lagoon_bass", name: "Lagoon Bass", sounds: ["rt_th_lagoon_bass"],
+        },
+        TrackTemplate {
+            label: "Coral Pluck", subtitle: "Tropical House · FM mallet from A4 to A5",
+            id: "th_coral_pluck", name: "Coral Pluck", sounds: ["rt_th_coral_pluck"],
+        },
+        TrackTemplate {
+            label: "Atoll Chords", subtitle: "Tropical House · C, D and Em chord stabs",
+            id: "th_atoll_chords", name: "Atoll Chords", sounds: ["rt_th_atoll_chords"],
+        },
+        TrackTemplate {
+            label: "Caldera Kick", subtitle: "Melodic Techno · Deep swept kick",
+            id: "mt_kick", name: "Caldera Kick", sounds: ["rt_mt_kick"],
+        },
+        TrackTemplate {
+            label: "Flare Clap", subtitle: "Melodic Techno · Wide short clap",
+            id: "mt_clap", name: "Flare Clap", sounds: ["rt_mt_clap"],
+        },
+        TrackTemplate {
+            label: "Alloy Closed Hat", subtitle: "Melodic Techno · Tight metallic ticks",
+            id: "mt_hat", name: "Alloy Closed Hat", sounds: ["rt_mt_hat"],
+        },
+        TrackTemplate {
+            label: "Alloy Open Hat", subtitle: "Melodic Techno · Long offbeat shimmer",
+            id: "mt_hat_open", name: "Alloy Open Hat", sounds: ["rt_mt_hat_open"],
+        },
+        TrackTemplate {
+            label: "Quartz Perc", subtitle: "Melodic Techno · Short fill clicks",
+            id: "mt_perc", name: "Quartz Perc", sounds: ["rt_mt_perc"],
+        },
+        TrackTemplate {
+            label: "Undertow Bass", subtitle: "Melodic Techno · Mono rolling sixteenths with bright accents",
+            id: "mt_bass", name: "Undertow Bass", sounds: ["rt_mt_bass"],
+        },
+        TrackTemplate {
+            label: "Prism Arp", subtitle: "Melodic Techno · Stereo synth plucks",
+            id: "mt_arp", name: "Prism Arp", sounds: ["rt_mt_arp"],
+        },
+        TrackTemplate {
+            label: "Ember Pulse", subtitle: "Melodic Techno · Short filtered downbeat",
+            id: "mt_pulse", name: "Ember Pulse", sounds: ["rt_mt_pulse"],
+        },
+        TrackTemplate {
+            label: "Mist Shaker", subtitle: "Melodic Techno · Fine stereo percussion",
+            id: "mt_shaker", name: "Mist Shaker", sounds: ["rt_mt_shaker"],
         },
         TrackTemplate {
             label: "Breakbeat Kit", subtitle: "Kick, clap, ghost snare, closed and open hats",
@@ -197,7 +663,200 @@ pub fn builtin_templates() -> Vec<TrackTemplate> {
         physical_track("gong", "Tibetan Gong"),
         physical_track("singing_bowl", "Bowed Tibetan Bowl"),
         physical_track("handpan", "Handpan"),
+        TrackTemplate { label: "Breakbeat Kick", subtitle: "Breakbeat 134", id: "brk_kick", name: "Breakbeat Kick", sounds: ["rt_brk_kick"] },
+        TrackTemplate { label: "Breakbeat Clap", subtitle: "Breakbeat 134", id: "brk_clap", name: "Breakbeat Clap", sounds: ["rt_brk_clap"] },
+        TrackTemplate { label: "Breakbeat Ghost Snare", subtitle: "Breakbeat 134", id: "brk_ghost", name: "Breakbeat Ghost Snare", sounds: ["rt_brk_ghost"] },
+        TrackTemplate { label: "Breakbeat Closed Hat", subtitle: "Breakbeat 134", id: "brk_hat", name: "Breakbeat Closed Hat", sounds: ["rt_brk_hat"] },
+        TrackTemplate { label: "Breakbeat Open Hat", subtitle: "Breakbeat 134", id: "brk_hat_open", name: "Breakbeat Open Hat", sounds: ["rt_brk_hat_open"] },
     ]
+    for kit in retake.instruments.blood_sound.drum_kit_presets() {
+        out.push(TrackTemplate {
+            label: kit.label.clone(), subtitle: kit.subtitle.clone(),
+            id: kit.id.clone(), name: kit.label.clone(), sounds: kit.sounds.clone(),
+        })
+    }
+    let bs_map: Map<str, retake.instruments.blood_sound.CatalogItem> = Map.new()
+    for item in retake.instruments.blood_sound.catalog_items() {
+        let _ = bs_map.insert(item.sound.clone(), item.clone())
+    }
+    // Keep multi-sound starters, but also offer every playable factory patch individually.
+    let singles: Set<str> = Set.new()
+    for tpl in out { if tpl.sounds.len() == 1 { let _ = singles.insert(tpl.sounds[0].clone()) } }
+    for info in factory {
+        let sound = info.sound
+        if sound.starts_with("rt_sc_") || sound.starts_with("rt_sy_") ||
+            sound == "rt_audio" || !singles.insert(sound.clone()) { continue }
+        let bs_opt: Option<retake.instruments.blood_sound.CatalogItem> = try { .Some(bs_map.get(sound)?.clone()) } catch { _ => .None }
+        if bs_opt is .Some(item) {
+            out.push(TrackTemplate {
+                label: item.label.clone(),
+                subtitle: item.blurb.clone(),
+                id: item.id.clone(),
+                name: item.label.clone(),
+                sounds: [sound.clone()],
+            })
+            continue
+        }
+        let family = voice_family(sound)
+        let patch = factory_title(sound)
+        let sub = if sound.starts_with("rt_bs_drum_") {
+            retake.instruments.blood_sound.blurb_of(sound)
+        } else {
+            family.clone()
+        }
+        out.push(TrackTemplate {
+            label: patch.clone(), subtitle: sub, id: "preset_${sound}", name: patch.clone(),
+            sounds: [sound.clone()],
+        })
+    }
+    for p in retake.engine.study_presets() {
+        out.push(TrackTemplate {
+            label: p.name.clone(), subtitle: p.source.clone(),
+            id: p.id.clone(), name: p.name.clone(), sounds: ["rt_${p.id}"],
+        })
+    }
+    out
+}
+
+priv fn build_picker_catalog() -> PickerCatalog {
+    let templates = builtin_templates()
+    let bs_items = retake.instruments.blood_sound.catalog_items()
+    let bs_map: Map<str, retake.instruments.blood_sound.CatalogItem> = Map.new()
+    for item in bs_items { let _ = bs_map.insert(item.sound.clone(), item.clone()) }
+
+    // Curated starter tracks shown in Add Track -> All (Synth Bass stays index 0).
+    let starter_ids: Set<str> = Set.new()
+    for id in [
+        "synth_bass", "bl1_bass", "lead", "synth", "keys", "wavetable", "choir",
+        "drums", "sampler", "bass_808", "keys_tape", "modern",
+        "drums_trap", "drums_future", "drums_club", "drums_lofi", "drums_brk",
+    ] { let _ = starter_ids.insert(id.clone()) }
+    let starters: Vec<TrackTemplate> = []
+    for tpl in templates {
+        if starter_ids.contains(tpl.id) { starters.push(tpl.clone()) }
+    }
+
+    // Acoustic instruments (blood-sound acoustic catalog + CHIMERAX/Cremona) and Studio Synths.
+    let acoustic: Vec<AcousticEntry> = []
+    let studio_synths: Vec<TrackTemplate> = []
+    for item in bs_items {
+        if item.family == "Studio Synths" {
+            studio_synths.push(TrackTemplate {
+                label: item.label.clone(),
+                subtitle: item.blurb.clone(),
+                id: item.id.clone(),
+                name: item.label.clone(),
+                sounds: [item.sound.clone()],
+            })
+        } else {
+            let af = acoustic_family_of(item.family)
+            let tag = short_studio_tag(item.family)
+            let search = std.text.ascii_lower_str("${item.label} ${item.family} ${item.blurb} ${item.id}")
+            acoustic.push(AcousticEntry {
+                id: item.id.clone(),
+                label: item.label.clone(),
+                subtitle: item.blurb.clone(),
+                badge: tag,
+                sound: item.sound.clone(),
+                family: af,
+                search,
+            })
+        }
+    }
+    for (id, label, engine) in [
+        ("grand_piano", "Concert Grand Piano", "CHIMERAX"),
+        ("violin", "Solo Violin", "Cremona"),
+        ("cello", "Solo Cello", "Cremona"),
+        ("double_bass", "Double Bass", "Cremona"),
+        ("trumpet", "Solo Trumpet", "CHIMERAX"),
+        ("french_horn", "French Horn", "CHIMERAX"),
+        ("trombone", "Orchestral Trombone", "CHIMERAX"),
+        ("tuba", "Orchestral Tuba", "CHIMERAX"),
+        ("clarinet", "Warm Clarinet", "CHIMERAX"),
+        ("tenor_sax", "Tenor Saxophone", "CHIMERAX"),
+        ("wood_flute", "Concert Wood Flute", "CHIMERAX"),
+        ("shakuhachi", "Shakuhachi Bamboo", "CHIMERAX"),
+        ("ocarina", "Terracotta Ocarina", "CHIMERAX"),
+        ("vocal_tract", "Choir Vocal Tract", "CHIMERAX"),
+        ("marimba", "Concert Marimba", "CHIMERAX"),
+        ("glockenspiel", "Glockenspiel & Bells", "CHIMERAX"),
+        ("taiko", "Taiko & Timpani", "CHIMERAX"),
+        ("gong", "Tibetan Gong", "CHIMERAX"),
+        ("singing_bowl", "Bowed Tibetan Bowl", "CHIMERAX"),
+        ("handpan", "Handpan", "CHIMERAX"),
+    ] {
+        let blurb = physical_blurb(id)
+        let sound = "rt_${id}"
+        let search = std.text.ascii_lower_str("${label} ${engine} physical ${blurb} ${id}")
+        acoustic.push(AcousticEntry {
+            id: id.clone(),
+            label: label.clone(),
+            subtitle: blurb,
+            badge: engine.clone(),
+            sound,
+            family: physical_acoustic_family(id),
+            search,
+        })
+    }
+
+    // Order Acoustic entries to match the chip bar: Pianos -> Keys -> Guitars -> Bass -> Strings -> ...
+    let ordered_acoustic: Vec<AcousticEntry> = []
+    for rank in 0..12u64 {
+        for a in acoustic {
+            if acoustic_family_order(a.family) == rank { ordered_acoustic.push(a.clone()) }
+        }
+    }
+    let acoustic = ordered_acoustic
+
+    let drum_kits: Vec<TrackTemplate> = []
+    for kit in retake.instruments.blood_sound.drum_kit_presets() {
+        drum_kits.push(TrackTemplate {
+            label: kit.label.clone(),
+            subtitle: kit.subtitle.clone(),
+            id: kit.id.clone(),
+            name: kit.label.clone(),
+            sounds: kit.sounds.clone(),
+        })
+    }
+
+    // Build single-pass voice catalog for Change Sound with musical blurbs.
+    let single_sub: Map<str, str> = Map.new()
+    for tpl in templates {
+        if tpl.sounds.len() == 1 {
+            let _ = single_sub.insert(tpl.sounds[0].clone(), tpl.subtitle.clone())
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let voices: Vec<VoiceChoice> = []
+    for tpl in templates {
+        for id in tpl.sounds {
+            if id == "rt_audio" || !seen.insert(id.clone()) { continue }
+            let name = preset_title(tpl, id)
+            let bs_opt: Option<retake.instruments.blood_sound.CatalogItem> = try { .Some(bs_map.get(id)?.clone()) } catch { _ => .None }
+            let family = if bs_opt is .Some(item) { item.family.clone() } else { voice_family(id) }
+            let single_opt: Option<str> = try { .Some(single_sub.get(id)?.clone()) } catch { _ => .None }
+            let subtitle = if bs_opt is .Some(item) {
+                item.blurb.clone()
+            } else if single_opt is .Some(sub) && sub != family && !sub.is_empty() {
+                sub.clone()
+            } else if id.starts_with("rt_bs_drum_") {
+                retake.instruments.blood_sound.blurb_of(id)
+            } else {
+                id.clone()
+            }
+            let badge = family_badge(family, id)
+            let category = voice_category_of(family)
+            let search = std.text.ascii_lower_str("${name} ${family} ${subtitle} ${id}")
+            voices.push(VoiceChoice { id: id.clone(), name, family, subtitle, badge, category, search })
+        }
+    }
+    PickerCatalog { templates, starters, acoustic, studio_synths, drum_kits, voices }
+}
+
+fn ensure_picker_catalog(mut s: State) {
+    if s.picker_catalog.is_none() {
+        s.picker_catalog = .Some(build_picker_catalog())
+    }
 }
 
 priv fn unique_lane_id(t: TakeView, base: str) -> str {
@@ -218,6 +877,8 @@ priv fn unique_lane_name(t: TakeView, base: str) -> str {
 /// Adds a new track with the given sounds and schedules it to auto-arm once rendered.
 pub fn add_track(mut s: State, base_id: str, base_name: str, sounds: Vec<str>) {
     s.track_menu = false
+    s.track_query = ""
+    s.audition_sound = ""
     if s.recording is .Some(_) { return }
     let .Some(t) = s.cur else { return }
     if t.lane_ids.len() >= retake.mixer.MAX_LANES {
@@ -283,7 +944,8 @@ pub fn delete_track(mut s: State, lane: u64) {
     }
     let edit = retake.song.TrackEdit {
         add: false,
-        lane: retake.song.Lane { id, name: name.clone(), sounds },
+        lane: retake.song.Lane { id, name: name.clone(), sounds,
+            patches: if lane < t.lane_patches.len() { t.lane_patches[lane].clone() } else { [] } },
         index: lane,
         clips,
     }
@@ -304,8 +966,20 @@ pub fn delete_active_track(mut s: State) {
     toggle_track_sheet(mut s, true)
 }
 
-/// Cmd+Z of an add-track or delete-track edit.
+/// Cmd+Z of a track edit, including a preset switch.
 pub fn track_back(mut s: State, seq: u64, e: retake.song.TrackEdit) {
+    if e.voice is .Some(change) {
+        for i in 0..s.pending_voices.len() {
+            if s.pending_voices[i].retry is .Some(r) && r.seq == seq {
+                let _ = try s.pending_voices.remove(i)
+                break
+            }
+        }
+        let name = sound_display(change.target)
+        if s.notice == "Selected ${name}" || s.notice == rendering_voice(change.target) {
+            s.notice = ""
+        }
+    }
     let back = retake.song.track_edit_copy(e)
     back.add = !e.add
     back.restore = .None
@@ -319,12 +993,26 @@ pub fn track_back(mut s: State, seq: u64, e: retake.song.TrackEdit) {
 // ---- Add and delete tracks ----
 
 fn toggle_track_sheet(mut s: State, deleting: bool) {
-    if s.track_menu { s.track_menu = false; return }
+    if s.track_menu {
+        s.track_menu = false
+        s.track_query = ""
+        s.audition_sound = ""
+        return
+    }
     if deleting {
         if lane_count(s) <= 1 { s.notice = "A song needs at least one track."; return }
         if s.recording.is_some() { s.notice = "Finish recording before deleting a track."; return }
         if !s.track_pending.is_empty() { s.notice = "Waiting for the previous track edit."; return }
+    } else {
+        ensure_picker_catalog(mut s)
     }
+    s.voice_picker = .None
+    s.track_group = .All
+    s.track_sub = .All
+    s.track_query = ""
+    s.track_acoustic = .All
+    s.audition_sound = ""
+    s.panel_choices.clear()
     s.track_menu = true
     s.track_deleting = deleting
     s.take_menu = false
@@ -384,10 +1072,21 @@ priv fn deletion_list(mut v: ui.View<Msg>, s: State, p: Palette, max_h: f32) {
     }
 }
 
-priv fn track_row(mut v: ui.View<Msg>, key: str, title: str, sub: str, w: f32, p: Palette, move m: Msg) {
-    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 36.0 } }) { mut v =>
+priv fn picker_row(mut v: ui.View<Msg>, key: str, title: str, sub: str, badge: str, w: f32, p: Palette,
+    move m: Msg, preview: [ui.PaintRect] = [], audition_sound: str = "", auditioning: bool = false) {
+    let has_thumb = !preview.is_empty()
+    let h = if has_thumb { 58.0f32 } else { 44.0 }
+    let playable = can_audition_sound(audition_sound)
+    let hit_w = if playable { w - 34.0 } else { w }
+    let left = if has_thumb { 114.0f32 } else { 10.0 }
+    let text_w = std.f32.max(hit_w - left - 10.0, 60.0)
+    let badge_w = if badge.is_empty() { 0.0f32 } else { badge.len().to_f32() * 6.0 + 10.0 }
+    let title_shown = truncate_text(title, std.f32.max(text_w - badge_w, 60.0), 6.9)
+    let sub_shown = truncate_text(sub, text_w, 5.7)
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let row_bg = if auditioning { ui.Color.mix_srgb(p.panel, p.fill, 0.75) } else { ui.Color.clear() }
         let st = v.style(ui.Style {
-            bg: .Some(ui.Color.clear())
+            bg: .Some(row_bg)
             hover_bg: .Some(p.fill)
             color: .Some(ui.Color.clear())
             pad: ui.Insets.zero()
@@ -395,17 +1094,357 @@ priv fn track_row(mut v: ui.View<Msg>, key: str, title: str, sub: str, w: f32, p
             radius: 7.0
             focus_for: v.scope_id().child("hit")
         })
-        v.button_box("hit", "${title}, ${sub}", .Fill, .Fill, st, m)
-        let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 } })
-        v.col("look", ui.Box { w: .Fill, h: .Fill, gap: 1.0, style: pad }) { mut v =>
+        v.button_box("hit", "${title}, ${sub}", .Fixed { pt: hit_w }, .Fill, st, m)
+        let pad = v.style(ui.Style { pad: ui.Insets { left, top: 4.0, right: 8.0, bottom: 4.0 } })
+        v.col("look", ui.Box { w: .Fixed { pt: hit_w }, h: .Fill, gap: 2.0, justify: .Center, style: pad }) { mut v =>
             v.decorative()
-            v.text("t", title, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) }))
-            v.text("s", sub, text_st(mut v, 11.0, p.muted))
+            for mark in preview { let _ = v.paint_rect(mark) }
+            v.row("top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.text("t", title_shown, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) }))
+                if !badge.is_empty() {
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    v.text("b", badge, v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(p.muted) }))
+                }
+            }
+            if !sub_shown.is_empty() {
+                v.text("s", sub_shown, text_st(mut v, 11.5, p.muted))
+            }
+        }
+        if playable {
+            let aud_pad = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 3.0, bottom: 0.0 } })
+            v.row("aud_at", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, style: aud_pad }) { mut v =>
+                audition_icon_button(mut v, "play", title, audition_sound, auditioning, p)
+            }
         }
     }
 }
 
-/// The same sheet and dismissal behavior for both track actions.
+priv fn template_badge(tpl: TrackTemplate) -> str {
+    if tpl.sounds.is_empty() { return "" }
+    let first = tpl.sounds[0]
+    let is_kit = tpl.id.starts_with("drums") || tpl.id.starts_with("bs_kit_")
+        || drum_machine(first) || retake.engine.factory_hit(first)
+    if !tpl.preview.is_empty() {
+        return if tpl.sounds.len() > 1 { "Kit · ${tpl.sounds.len()}" } else { "Panel ↗" }
+    }
+    if tpl.sounds.len() > 1 {
+        return if is_kit { "Kit · ${tpl.sounds.len()}" } else { "${tpl.sounds.len()} presets" }
+    }
+    if first.starts_with("rt_bs_") { return short_studio_tag(voice_family(first)) }
+    if retake.instruments.has_panel(first) { return "Panel ↗" }
+    let fam = voice_family(first)
+    if fam == "Cremona" || fam == "CHIMERAX" { return fam }
+    ""
+}
+
+priv fn template_audition(tpl: TrackTemplate) -> str {
+    if tpl.sounds.is_empty() { "" } else { tpl.sounds[0].clone() }
+}
+
+priv fn acoustic_highlights(cat: PickerCatalog) -> Vec<AcousticEntry> {
+    let want: Vec<str> = [
+        "jazz_grand", "close_grand", "felt_upright", "rhodes_mk1", "wurlitzer_200",
+        "tonewheel_organ", "acoustic_guitar", "jazz_guitar", "upright_bass", "electric_bass",
+        "chamber_strings", "solo_violin", "bowed_cello", "trumpet", "muted_trumpet",
+        "tenor_sax", "brass_section", "concert_flute", "marimba", "choir_satb",
+    ]
+    let by_id: Map<str, AcousticEntry> = Map.new()
+    for a in cat.acoustic { let _ = by_id.insert(a.id.clone(), a.clone()) }
+    let out: Vec<AcousticEntry> = []
+    for id in want {
+        let hit: Option<AcousticEntry> = try { .Some(by_id.get(id)?.clone()) } catch { _ => .None }
+        if hit is .Some(item) { out.push(item) }
+    }
+    out
+}
+
+priv fn draw_add_search(mut v: ui.View<Msg>, s: State, p: Palette, cat: PickerCatalog, query: str, list_h: f32, inner_w: f32) {
+    // 3-tier match ranking: label prefix -> label contains -> family/blurb/id contains.
+    let tier1: Vec<(str, str, str, str, str, Vec<str>)> = []
+    let tier2: Vec<(str, str, str, str, str, Vec<str>)> = []
+    let tier3: Vec<(str, str, str, str, str, Vec<str>)> = []
+    let seen: Set<str> = Set.new()
+
+    for kit in cat.drum_kits {
+        let blob = std.text.ascii_lower_str("${kit.label} ${kit.subtitle} drums acoustic kit ${kit.id}")
+        if !blob.contains(query) { continue }
+        let key = "kit:${kit.id}"
+        if !seen.insert(key) { continue }
+        let low = std.text.ascii_lower_str(kit.label.clone())
+        let row = (kit.label.clone(), kit.subtitle.clone(), "Kit · ${kit.sounds.len()}", kit.id.clone(), kit.name.clone(), kit.sounds.clone())
+        if low.starts_with(query) { tier1.push(move row) }
+        else if low.contains(query) { tier2.push(move row) }
+        else { tier3.push(move row) }
+    }
+    for a in cat.acoustic {
+        if !a.search.contains(query) { continue }
+        if !seen.insert(a.sound.clone()) { continue }
+        let low = std.text.ascii_lower_str(a.label.clone())
+        let one: Vec<str> = [a.sound.clone()]
+        let row = (a.label.clone(), a.subtitle.clone(), a.badge.clone(), a.id.clone(), a.label.clone(), one)
+        if low.starts_with(query) { tier1.push(move row) }
+        else if low.contains(query) { tier2.push(move row) }
+        else { tier3.push(move row) }
+    }
+    for tpl in cat.templates {
+        let first = if tpl.sounds.is_empty() { "" } else { tpl.sounds[0].clone() }
+        let dedup = if tpl.sounds.len() == 1 { first.clone() } else { "tpl:${tpl.id}" }
+        if seen.contains(dedup) { continue }
+        let fam = if first.is_empty() { "" } else { voice_family(first) }
+        let blob = std.text.ascii_lower_str("${tpl.label} ${tpl.subtitle} ${fam} ${tpl.id} ${first}")
+        if !blob.contains(query) { continue }
+        let _ = seen.insert(dedup)
+        let low = std.text.ascii_lower_str(tpl.label.clone())
+        let row = (tpl.label.clone(), tpl.subtitle.clone(), template_badge(tpl), tpl.id.clone(), tpl.name.clone(), tpl.sounds.clone())
+        if low.starts_with(query) { tier1.push(move row) }
+        else if low.contains(query) { tier2.push(move row) }
+        else { tier3.push(move row) }
+    }
+    // Also search tracks from the current song.
+    if s.cur is .Some(t) {
+        for i in 0..t.lane_ids.len() {
+            if i >= t.lane_sounds.len() || t.lane_sounds[i].is_empty() || audio_lane(t, i) { continue }
+            let nm = t.lane_names[i]
+            let first = t.lane_sounds[i][0]
+            let blob = std.text.ascii_lower_str("${nm} ${first} song")
+            if !blob.contains(query) { continue }
+            let count = t.lane_sounds[i].len()
+            let sub = if count == 1 { sound_display(first) } else { "${sound_display(first)} (+${count - 1} more)" }
+            let low = std.text.ascii_lower_str(nm.clone())
+            let row = (nm.clone(), sub, "In song", t.lane_ids[i].clone(), nm.clone(), t.lane_sounds[i].clone())
+            if low.starts_with(query) { tier1.push(move row) }
+            else if low.contains(query) { tier2.push(move row) }
+            else { tier3.push(move row) }
+        }
+    }
+    let matches = tier1
+    for r in tier2 { matches.push(r.clone()) }
+    for r in tier3 { matches.push(r.clone()) }
+    let total = matches.len()
+    let shown = std.num.min(total, 64u64)
+    let meta = if total == 0 { "No matches" }
+        else if total > shown { "Showing ${shown} of ${total} — refine search" }
+        else if total == 1 { "1 match · click to add or ▶ to preview" }
+        else { "${total} matches · click to add or ▶ to preview" }
+    section_head(mut v, "shead", "Search results", meta, p)
+    v.scroll("search-${query}", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 4.0 }) { mut v =>
+        if shown == 0 {
+            let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 14.0, right: 8.0, bottom: 8.0 } })
+            v.col("empty", ui.Box { w: .Fill, gap: 4.0, style: pad }) { mut v =>
+                v.text("e1", "No instruments match \"${s.track_query.trim()}\".", v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) }))
+                v.text("e2", "Try \"piano\", \"rhodes\", \"trumpet\", \"violin\", \"808\", \"reese\", or \"brush\".", text_st(mut v, 12.0, p.muted))
+            }
+            return
+        }
+        for i in 0..shown {
+            let (label, sub, badge, id, name, sounds) = matches[i]
+            let aud = if sounds.is_empty() { "" } else { sounds[0].clone() }
+            v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
+                picker_row(mut v, "tpl", label.clone(), sub.clone(), badge.clone(), inner_w, p,
+                    Msg.AddTrack { id: id.clone(), name: name.clone(), sounds: sounds.clone() },
+                    [], aud.clone(), !aud.is_empty() && s.audition_sound == aud)
+            }
+        }
+    }
+}
+
+priv fn draw_acoustic_chips(mut v: ui.View<Msg>, current: AcousticFamily, p: Palette) {
+    v.col("ac_chips", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.row("r1", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            for (fam, w) in [
+                (AcousticFamily.All, 42.0f32), (.Pianos, 62.0), (.Keys, 52.0),
+                (.Guitars, 66.0), (.Bass, 52.0), (.Strings, 66.0), (.Plucked, 76.0),
+            ] {
+                picker_chip(mut v, acoustic_family_key(fam), acoustic_family_label(fam), w, current == fam, p, Msg.TrackAcoustic { family: fam })
+            }
+        }
+        v.row("r2", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            for (fam, w) in [
+                (AcousticFamily.Brass, 90.0f32), (.Winds, 58.0), (.Mallets, 66.0),
+                (.Voices, 60.0), (.Perc, 80.0), (.Textures, 66.0),
+            ] {
+                picker_chip(mut v, acoustic_family_key(fam), acoustic_family_label(fam), w, current == fam, p, Msg.TrackAcoustic { family: fam })
+            }
+        }
+    }
+}
+
+priv fn draw_add_body(mut v: ui.View<Msg>, s: State, p: Palette, cat: PickerCatalog, max_h: f32, inner_w: f32) {
+    search_bar(mut v, "Search instruments, presets, styles…", s.track_query, p, false)
+    let query = std.text.ascii_lower_str(s.track_query.trim().clone())
+    if !query.is_empty() {
+        let list_h = std.f32.clamp(max_h - 170.0, 120.0, 440.0)
+        draw_add_search(mut v, s, p, cat, query, list_h, inner_w)
+        return
+    }
+    v.row("groups", ui.Box { w: .Fill, gap: 2.0, style: groove(mut v, p) }) { mut v =>
+        segment(mut v, "all", "All", 82.0, s.track_group == .All, p, .TrackGroup { group: .All })
+        segment(mut v, "synths", "Synths", 106.0, s.track_group == .Synths, p, .TrackGroup { group: .Synths })
+        segment(mut v, "acoustic", "Acoustic", 122.0, s.track_group == .Acoustic, p, .TrackGroup { group: .Acoustic })
+        segment(mut v, "machines", "Drums", 118.0, s.track_group == .Machines, p, .TrackGroup { group: .Machines })
+    }
+    match s.track_group {
+        .Acoustic => {
+            draw_acoustic_chips(mut v, s.track_acoustic, p)
+            let items: Vec<AcousticEntry> = []
+            for a in cat.acoustic {
+                if s.track_acoustic == .All || a.family == s.track_acoustic { items.push(a.clone()) }
+            }
+            let head = if s.track_acoustic == .All { "Acoustic & Studio" } else { acoustic_family_label(s.track_acoustic) }
+            section_head(mut v, "ah", head, "${items.len()} instruments · ▶ preview", p)
+            let list_id = if s.track_acoustic == .All { "acoustic" } else { "acoustic-${acoustic_family_key(s.track_acoustic)}" }
+            let list_h = std.f32.clamp(max_h - 270.0, 120.0, 380.0)
+            v.scroll(list_id, ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 4.0 }) { mut v =>
+                for i in 0..items.len() {
+                    let item = items[i]
+                    let tag = if s.track_acoustic == .All { item.badge.clone() }
+                        else if item.badge == "Cremona" || item.badge == "CHIMERAX" { item.badge.clone() }
+                        else { "Studio" }
+                    v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
+                        picker_row(mut v, "tpl", item.label.clone(), item.subtitle.clone(), tag, inner_w, p,
+                            Msg.AddTrack { id: item.id.clone(), name: item.label.clone(), sounds: [item.sound.clone()] },
+                            [], item.sound.clone(), s.audition_sound == item.sound)
+                    }
+                }
+            }
+        },
+        .Synths => {
+            let n_panels = s.panel_choices.len()
+            let n_studio = cat.studio_synths.len()
+            v.row("sub_chips", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                picker_chip(mut v, "all", "All · ${n_panels + n_studio}", 143.0, s.track_sub == .All, p, Msg.TrackSub { sub: .All })
+                picker_chip(mut v, "panels", "Hardware Panels · ${n_panels}", 144.0, s.track_sub == .Panels, p, Msg.TrackSub { sub: .Panels })
+                picker_chip(mut v, "studio", "Studio Synths · ${n_studio}", 143.0, s.track_sub == .Studio, p, Msg.TrackSub { sub: .Studio })
+            }
+            let list_id = match s.track_sub { .All => "synths", .Panels => "synths-panels", .Studio => "synths-studio" }
+            let list_h = std.f32.clamp(max_h - 230.0, 140.0, 396.0)
+            v.scroll(list_id, ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 6.0 }) { mut v =>
+                let show_panels = s.track_sub != .Studio
+                let show_studio = s.track_sub != .Panels && !cat.studio_synths.is_empty()
+                if show_panels {
+                    section_head(mut v, "ph", "Hardware Synths", "${n_panels} panels · ▶ preview", p)
+                    for i in 0..n_panels {
+                        let tpl = s.panel_choices[i]
+                        let aud = template_audition(tpl)
+                        v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
+                            picker_row(mut v, "tpl", tpl.label.clone(), tpl.subtitle.clone(), "Panel ↗", inner_w, p,
+                                Msg.AddTrack { id: tpl.id.clone(), name: tpl.name.clone(), sounds: [x.clone() for x in tpl.sounds] },
+                                tpl.preview.view_of(), aud.clone(), !aud.is_empty() && s.audition_sound == aud)
+                        }
+                    }
+                }
+                if show_studio {
+                    if show_panels { hline(mut v, "sep_ss", p) }
+                    section_head(mut v, "ssh", "Studio Synths", "${n_studio} poly & mono · ▶ preview", p)
+                    let base = if show_panels { n_panels } else { 0u64 }
+                    for i in 0..n_studio {
+                        let tpl = cat.studio_synths[i]
+                        let aud = template_audition(tpl)
+                        v.row_ix(base + i, ui.Box { w: .Fill }) { mut v =>
+                            picker_row(mut v, "tpl", tpl.label.clone(), tpl.subtitle.clone(), "Studio", inner_w, p,
+                                Msg.AddTrack { id: tpl.id.clone(), name: tpl.name.clone(), sounds: [x.clone() for x in tpl.sounds] },
+                                [], aud.clone(), !aud.is_empty() && s.audition_sound == aud)
+                        }
+                    }
+                }
+            }
+        },
+        .Machines => {
+            let n_panels = s.panel_choices.len()
+            let n_kits = cat.drum_kits.len()
+            v.row("sub_chips", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                picker_chip(mut v, "all", "All · ${n_panels + n_kits}", 143.0, s.track_sub == .All, p, Msg.TrackSub { sub: .All })
+                picker_chip(mut v, "panels", "Drum Machines · ${n_panels}", 144.0, s.track_sub == .Panels, p, Msg.TrackSub { sub: .Panels })
+                picker_chip(mut v, "studio", "Acoustic Kits · ${n_kits}", 143.0, s.track_sub == .Studio, p, Msg.TrackSub { sub: .Studio })
+            }
+            let list_id = match s.track_sub { .All => "machines", .Panels => "machines-panels", .Studio => "machines-studio" }
+            let list_h = std.f32.clamp(max_h - 230.0, 140.0, 396.0)
+            v.scroll(list_id, ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 6.0 }) { mut v =>
+                let show_panels = s.track_sub != .Studio
+                let show_kits = s.track_sub != .Panels && !cat.drum_kits.is_empty()
+                if show_panels {
+                    section_head(mut v, "dmh", "Drum Machines", "${n_panels} panels · ▶ preview", p)
+                    for i in 0..n_panels {
+                        let tpl = s.panel_choices[i]
+                        let aud = template_audition(tpl)
+                        v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
+                            picker_row(mut v, "tpl", tpl.label.clone(), tpl.subtitle.clone(), "Panel ↗", inner_w, p,
+                                Msg.AddTrack { id: tpl.id.clone(), name: tpl.name.clone(), sounds: [x.clone() for x in tpl.sounds] },
+                                tpl.preview.view_of(), aud.clone(), !aud.is_empty() && s.audition_sound == aud)
+                        }
+                    }
+                }
+                if show_kits {
+                    if show_panels { hline(mut v, "sep_ak", p) }
+                    section_head(mut v, "akh", "Acoustic & Orchestral Kits", "${n_kits} dry kits · ▶ preview", p)
+                    let base = if show_panels { n_panels } else { 0u64 }
+                    for i in 0..n_kits {
+                        let tpl = cat.drum_kits[i]
+                        let aud = template_audition(tpl)
+                        v.row_ix(base + i, ui.Box { w: .Fill }) { mut v =>
+                            picker_row(mut v, "tpl", tpl.label.clone(), tpl.subtitle.clone(), "Kit · ${tpl.sounds.len()}", inner_w, p,
+                                Msg.AddTrack { id: tpl.id.clone(), name: tpl.name.clone(), sounds: [x.clone() for x in tpl.sounds] },
+                                [], aud.clone(), !aud.is_empty() && s.audition_sound == aud)
+                        }
+                    }
+                }
+            }
+        },
+        .All => {
+            let list_h = std.f32.clamp(max_h - 196.0, 140.0, 420.0)
+            let highlights = acoustic_highlights(cat)
+            v.scroll("list", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 4.0 }) { mut v =>
+                if std.os.target() is .MacOs {
+                    picker_row(mut v, "audio", "Audio Track…", "Import a file, trim and pitch a clip", "", inner_w, p, Msg.AudioClip { lane: .None, note: .None })
+                }
+                section_head(mut v, "bh", "Starter Tracks", "▶ preview before adding", p)
+                for i in 0..cat.starters.len() {
+                    let tpl = cat.starters[i]
+                    let aud = template_audition(tpl)
+                    v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
+                        picker_row(mut v, "tpl", tpl.label.clone(), tpl.subtitle.clone(), template_badge(tpl), inner_w, p,
+                            Msg.AddTrack { id: tpl.id.clone(), name: tpl.name.clone(), sounds: [x.clone() for x in tpl.sounds] },
+                            [], aud.clone(), !aud.is_empty() && s.audition_sound == aud)
+                    }
+                }
+                hline(mut v, "sep_ac", p)
+                section_head(mut v, "ach", "Acoustic & Studio Highlights", "More in Acoustic tab", p)
+                let base_ac = cat.starters.len()
+                for i in 0..highlights.len() {
+                    let item = highlights[i]
+                    v.row_ix(base_ac + i, ui.Box { w: .Fill }) { mut v =>
+                        picker_row(mut v, "tpl", item.label.clone(), item.subtitle.clone(), item.badge.clone(), inner_w, p,
+                            Msg.AddTrack { id: item.id.clone(), name: item.label.clone(), sounds: [item.sound.clone()] },
+                            [], item.sound.clone(), s.audition_sound == item.sound)
+                    }
+                }
+                if s.cur is .Some(t) && !t.lane_sounds.is_empty() {
+                    hline(mut v, "sep1", p)
+                    section_head(mut v, "sh", "From This Song", "", p)
+                    let base_song = base_ac + highlights.len()
+                    for i in 0..t.lane_ids.len() {
+                        if i >= t.lane_sounds.len() || t.lane_sounds[i].is_empty() { continue }
+                        if audio_lane(t, i) { continue }
+                        let count = t.lane_sounds[i].len()
+                        let first = t.lane_sounds[i][0]
+                        let sub = if count == 1 { sound_display(first) } else { "${sound_display(first)} (+${count - 1} more)" }
+                        v.row_ix(base_song + i, ui.Box { w: .Fill }) { mut v =>
+                            picker_row(mut v, "song", t.lane_names[i].clone(), sub, "In song", inner_w, p,
+                                Msg.AddTrack { id: t.lane_ids[i].clone(), name: t.lane_names[i].clone(), sounds: [x.clone() for x in t.lane_sounds[i]] },
+                                [], first.clone(), s.audition_sound == first)
+                        }
+                    }
+                }
+                let hint_pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 4.0 } })
+                v.row("more", ui.Box { w: .Fill, style: hint_pad }) { mut v =>
+                    v.text("h", "Search above to browse all ${cat.voices.len()} built-in sounds.", text_st(mut v, 11.5, p.muted))
+                }
+            }
+        },
+    }
+}
+
+/// The same sheet and dismissal behavior for Add Track, Change Sound, and Delete Track.
 pub fn track_sheet(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
     let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
     v.stack("track_back", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
@@ -415,7 +1454,7 @@ pub fn track_sheet(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
         })
         v.decorative()
     }
-    let panel_w: f32 = 380.0
+    let panel_w: f32 = if s.track_deleting { 380.0 } else { 472.0 }
     let inner_w: f32 = panel_w - 32.0
     let max_h = std.f32.max(lay.body_h - 32.0, 220.0)
     let pad = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 16.0 } })
@@ -423,43 +1462,423 @@ pub fn track_sheet(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
         let look = v.style(ui.Style { overlay: true, ..glass(p, 12.0, ui.Insets.all(16.0)) })
         v.col("tracks", ui.Box { w: .Fixed { pt: panel_w }, h: .Hug, gap: 10.0, style: look }) { mut v =>
             v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
-                v.text("title", if s.track_deleting { "Delete track" } else { "Add Track" }, v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }))
+                v.text("title", if s.voice_picker.is_some() { "Change sound" } else if s.track_deleting { "Delete track" } else { "Add Track" }, v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }))
                 v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-                text_button(mut v, "close", "Cancel", 56.0, p.muted, p, Msg.TrackMenu)
+                if !(s.voice_picker is .Some(pick) && pick.retry is .Some(retry) && retry.busy) {
+                    text_button(mut v, "close", "Cancel", 56.0, p.muted, p, Msg.TrackMenu)
+                }
             }
             hline(mut v, "sep0", p)
+            if s.voice_picker is .Some(pick) {
+                if pick.retry is .Some(retry) {
+                    voice_trust_view(mut v, s, p, pick, retry)
+                    return
+                }
+                voice_list(mut v, s, p, pick, max_h, inner_w)
+                return
+            }
             if s.track_deleting {
                 deletion_list(mut v, s, p, max_h)
                 return
             }
-            v.scroll("list", ui.Box { w: .Fill, h: .Fixed { pt: std.f32.min(max_h - 76.0, 400.0) }, gap: 6.0 }) { mut v =>
-                if std.os.target() is .MacOs {
-                    track_row(mut v, "audio", "Audio Track…", "Import a file, trim and pitch a clip", inner_w, p, Msg.AudioClip { lane: .None, note: .None })
+            if s.picker_catalog is .Some(cat) {
+                draw_add_body(mut v, s, p, cat, max_h, inner_w)
+            } else {
+                let fallback = build_picker_catalog()
+                draw_add_body(mut v, s, p, fallback, max_h, inner_w)
+            }
+        }
+    }
+}
+
+
+/// Snapshot the take and voice so a menu opened before a reload cannot retarget another lane.
+pub struct VoicePickerState {
+    pub take: u64, pub lane: u64, pub id: str, pub source: str, pub family: str,
+    pub query: str = "", pub category: VoiceCategory = .All,
+    pub retry: Option<VoiceRetry> = .None
+}
+
+fn drum_machine(sound: str) -> bool {
+    match voice_family(sound) {
+        "TR-808" | "TR-909" | "TR-606" | "CR-78" | "DR-110" | "KR-55" |
+        "SDS-V" | "LinnDrum" | "DMX" | "Drumtraks" => true,
+        _ => false,
+    }
+}
+
+fn factory_title(sound: str) -> str {
+    if sound.starts_with("rt_bs_") { return retake.instruments.blood_sound.label_of(sound) }
+    if !sound.starts_with("rt_") { return title(sound.replace("_"," ")) }
+    if sound == "rt_keys_tape" { return "Tape Keys" }
+    let id = sound[3..sound.len()].clone()
+    let parts = id.split("_")
+    if parts.len() < 2 { return title(id) }
+    if drum_machine(sound) {
+        if sound == "rt_808_hc" { return "High conga" }
+        if parts[1] == "low" || parts[1] == "high" || parts[1] == "tom" {
+            return title(id[parts[0].len()+1..id.len()].clone().replace("_"," "))
+        }
+        let hit = match parts[1] {
+            "bd" => "Kick", "sd" => "Snare", "cp" | "hc" => "Clap", "cb" => "Cowbell",
+            "oh" => "Open hat", "ch" => "Closed hat", "cy" => "Cymbal", "cr" => "Crash",
+            "rs" | "rim" => "Rimshot", "rd" => "Ride", "lt" => "Low tom", "mt" => "Mid tom", "ht" => "High tom",
+            "lc" => "Low conga", "mc" => "Mid conga", "cl" => "Claves", "ma" => "Maracas",
+            "tamb" => "Tambourine", "tom2" => "Tom 2", _ => title(parts[1]),
+        }
+        return if parts.len() > 2 { "${hit} · ${parts[2]}" } else { hit }
+    }
+    match parts[0] {
+        "bl1" | "tb303" | "sh101" | "ms20" | "obxa" | "jupiter8" | "odyssey" | "solina" | "wt" =>
+            title(id[parts[0].len()+1..id.len()].clone().replace("_"," ")).replace("pwm","PWM").replace("Lfo sh ","LFO S&H ").replace("Pwm ","PWM "),
+        _ => title(id.replace("_"," ")),
+    }
+}
+
+fn preset_title(tpl: TrackTemplate, id: str) -> str {
+    if tpl.sounds.len() == 1 { return tpl.label.clone() }
+    factory_title(id)
+}
+
+/// Build once on the file task. Track names can be renamed independently of presets.
+fn take_preset_names(lanes: [Vec<str>]) -> Vec<(str,str)> {
+    let wanted: Set<str> = Set.new()
+    for sounds in lanes { for id in sounds { let _ = wanted.insert(id.clone()) } }
+    let names: Vec<(str,str)> = []
+    for tpl in builtin_templates() {
+        for id in tpl.sounds {
+            if wanted.contains(id) { names.push((id.clone(),preset_title(tpl,id))) }
+        }
+    }
+    names
+}
+
+fn current_preset(t: TakeView, sound: str) -> str {
+    for entry in t.preset_names { if entry.0 == sound { return entry.1.clone() } }
+    if sound.is_empty() { return "Choose preset" }
+    factory_title(sound)
+}
+
+/// A custom track name stays put. Make a change within one synth visible on
+/// the second line even when the channel strip is closed.
+fn sound_caption(s: State, lane: u64, sound: str) -> str {
+    let family = instrument_label(s,lane,sound)
+    if voice_category_of(family) != .Synths { return family }
+    let preset = sound_display(sound)
+    match family {
+        "MOOGX" | "JUNO-X" | "PROPHET-X" | "STRATA" | "Studio Synths" => preset.clone(),
+        _ => "${family} ${preset}",
+    }
+}
+
+fn voice_family(sound: str) -> str {
+    if sound.starts_with("rt_bs_section_") { return "Orchestra" }
+    if sound.starts_with("rt_bs_") { return retake.instruments.blood_sound.family_of(sound) }
+    if sound.starts_with("rt_sy_") { return "Legacy patch" }
+    if sound.starts_with("rt_hy_") { return "Hybrid" }
+    if !sound.starts_with("rt_") { return "Song instruments" }
+    if sound.starts_with("rt_kick_") || sound.starts_with("rt_snare_") || sound.starts_with("rt_clap_") ||
+        sound.starts_with("rt_hat_trap") || sound == "rt_hat_shaker" || sound == "rt_rim" { return "Modern drums" }
+    let parts = sound.split("_")
+    match parts[1] {
+        "sh101" => "SH-101", "tb303" => "TB-303", "ms20" => "MS-20",
+        "jupiter8" => "Jupiter-8", "obxa" => "OB-Xa", "odyssey" => "Odyssey", "solina" => "Solina",
+        "808" => "TR-808", "909" => "TR-909", "606" => "TR-606", "cr78" => "CR-78",
+        "dr110" => "DR-110", "kr55" => "KR-55", "sdsv" => "SDS-V", "linn" => "LinnDrum",
+        "dmx" => "DMX", "drumtraks" => "Drumtraks",
+        "moog" => "MOOGX", "juno" => "JUNO-X", "prophet" => "PROPHET-X",
+        "wt" => "WT-1", "bl1" => "BL-303", "choir" => "CHOIRX", "organ" => "HammondX",
+        "strata" => "STRATA", "epiano" | "fm" | "clav" => "DXXX",
+        "kick" | "clap" | "hat" | "snare" | "tom" | "crash" | "rim" => "DRUMX",
+        "sc" | "mt" | "brk" | "th" | "nf" | "sampler" => "Sampler",
+        "violin" | "cello" | "double" => "Cremona",
+        "grand" | "trumpet" | "french" | "trombone" | "tuba" | "clarinet" | "tenor" |
+        "wood" | "shakuhachi" | "ocarina" | "vocal" | "marimba" | "glockenspiel" |
+        "taiko" | "gong" | "singing" | "handpan" => "CHIMERAX",
+        "bass" => "808 Bass", "keys" => "DXXX",
+        _ => "Other instruments",
+    }
+}
+
+fn open_voice_picker(mut s: State, lane: u64, instruments: bool) {
+    let .Some(t) = s.cur else { return }
+    if lane >= t.lane_ids.len() || lane >= t.lane_sounds.len() || bus_lane(t,lane) || audio_lane(t,lane) { return }
+    if s.recording.is_some() { s.notice = "Finish recording before changing sounds."; return }
+    if !can_queue_voice(s,t,lane) { s.notice = "Waiting for the previous track edit."; return }
+    if s.viewing != 0 || s.b_on { s.notice = "Return to the current take to change sounds."; return }
+    let source = chosen_sound(s,lane)
+    if source.is_empty() { s.notice = "This track has no sound to replace."; return }
+    let active = requested_sound(s,t.lane_ids[lane],source)
+    let pick = VoicePickerState { take: t.take, lane, id: t.lane_ids[lane].clone(),
+        source: source.clone(), family: if instruments || active.starts_with("rt_sy_") { "" } else { voice_family(active) } }
+    toggle_track_sheet(mut s,false)
+    s.focus = .None
+    s.voice_picker = .Some(move pick)
+}
+
+fn cycle_voice(mut s: State) {
+    let .Some(pick) = s.voice_picker.clone() else { return }
+    let .Some(t) = s.cur else { return }
+    if t.take != pick.take || pick.lane >= t.lane_sounds.len() { return }
+    let sounds = t.lane_sounds[pick.lane]
+    for i in 0..sounds.len() {
+        if sounds[i] == pick.source {
+            pick.source = sounds[(i+1)%sounds.len()].clone()
+            pick.family = if pick.source.starts_with("rt_sy_") { "" } else { voice_family(pick.source) }
+            pick.query = ""
+            s.voice_picker = .Some(move pick)
+            return
+        }
+    }
+}
+
+fn apply_voice(mut s: State, target: str) {
+    let .Some(pick) = s.voice_picker.take() else { return }
+    s.track_menu = false
+    s.audition_sound = ""
+    if target != pick.source && draft_source(s,pick.id).is_some() {
+        s.notice = "Apply or revert the instrument edits before replacing a sound."
+        return
+    }
+    change_voice(mut s,pick,target,[],true)
+}
+
+fn voice_pick_current(s: State, pick: VoicePickerState, queue: bool = false) -> bool {
+    let .Some(t) = s.cur else { return false }
+    let i = pick.lane
+    t.take == pick.take && i < t.lane_ids.len() && t.lane_ids[i] == pick.id &&
+        i < t.lane_sounds.len() && t.lane_sounds[i].contains(pick.source) && s.recording.is_none() &&
+        (s.track_pending.is_empty() || (queue && can_queue_voice(s,t,i))) && s.viewing == 0 && !s.b_on
+}
+
+fn change_voice(mut s:State, pick:VoicePickerState, target:str, move patches:Vec<retake.song.SoundPatch>, from_picker:bool = false) {
+    let .Some(t) = s.cur else { return }
+    let i = pick.lane
+    if !voice_pick_current(s, pick, from_picker) {
+        s.notice = "The track changed. Reopen its preset list."
+        return
+    }
+    let source = if from_picker { requested_sound(s,pick.id,pick.source) } else { pick.source.clone() }
+    if (target == source && patches.is_empty()) || target == "rt_audio" || target.is_empty() { return }
+    let lane = retake.song.Lane { id: pick.id.clone(), name: t.lane_names[i].clone(), sounds: t.lane_sounds[i].clone() }
+    let edit = retake.song.TrackEdit { add: true, lane, index: i,
+        voice: .Some(retake.song.VoiceChange { source: source.clone(), target: target.clone(), patches }) }
+    s.seq += 1
+    s.track_pending.push(s.seq)
+    s.out.push(.Io { cmd: .Track { hand: TrackHand { seq: s.seq, restores: .None, edit: retake.song.track_edit_copy(edit) } } })
+    remember_change(mut s, .Track { seq: s.seq, edit })
+    if from_picker {
+        let pending = pick.clone()
+        pending.source = source
+        pending.retry = .Some(VoiceRetry { seq: s.seq, target: target.clone() })
+        s.pending_voices.push(move pending)
+        if !s.playing && can_audition_sound(target) {
+            audition_picker_sound(mut s, target)
+            s.audition_sound = ""
+        }
+        s.notice = rendering_voice(target)
+    } else {
+        s.notice = if target == pick.source { "Updated ${t.lane_names[i]} settings" }
+            else { "Selected ${target} for ${t.lane_names[i]}" }
+    }
+}
+
+fn voice_list(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState, max_h: f32, width: f32) {
+    let .Some(t) = s.cur else { return }
+    if t.take != pick.take || pick.lane >= t.lane_sounds.len() {
+        v.text("stale","The track changed. Reopen its preset list.",text_st(mut v,13.0,p.muted))
+        return
+    }
+    let families = pick.family.is_empty()
+    let active = requested_sound(s,pick.id,pick.source)
+    let current_fam = voice_family(active)
+    let breadcrumb = "${t.lane_names[pick.lane]} · ${current_fam} / ${current_preset(t,active)}"
+    v.row("source", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        let crumb_w = width - (if can_audition_sound(active) { 34.0f32 } else { 0.0 }) - (if t.lane_sounds[pick.lane].len() > 1 { 86.0f32 } else { 0.0 })
+        v.text_box("track", truncate_text(breadcrumb, crumb_w, 5.9), .Fill, .Hug, text_st(mut v, 12.0, p.muted))
+        if can_audition_sound(active) {
+            audition_icon_button(mut v, "cur_play", current_preset(t, active), active.clone(), s.audition_sound == active, p)
+        }
+        if t.lane_sounds[pick.lane].len() > 1 { text_button(mut v, "next", "Next sound", 80.0, p.accent, p, Msg.VoiceNext) }
+    }
+    v.row("tabs", ui.Box { w: .Fill, gap: 2.0, style: groove(mut v, p) }) { mut v =>
+        segment(mut v, "instruments", "Instrument", 180.0, families, p, Msg.VoiceFamily { family: "" })
+        let family = if families && active.starts_with("rt_sy_") { "BL-303" } else if families { current_fam.clone() } else { pick.family.clone() }
+        segment(mut v, "presets", "Preset · ${truncate_text(family.clone(), 176.0, 6.6)}", 252.0, !families, p, Msg.VoiceFamily { family })
+    }
+    search_bar(mut v,
+        if families { "Search all instruments and presets…" } else { "Filter presets in ${pick.family}…" },
+        pick.query, p, true)
+    let query = std.text.ascii_lower_str(pick.query.trim().clone())
+    let choices: Vec<VoiceChoice> = match s.picker_catalog {
+        .Some(c) => c.voices.clone(),
+        .None => build_picker_catalog().voices,
+    }
+    let seen: Set<str> = Set.new()
+    for item in choices { let _ = seen.insert(item.id.clone()) }
+    for sounds in t.lane_sounds {
+        for id in sounds {
+            if id != "rt_audio" && !id.starts_with("rt_sy_") && seen.insert(id.clone()) {
+                let name = title(id.replace("_", " "))
+                let family = voice_family(id)
+                choices.push(VoiceChoice {
+                    id: id.clone(),
+                    name: name.clone(),
+                    family: family.clone(),
+                    subtitle: "Song sound · ${id}",
+                    badge: family_badge(family, id),
+                    category: voice_category_of(family),
+                    search: std.text.ascii_lower_str("${name} ${family} ${id}"),
+                })
+            }
+        }
+    }
+
+    // Show category filter chips when browsing instruments with an empty query.
+    if families && query.is_empty() {
+        v.row("voice_cats", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            for (c, label) in [
+                (VoiceCategory.All, "All"), (.Synths, "Synths"), (.Acoustic, "Acoustic"),
+                (.Drums, "Drums"), (.Other, "Other"),
+            ] {
+                picker_chip(mut v, voice_category_key(c), label, 84.0, pick.category == c, p, Msg.VoiceCategory { category: c })
+            }
+        }
+    }
+
+    let list_id = if pick.category == .All {
+        "voices-${pick.family}-${query}"
+    } else {
+        "voices-${pick.family}-${query}-${voice_category_key(pick.category)}"
+    }
+    let list_h = std.f32.clamp(max_h - (if families && query.is_empty() { 264.0f32 } else { 234.0 }), 100.0, 396.0)
+
+    if families && !query.is_empty() {
+        // Direct cross-family preset search: 3-tier ranking, audition or apply in one step.
+        let tier1: Vec<VoiceChoice> = []
+        let tier2: Vec<VoiceChoice> = []
+        let tier3: Vec<VoiceChoice> = []
+        for item in choices {
+            if !item.search.contains(query) { continue }
+            let low = std.text.ascii_lower_str(item.name.clone())
+            if low.starts_with(query) { tier1.push(item.clone()) }
+            else if low.contains(query) { tier2.push(item.clone()) }
+            else { tier3.push(item.clone()) }
+        }
+        let matches = tier1
+        for r in tier2 { matches.push(r.clone()) }
+        for r in tier3 { matches.push(r.clone()) }
+        let total = matches.len()
+        let shown = std.num.min(total, 60u64)
+        let meta = if total == 0 { "No matches" }
+            else if total > shown { "Showing ${shown} of ${total}" }
+            else { "${total} ${if total == 1 { "sound" } else { "sounds" }} · click to apply or ▶ preview" }
+        section_head(mut v, "vhead", "Matching presets", meta, p)
+        v.scroll(list_id, ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 4.0 }) { mut v =>
+            if shown == 0 {
+                let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 8.0 } })
+                v.col("empty", ui.Box { w: .Fill, gap: 4.0, style: pad }) { mut v =>
+                    v.text("e1", "No sounds match \"${pick.query.trim()}\".", v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) }))
+                    v.text("e2", "Try \"rhodes\", \"grand\", \"trumpet\", \"violin\", \"moog\", or \"808\".", text_st(mut v, 12.0, p.muted))
                 }
-                v.text("bh", "Built-in Instruments", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.muted) }))
-                let templates = builtin_templates()
-                for i in 0..templates.len() {
-                    let tpl = templates[i]
-                    v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
-                        track_row(mut v, "tpl", tpl.label.clone(), tpl.subtitle.clone(), inner_w, p,
-                            Msg.AddTrack { id: tpl.id.clone(), name: tpl.name.clone(), sounds: [x.clone() for x in tpl.sounds] })
-                    }
+                return
+            }
+            for i in 0..shown {
+                let item = matches[i]
+                let title_txt = if item.id == active { "✓  ${item.name}" } else { item.name.clone() }
+                let sub = if item.subtitle == item.id { item.family.clone() } else { "${item.family} · ${item.subtitle}" }
+                v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
+                    picker_row(mut v, "voice", title_txt, sub, item.badge.clone(), width, p,
+                        Msg.VoiceApply { target: item.id.clone() }, [],
+                        item.id.clone(), s.audition_sound == item.id)
                 }
-                if s.cur is .Some(t) && !t.lane_sounds.is_empty() {
-                    hline(mut v, "sep1", p)
-                    v.text("sh", "From This Song", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.muted) }))
-                    for i in 0..t.lane_ids.len() {
-                        if i >= t.lane_sounds.len() || t.lane_sounds[i].is_empty() { continue }
-                        if audio_lane(t, i) { continue }
-                        let count = t.lane_sounds[i].len()
-                        let first = t.lane_sounds[i][0]
-                        let sub = if count == 1 { first.clone() } else { "${first} (+${count - 1} more)" }
-                        v.row_ix(100 + i, ui.Box { w: .Fill }) { mut v =>
-                            track_row(mut v, "song", t.lane_names[i].clone(), sub, inner_w, p,
-                                Msg.AddTrack { id: t.lane_ids[i].clone(), name: t.lane_names[i].clone(), sounds: [x.clone() for x in t.lane_sounds[i]] })
-                        }
-                    }
+            }
+        }
+        return
+    }
+
+    if families {
+        // Browse instrument families, showing sample preset names and signature audition.
+        let order: Vec<str> = []
+        let counts: Map<str, u64> = Map.new()
+        let previews: Map<str, Vec<str>> = Map.new()
+        let first_sound: Map<str, str> = Map.new()
+        let badges: Map<str, str> = Map.new()
+        for item in choices {
+            if pick.category != .All && item.category != pick.category { continue }
+            let fam = item.family
+            if !counts.contains(fam) {
+                order.push(fam.clone())
+                let _ = counts.insert(fam.clone(), 0u64)
+                let _ = previews.insert(fam.clone(), [])
+                let _ = first_sound.insert(fam.clone(), item.id.clone())
+                let _ = badges.insert(fam.clone(), item.badge.clone())
+            }
+            let c = counts.get(fam) ?? 0u64
+            let _ = counts.insert(fam.clone(), c + 1)
+            let cur_list: Vec<str> = try { previews.get(fam)?.clone() } catch { _ => [] }
+            if cur_list.len() < 3 {
+                cur_list.push(item.name.clone())
+                let _ = previews.insert(fam.clone(), move cur_list)
+            }
+        }
+        let meta = "${order.len()} ${if order.len() == 1 { "instrument" } else { "instruments" }} · ▶ preview"
+        section_head(mut v, "vhead", "Instruments", meta, p)
+        v.scroll(list_id, ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 4.0 }) { mut v =>
+            if order.is_empty() {
+                v.text("empty", "No instruments in this category.", text_st(mut v, 13.0, p.muted))
+                return
+            }
+            for i in 0..order.len() {
+                let fam = order[i]
+                let count = counts.get(fam) ?? 0u64
+                let list: Vec<str> = try { previews.get(fam)?.clone() } catch { _ => [] }
+                let joined = ""
+                for j in 0..list.len() {
+                    if j > 0 { joined = "${joined}, ${list[j]}" } else { joined = list[j].clone() }
                 }
+                let sample = if !joined.is_empty() { " · ${joined}" } else { "" }
+                let suffix = if fam == current_fam { " · Current" } else { "" }
+                let sub = "${count} ${if count == 1 { "preset" } else { "presets" }}${suffix}${sample}"
+                let aud = first_sound.get(fam) ?? ""
+                let badge = badges.get(fam) ?? ""
+                v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
+                    picker_row(mut v, "voice", fam.clone(), sub, badge, width, p,
+                        Msg.VoiceFamily { family: fam.clone() }, [],
+                        aud.clone(), !aud.is_empty() && s.audition_sound == aud)
+                }
+            }
+        }
+        return
+    }
+
+    // Preset tab for the selected family.
+    let rows: Vec<VoiceChoice> = []
+    let has_preview = false
+    for item in choices {
+        if item.family != pick.family { continue }
+        if !query.is_empty() && !item.search.contains(query) { continue }
+        if can_audition_sound(item.id) { has_preview = true }
+        rows.push(item.clone())
+    }
+    let meta = if has_preview {
+        "${rows.len()} ${if rows.len() == 1 { "preset" } else { "presets" }} · ▶ preview"
+    } else {
+        "${rows.len()} ${if rows.len() == 1 { "preset" } else { "presets" }}"
+    }
+    section_head(mut v, "vhead", pick.family.clone(), meta, p)
+    v.scroll(list_id, ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 4.0 }) { mut v =>
+        if rows.is_empty() {
+            v.text("empty", "No matching presets in ${pick.family}.", text_st(mut v, 13.0, p.muted))
+            return
+        }
+        for i in 0..rows.len() {
+            let item = rows[i]
+            let title_txt = if item.id == active { "✓  ${item.name}" } else { item.name.clone() }
+            v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
+                picker_row(mut v, "voice", title_txt, item.subtitle.clone(), "", width, p,
+                    Msg.VoiceApply { target: item.id.clone() }, [],
+                    item.id.clone(), s.audition_sound == item.id)
             }
         }
     }

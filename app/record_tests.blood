@@ -1335,3 +1335,299 @@ test "modern drum kits remain unpitched on renamed lanes and the 808 takes pitch
         if tpl.id == "bass_808" || tpl.id == "modern" { assert !looks_like_drum_lane(lane) }
     }
 }
+
+test "Tropical House presets keep their drum or pitched identity on renamed tracks" {
+    let count: u64 = 0
+    for tpl in builtin_templates() {
+        if !tpl.id.starts_with("th_") { continue }
+        assert tpl.sounds.len() == 1
+        assert tpl.sounds[0] == "rt_${tpl.id}"
+        let lane = retake.song.Lane { id: "custom", name: "Custom", sounds: tpl.sounds.clone() }
+        let pitched = tpl.id == "th_coral_pluck" || tpl.id == "th_lagoon_bass" || tpl.id == "th_atoll_chords"
+        assert looks_like_drum_lane(lane) != pitched
+        count += 1
+    }
+    assert count == 7
+}
+
+test "Neurofunk presets keep their drum or pitched identity on renamed tracks" {
+    let count: u64 = 0
+    for tpl in builtin_templates() {
+        if !tpl.id.starts_with("nf_") { continue }
+        assert tpl.sounds.len() == 1
+        assert tpl.sounds[0] == "rt_${tpl.id}"
+        let lane = retake.song.Lane { id: "custom", name: "Custom", sounds: tpl.sounds.clone() }
+        let pitched = tpl.id == "nf_coil_bass" || tpl.id == "nf_vacuum_bass" || tpl.id == "nf_rotor_reese" || tpl.id == "nf_clutch_growl" || tpl.id == "nf_notch_bass" || tpl.id == "nf_prism_stab" || tpl.id == "nf_laser_reply"
+        assert looks_like_drum_lane(lane) != pitched
+        count += 1
+    }
+    assert count == 12
+}
+
+test "study presets have unique track IDs and keep MIDI behavior after renaming" {
+    let seen: Set<str> = Set.new()
+    for tpl in builtin_templates() {
+        if !tpl.id.starts_with("sc_") { continue }
+        assert seen.insert(tpl.id.clone())
+        assert tpl.sounds.len() == 1
+        assert tpl.sounds[0] == "rt_${tpl.id}"
+        let lane = retake.song.Lane { id: "custom", name: "Custom", sounds: tpl.sounds.clone() }
+        assert looks_like_drum_lane(lane) == tpl.id.starts_with("sc_d")
+    }
+    assert seen.len() == retake.engine.study_presets().len()
+}
+
+test "transport Click and C toggle playback independently of recording" {
+    let w = ui.Scene.open<Msg>(64, 1100.0, 800.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let s = with_clips()
+    step(mut w, mut sh, s)
+    assert !click_enabled(s)
+    let .Some(r) = w.rect_of(ui.key("root").child("transport").child("click")) else { assert false; return }
+    click(mut w, mut s, r.x + r.w * 0.5, r.y + r.h * 0.5)
+    assert click_enabled(s) && !s.playing
+    w.input_with(mut s, ui.Input.Key { key: ch('c'), mods: ui.Mods {} }, draw, on)
+    assert !click_enabled(s) && s.settings.rec_click
+}
+
+test "playback click waits for the beat and accents the downbeat" {
+    let m = MonitorSynth.new()
+    let buf: Vec<f32> = Vec.filled(512, 0.0f32)
+    m.mix_click(mut buf.items.slice_mut(0, 512), true, 23900, 120.0, 4)
+    for i in 0..200 { assert buf[i] == 0.0 }
+    assert buf[202] > 0.0 && buf[202] == buf[203]
+    let down = MonitorSynth.new()
+    let bar: Vec<f32> = Vec.filled(512, 0.0f32)
+    down.mix_click(mut bar.items.slice_mut(0, 512), false, 0, 120.0, 4)
+    for i in 0..512 { assert bar[i] == 0.0 }
+    down.mix_click(mut bar.items.slice_mut(0, 512), true, 96000, 120.0, 4)
+    assert bar[2] > buf[202]
+}
+
+test "unarmed track headers show the chosen instrument below the name" {
+    let w = ui.Scene.open<Msg>(64, 1100.0, 740.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let s = with_clips()
+    if s.cur is .Some(t) {
+        let next = t.clone()
+        next.lane_sounds = [["rt_moog_bass", "rt_juno_sub"], ["rt_audio"]]
+        s.cur = .Some(next)
+    }
+    assert instrument_label(s,0,chosen_sound(s,0)) == "MOOGX"
+    assert instrument_label(s,1,chosen_sound(s,1)) == "Audio"
+    step(mut w,mut sh,s)
+    let labels = ui.key("root").child("body").child("row").child("main").child("upper").child("cols").child("mixer").index(0).child("name").child("body").child("n").child("look").child("labels")
+    let .Some(name) = w.rect_of(labels.child("t")) else { assert false; return }
+    let .Some(sub) = w.rect_of(labels.child("instrument")) else { assert false; return }
+    assert sub.y >= name.y + name.h && sub.w > 40.0 && sub.h >= 12.0
+    s.armed_sound.insert("bass","rt_juno_sub")
+    assert instrument_label(s,0,chosen_sound(s,0)) == "JUNO-X"
+}
+
+test "channel instrument and preset buttons replace the existing voice through undo" {
+    let w = ui.Scene.open<Msg>(64, 1440.0, 900.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let s = with_clips()
+    if s.cur is .Some(t) {
+        let next = t.clone()
+        next.lane_sounds = [["rt_moog_bass"], ["rt_audio"]]
+        next.preset_names = take_preset_names(next.lane_sounds.view_of())
+        assert current_preset(next,"rt_moog_bass") == "Moog bass"
+        let piano: Vec<Vec<str>> = [["rt_grand_piano"]]
+        assert take_preset_names(piano.view_of()).contains(("rt_grand_piano","Concert Grand Piano"))
+        s.cur = .Some(next)
+    }
+    update(mut s,Msg.OpenLane { lane: 0 })
+    step(mut w,mut sh,s)
+    let body = ui.key("root").child("body")
+    let col = body.child("row").child("main").child("lower").child("channel").index(0).child("who_col")
+    let .Some(a) = w.rect_of(col.child("instrument")) else { assert false; return }
+    let .Some(b) = w.rect_of(col.child("preset")) else { assert false; return }
+    for key in ["instrument","preset"] {
+        let .Some(box) = w.rect_of(col.child(key).child("face").child("value")) else { assert false; return }
+        assert box.w > 90.0 && box.h > 0.0
+    }
+    click(mut w,mut s,a.x+10.0,a.y+10.0)
+    assert s.track_menu && s.voice_picker is .Some(pick) && pick.family.is_empty()
+    step(mut w,mut sh,s)
+    let sheet = body.child("track_at").child("tracks")
+    let .Some(first) = w.rect_of(sheet.child("voices--").index(0).child("voice").child("hit")) else { assert false; return }
+    click(mut w,mut s,first.x+20.0,first.y+10.0)
+    assert s.voice_picker is .Some(pick) && pick.family == "MOOGX"
+    update(mut s,Msg.Close)
+    step(mut w,mut sh,s)
+    click(mut w,mut s,b.x+10.0,b.y+10.0)
+    assert s.voice_picker is .Some(pick) && pick.family == "MOOGX"
+    update(mut s,Msg.VoiceFilter { query: "growl" })
+    step(mut w,mut sh,s)
+    let .Some(row) = w.rect_of(sheet.child("voices-MOOGX-growl").index(0).child("voice").child("hit")) else { assert false; return }
+    click(mut w,mut s,row.x+20.0,row.y+10.0)
+    assert !s.track_menu && s.track_pending.len() == 1 && lane_count(s) == 2
+    let .Io { cmd: .Track { hand } } = s.out[s.out.len()-1] else { assert false; return }
+    assert hand.edit.voice is .Some(c) && c.source == "rt_moog_bass" && c.target == "rt_moog_growl"
+    let seq = hand.seq
+    update(mut s,Msg.Undo)
+    let .Io { cmd: .Track { hand: back } } = s.out[s.out.len()-1] else { assert false; return }
+    assert back.restores == .Some(seq) && !back.edit.add && back.edit.voice.is_some()
+}
+
+test "every current factory voice is selectable under its instrument" {
+    let seen: Set<str> = Set.new()
+    for tpl in builtin_templates() {
+        for id in tpl.sounds {
+            assert !id.starts_with("rt_sy_")
+            let _ = seen.insert(id.clone())
+        }
+    }
+    let bass = 0u64
+    for info in retake.instruments.builtin_sounds() {
+        let id = info.sound
+        if id.starts_with("rt_sy_") || id == "rt_audio" { continue }
+        assert seen.contains(id)
+        assert voice_family(id) != "Other instruments"
+        if voice_family(id) == "BL-303" { bass += 1 }
+    }
+    assert bass == 22 && voice_family("rt_tb303_acid_squelch") == "TB-303"
+    assert factory_title("rt_bl1_acid_line") == "Acid line"
+    assert factory_title("rt_909_ch") == "Closed hat"
+}
+
+test "machine kits follow GM notes even when the preset order changes" {
+    let kit: Vec<str> = ["rt_909_oh", "rt_909_ch", "rt_909_hc", "rt_909_sd", "rt_909_bd"]
+    for k in [36u64, 38, 39, 42, 46] {
+        assert drum_index(kit.view_of(), k) == match k { 36 => 4, 38 => 3, 39 => 2, 42 => 1, _ => 0 }
+    }
+}
+
+test "Add Track search, Acoustic family filters, Drums acoustic kits, and row audition" {
+    let w = ui.Scene.open<Msg>(64, 1440.0, 900.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let s = with_clips()
+    step(mut w, mut sh, s)
+
+    // Open Add Track: catalog is cached and background shortcuts are blocked while typing.
+    update(mut s, Msg.TrackMenu)
+    assert s.track_menu && s.picker_catalog.is_some()
+    update(mut s, Msg.ToggleRecord)
+    assert s.recording.is_none()
+    step(mut w, mut sh, s)
+
+    // Switch to Acoustic tab and filter to Pianos.
+    let sheet = ui.key("root").child("body").child("track_at").child("tracks")
+    let .Some(ac_tab) = w.rect_of(sheet.child("groups").child("acoustic")) else { assert false; return }
+    click(mut w, mut s, ac_tab.x + ac_tab.w * 0.5, ac_tab.y + ac_tab.h * 0.5)
+    assert s.track_group == .Acoustic
+    step(mut w, mut sh, s)
+
+    let .Some(pianos_chip) = w.rect_of(sheet.child("ac_chips").child("r1").child("pianos")) else { assert false; return }
+    click(mut w, mut s, pianos_chip.x + pianos_chip.w * 0.5, pianos_chip.y + pianos_chip.h * 0.5)
+    assert s.track_acoustic == .Pianos
+    step(mut w, mut sh, s)
+
+    // Click the inline audition button on the first piano row: previews dry audio without closing the sheet.
+    let .Some(play_btn) = w.rect_of(sheet.child("acoustic-pianos").index(0).child("tpl").child("aud_at").child("play").child("btn")) else { assert false; return }
+    click(mut w, mut s, play_btn.x + play_btn.w * 0.5, play_btn.y + play_btn.h * 0.5)
+    assert s.track_menu && !s.audition_sound.is_empty()
+    let .Some(trig) = s.audition.take() else { assert false; return }
+    assert trig.sound == s.audition_sound && !trig.hz.is_empty()
+    let samples = audition_samples(trig)
+    let peak = 0.0f32
+    for x in samples {
+        assert x.is_finite() && x.abs() <= 0.721
+        peak = std.f32.max(peak, x.abs())
+    }
+    assert peak > 0.001
+
+    // Global search in Add Track finds Rhodes Mk I and adds a clean lane ID.
+    update(mut s, Msg.TrackFilter { query: "rhodes" })
+    step(mut w, mut sh, s)
+    let .Some(hit) = w.rect_of(sheet.child("search-rhodes").index(0).child("tpl").child("hit")) else { assert false; return }
+    s.out = []
+    click(mut w, mut s, hit.x + 20.0, hit.y + 12.0)
+    assert !s.track_menu && s.track_query.is_empty() && s.audition_sound.is_empty()
+    assert s.auto_arm_lane == .Some("rhodes_mk1")
+
+    // Reopen and check Drums tab -> Acoustic Kits chip -> Studio Tight Kit audition.
+    update(mut s, Msg.TrackMenu)
+    update(mut s, Msg.TrackGroup { group: .Machines })
+    step(mut w, mut sh, s)
+    let .Some(kits_chip) = w.rect_of(sheet.child("sub_chips").child("studio")) else { assert false; return }
+    click(mut w, mut s, kits_chip.x + kits_chip.w * 0.5, kits_chip.y + kits_chip.h * 0.5)
+    assert s.track_sub == .Studio
+    step(mut w, mut sh, s)
+    let .Some(kit_play) = w.rect_of(sheet.child("machines-studio").index(0).child("tpl").child("aud_at").child("play").child("btn")) else { assert false; return }
+    click(mut w, mut s, kit_play.x + kit_play.w * 0.5, kit_play.y + kit_play.h * 0.5)
+    let .Some(ktrig) = s.audition.take() else { assert false; return }
+    assert ktrig.sound == "rt_bs_drum_studio_tight_kick" && ktrig.hz.is_empty()
+    let ksamples = audition_samples(ktrig)
+    let kpeak = 0.0f32
+    for x in ksamples {
+        assert x.is_finite()
+        kpeak = std.f32.max(kpeak, x.abs())
+    }
+    assert kpeak > 0.001
+}
+
+test "Change Sound category filters, cross-family search, and inline audition" {
+    let w = ui.Scene.open<Msg>(64, 1440.0, 900.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let s = with_clips()
+    if s.cur is .Some(t) {
+        let next = t.clone()
+        next.lane_sounds = [["rt_moog_bass"], ["rt_audio"]]
+        next.preset_names = take_preset_names(next.lane_sounds.view_of())
+        s.cur = .Some(next)
+    }
+    update(mut s, Msg.VoicePicker { lane: 0, instruments: true })
+    step(mut w, mut sh, s)
+    let sheet = ui.key("root").child("body").child("track_at").child("tracks")
+
+    // Filter instruments to Acoustic and audition the first family's signature sound.
+    let .Some(ac_cat) = w.rect_of(sheet.child("voice_cats").child("acoustic")) else { assert false; return }
+    click(mut w, mut s, ac_cat.x + ac_cat.w * 0.5, ac_cat.y + ac_cat.h * 0.5)
+    assert s.voice_picker is .Some(pick) && pick.category == .Acoustic
+    step(mut w, mut sh, s)
+    let .Some(fam_play) = w.rect_of(sheet.child("voices---acoustic").index(0).child("voice").child("aud_at").child("play").child("btn")) else { assert false; return }
+    click(mut w, mut s, fam_play.x + fam_play.w * 0.5, fam_play.y + fam_play.h * 0.5)
+    assert s.track_menu && s.audition.take() is .Some(ft) && ft.sound.starts_with("rt_")
+
+    // Switch back to All and search directly across all families for "jazz grand".
+    update(mut s, Msg.VoiceCategory { category: .All })
+    update(mut s, Msg.VoiceFilter { query: "jazz grand" })
+    step(mut w, mut sh, s)
+    let .Some(aud_btn) = w.rect_of(sheet.child("voices--jazz grand").index(0).child("voice").child("aud_at").child("play").child("btn")) else { assert false; return }
+    click(mut w, mut s, aud_btn.x + aud_btn.w * 0.5, aud_btn.y + aud_btn.h * 0.5)
+    assert s.track_menu && s.audition.take() is .Some(jt) && jt.sound == "rt_bs_jazz_grand"
+
+    // Clicking the matching preset applies it directly in one step.
+    let .Some(apply_hit) = w.rect_of(sheet.child("voices--jazz grand").index(0).child("voice").child("hit")) else { assert false; return }
+    click(mut w, mut s, apply_hit.x + 20.0, apply_hit.y + 12.0)
+    assert !s.track_menu && s.audition_sound.is_empty()
+    let .Io { cmd: .Track { hand } } = s.out[s.out.len() - 1] else { assert false; return }
+    assert hand.edit.voice is .Some(vc) && vc.source == "rt_moog_bass" && vc.target == "rt_bs_jazz_grand"
+}
+
+test "SoundMenu previews built-in lane sounds without closing" {
+    let w = ui.Scene.open<Msg>(64, 1440.0, 900.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let s = with_clips()
+    if s.cur is .Some(t) {
+        let next = t.clone()
+        next.lane_sounds = [["rt_bs_jazz_grand", "rt_bs_rhodes_mk1"], ["rt_audio"]]
+        s.cur = .Some(next)
+    }
+    update(mut s, Msg.Arm { lane: 0 })
+    update(mut s, Msg.SoundMenu)
+    step(mut w, mut sh, s)
+    let play1 = ui.key("root").child("body").child("sound_at").child("menu").child("list").index(1).child("play").child("btn")
+    let .Some(pr) = w.rect_of(play1) else { assert false; return }
+    click(mut w, mut s, pr.x + pr.w * 0.5, pr.y + pr.h * 0.5)
+    assert s.sound_menu && s.audition.take() is .Some(t) && t.sound == "rt_bs_rhodes_mk1"
+    assert sound_display("rt_bs_rhodes_mk1") == "Rhodes Mk I"
+}

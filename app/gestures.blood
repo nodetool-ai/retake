@@ -10,5 +10,4 @@ pub extern service Gestures {
     fn cursor(shape: u64) = "retake_gesture_cursor";
     /// 1 when macOS asks for less motion.
     fn less_motion() -> u64 = "retake_gesture_less_motion";
-    fn post_test(magnification: f64) = "retake_gesture_post_test";
 }

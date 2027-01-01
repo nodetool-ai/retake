@@ -171,14 +171,14 @@ pub fn clav1() -> Patch {
 // --- Authentic 32 Yamaha DX7 Algorithms ---
 
 @derive(Copy)
-priv struct AlgSpec {
-    carrier_mask: u64,
-    fb_dest: u64,
-    fb_src: u64,
-    mod_mask: [u64; 6],
+pub struct AlgSpec {
+    pub carrier_mask: u64,
+    pub fb_dest: u64,
+    pub fb_src: u64,
+    pub mod_mask: [u64; 6],
 }
 
-priv fn algorithm_spec(alg_in: i64) -> AlgSpec {
+pub fn algorithm_spec(alg_in: i64) -> AlgSpec {
     let a = std.num.clamp(alg_in, 0, 31)
     let o1: u64 = 1; let o2: u64 = 2; let o3: u64 = 4
     let o4: u64 = 8; let o5: u64 = 16; let o6: u64 = 32
@@ -669,8 +669,8 @@ pub fn tape_keys() -> Patch {
 }
 
 /// Block the converter's DC offset before adding chords together in a mix.
-pub fn play_tape(t: retake.engine.Trigger) -> retake.engine.Sound {
-    let out = play(t, tape_keys())
+pub fn play_tape(t: retake.engine.Trigger, p: Patch = tape_keys()) -> retake.engine.Sound {
+    let out = play(t, p)
     let left = retake.instruments.DcBlocker.new(24.0)
     let right = retake.instruments.DcBlocker.new(24.0)
     for i in 0..out.frames() {

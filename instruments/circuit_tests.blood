@@ -718,20 +718,25 @@ test "circuit frozen legacy baseline prophetx junox moogx hammondx dxxx" {
     let m_chord = make_trig("rt_moog_lead", [220.0, 277.18], 0.22, 0.85, 3004)
     let m_tail = make_trig("rt_moog_lead", [220.0], 0.10, 0.85, 3005)
     let m_cap = make_trig("rt_moog_bass", [110.0], 0.20, 0.95, 3002, 82.41, 2400)
+    // Frozen 0.0.25 legacy baseline patch (16'/16'/32' range) to verify DSP engine invariance.
+    let m_legacy_bass = retake.instruments.moogx.Patch {
+        osc1_range: 2, osc2_range: 2, osc3_range: 1,
+        ..retake.instruments.moogx.funky_worm_bass()
+    }
 
     let fp_m_soft = assert_deterministic_and_healthy(
-        retake.instruments.moogx.play(m_soft, retake.instruments.moogx.funky_worm_bass()),
-        retake.instruments.moogx.play(m_soft, retake.instruments.moogx.funky_worm_bass()),
+        retake.instruments.moogx.play(m_soft, m_legacy_bass),
+        retake.instruments.moogx.play(m_soft, m_legacy_bass),
         0.005,
     )
-    let m_loud_s = retake.instruments.moogx.play(m_loud, retake.instruments.moogx.funky_worm_bass())
+    let m_loud_s = retake.instruments.moogx.play(m_loud, m_legacy_bass)
     let fp_m_loud = assert_deterministic_and_healthy(
         m_loud_s,
-        retake.instruments.moogx.play(m_loud, retake.instruments.moogx.funky_worm_bass()),
+        retake.instruments.moogx.play(m_loud, m_legacy_bass),
         0.015,
     )
     assert fp_m_loud.rms > fp_m_soft.rms * 2.0
-    assert_prefix_exact(m_loud_s, retake.instruments.moogx.play(m_cap, retake.instruments.moogx.funky_worm_bass()), 2400)
+    assert_prefix_exact(m_loud_s, retake.instruments.moogx.play(m_cap, m_legacy_bass), 2400)
     let fp_m_short = assert_deterministic_and_healthy(
         retake.instruments.moogx.play(m_short, retake.instruments.moogx.cp3_overload_growl()),
         retake.instruments.moogx.play(m_short, retake.instruments.moogx.cp3_overload_growl()),

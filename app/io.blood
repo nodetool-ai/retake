@@ -28,6 +28,7 @@ pub enum IoCmd {
     Scope { id: u64, scope: retake.song.MarkScope }
     Export { take: u64, folder: str }
     OpenSongFolder
+    TrustForVoice { seq: u64 }
     /// Read the takes for the menu.
     ListTakes
     /// Put an older take beside the current one to hear it. 0 goes back.
@@ -76,6 +77,7 @@ pub enum IoEvent {
     Notice { text: str }
     /// The edits up to number `upto` are in the take that plays, or `error` says why not.
     HandDone { upto: u64, error: str }
+    VoiceTrustDone { seq: u64, ok: bool }
 }
 
 /// A lane set for one slot of the mixer.
@@ -105,7 +107,13 @@ pub fn looks_like_drum_lane(lane: retake.song.Lane) -> bool {
     if lane.sounds.is_empty() { return false }
     for raw in lane.sounds {
         let s = std.text.ascii_lower_str(raw.clone())
-        let is_drum = s == "rt_kick" || s == "rt_snare" || s == "rt_clap" || s == "rt_hat"
+        let is_drum = drum_machine(s) || s == "rt_kick" || s == "rt_snare" || s == "rt_clap" || s == "rt_hat"
+            || s.starts_with("rt_sc_d") || s.starts_with("rt_bs_drum_") || s == "rt_bs_analog_drum_kit"
+            || s == "rt_nf_piston_kick" || s == "rt_nf_rivet_snare" || s == "rt_nf_alloy_snap" || s == "rt_nf_arc_hat" || s == "rt_nf_relay_tick"
+            || s == "rt_th_tide_kick" || s == "rt_th_cay_snap" || s == "rt_th_shell_hat" || s == "rt_th_palm_shaker"
+            || s == "rt_mt_kick" || s == "rt_mt_clap" || s == "rt_mt_hat" || s == "rt_mt_hat_open" || s == "rt_mt_perc"
+            || s == "rt_mt_pulse"
+            || s == "rt_mt_shaker"
             || s == "rt_brk_kick" || s == "rt_brk_clap" || s == "rt_brk_ghost"
             || s == "rt_brk_hat" || s == "rt_brk_hat_open"
             || s == "rt_hat_open" || s == "rt_tom" || s == "rt_crash"
@@ -199,6 +207,7 @@ priv fn load_take_rev(dir: str, take: u64, mix: retake.mixer.MixerState, move kn
     let notes: Vec<NoteInfo> = []
     let patterns: Vec<PatternInfo> = []
     let lane_sounds: Vec<Vec<str>> = [[] for _ in 0..ids.len()]
+    let lane_patches: Vec<Vec<retake.song.SoundPatch>> = [[] for _ in 0..ids.len()]
     let flats = false
     let placed: Vec<Vec<ClipView>> = [[] for _ in 0..ids.len()]
     try {
@@ -241,7 +250,10 @@ priv fn load_take_rev(dir: str, take: u64, mix: retake.mixer.MixerState, move kn
         song_name = song.name.clone()
         for lane in song.lanes {
             for li in 0..ids.len() {
-                if ids[li] == lane.id { lane_sounds[li] = [s.clone() for s in lane.sounds] }
+                if ids[li] == lane.id {
+                    lane_sounds[li] = lane.sounds.clone()
+                    lane_patches[li] = lane.patches.clone()
+                }
             }
             let has_notes = false
             let pitched = false
@@ -308,9 +320,11 @@ priv fn load_take_rev(dir: str, take: u64, mix: retake.mixer.MixerState, move kn
         }
         clips.push([ClipView { start: c.start_frame.to_f32() / 48000.0, end: c.end_frame.to_f32() / 48000.0, pattern: c.pattern.clone() } for c in events.clips if c.lane == ids[i]])
     }
+    let preset_names = take_preset_names(lane_sounds.view_of())
     let view = TakeView {
+        preset_names,
         take, gen: 0, slot: 0, song_name, lane_ids: ids, lane_names: names, blocks, peaks, audio_peaks,
-        frames: info.frames, tempo, shuffle, beats_per_bar: per_bar, sections, lufs, info: infos, clips, notes, patterns, lane_sounds, lane_buses, lane_groups, flats,
+        frames: info.frames, tempo, shuffle, beats_per_bar: per_bar, sections, lufs, info: infos, clips, notes, patterns, lane_sounds, lane_patches, lane_buses, lane_groups, flats,
     }
     Loaded { view, set }
 }
@@ -1316,6 +1330,10 @@ priv fn Io.run_cmd(mut io: Io, move cmd: IoCmd, sets: std.sync.Channel<SetMsg>, 
         .OpenSongFolder => {
             let opened = try { open_song_folder(io.dir)? } catch { _ => false }
             if !opened { notice(events, "Could not open the song folder. ${io.dir}") }
+        },
+        .TrustForVoice { seq } => {
+            let ok = trust_voice_folder(io.dir)
+            let _ = events.try_send(IoEvent.VoiceTrustDone { seq, ok })
         },
         .Export { .. } => {}, // dispatched directly to the offline worker
         .ListTakes => io.list_takes(events)?,

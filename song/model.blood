@@ -40,6 +40,22 @@ pub struct Lane {
     pub bus: Option<bool> = .None,
     @std.Json(omit_empty)
     pub group: Option<str> = .None,
+    /// Only controls moved away from the factory setting, in the engine's units.
+    @std.Json(omit_empty)
+    pub patches: Vec<SoundPatch> = [],
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct SoundPatch { pub sound: str, pub params: Vec<Setting> }
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Setting { pub name: str, pub value: f64 }
+
+pub fn Lane.settings(l: Lane, sound: str) -> Vec<Setting> {
+    for patch in l.patches { if patch.sound == sound { return patch.params.clone() } }
+    []
 }
 
 pub fn Lane.is_bus(l: Lane) -> bool { l.bus ?? false }
@@ -253,7 +269,7 @@ pub fn same_sections(a: Vec<Section>, b: Vec<Section>) -> bool {
 
 pub fn same_lane(a: Lane, b: Lane) -> bool {
     if a.id != b.id || a.name != b.name || a.bus != b.bus || a.group != b.group
-        || a.sounds.len() != b.sounds.len() { return false }
+        || a.sounds.len() != b.sounds.len() || a.patches != b.patches { return false }
     for i in 0..a.sounds.len() { if a.sounds[i] != b.sounds[i] { return false } }
     true
 }

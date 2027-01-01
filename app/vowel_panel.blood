@@ -1,0 +1,64 @@
+namespace retake.app
+
+priv fn vowel_plane(mut d:Instrument, x:f32, y:f32, w:f32, h:f32) {
+    d.box(x-32.0,y-30.0,w+64.0,h+60.0,0x211c28,5.0)
+    let horizontal = d.position("vowel_x")
+    let vertical = d.position("vowel_y")
+    for i in 0..25u64 {
+        for j in 0..17u64 {
+            let a = i.to_f32()/24.0
+            let b = j.to_f32()/16.0
+            let u = (a-horizontal).abs()
+            let v = (1.0-b-vertical).abs()
+            let proximity = 1.0-std.f32.min(1.0,(u*u+v*v).sqrt()*2.2)
+            d.disc(x+w*a,y+h*b,1.1+proximity*1.6,if j < 8 { 0xffcda7 } else { 0xe49ac5 },0.24+proximity*0.68)
+        }
+    }
+    let xx = x+w*horizontal
+    let yy = y+h*(1.0-vertical)
+    d.box(x,yy-0.5,w,1.0,d.accent,0.0,0.56)
+    d.box(xx-0.5,y,1.0,h,d.accent,0.0,0.56)
+    d.disc(xx,yy,17.0,0xff937d,0.20)
+    d.disc(xx,yy,10.0,0xffcca4)
+    d.disc(xx,yy,6.0,0x472d34)
+    if d.is_automated("vowel_x") || d.is_automated("vowel_y") { d.auto_dot(x+w+18.0,y-14.0) }
+    for i in 0..3u64 {
+        let a = x+w*i.to_f32()*0.5
+        d.print(a,y-16.0,55.0,["OH","AH","EH"][i],13.0,0xffcda7)
+        d.print(a,y+h+16.0,55.0,["OO","MM","EE"][i],13.0,0xe49ac5)
+    }
+    d.spot(x,y,w,h,"Vowel position",.Vowel {})
+}
+
+fn panel_choir(mut d:Instrument) {
+    d.width = 1082.0
+    d.height = 544.0
+    let rose = 0xffb48fu32
+    let violet = 0xcda6f2u32
+    let paper = 0xfcf1eau32
+    let warm = 0x413039u32
+    let plum = 0x352c3du32
+    d.ink = paper
+    d.accent = rose
+    d.metal_edges(0x231e26,0x30222b,9.0)
+    d.shade(12.0,5.0,1057.0,57.0,0x503642,0x392937)
+    d.print(34.0,33.0,212.0,"C H O I R X",25.5,paper,ui.FACE_BOLD,.Left)
+    d.print(220.0,35.0,360.0,"V O C A L    E N S E M B L E",11.0,rose,ui.FACE_MEDIUM,.Left)
+    d.pager(664.0,22.0,190.0,"section",["Auto SATB","Soprano","Alto","Tenor","Bass","Boys","Solo"],rose)
+    d.pager(872.0,22.0,176.0,"ensemble_size",["1 singer","2 singers","4 singers","6 singers"],rose)
+    d.module(22.0,72.0,406.0,326.0,"VOWEL","",warm)
+    vowel_plane(mut d,64.0,138.0,321.0,143.0)
+    d.dials(82.0,351.0,93.0,15.0,"vowel_x vowel_y vowel_morph tract_shift","X|Y|MORPH|TRACT",.Moog,9,false)
+    d.module(437.0,72.0,279.0,155.0,"VOICE","",warm)
+    d.dials(480.0,155.0,64.0,16.0,"softness effort breath whisper","SOFT|EFFORT|BREATH|AIR",.Moog,9,false)
+    d.module(725.0,72.0,334.0,155.0,"ENSEMBLE","",plum)
+    d.dials(786.0,155.0,105.0,19.5,"detune_spread stereo_width output_gain","DETUNE|WIDTH|OUTPUT",.Moog,11,false)
+    d.module(437.0,236.0,279.0,162.0,"VIBRATO","",plum)
+    d.dials(490.0,325.0,85.0,17.0,"vibrato_depth vibrato_rate vibrato_delay","DEPTH|RATE|DELAY",.Moog,9,false)
+    d.module(725.0,236.0,334.0,162.0,"AMPLITUDE","",warm)
+    d.envelope(739.0,269.0,306.0,53.0,"attack decay sustain release",violet)
+    d.dials(775.0,352.0,77.0,12.5,"attack decay sustain release","ATTACK|DECAY|SUSTAIN|RELEASE",.Moog,7,false)
+    d.memories(49.0,464.0,42.0,29.0,rose)
+    d.legend(88.0,515.0,"PRESETS",10.0)
+    d.piano(160.0,410.0,897.0,123.0,29,36)
+}

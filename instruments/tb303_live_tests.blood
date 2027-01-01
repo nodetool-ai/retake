@@ -54,3 +54,22 @@ test "tb303 live bend and retrigger with RC slide" {
         assert r.to_bits() == rendered.samples[2*i + 1].to_bits()
     }
 }
+
+test "tb303 MIDI legato and velocity accents match offline notes and reset on retrigger" {
+    for p in [long_arc(), square_glide(), hot_step(), accent_scream()] {
+        let v = Live.new(p)
+        for velocity in [105u64,104u64] {
+            let gain = velocity.to_f64() / 127.0
+            let t = retake.engine.Trigger {
+                sound:"tb303", hz:[130.81], gate:0.1, gain, velocities:[velocity],
+                from_hz:if p.slide_on { 65.4 } else { 0.0 }, seed:31, beat:0.5, vowel:"",
+            }
+            let expected = play(t,p)
+            v.start_midi(130.81,gain,31,65.4)
+            for i in 0..4800u64 {
+                let (l,r) = v.tick(i,t.gate,0.0)
+                assert l == expected.samples[2*i] && r == expected.samples[2*i+1]
+            }
+        }
+    }
+}

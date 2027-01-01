@@ -2,27 +2,29 @@
 /// Indices are only ever insertion positions. The empty lane id means master.
 namespace retake.mixer
 
+const IMPLICIT_CHAIN: u64 = 0x1915110d090501u64
 pub const SLOTS: u64 = 8
 pub const INSTANCES: u64 = 4
-pub const INSERT_PLUGINS: u64 = 5
+pub const INSERT_PLUGINS: u64 = 7
 
 @derive(Copy, Eq, Show)
-pub enum Plugin { Eq, Ott, Comp, Finish, Sat, Limiter, Reverb, Unavailable }
+pub enum Plugin { Processor { mode:u64 }, Eq, Ott, Comp, Finish, Sat, Amp, Fx, Limiter, Reverb, Unavailable }
 
 @derive(Copy, Eq, Show)
 pub struct Slot { pub kind: Plugin, pub inst: u64 = 0 }
 
 pub fn Plugin.index(p: Plugin) -> u64 {
-    match p { .Eq => 0, .Ott => 1, .Comp => 2, .Finish => 3, .Sat => 4, .Limiter => 5, .Reverb => 6, .Unavailable => 7 }
+    match p { .Processor { mode } => 10+mode, .Eq => 0, .Ott => 1, .Comp => 2, .Finish => 3, .Sat => 4, .Amp => 5, .Fx => 6, .Limiter => 7, .Reverb => 8, .Unavailable => 9 }
 }
 
 pub fn plugin_at(i: u64) -> Plugin {
-    match i { 0 => .Eq, 1 => .Ott, 2 => .Comp, 3 => .Finish, 4 => .Sat, 5 => .Limiter, 6 => .Reverb, _ => .Unavailable }
+    if i >= 10 && i < 10+FX_COUNT { return .Processor { mode:i-10 } }
+    match i { 0 => .Eq, 1 => .Ott, 2 => .Comp, 3 => .Finish, 4 => .Sat, 5 => .Amp, 6 => .Fx, 7 => .Limiter, 8 => .Reverb, _ => .Unavailable }
 }
 
 pub fn Plugin.label(p: Plugin) -> str {
-    match p { .Eq => "EQ", .Ott => "OTT", .Comp => "COMP", .Finish => "FINISH", .Sat => "SAT",
-        .Limiter => "LIMITER", .Reverb => "REVERB", .Unavailable => "Unavailable" }
+    match p { .Processor { mode } => fx_labels(mode).0, .Eq => "EQ", .Ott => "OTT", .Comp => "COMP", .Finish => "FINISH", .Sat => "SAT", .Amp => "AMP",
+        .Fx => "FX", .Limiter => "LIMITER", .Reverb => "REVERB", .Unavailable => "Unavailable" }
 }
 
 pub fn Slot.title(slot: Slot) -> str {
@@ -34,6 +36,7 @@ pub fn instance_key(base: str, inst: u64 = 0) -> str {
 }
 
 pub fn Slot.name(slot: Slot) -> str {
+    if slot.kind is .Processor { mode } { return processor_key(mode) }
     instance_key(std.text.ascii_lower_str(slot.kind.label()), slot.inst)
 }
 
@@ -46,19 +49,31 @@ pub fn slot_named(key: str) -> Slot {
     let name = key[0..if inst == 0 { key.len() } else { key.len()-2 }]
     let kind: Plugin = if name == "eq" { .Eq } else if name == "ott" { .Ott }
         else if name == "comp" { .Comp } else if name == "finish" { .Finish }
-        else if name == "sat" { .Sat } else { .Unavailable }
+        else if name == "sat" { .Sat } else if name == "amp" { .Amp } else if name == "fx" && inst == 0 { .Fx } else { .Unavailable }
+    if kind == .Unavailable && inst == 0 {
+        for mode in 0..FX_COUNT {
+            if name == processor_key(mode) { return Slot { kind:.Processor { mode } } }
+        }
+    }
     Slot { kind, inst: if kind == .Unavailable { 0 } else { inst } }
 }
 
 pub fn Plugin.power(p: Plugin, master: bool) -> Control {
-    insert_control(master, match p { .Eq => .EqOn, .Ott => .OttOn, .Comp => .CompOn, .Sat => .SatOn, _ => .LaneFinish })
+    if p is .Processor { mode } { return parameter(first_param(mode),master) }
+    insert_control(master, match p { .Eq => .EqOn, .Ott => .OttOn, .Comp => .CompOn, .Sat => .SatOn, .Amp => .AmpOn, .Fx => .FxOn, _ => .LaneFinish })
 }
 
 pub fn Plugin.size(p: Plugin) -> u64 {
-    match p { .Eq => 17, .Ott => 5, .Comp => 7, .Finish => 8, .Sat => 7, _ => 0 }
+    match p { .Processor { mode } => first_param(mode+1)-first_param(mode), .Eq => 17, .Ott => 5, .Comp => 7, .Finish => 8, .Sat => 7, .Amp => 9, .Fx => 5, _ => 0 }
 }
 
 pub fn plugin_of(control: Control) -> Option<Plugin> {
+    if control is .Parameter { at,.. } {
+        for mode in 0..FX_COUNT {
+            if at < first_param(mode+1) { return .Some(.Processor { mode }) }
+        }
+        return .None
+    }
     let n = control.index()
     for i in 0..INSERT_PLUGINS {
         let p = plugin_at(i)
@@ -72,7 +87,8 @@ pub fn address(scope: Scope, key: str) -> Option<(Control, u64)> {
     let inst = suffix(key)
     let end = if inst == 0 { key.len() } else { key.len()-2 }
     let .Some(c) = find_control(scope, key[0..end]) else { return .None }
-    if inst > 0 && plugin_of(c).is_none() { return .None }
+    if inst > 0 && c is .Parameter { .. } { return .None }
+    if inst > 0 && (plugin_of(c).is_none() || plugin_of(c) == .Some(.Fx)) { return .None }
     .Some((c,inst))
 }
 
@@ -113,14 +129,15 @@ pub fn MixerState.chain(s: MixerState, lane: str) -> Vec<str> {
     list
 }
 
-/// Five groups of four codes, one byte per slot. Zero is an empty or
+/// Groups of four codes, one byte per slot. Zero is an empty or
 /// unavailable processor. Keep implicit slots addressable by live controls.
 pub fn Slot.code(slot: Slot) -> u64 {
+    if slot.kind is .Processor { mode } { return 26+mode }
     if slot.kind.index() < INSERT_PLUGINS && slot.inst < INSTANCES { 1+slot.kind.index()*INSTANCES+slot.inst } else { 0 }
 }
 
 pub fn MixerState.packed(s: MixerState, lane: str) -> u64 {
-    let .Some(list) = s.saved_chain(lane) else { return 0x110d090501u64 }
+    let .Some(list) = s.saved_chain(lane) else { return IMPLICIT_CHAIN }
     let word = 0u64
     for i in 0..std.num.min(list.len(),SLOTS) {
         word = word | (slot_named(list[i]).code() << (8*i))
@@ -133,7 +150,7 @@ pub fn MixerState.packed(s: MixerState, lane: str) -> u64 {
 pub fn MixerState.ensure_slot(mut s: MixerState, lane: str, c: Control, inst: u64 = 0) {
     let .Some(kind) = plugin_of(c) else { return }
     let id = if c.index() >= LANE_CONTROL_COUNT { "" } else { lane.clone() }
-    if inst == 0 && s.saved_chain(id).is_none() { return }
+    if inst == 0 && kind.index() < INSERT_PLUGINS && s.saved_chain(id).is_none() { return }
     let names = s.chain(id)
     let name = Slot { kind, inst }.name()
     if names.len() < SLOTS && !names.contains(name) {
@@ -190,6 +207,7 @@ pub struct Transfer {
 pub fn MixerState.free_instance(s: MixerState, lane: str, kind: Plugin) -> u64 {
     let names = s.chain(lane)
     for inst in 0..INSTANCES {
+        if kind.index() >= 6 && inst > 0 { break }
         if !names.contains(Slot { kind,inst }.name()) { return inst }
     }
     INSTANCES
@@ -219,7 +237,7 @@ pub fn MixerState.transfer(s: MixerState, source: Option<(str,u64)>, kind: Plugi
                 patches.push(off.clone())
             }
         }
-    } else if kind.index() >= INSERT_PLUGINS { return .None }
+    } else if !kind.is_insert() { return .None }
     if names.len() >= SLOTS { return .None }
     let dest = src
     if !reorder && src.kind != .Unavailable {
@@ -248,4 +266,9 @@ pub fn MixerState.transfer(s: MixerState, source: Option<(str,u64)>, kind: Plugi
     }
     patches.push(patch)
     .Some(Transfer { patches, dest })
+}
+
+
+pub fn Plugin.is_insert(p:Plugin) -> bool {
+    p.index() < INSERT_PLUGINS || p.index() >= 10
 }

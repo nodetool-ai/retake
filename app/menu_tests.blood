@@ -1,5 +1,20 @@
 namespace retake.app
 
+test "UI probes stay offscreen even without the background environment" {
+    let .Some(live) = parse_options(["song", "--mixer"]) else { assert false; return }
+    assert !live.offscreen(false) && live.offscreen(true)
+    let probes: Vec<Vec<str>> = [["song","--probe","6"], ["song","--probe-ui","folder"], ["song","--shot","folder"]]
+    for args in probes {
+        let .Some(probe) = parse_options(args) else { assert false; return }
+        assert probe.offscreen(false)
+    }
+    let invalid: Vec<Vec<str>> = [
+        ["song","--probe","0"], ["song","--probe-ui",""], ["song","--probe-shot","shot.png"],
+        ["song","--probe-pinch"], ["song","--probe"], ["song","--shot"], ["song","--instrument-shots"],
+    ]
+    for args in invalid { assert parse_options(args).is_none() }
+}
+
 test "the song folder opens from the title on both desktop layouts" {
     let s = with_clips()
     let top = ui.key("root").child("top")

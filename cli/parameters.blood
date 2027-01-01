@@ -30,7 +30,7 @@ fn parameters() -> str {
                 let value = retake.mixer.note_at(i)
                 choices.push(ParameterChoice { value, label: spec.format(value) })
             }
-        } else if spec.kind == .Shape || spec.kind == .SatMode || spec.kind == .Source || spec.kind == .Toggle {
+        } else if spec.kind == .Shape || spec.kind == .SatMode || spec.kind == .AmpModel || spec.kind == .AmpCab || spec.kind == .FxMode || spec.kind == .Source || spec.kind == .Toggle {
             for i in spec.min.to_u64()..spec.max.to_u64()+1 {
                 let value = i.to_f32()
                 choices.push(ParameterChoice { value, label: spec.format(value) })
@@ -54,7 +54,7 @@ test "the agent catalog exposes legal discrete values and continuous steps separ
         let spec = specs[i]
         let count = match spec.kind {
             .NoteTime => retake.mixer.NOTE_COUNT,
-            .Shape | .SatMode | .Source | .Toggle => (spec.max-spec.min).to_u64()+1,
+            .Shape | .SatMode | .AmpModel | .AmpCab | .FxMode | .Source | .Toggle => (spec.max-spec.min).to_u64()+1,
             _ => 0u64,
         }
         assert row.choices.len() == count

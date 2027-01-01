@@ -1,5 +1,7 @@
 Package {
     name: "retake.mixer"
     version: "0.1.0"
-    deps: []
+    deps: [
+        Dep { name: "sounds", source: .Git { url: "https://github.com/anomalyco/blood-sound.git", branch: "main", path: "pkg/sounds" } },
+    ]
 }

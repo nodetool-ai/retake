@@ -1,0 +1,77 @@
+namespace retake.mixer
+
+test "studio fx names, controls, copy, implicit chains and single instance" {
+    let s = default_state(lane_ids().view_of())
+    let .Some(add) = s.transfer(.None,.Fx,"a",0,false) else { assert false; return }
+    for p in add.patches { let _ = s.apply_patch(p) }
+    assert s.chain("a") == ["fx"]
+    assert s.transfer(.None,.Fx,"a",0,false).is_none()
+    assert address(.Lane,"fx_mix@2").is_none()
+    assert slot_named("fx@2").kind == .Unavailable
+    s.set_by_hand("a",.FxMode,3.0)
+    s.set_by_hand("a",.FxB,91.0)
+    let .Some(copy) = s.transfer(.Some(("a",0)),.Fx,"",0,true) else { assert false; return }
+    for p in copy.patches { let _ = s.apply_patch(p) }
+    let saved = parse_state(std.json.encode(s))?
+    assert saved.value("",.MasterFxOn) == 1.0 && saved.value("",.MasterFxB) == 91.0
+    assert Control.MasterFxMode.spec().format(saved.value("",.MasterFxMode)) == "Spring"
+    let dry = noise(16384,0.2,712)
+    let state = state_with([(.FxOn,1.0),(.FxMode,9.0),(.FxMix,100.0)],true)
+    let wet = render_mix(one_lane(dry.clone()),state,lane_ids().view_of(),120.0,0)
+    assert wet != dry
+    state.set_by_hand("a",.FxMix,0.0)
+    assert dry == render_mix(one_lane(dry.clone()),state,lane_ids().view_of(),120.0,0)
+}
+
+test "studio fx repeated algorithm selection, parameter changes and bypass use no callback allocations" {
+    let c = Controls.new()
+    let state = state_with([(.FxOn,1.0),(.FxMix,65.0)],true)
+    c.apply(state,lane_ids().view_of())
+    c.play()
+    let m = Mixer.new(one_lane(noise(FX_COUNT*4096,0.2,63)))
+    let out = Vec.filled<f32>(2048,0.0)
+    for mode in 0..FX_COUNT {
+        c.set(0,.FxMode,mode.to_f32())
+        c.set(0,.FxOn,1.0)
+        for part in 0..4 {
+            c.set(0,.FxA,15.0+20.0*part.to_f32())
+            c.set(0,.FxB,85.0-20.0*part.to_f32())
+            if part == 3 && mode%2 == 0 { c.set(0,.FxOn,0.0) }
+            budgeted(mut m,c,mut out.items.slice_mut(0,2048))
+            for x in out { assert x.is_finite() }
+        }
+    }
+}
+
+test "studio fx all processors render finite stereo and change signal" {
+    let c = Controls.new()
+    c.set(0,.FxMix,100.0)
+    let fx = StudioFx.new()
+    for mode in 0..FX_COUNT {
+        c.set(0,.FxMode,mode.to_f32())
+        fx.tune(c,0,true)
+        let power = 0.0
+        let delta = 0.0
+        for i in 0..38400 {
+            let t = i.to_f32() / 48000.0
+            let l = 0.24 * std.f32.sin(6.2831853 * 60.0 * t) + 0.07 * std.f32.sin(6.2831853 * 2500.0 * t)
+            let r = 0.18 * std.f32.sin(6.2831853 * 620.0 * t)
+            let (x,y) = fx.step(l,r)
+            assert x.is_finite() && y.is_finite()
+            power += (x.abs()+y.abs()).to_f64()
+            delta += ((x-l).abs()+(y-r).abs()).to_f64()
+        }
+        assert power > 0.0001 && delta > 0.0001
+    }
+}
+
+test "studio fx offline graphs omit the processor banks of idle strips" {
+    let c = Controls.new()
+    c.set(2,.FxOn,1.0)
+    let m = offline_mixer(c)
+    assert m.fx.studio.is_empty()
+    for i in 0..MAX_LANES {
+        if i == 2 { assert m.strips[i].fx.studio.len() == 1 }
+        else { assert m.strips[i].fx.studio.is_empty() }
+    }
+}

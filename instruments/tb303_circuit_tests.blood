@@ -443,3 +443,44 @@ test "tb303 circuit determinism and capped prefix equality" {
         assert s_cap.samples[i] == s1.samples[i]
     }
 }
+
+priv fn max_trace_val(out: retake.instruments.circuit.CircuitOutput, name: str) -> f64 {
+    let best: f64 = 0.0
+    for tr in out.hosted.traces {
+        if tr.name == name {
+            for v in tr.values {
+                if v.to_f64() > best { best = v.to_f64() }
+            }
+        }
+    }
+    best
+}
+
+test "tb303 circuit velocity and hot level engage c13 accent on acid_squelch" {
+    let prof = bench_profile(4, false, 300.0)
+    let p = Tb303Patch { accent: 0.85, resonance: 0.80, ..acid_squelch() }
+    assert !p.accented
+
+    // Normal step (0 dB / gain 1.0, no high velocity) stays unaccented.
+    let t_norm = retake.engine.Trigger {
+        sound: "rt_tb303_acid_squelch", gate: 0.16, hz: [98.0], from_hz: 0.0, gain: 0.90, vowel: "", seed: 11, beat: 0.5,
+    }
+    let o_norm = play_model_detailed(t_norm, p, prof)
+    assert max_trace_val(o_norm, "accent_c13") == 0.0
+
+    // Velocity-accented step (vel >= 105) engages C13 even at modest mix level.
+    let t_vel = retake.engine.Trigger {
+        sound: "rt_tb303_acid_squelch", gate: 0.16, hz: [98.0], from_hz: 0.0, gain: 0.60,
+        velocities: [118u64], vowel: "", seed: 11, beat: 0.5,
+    }
+    let o_vel = play_model_detailed(t_vel, p, prof)
+    assert max_trace_val(o_vel, "accent_c13") > 0.35
+    assert max_trace_val(o_vel, "cutoff") > max_trace_val(o_norm, "cutoff") * 1.25
+
+    // Hot note level (> +1 dB / gain > 1.12) also engages C13 accent.
+    let t_hot = retake.engine.Trigger {
+        sound: "rt_tb303_acid_squelch", gate: 0.16, hz: [98.0], from_hz: 0.0, gain: 1.26, vowel: "", seed: 11, beat: 0.5,
+    }
+    let o_hot = play_model_detailed(t_hot, p, prof)
+    assert max_trace_val(o_hot, "accent_c13") > 0.35
+}

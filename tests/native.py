@@ -44,7 +44,12 @@ def zenity(cmd, env, select):
 
 def linux_picker(work):
     cmd = [ROOT / "build" / "retake-app", "--probe-picker"]
-    env = dict(os.environ, GDK_BACKEND="x11", GSETTINGS_BACKEND="memory", HOME=str(work), LC_ALL="C.UTF-8")
+    # Xvfb replaces DISPLAY but can inherit a live Wayland session. Keep
+    # both Zenity and the kdialog fallback on the private X server.
+    env = dict(os.environ, GDK_BACKEND="x11", QT_QPA_PLATFORM="xcb", XDG_SESSION_TYPE="x11",
+               GSETTINGS_BACKEND="memory", HOME=str(work), LC_ALL="C.UTF-8")
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("WAYLAND_SOCKET", None)
     # Keep GTK from autocompleting a unique child of an otherwise empty home.
     (work / "Archive").mkdir()
     (work / "Mix 07").mkdir()
@@ -64,11 +69,15 @@ def linux_picker(work):
 
 def main():
     if sys.argv[1:] == ["--xvfb"]:
+        if os.environ.get("RETAKE_XVFB") != "1":
+            raise SystemExit("Run tests/native.py without arguments to start a private Xvfb display.")
         with tempfile.TemporaryDirectory(prefix="Mélodie mixes ") as folder:
             linux_picker(Path(folder).resolve())
         return
     mac = sys.platform == "darwin"
     win = os.name == "nt"
+    # Native modal dialogs need a dedicated desktop, including on self-hosted CI.
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     cc = shutil.which("clang") or shutil.which("clang-19") or shutil.which("cc")
     if not cc:
         raise RuntimeError("no C compiler found")
@@ -91,15 +100,20 @@ def main():
         run(cc, "-std=c11", NATIVE / "midi.c", *libs, "-o", midi)
         run(midi)
         if mac:
-            run(cc, "-fblocks", NATIVE / "picker_mac.m", "-framework", "AppKit",
+            flags = ["-DRETAKE_ISOLATED_DESKTOP"] if hosted else []
+            run(cc, "-fblocks", *flags, NATIVE / "picker_mac.m", "-framework", "AppKit",
                 "-framework", "AVFoundation", "-framework", "UniformTypeIdentifiers", "-o", work / "picker")
             run(work / "picker", work)
         elif win:
-            run(cc, "-DUNICODE", "-D_UNICODE", NATIVE / "picker_win.c", "-luser32", "-lole32", "-luuid",
+            if not hosted:
+                print("skip Windows folder dialog requires an isolated hosted desktop")
+                return
+            run(cc, "-DUNICODE", "-D_UNICODE", "-DRETAKE_ISOLATED_DESKTOP", NATIVE / "picker_win.c", "-luser32", "-lole32", "-luuid",
                 "-o", work / "picker.exe")
             run(work / "picker.exe")
         else:
-            run("xvfb-run", "-a", "dbus-run-session", "--", sys.executable, Path(__file__).resolve(), "--xvfb")
+            run("xvfb-run", "-a", "dbus-run-session", "--", sys.executable, Path(__file__).resolve(), "--xvfb",
+                env=dict(os.environ, RETAKE_XVFB="1"))
 
 
 if __name__ == "__main__":

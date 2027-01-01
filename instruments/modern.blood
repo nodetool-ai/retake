@@ -149,14 +149,41 @@ pub fn Live.tick(mut s: Live, age: u64, gate: f64, bend: f64) -> (f32, f32) {
 }
 
 pub fn bass808(t: retake.engine.Trigger) -> retake.engine.Sound {
-    let out = retake.engine.Sound.new_capped(t.gate + BASS_TAIL_SECONDS, t.max_frames)
-    let v = Live.voice(t.frequency(55.0), t.from_hz, t.gain)
+    bass(t, Bass {})
+}
+
+@derive(Copy)
+pub struct Bass {
+    pub glide: f64 = 0.035, pub bend: f64 = 0.56, pub drop: f64 = 0.012,
+    pub decay: f64 = 0.92, pub release: f64 = 0.018, pub harmonic: f64 = 0.17,
+    pub drive: f64 = 1.1, pub level: f64 = 0.39,
+}
+
+pub fn bass(t: retake.engine.Trigger, p: Bass) -> retake.engine.Sound {
+    let out = retake.engine.Sound.new_capped(t.gate + 0.14, t.max_frames)
+    let target = std.f64.clamp(if t.hz.is_empty() { 55.0 } else { t.hz[0] }, 16.0, 8000.0)
+    let hz = if t.from_hz > 0.0 { std.f64.clamp(t.from_hz, 16.0, 8000.0) } else { target }
+    let glide = decay(p.glide)
+    let bend = if t.from_hz > 0.0 { 0.0 } else { p.bend }
+    let drop = decay(p.drop)
+    let env: f64 = 1.0
+    let fall = decay(p.decay)
+    let release = decay(p.release)
+    let phase: f64 = 0.0
+    let vel = std.f64.clamp(t.gain, 0.0, 1.0)
     for i in 0..out.frames() {
-        let (l, r) = v.tick(i, t.gate, 0.0)
-        out.samples[2*i] = l
-        out.samples[2*i + 1] = r
-        out.trace("pitch", "Hz", i, v.pitch_hz)
-        out.trace("level", "", i, v.level)
+        let sec = i.to_f64() * retake.instruments.INV_RATE
+        let freq = hz * (1.0 + bend)
+        phase += std.f64.TAU * freq * retake.instruments.INV_RATE
+        let amp = std.f64.min(1.0, sec * 650.0) * env
+        let tone = phase.sin() + p.harmonic * env * (2.0 * phase).sin()
+        let x = output(p.level * retake.instruments.fast_tanh((p.drive + vel) * tone * amp), t.gain)
+        out.set(i, x, x)
+        out.trace("pitch", "Hz", i, freq)
+        out.trace("level", "", i, amp * vel)
+        env *= if sec < t.gate { fall } else { release }
+        bend *= drop
+        hz = target + (hz - target) * glide
     }
     out
 }

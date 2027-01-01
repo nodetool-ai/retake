@@ -1,0 +1,204 @@
+namespace retake.app
+
+/// Two JUNO patches and a different synth share a track. The studio and
+/// the floating editor can both choose a slot without opening a native window.
+priv fn lifecycle_state() -> State {
+    let s = loaded()
+    let .Some(t) = s.cur.take() else { return s }
+    t.lane_sounds = [["rt_juno_strings","rt_juno_pad","rt_prophet_brass"],["rt_808_bd","rt_808_sd"]]
+    t.blocks[0][0].sound = "rt_juno_strings"
+    s.cur = .Some(move t)
+    s.armed = .Some(0u64)
+    update(mut s,.OpenInstrument { lane:0 })
+    s.panel = Panel { lane:0,active:true,instrument:.Some(load_instrument(s,0)) }
+    s
+}
+
+priv fn filter_step(mut s:State) {
+    let .Some(d) = s.panel.instrument else { assert false; return }
+    let .Some(index) = d.control("vcf_freq") else { assert false; return }
+    update(mut s,.Surface { action:.Control { voice:d.selected,index,ev:.Step { dir:1,fine:false } } })
+}
+
+test "Instrument panel studio selectors respect drafts on this track only" {
+    let s = lifecycle_state()
+    filter_step(mut s)
+    assert draft_source(s,"bass") == .Some("rt_juno_strings")
+    update(mut s,.ChooseSound { sound:"rt_prophet_brass" })
+    assert chosen_sound(s,0) == "rt_juno_strings" && s.notice.starts_with("Apply or revert")
+    update(mut s,.VoicePicker { lane:0,instruments:false })
+    update(mut s,.VoiceApply { target:"rt_juno_sub" })
+    assert !s.track_menu && s.track_pending.is_empty() && s.undo.is_empty()
+    assert s.panel.instrument is .Some(d) && d.dirty()
+    s.armed = .Some(1u64)
+    update(mut s,.ChooseSound { sound:"rt_808_sd" })
+    assert chosen_sound(s,1) == "rt_808_sd"
+    s.armed = .Some(0u64)
+    update(mut s,.Surface { action:.Revert })
+    update(mut s,.ChooseSound { sound:"rt_prophet_brass" })
+    assert draft_source(s,"bass").is_none() && sync_instrument(mut s,0)
+    assert s.panel.instrument is .Some(d) && d.family == "PROPHET-X" && !d.dirty()
+}
+
+test "Instrument panel unrelated takes preserve a pending edit through a render failure and retry" {
+    let s = lifecycle_state()
+    filter_step(mut s)
+    update(mut s,.Surface { action:.Apply })
+    let first = s.seq
+    let .Some(t) = s.cur.take() else { assert false; return }
+    t.gen += 1
+    t.blocks[0][0].sound = "rt_prophet_brass"
+    s.cur = .Some(move t)
+    assert sync_instrument(mut s,0)
+    assert s.panel.instrument is .Some(d) && d.saving && d.dirty() && d.changes.len() == 1
+    hand_done(mut s,first,"render failed")
+    assert sync_instrument(mut s,0)
+    let .Some(draft) = s.panel.instrument else { assert false; return }
+    assert !draft.saving && draft.dirty() && draft.source == "rt_juno_strings"
+    let patches = draft.patch_edits()
+    update(mut s,.Surface { action:.Apply })
+    assert s.seq > first
+    let .Some(actual) = s.cur.take() else { assert false; return }
+    actual.take += 1
+    actual.lane_patches = [patches,[]]
+    s.cur = .Some(move actual)
+    hand_done(mut s,s.seq,"")
+    assert sync_instrument(mut s,0)
+    assert draft_source(s,"bass").is_none()
+    assert s.panel.instrument is .Some(d) && !d.saving && !d.dirty() && d.changes.is_empty()
+}
+
+test "Instrument panel incoming edits supersede only the matching draft and its undo entries" {
+    let s = lifecycle_state()
+    filter_step(mut s)
+    let .Some(d) = s.panel.instrument else { assert false; return }
+    let .Some(index) = d.find("rt_juno_pad") else { assert false; return }
+    update(mut s,.Surface { action:.Select { index } })
+    filter_step(mut s)
+    let .Some(t) = s.cur.take() else { assert false; return }
+    t.take += 1
+    t.lane_patches = [[retake.song.SoundPatch { sound:"rt_juno_strings",
+        params:[retake.song.Setting { name:"vcf_freq",value:0.11 }] }],[]]
+    s.cur = .Some(move t)
+    assert sync_instrument(mut s,0)
+    let .Some(after) = s.panel.instrument else { assert false; return }
+    let edits = after.patch_edits()
+    assert edits.len() == 1 && edits[0].sound == "rt_juno_pad" && after.changes.len() == 1
+    update(mut s,.Surface { action:.Undo })
+    assert s.panel.instrument is .Some(d) && !d.dirty() && d.changes.is_empty()
+    update(mut s,.Surface { action:.Revert })
+    assert s.panel.instrument is .Some(d) && d.value("vcf_freq") == 0.11
+}
+
+test "Instrument panel preserves preview and local undo while history or automation owns the song" {
+    for history in [true,false] {
+        let s = lifecycle_state()
+        if history { s.history.busy = true }
+        else { s.energy.take = 1 }
+        filter_step(mut s)
+        update(mut s,.Surface { action:.Apply })
+        assert s.track_pending.is_empty() && s.undo.is_empty() && !s.notice.is_empty()
+        assert s.panel.instrument is .Some(d) && d.dirty() && !d.saving && d.readout == s.notice
+        update(mut s,.Surface { action:.Audition { midi:60 } })
+        assert s.audition is .Some(t) && t.sound == "rt_juno_strings" && !t.settings.is_empty()
+        update(mut s,.Surface { action:.Undo })
+        assert s.panel.instrument is .Some(d) && !d.dirty()
+        update(mut s,.Surface { action:.Slot })
+        assert chosen_sound(s,0) == "rt_juno_strings"
+    }
+}
+
+test "Instrument panel keeps edits on close, queues two closed editors, and hands off live audio cleanly" {
+    let s = lifecycle_state()
+    filter_step(mut s)
+    let .Some(d0) = s.panel.instrument.take() else { assert false; return }
+    let expected_juno = d0.patch_edits()
+    // Simulate closing window 0 (JUNO) and immediately closing window 1 (808) while take 2 is still rendering.
+    keep_instrument_on_close(mut s,0,move d0)
+    assert s.track_pending.len() == 1 && s.kept_instruments.contains("bass")
+    assert draft_source(s,"bass") == .Some("rt_juno_strings")
+
+    let d1 = load_instrument(s,1)
+    let .Some(lvl) = d1.control("level") else { assert false; return }
+    s.panel = Panel { lane:1,active:true,instrument:.Some(move d1) }
+    update(mut s,.Surface { action:.Control { voice:0,index:lvl,ev:.Step { dir:-1,fine:false } } })
+    let .Some(d1_edited) = s.panel.instrument.take() else { assert false; return }
+    let expected_808 = d1_edited.patch_edits()
+    keep_instrument_on_close(mut s,1,move d1_edited)
+    // Only the first save could submit while track_pending is busy; both stay kept for live playback.
+    assert s.track_pending.len() == 1 && s.kept_instruments.contains("kick")
+
+    // Live sync sees BOTH closed drafts so realtime audio does not drop while takes render.
+    let tracker = LiveTracker {}
+    let cmds = std.sync.Channel<LiveRenderCmd>.new(0)
+    let empty_editors:Vec<Editor> = []
+    sync_live_editors(mut tracker,empty_editors,s,cmds)
+    let patches_sent = 0u64
+    while cmds.try_recv() is .Ok(cmd) { if cmd is .Patch { .. } { patches_sent += 1 } }
+    assert patches_sent == 2 && tracker.active[0] && tracker.active[1]
+
+    // Reopening the queued 808 editor before its save finishes restores the exact draft; closing keeps it again.
+    let reopened = open_kept_instrument(mut s,1)
+    assert reopened.dirty() && reopened.patch_edits() == expected_808
+    keep_instrument_on_close(mut s,1,move reopened)
+
+    // Take 2 arrives on slot 1 with JUNO's patches installed -> JUNO clears seamlessly, 808 submits automatically!
+    let seq1 = s.seq
+    let .Some(t2) = s.cur.take() else { assert false; return }
+    t2.take = 2
+    t2.slot = 1
+    t2.lane_patches = [expected_juno,[]]
+    s.cur = .Some(move t2)
+    hand_done(mut s,seq1,"")
+    assert flush_kept_instruments(mut s)
+    assert !s.kept_instruments.contains("bass") && s.kept_instruments.contains("kick")
+    assert s.track_pending.len() == 1 && s.seq > seq1
+
+    // Live sync sends slot-deferred clear for lane 0 (slot 0) and updates lane 1 to take 2 / slot 1.
+    sync_live_editors(mut tracker,empty_editors,s,cmds)
+    let cleared_lane0 = false
+    let patched_lane1 = false
+    while cmds.try_recv() is .Ok(cmd) {
+        if cmd is .Clear { lane, smooth, only_slot } && lane == 0 && !smooth && only_slot == .Some(0u32) {
+            cleared_lane0 = true
+        }
+        if cmd is .Patch { spec } && spec.lane_idx == 1 && spec.take == 2 && spec.slot == 1 {
+            patched_lane1 = true
+        }
+    }
+    assert cleared_lane0 && patched_lane1
+
+    // Take 3 arrives on slot 0 with 808's patches -> all kept drafts cleared!
+    let seq2 = s.seq
+    let .Some(t3) = s.cur.take() else { assert false; return }
+    t3.take = 3
+    t3.slot = 0
+    t3.lane_patches = [t3.lane_patches[0].clone(),expected_808]
+    s.cur = .Some(move t3)
+    hand_done(mut s,seq2,"")
+    assert flush_kept_instruments(mut s)
+    assert s.kept_instruments.is_empty() && s.track_pending.is_empty()
+
+    // Explicit Revert before close discards changes and does not save.
+    let clean = load_instrument(s,0)
+    s.panel = Panel { lane:0,active:true,instrument:.Some(move clean) }
+    filter_step(mut s)
+    update(mut s,.Surface { action:.Revert })
+    let .Some(reverted) = s.panel.instrument.take() else { assert false; return }
+    let seq_before = s.seq
+    keep_instrument_on_close(mut s,0,move reverted)
+    assert s.seq == seq_before && s.kept_instruments.is_empty()
+
+    // Render failure on a closed window does not spin-retry on the same take.
+    s.panel = Panel { lane:0,active:true,instrument:.Some(load_instrument(s,0)) }
+    filter_step(mut s)
+    let .Some(fail_d) = s.panel.instrument.take() else { assert false; return }
+    keep_instrument_on_close(mut s,0,move fail_d)
+    let fail_seq = s.seq
+    hand_done(mut s,fail_seq,"render failed")
+    assert flush_kept_instruments(mut s)
+    assert s.seq == fail_seq && s.track_pending.is_empty() && s.kept_instruments.contains("bass")
+    assert !flush_kept_instruments(mut s) && s.seq == fail_seq
+
+    std.sync.Channel.close_drain(move cmds) { move item => let _ = item }
+}

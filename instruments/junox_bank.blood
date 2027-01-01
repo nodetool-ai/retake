@@ -1,0 +1,73 @@
+namespace retake.instruments.junox
+
+pub fn glass_pwm() -> Patch {
+    Patch {
+        dco_saw: false, dco_pulse: true, dco_pwm_mode: 0,
+        dco_pwm: 0.68, lfo_rate: 0.27, hpf_mode: 2,
+        vcf_freq: 0.74, vcf_res: 0.32, env_a: 0.18,
+        env_r: 0.755, chorus_mode: 2,
+        output_gain: 0.71,
+    }
+}
+
+pub fn felt_keys() -> Patch {
+    Patch {
+        dco_pulse: true, dco_pwm: 0.47, dco_noise: 0.035,
+        dco_sub: 0.24, vcf_freq: 0.51, vcf_env: 0.36, env_d: 0.57,
+        env_s: 0.32, env_r: 0.49, chorus_mode: 0,
+        output_gain: 0.76,
+    }
+}
+
+pub fn inverse_pad() -> Patch {
+    Patch {
+        dco_pulse: true, dco_pwm_mode: 2, dco_pwm: 0.57,
+        vcf_freq: 0.81, vcf_env_pol: 1, vcf_env: 0.38,
+        vcf_lfo: 0.08, env_a: 0.455, env_s: 0.63,
+        env_r: 0.813, chorus_mode: 1,
+        output_gain: 0.78,
+    }
+}
+
+pub fn dry_reed() -> Patch {
+    Patch {
+        dco_saw: false, dco_pulse: true, dco_pwm: 0.78,
+        dco_sub: 0.14, dco_lfo: 0.026, lfo_delay: 0.24,
+        vcf_freq: 0.58, vcf_res: 0.46, env_a: 0.09,
+        env_r: 0.12, chorus_mode: 0,
+        output_gain: 0.78,
+    }
+}
+
+pub fn bank_poly_brass() -> Patch {
+    let p = poly_brass()
+    p.env_r = 0.57
+    p.env_d = 0.55
+    p.output_gain = 0.85
+    p
+}
+
+pub fn bank_rotary_organ() -> Patch {
+    let p = rotary_organ()
+    p.output_gain = 0.39
+    p
+}
+
+pub fn bank_funky_clav() -> Patch {
+    let p = funky_clav()
+    p.vcf_freq = 0.49
+    p.hpf_mode = 1
+    p.env_d = 0.47
+    p.output_gain = 0.94
+    p
+}
+
+pub fn bank_acid_bass() -> Patch {
+    let p = acid_bass()
+    p.dco_range = 1
+    p.env_d = 0.51
+    p.vcf_freq = 0.39
+    p.vcf_res = 0.59
+    p.output_gain = 0.91
+    p
+}

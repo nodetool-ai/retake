@@ -2,12 +2,15 @@
 namespace retake.mixer
 
 pub const SAMPLE_RATE: u64 = 48000
-pub const MAX_LANES: u64 = 16
+/// Lane flags are u64 masks with the master at bit MAX_LANES, so keep this below 64.
+/// Blood array lengths are literals: update the arrays that "lane arrays" tests name as well.
+pub const MAX_LANES: u64 = 32
 /// Stored value of a dB control that is "Off". JSON has no -infinity.
 pub const OFF_DB: f32 = -120.0
 
 @derive(Copy, Eq, Show)
 pub enum Control {
+        Parameter { at:u64, master:bool },
         Mute, Solo, Level, Pan, Tone,
         Drive, Space, Echo, LowCut, Punch,
         Pump, CompOn, Threshold, Ratio, Attack,
@@ -18,6 +21,8 @@ pub enum Control {
         Band3Shape, Band4Gain, Band4Hz, Band4Q, Band4Shape,
         LaneFinish, LaneRumble, LaneMono, LaneWidth, LaneTilt, LanePush, LaneClip, LaneTrim,
         SatOn, SatDrive, SatMode, SatTone, SatHiCut, SatMix, SatOut,
+        AmpOn, AmpModel, AmpCab, AmpGain, AmpBass, AmpMid, AmpTreble, AmpMix, AmpOut,
+        FxOn, FxMode, FxA, FxB, FxMix,
         MasterLevel, Ceiling, MasterPump, Reverb, EchoTime,
         Repeats, MasterCompOn, MasterThreshold, MasterRatio, MasterAttack,
         MasterRelease, MasterKey, MasterKeyHP, MasterOttOn, MasterDepth,
@@ -28,6 +33,8 @@ pub enum Control {
         Plate, Damp,
         FinishOn, Rumble, MonoBass, Width, BalanceTilt, Push, SoftClip, Trim,
         MasterSatOn, MasterSatDrive, MasterSatMode, MasterSatTone, MasterSatHiCut, MasterSatMix, MasterSatOut,
+        MasterAmpOn, MasterAmpModel, MasterAmpCab, MasterAmpGain, MasterAmpBass, MasterAmpMid, MasterAmpTreble, MasterAmpMix, MasterAmpOut,
+        MasterFxOn, MasterFxMode, MasterFxA, MasterFxB, MasterFxMix,
 }
 
 @derive(Copy, Eq, Show)
@@ -35,7 +42,7 @@ pub enum Scope { Lane, Master }
 
 /// How a control shows, and how its slider position maps to its value.
 @derive(Copy, Eq, Show)
-pub enum Kind { Toggle, Db, Pan, TiltDb, Percent, SignedPercent, Hertz, Seconds, NoteTime, Millis, Ratio, Factor, Scalar, Source, Shape, SatMode }
+pub enum Kind { Toggle, Db, Pan, TiltDb, Percent, SignedPercent, Hertz, Seconds, NoteTime, Millis, Ratio, Factor, Scalar, Source, Shape, SatMode, AmpModel, AmpCab, FxMode }
 
 pub struct Spec {
     pub control: Control
@@ -55,11 +62,11 @@ pub struct Spec {
     pub always: bool
 }
 
-pub const CONTROL_COUNT: u64 = 107
-pub const LANE_CONTROL_COUNT: u64 = 55
+pub const CONTROL_COUNT: u64 = 135 + 2*PARAM_COUNT
+pub const LANE_CONTROL_COUNT: u64 = 69 + PARAM_COUNT
 
 pub fn control_at(i: u64) -> Control {
-    let all: [Control; 107] = [
+    let all: [Control; 135] = [
         .Mute, .Solo, .Level, .Pan, .Tone,
         .Drive, .Space, .Echo, .LowCut, .Punch,
         .Pump, .CompOn, .Threshold, .Ratio, .Attack,
@@ -70,6 +77,8 @@ pub fn control_at(i: u64) -> Control {
         .Band3Shape, .Band4Gain, .Band4Hz, .Band4Q, .Band4Shape,
         .LaneFinish, .LaneRumble, .LaneMono, .LaneWidth, .LaneTilt, .LanePush, .LaneClip, .LaneTrim,
         .SatOn, .SatDrive, .SatMode, .SatTone, .SatHiCut, .SatMix, .SatOut,
+        .AmpOn, .AmpModel, .AmpCab, .AmpGain, .AmpBass, .AmpMid, .AmpTreble, .AmpMix, .AmpOut,
+        .FxOn, .FxMode, .FxA, .FxB, .FxMix,
         .MasterLevel, .Ceiling, .MasterPump, .Reverb, .EchoTime,
         .Repeats, .MasterCompOn, .MasterThreshold, .MasterRatio, .MasterAttack,
         .MasterRelease, .MasterKey, .MasterKeyHP, .MasterOttOn, .MasterDepth,
@@ -80,8 +89,13 @@ pub fn control_at(i: u64) -> Control {
         .Plate, .Damp,
         .FinishOn, .Rumble, .MonoBass, .Width, .BalanceTilt, .Push, .SoftClip, .Trim,
         .MasterSatOn, .MasterSatDrive, .MasterSatMode, .MasterSatTone, .MasterSatHiCut, .MasterSatMix, .MasterSatOut,
+        .MasterAmpOn, .MasterAmpModel, .MasterAmpCab, .MasterAmpGain, .MasterAmpBass, .MasterAmpMid, .MasterAmpTreble, .MasterAmpMix, .MasterAmpOut,
+        .MasterFxOn, .MasterFxMode, .MasterFxA, .MasterFxB, .MasterFxMix,
     ]
-    all[i]
+    if i < 69 { all[i] }
+    else if i < LANE_CONTROL_COUNT { parameter(i-69,false) }
+    else if i < LANE_CONTROL_COUNT+66 { all[i-PARAM_COUNT] }
+    else { parameter(i-LANE_CONTROL_COUNT-66,true) }
 }
 
 pub fn Control.index(c: Control) -> u64 {
@@ -96,16 +110,21 @@ pub fn Control.index(c: Control) -> u64 {
         .Band3Shape => 35, .Band4Gain => 36, .Band4Hz => 37, .Band4Q => 38, .Band4Shape => 39,
         .LaneFinish => 40, .LaneRumble => 41, .LaneMono => 42, .LaneWidth => 43, .LaneTilt => 44, .LanePush => 45, .LaneClip => 46, .LaneTrim => 47,
         .SatOn => 48, .SatDrive => 49, .SatMode => 50, .SatTone => 51, .SatHiCut => 52, .SatMix => 53, .SatOut => 54,
-        .MasterLevel => 55, .Ceiling => 56, .MasterPump => 57, .Reverb => 58, .EchoTime => 59,
-        .Repeats => 60, .MasterCompOn => 61, .MasterThreshold => 62, .MasterRatio => 63, .MasterAttack => 64,
-        .MasterRelease => 65, .MasterKey => 66, .MasterKeyHP => 67, .MasterOttOn => 68, .MasterDepth => 69,
-        .MasterOttTime => 70, .MasterUp => 71, .MasterDown => 72, .MasterEqOn => 73, .MasterBand1Gain => 74,
-        .MasterBand1Hz => 75, .MasterBand1Q => 76, .MasterBand1Shape => 77, .MasterBand2Gain => 78, .MasterBand2Hz => 79,
-        .MasterBand2Q => 80, .MasterBand2Shape => 81, .MasterBand3Gain => 82, .MasterBand3Hz => 83, .MasterBand3Q => 84,
-        .MasterBand3Shape => 85, .MasterBand4Gain => 86, .MasterBand4Hz => 87, .MasterBand4Q => 88, .MasterBand4Shape => 89,
-        .Plate => 90, .Damp => 91,
-        .FinishOn => 92, .Rumble => 93, .MonoBass => 94, .Width => 95, .BalanceTilt => 96, .Push => 97, .SoftClip => 98, .Trim => 99,
-        .MasterSatOn => 100, .MasterSatDrive => 101, .MasterSatMode => 102, .MasterSatTone => 103, .MasterSatHiCut => 104, .MasterSatMix => 105, .MasterSatOut => 106,
+        .AmpOn => 55, .AmpModel => 56, .AmpCab => 57, .AmpGain => 58, .AmpBass => 59, .AmpMid => 60, .AmpTreble => 61, .AmpMix => 62, .AmpOut => 63,
+        .FxOn => 64, .FxMode => 65, .FxA => 66, .FxB => 67, .FxMix => 68,
+        .MasterLevel => PARAM_COUNT+69, .Ceiling => PARAM_COUNT+70, .MasterPump => PARAM_COUNT+71, .Reverb => PARAM_COUNT+72, .EchoTime => PARAM_COUNT+73,
+        .Repeats => PARAM_COUNT+74, .MasterCompOn => PARAM_COUNT+75, .MasterThreshold => PARAM_COUNT+76, .MasterRatio => PARAM_COUNT+77, .MasterAttack => PARAM_COUNT+78,
+        .MasterRelease => PARAM_COUNT+79, .MasterKey => PARAM_COUNT+80, .MasterKeyHP => PARAM_COUNT+81, .MasterOttOn => PARAM_COUNT+82, .MasterDepth => PARAM_COUNT+83,
+        .MasterOttTime => PARAM_COUNT+84, .MasterUp => PARAM_COUNT+85, .MasterDown => PARAM_COUNT+86, .MasterEqOn => PARAM_COUNT+87, .MasterBand1Gain => PARAM_COUNT+88,
+        .MasterBand1Hz => PARAM_COUNT+89, .MasterBand1Q => PARAM_COUNT+90, .MasterBand1Shape => PARAM_COUNT+91, .MasterBand2Gain => PARAM_COUNT+92, .MasterBand2Hz => PARAM_COUNT+93,
+        .MasterBand2Q => PARAM_COUNT+94, .MasterBand2Shape => PARAM_COUNT+95, .MasterBand3Gain => PARAM_COUNT+96, .MasterBand3Hz => PARAM_COUNT+97, .MasterBand3Q => PARAM_COUNT+98,
+        .MasterBand3Shape => PARAM_COUNT+99, .MasterBand4Gain => PARAM_COUNT+100, .MasterBand4Hz => PARAM_COUNT+101, .MasterBand4Q => PARAM_COUNT+102, .MasterBand4Shape => PARAM_COUNT+103,
+        .Plate => PARAM_COUNT+104, .Damp => PARAM_COUNT+105,
+        .FinishOn => PARAM_COUNT+106, .Rumble => PARAM_COUNT+107, .MonoBass => PARAM_COUNT+108, .Width => PARAM_COUNT+109, .BalanceTilt => PARAM_COUNT+110, .Push => PARAM_COUNT+111, .SoftClip => PARAM_COUNT+112, .Trim => PARAM_COUNT+113,
+        .MasterSatOn => PARAM_COUNT+114, .MasterSatDrive => PARAM_COUNT+115, .MasterSatMode => PARAM_COUNT+116, .MasterSatTone => PARAM_COUNT+117, .MasterSatHiCut => PARAM_COUNT+118, .MasterSatMix => PARAM_COUNT+119, .MasterSatOut => PARAM_COUNT+120,
+        .MasterAmpOn => PARAM_COUNT+121, .MasterAmpModel => PARAM_COUNT+122, .MasterAmpCab => PARAM_COUNT+123, .MasterAmpGain => PARAM_COUNT+124, .MasterAmpBass => PARAM_COUNT+125, .MasterAmpMid => PARAM_COUNT+126, .MasterAmpTreble => PARAM_COUNT+127, .MasterAmpMix => PARAM_COUNT+128, .MasterAmpOut => PARAM_COUNT+129,
+        .MasterFxOn => PARAM_COUNT+130, .MasterFxMode => PARAM_COUNT+131, .MasterFxA => PARAM_COUNT+132, .MasterFxB => PARAM_COUNT+133, .MasterFxMix => PARAM_COUNT+134,
+        .Parameter { at,master } => if master { LANE_CONTROL_COUNT+66+at } else { 69+at },
     }
 }
 
@@ -120,12 +139,13 @@ fn row(
 pub fn Control.spec(c: Control) -> Spec {
     let scope: Scope = if c.index() < LANE_CONTROL_COUNT { .Lane } else { .Master }
     match c {
+        .Parameter { at,.. } => parameter_spec(c,scope,at),
         .CompOn | .MasterCompOn => row(c, "comp_on", "Comp", scope, .Toggle, 0.0, 1.0, .None, 0.0, 1.0, 1.0, false),
         .Threshold | .MasterThreshold => row(c, "threshold", "Threshold", scope, .Db, -40.0, 0.0, .None, -16.0, 1.0, 0.1, false),
         .Ratio | .MasterRatio => row(c, "ratio", "Ratio", scope, .Ratio, 1.0, 20.0, .None, 4.0, 0.5, 0.1, false),
         .Attack | .MasterAttack => row(c, "attack_ms", "Attack", scope, .Millis, 0.1, 100.0, .None, 3.0, 1.0, 0.1, false),
         .Release | .MasterRelease => row(c, "release_ms", "Release", scope, .Millis, 10.0, 2000.0, .None, 250.0, 10.0, 1.0, false),
-        .Key | .MasterKey => row(c, "key_lane", "Key", scope, .Source, 0.0, 16.0, .None, 0.0, 1.0, 1.0, false),
+        .Key | .MasterKey => row(c, "key_lane", "Key", scope, .Source, 0.0, MAX_LANES.to_f32(), .None, 0.0, 1.0, 1.0, false),
         .KeyHP | .MasterKeyHP => row(c, "key_hp", "Key HP", scope, .Hertz, 20.0, 500.0, .None, 20.0, 10.0, 1.0, false),
         .OttOn | .MasterOttOn => row(c, "ott_on", "OTT", scope, .Toggle, 0.0, 1.0, .None, 0.0, 1.0, 1.0, false),
         .Depth | .MasterDepth => row(c, "ott_depth", "Depth", scope, .Percent, 0.0, 100.0, .None, 35.0, 5.0, 1.0, false),
@@ -165,6 +185,20 @@ pub fn Control.spec(c: Control) -> Spec {
         .SatHiCut | .MasterSatHiCut => row(c, "sat_hi_cut", "High cut", scope, .Hertz, 800.0, 20000.0, .None, 20000.0, 50.0, 1.0, false),
         .SatMix | .MasterSatMix => row(c, "sat_mix", "Mix", scope, .Percent, 0.0, 100.0, .None, 100.0, 5.0, 1.0, false),
         .SatOut | .MasterSatOut => row(c, "sat_out", "Output", scope, .TiltDb, -18.0, 6.0, .None, 0.0, 0.5, 0.1, false),
+        .AmpOn | .MasterAmpOn => row(c, "amp_on", "Amp & Cab", scope, .Toggle, 0.0, 1.0, .None, 0.0, 1.0, 1.0, false),
+        .AmpModel | .MasterAmpModel => row(c, "amp_model", "Amp", scope, .AmpModel, 0.0, 3.0, .None, 0.0, 1.0, 1.0, false),
+        .AmpCab | .MasterAmpCab => row(c, "amp_cab", "Cab", scope, .AmpCab, 0.0, 4.0, .None, 0.0, 1.0, 1.0, false),
+        .AmpGain | .MasterAmpGain => row(c, "amp_gain", "Gain", scope, .Db, 0.0, 36.0, .None, 10.0, 1.0, 0.1, false),
+        .AmpBass | .MasterAmpBass => row(c, "amp_bass", "Bass", scope, .TiltDb, -12.0, 12.0, .None, 1.5, 0.5, 0.1, false),
+        .AmpMid | .MasterAmpMid => row(c, "amp_mid", "Mid", scope, .TiltDb, -12.0, 12.0, .None, 0.0, 0.5, 0.1, false),
+        .AmpTreble | .MasterAmpTreble => row(c, "amp_treble", "Treble", scope, .TiltDb, -12.0, 12.0, .None, 0.0, 0.5, 0.1, false),
+        .AmpMix | .MasterAmpMix => row(c, "amp_mix", "DI Mix", scope, .Percent, 0.0, 100.0, .None, 80.0, 5.0, 1.0, false),
+        .AmpOut | .MasterAmpOut => row(c, "amp_out", "Output", scope, .TiltDb, -18.0, 12.0, .None, 0.0, 0.5, 0.1, false),
+        .FxOn | .MasterFxOn => row(c, "fx_on", "Studio FX", scope, .Toggle, 0.0, 1.0, .None, 0.0, 1.0, 1.0, false),
+        .FxMode | .MasterFxMode => row(c, "fx_mode", "Processor", scope, .FxMode, 0.0, (FX_COUNT-1).to_f32(), .None, 0.0, 1.0, 1.0, false),
+        .FxA | .MasterFxA => row(c, "fx_a", "FX A", scope, .Percent, 0.0, 100.0, .None, 50.0, 5.0, 1.0, false),
+        .FxB | .MasterFxB => row(c, "fx_b", "FX B", scope, .Percent, 0.0, 100.0, .None, 50.0, 5.0, 1.0, false),
+        .FxMix | .MasterFxMix => row(c, "fx_mix", "FX Mix", scope, .Percent, 0.0, 100.0, .None, 35.0, 5.0, 1.0, false),
         .Damp => row(c, "plate_damp", "Damp", .Master, .Percent, 0.0, 100.0, .None, 50.0, 5.0, 1.0, false),
         .Mute => row(c, "mute", "Mute", .Lane, .Toggle, 0.0, 1.0, .None, 0.0, 1.0, 1.0, true),
         .Solo => row(c, "solo", "Solo", .Lane, .Toggle, 0.0, 1.0, .None, 0.0, 1.0, 1.0, true),
@@ -193,10 +227,26 @@ pub fn controls() -> Vec<Spec> {
     out
 }
 
-fn find_insert_control(key: str) -> Option<Control> {
+fn find_old_insert(key: str) -> Option<Control> {
     if key.is_empty() { return .None }
     match key.byte(0) {
-        'a' => if key == "attack_ms" { .Some(.Attack) } else { .None },
+        'a' => if key == "attack_ms" { .Some(.Attack) }
+            else if key == "amp_on" { .Some(.AmpOn) }
+            else if key == "amp_model" { .Some(.AmpModel) }
+            else if key == "amp_cab" { .Some(.AmpCab) }
+            else if key == "amp_gain" { .Some(.AmpGain) }
+            else if key == "amp_bass" { .Some(.AmpBass) }
+            else if key == "amp_mid" { .Some(.AmpMid) }
+            else if key == "amp_treble" { .Some(.AmpTreble) }
+            else if key == "amp_mix" { .Some(.AmpMix) }
+            else if key == "amp_out" { .Some(.AmpOut) }
+            else { .None },
+        'f' => if key == "fx_on" { .Some(.FxOn) }
+            else if key == "fx_mode" { .Some(.FxMode) }
+            else if key == "fx_a" { .Some(.FxA) }
+            else if key == "fx_b" { .Some(.FxB) }
+            else if key == "fx_mix" { .Some(.FxMix) }
+            else { .None },
         'c' => if key == "comp_on" { .Some(.CompOn) } else { .None },
         'e' => {
             if key == "eq_on" { return .Some(.EqOn) }
@@ -258,6 +308,11 @@ fn find_insert_control(key: str) -> Option<Control> {
         'w' => if key == "width" { .Some(.LaneWidth) } else { .None },
         _ => .None,
     }
+}
+
+fn find_insert_control(key:str) -> Option<Control> {
+    if find_old_insert(key) is .Some(c) { return .Some(c) }
+    find_parameter(key)
 }
 
 pub fn find_control(scope: Scope, key: str) -> Option<Control> {
@@ -328,11 +383,12 @@ pub fn Spec.is_off(s: Spec, v: f32) -> bool {
 /// Puts a value in range. Non-finite input gives the default.
 pub fn Spec.clamp(s: Spec, v: f32) -> f32 {
     if !std.f32.is_finite(v) { return s.default }
+    if s.control is .Parameter { .. } && s.kind == .Scalar && s.fine_step == 1.0 { return std.f32.round(std.f32.clamp(v,s.min,s.max)) }
     if s.off is .Some(o) {
         if v < s.min { return o }
     }
     match s.kind {
-        .Source | .Shape | .SatMode => std.f32.round(std.f32.clamp(v, s.min, s.max)),
+        .Source | .Shape | .SatMode | .AmpModel | .AmpCab | .FxMode => std.f32.round(std.f32.clamp(v, s.min, s.max)),
         .Toggle => if v >= 0.5 { 1.0 } else { 0.0 },
         .NoteTime => note_at(nearest_note(v)),
         _ => std.f32.clamp(v, s.min, s.max),
@@ -347,7 +403,7 @@ pub fn Spec.to_position(s: Spec, value: f32) -> f32 {
     let v = s.clamp(value)
     if s.kind == .NoteTime { return nearest_note(v).to_f32() / (NOTE_COUNT - 1).to_f32() }
     if s.is_off(v) { return 0.0 }
-    let t = if s.kind == .Hertz || s.kind == .Millis || s.kind == .Factor {
+    let t = if s.min > 0.0 && (s.kind == .Hertz || s.kind == .Millis || s.kind == .Factor) {
         std.f32.ln(v / s.min) / std.f32.ln(s.max / s.min)
     } else {
         (v - s.min) / (s.max - s.min)
@@ -364,7 +420,7 @@ pub fn Spec.from_position(s: Spec, position: f32) -> f32 {
         if p < OFF_ZONE * 0.5 { return o }
         t = std.f32.clamp((p - OFF_ZONE) / (1.0 - OFF_ZONE), 0.0, 1.0)
     }
-    let raw = if s.kind == .Hertz || s.kind == .Millis || s.kind == .Factor {
+    let raw = if s.min > 0.0 && (s.kind == .Hertz || s.kind == .Millis || s.kind == .Factor) {
         s.min * std.f32.pow(s.max / s.min, t)
     } else {
         s.min + t * (s.max - s.min)
@@ -413,6 +469,10 @@ fn number(v: f32, places: u64) -> str {
 /// The value as shown: "-8 dB", "100% left", "Off".
 pub fn Spec.format(s: Spec, value: f32) -> str {
     let v = s.clamp(value)
+    if s.control is .Parameter { at,.. } {
+        let label = parameter_text(at,v)
+        if !label.is_empty() { return label }
+    }
     if s.is_off(v) { return "Off" }
     match s.kind {
         .Toggle => if v >= 0.5 { "On" } else { "Off" },
@@ -434,6 +494,9 @@ pub fn Spec.format(s: Spec, value: f32) -> str {
         .Source => if v == 0.0 { "Self" } else { "Lane ${number(v, 0)}" },
         .Shape => if v < 0.5 { "Low shelf" } else if v < 1.5 { "Bell" } else { "High shelf" },
         .SatMode => if v < 0.5 { "Tape" } else if v < 1.5 { "Tube" } else { "Clip" },
+        .AmpModel => if v < 0.5 { "SVT" } else if v < 1.5 { "B-15" } else if v < 2.5 { "Modern" } else { "Tweed" },
+        .AmpCab => if v < 0.5 { "8x10" } else if v < 1.5 { "1x15" } else if v < 2.5 { "4x10" } else if v < 3.5 { "2x12" } else { "Off" },
+        .FxMode => fx_labels(v.to_u64()).0,
         .NoteTime => note_label(nearest_note(v)),
     }
 }

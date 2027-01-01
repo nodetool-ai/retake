@@ -1,0 +1,146 @@
+namespace retake.app
+
+priv fn linn_contour(mut d:Instrument, x:f32, y:f32, path:[(f32,f32)]) {
+    let (a,b) = path[path.len()-1]
+    for (u,v) in path {
+        d.stroke(x+a,y+b,x+u,y+v,1.8,d.ink)
+        d.disc(x+u,y+v,0.9,d.ink)
+        a = u
+        b = v
+    }
+}
+
+/// Gold print, with the second half of the name knocked out of the ink.
+/// The stems and serifs share one baseline at every editor zoom.
+priv fn linn_mark(mut d:Instrument, yellow:u32, black:u32) {
+    d.box(181.0,65.0,9.0,58.0,yellow,1.5)
+    d.box(174.0,65.0,23.0,3.3,yellow,1.3)
+    d.box(174.0,120.0,36.0,3.4,yellow,1.3)
+    d.box(206.5,109.0,3.5,14.4,yellow,1.1)
+    d.disc(217.0,73.0,4.2,yellow)
+    d.box(213.0,85.0,8.0,34.0,yellow,1.0)
+    d.box(208.0,85.0,12.0,3.2,yellow,1.0)
+    d.box(209.0,116.0,16.0,3.0,yellow,1.1)
+    for x in [224.0f32,260.0] {
+        d.outline(x+4.0,84.0,29.0,28.0,yellow,12.5,6.8)
+        d.box(x+4.0,98.0,30.0,16.0,black)
+        d.box(x,85.0,11.0,3.2,yellow,1.0)
+        d.box(x+4.0,85.0,7.0,32.0,yellow,0.7)
+        d.box(x+26.0,97.0,7.0,20.0,yellow)
+        for u in [x,x+22.0] { d.box(u,116.0,15.0,3.0,yellow,1.1) }
+    }
+    linn_contour(mut d,298.0,67.0,[
+        (0.0,0.0),(20.0,0.0),(27.0,1.0),(33.0,4.0),(38.0,10.0),(41.0,18.0),(42.0,27.0),
+        (41.0,37.0),(38.0,45.0),(33.0,51.0),(27.0,54.0),(20.0,55.0),(0.0,55.0),(0.0,52.0),
+        (5.0,51.0),(5.0,4.0),(0.0,3.0),
+    ])
+    linn_contour(mut d,298.0,67.0,[
+        (13.0,4.0),(19.0,4.0),(24.0,5.0),(28.0,8.0),(31.0,14.0),(33.0,21.0),(33.5,27.0),
+        (33.0,34.0),(31.0,41.0),(28.0,47.0),(24.0,50.0),(19.0,51.0),(13.0,51.0),
+    ])
+    linn_contour(mut d,342.0,85.0,[
+        (0.0,0.0),(11.0,0.0),(11.0,6.0),(16.0,1.0),(20.0,-0.5),(23.0,0.0),(24.0,4.0),
+        (22.0,7.0),(17.0,7.0),(14.0,8.0),(11.0,12.0),(11.0,30.0),(16.0,31.0),(16.0,34.0),
+        (0.0,34.0),(0.0,31.0),(4.0,30.0),(4.0,4.0),(0.0,3.0),
+    ])
+    linn_contour(mut d,369.0,85.0,[
+        (0.0,0.0),(11.0,0.0),(11.0,24.0),(12.0,28.0),(15.0,30.0),(19.0,29.0),
+        (24.0,25.0),(24.0,4.0),(20.0,3.0),(20.0,0.0),(31.0,0.0),(31.0,30.0),
+        (35.0,31.0),(35.0,34.0),(24.0,34.0),(24.0,30.0),(19.0,34.0),(14.0,35.0),
+        (9.0,34.0),(5.0,30.0),(4.0,25.0),(4.0,4.0),(0.0,3.0),
+    ])
+    linn_contour(mut d,407.0,85.0,[
+        (0.0,0.0),(11.0,0.0),(11.0,5.0),(16.0,1.0),(21.0,-0.5),(26.0,0.5),(30.0,5.0),
+        (35.0,1.0),(40.0,-0.5),(45.0,0.2),(49.0,3.0),(51.0,8.0),(51.0,30.0),(55.0,31.0),
+        (55.0,34.0),(40.0,34.0),(40.0,31.0),(44.0,30.0),(44.0,9.0),(43.0,6.0),(40.0,5.0),
+        (36.0,6.0),(31.0,10.0),(31.0,30.0),(35.0,31.0),(35.0,34.0),(20.0,34.0),(20.0,31.0),
+        (24.0,30.0),(24.0,9.0),(23.0,6.0),(20.0,5.0),(16.0,6.0),(11.0,10.0),(11.0,30.0),
+        (15.0,31.0),(15.0,34.0),(0.0,34.0),(0.0,31.0),(4.0,30.0),(4.0,4.0),(0.0,3.0),
+    ])
+}
+
+/// Sixteen separate channels with volume and pan. The voicing controls
+/// on the left follow the selected drum, with the original tuning row above.
+fn panel_linn(mut d:Instrument) {
+    let gold = 0xe7b264u32
+    let yellow = 0xffd989u32
+    let black = 0x191917u32
+    let key = 0x32322eu32
+    d.cheeks(1216.0,606.0,33.0,black)
+    d.shade(36.0,4.0,1144.0,51.0,0x292925,black)
+    for x in [0.0f32,1183.0] {
+        d.box(x,1.0,33.0,604.0,0xf5c775,0.0,0.54)
+        d.box(x+1.0,1.5,30.0,2.4,0xffedb5,0.0,0.65)
+        d.box(x+2.0,1.0,2.4,604.0,0xffedb5,0.0,0.36)
+    }
+    d.ink = gold
+    d.accent = 0xff5542u32
+    d.print(604.0,22.0,1000.0,"CASSETTE                 SYNC              REMOTE    PLAY / STOP                    1      2      3      4      5            TRIGGER INPUTS",9.0,gold)
+    for y in [85.0f32,107.0] {
+        d.box(58.0,y,110.0,1.3,gold)
+        d.box(469.0,y,690.0,1.3,gold)
+    }
+    linn_mark(mut d,yellow,black)
+    d.chapter(55.0,172.0,84.0,209.0,"VOICE",black,gold)
+    d.timer(72.0,210.0,50.0,38.0,if d.selected < 9 { "0${d.selected+1}" } else { "${d.selected+1}" })
+    for i in 0..2u64 {
+        let y = 269.0+i.to_f32()*51.0
+        d.cap(74.0,y,46.0,30.0,key)
+        d.legend(97.0,y+14.0,if i == 0 { "BACK" } else { "NEXT" },10.0)
+        d.spot(71.0,y-3.0,53.0,39.0,if i == 0 { "Previous" } else { "Next" },.Step { next:i == 1 })
+    }
+    d.chapter(151.0,172.0,381.0,209.0,"VOICE FILTER",black,gold)
+    d.dials(208.0,242.0,89.0,18.0,"filter_cutoff_hz filter_sweep filter_decay resonance","CUTOFF|SWEEP|DECAY|RESONANCE")
+    d.dials(207.0,337.0,89.0,17.0,"lpf_hz decay tune","LOW PASS|LENGTH|PITCH")
+    d.cap(444.0,318.0,63.0,37.0,key)
+    d.print(475.0,336.0,60.0,"SELECT",10.0,yellow)
+    d.spot(439.0,313.0,72.0,47.0,"Select drum",.Browser)
+
+    d.chapter(545.0,172.0,85.0,209.0,"TEMPO",black,gold)
+    d.rotary(588.0,224.0,20.0,(d.tempo-40.0)/260.0,.Black,15)
+    d.timer(557.0,265.0,61.0,31.0,"${d.tempo.round().to_u64()}")
+    d.transport_key(565.0,319.0,46.0,30.0,"RESET",key,false)
+    d.outline(545.0,397.0,85.0,184.0,gold,6.0)
+    d.lamp(587.0,444.0,d.step != 16,5.0)
+    d.box(586.5,454.0,1.2,46.0,gold)
+    d.transport_key(562.0,501.0,51.0,39.0,"PLAY / STOP",key)
+    d.chapter(643.0,172.0,425.0,117.0,"TUNING",black,gold)
+    d.chapter(1079.0,172.0,81.0,117.0,"VOLUME",black,gold)
+    d.knob(1120.0,227.0,19.5,"level","VOICE",.Black,11,false)
+    let ids = ["bd","sd","rs","ch","oh","lt","tom","ht","rd","cr","cabasa","tamb","low_conga","high_conga","cb","cp"]
+    let labels = ["BASS","SNRE","RIM","CH","OH","LT","MT","HT","RIDE","CRSH","CAB","TAMB","LC","HC","BELL","CLAP"]
+    for i in 0..7u64 {
+        let j = [1u64,5,6,7,12,13,4][i]
+        let x = 682.0+58.0*i.to_f32()
+        d.pick("rt_linn_${ids[j]}")
+        d.knob(x,227.0,16.0,"tune",labels[j],.Black,7,false)
+    }
+    d.outline(643.0,301.0,517.0,280.0,gold,6.0)
+    d.box(658.0,427.0,487.0,1.0,gold)
+    d.box(783.0,573.0,230.0,10.0,black)
+    d.print(898.0,580.0,222.0,"M  I  X  E  R",11.0,gold)
+    for i in 0..ids.len() {
+        let x = 669.0+i.to_f32()*31.0
+        let id = "rt_linn_${ids[i]}"
+        d.pick(id)
+        d.fader(x,347.0,40.0,"pan",labels[i],0xdbceb6,14.0)
+        d.lamp(x,407.0,d.step == i || (d.step == 16 && d.selected == d.current),2.6)
+        d.fader(x,455.0,96.0,"level","",0xe7e2cb,14.0)
+    }
+    d.current = d.selected
+    d.chapter(55.0,397.0,477.0,184.0,"PERCUSSION",black,gold)
+    let order = [10u64,11,7,6,5,12,13,14,4,3,1,2,0,9,8,15]
+    for i in 0..order.len() {
+        let j = order[i]
+        let x = 72.0+(i%8).to_f32()*56.0
+        let y = 438.0+(i/8).to_f32()*79.0
+        let id = "rt_linn_${ids[j]}"
+        let on = d.voices[d.selected].id == id
+        let hit_now = d.voice_lit(id)
+        let dy = if hit_now { 2.0f32 } else { 0.0 }
+        d.hit_key(x,y,48.0,41.0,id,labels[j],0x171715,1.0,false,1.2)
+        d.box(x+2.0,y+3.0+dy,43.0,32.0-dy,key,1.5)
+        d.box(x+2.0,y+3.0+dy,43.0,2.2,if on || hit_now { d.accent } else { 0xcac1ab },1.0)
+        d.shade(x+2.0,y+6.0+dy,43.0,26.0-dy,0x393834,0x242320)
+    }
+}

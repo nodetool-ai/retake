@@ -5,9 +5,11 @@
 ///   --probe-shot PNG  with --probe: save one picture during playback
 ///   --probe-capture FILE  with --probe: capture up to 15 s of stereo callback output
 ///   --probe-ui DIR   run the destructive UI test on a disposable song and export to DIR
+///   --probe-instruments   test two headless instrument editors without a song
+///   --instrument-shots DIR [SOUND]   render the instrument editors offscreen
 ///   --size WxH        window size
 ///   --dark / --light  do not follow the system
-///   --probe-pinch     post one real pinch event to this app each second
+///   --probe-pinch     simulate a pinch at the center of the offscreen view each second
 ///   --mixer           open on the mixer
 ///   --trace           print each mark, mixer and transport action
 namespace retake.app
@@ -31,6 +33,11 @@ pub struct Options {
     pub probe_ui: str = ""
     /// Draw as on Windows.
     pub few: bool = false
+}
+
+/// A probe must never activate a studio window already open on this machine.
+fn Options.offscreen(o: Options, background: bool) -> bool {
+    background || o.probe > 0 || !o.probe_ui.is_empty() || !o.shot.is_empty()
 }
 
 /// The UI library draws at most this many triangles in a frame on Windows. The rest is lost.
@@ -65,6 +72,7 @@ pub fn parse_options(args: Vec<str>) -> Option<Options> {
         if a == "--probe" && i + 1 < args.len() {
             i += 1
             o.probe = std.num.parse_u64(args[i]) ?? 0
+            if o.probe == 0 { return .None }
         } else if a == "--size" && i + 1 < args.len() {
             i += 1
             let parts = args[i].split("x")
@@ -81,15 +89,19 @@ pub fn parse_options(args: Vec<str>) -> Option<Options> {
         } else if a == "--shot" && i + 1 < args.len() {
             i += 1
             o.shot = args[i].clone()
+            if o.shot.is_empty() { return .None }
         } else if a == "--probe-shot" && i + 1 < args.len() {
             i += 1
             o.probe_shot = args[i].clone()
+            if o.probe_shot.is_empty() { return .None }
         } else if a == "--probe-capture" && i + 1 < args.len() {
             i += 1
             o.probe_capture = args[i].clone()
+            if o.probe_capture.is_empty() { return .None }
         } else if a == "--probe-ui" && i + 1 < args.len() {
             i += 1
             o.probe_ui = args[i].clone()
+            if o.probe_ui.is_empty() { return .None }
         } else if a == "--open" && i + 1 < args.len() {
             i += 1
             o.open = std.num.parse_u64(args[i]) ?? 0
@@ -101,12 +113,14 @@ pub fn parse_options(args: Vec<str>) -> Option<Options> {
             o.mixer = true
         } else if a == "--trace" {
             o.trace = true
+        } else if a.starts_with("--probe") || a == "--shot" || a == "--instrument-shots" {
+            return .None
         } else if o.dir.is_empty() {
             o.dir = a
         }
         i += 1
     }
-    if o.dir.is_empty() { return .None }
+    if o.dir.is_empty() || (o.probe == 0 && (o.pinch || !o.probe_shot.is_empty() || !o.probe_capture.is_empty())) { return .None }
     .Some(o)
 }
 
@@ -224,8 +238,11 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
     midi_live: std.sync.Channel<LiveMidi>, reconfig: std.sync.Channel<AudioReconfig>,
     cc_filters: std.sync.Channel<CcFilter>,
     prep_cmds: std.sync.Channel<PrepCmd>, prep_status: std.sync.Channel<PrepStatus>,
-    updates: std.sync.Channel<Option<str>>, replay: ReplayPipe, initial_settings: AudioMidiSettings, mut sh: ui.Window,
+    auditions: std.sync.Channel<Option<retake.engine.Trigger>>,
+    live_cmds: std.sync.Channel<LiveRenderCmd>,
+    updates: std.sync.Channel<Option<str>>, replay: ReplayPipe, inserts:retake.mixer.InsertPipe, initial_settings: AudioMidiSettings, mut sh: ui.Window, offscreen:bool,
 ) -> u8 needs { ui.WindowHost, Background, Gestures, Menus, MidiInput, retake.audio.Device, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let insert_publisher = retake.mixer.InsertPublisher {}
     let last_replay = ReplayControl {}
     let s = new_state(o.dir)
     s.launcher = o.launcher
@@ -244,16 +261,18 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
     let midi_times: Vec<u64> = Vec.filled(64u64, 0u64)
     let last_midi_scan: u64 = 0
     let seen_reconfig: u64 = 0
-    let values: [ui.LiveBox; 33] = [ui.LiveBox { fill: ui.Color.clear() }; 33]
+    let values: [ui.LiveBox; 49] = [ui.LiveBox { fill: ui.Color.clear() }; 49]
     let hold = Hold {}
     let heard_slot: u32 = 0
     let mix_due = false
     let second: u64 = 0
     let editors: Vec<Editor> = []
+    let live_tracker = LiveTracker {}
     let last_lufs: u64 = 0
+    let last_auto_draw: u64 = 0
     let last_hold: u64 = 0
-    s.still = Gestures.less_motion() == 1
-    s.native_menu = Menus.install() == 1
+    s.still = offscreen || Gestures.less_motion() == 1
+    s.native_menu = if offscreen { std.os.target() is .MacOs } else { Menus.install() == 1 }
     let menu_due = s.native_menu
     let menu_seen: u64 = 99
     let last_tick = std.perf.now_ns()
@@ -269,8 +288,6 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
     let mark_open = false
     let cursor = ui.PointerCursor.Default
     let grabbed = false
-    // The tests must not touch the pointer of the person.
-    let background = Background.wanted() == 1
     let seen = ""
     while true {
         let n = {
@@ -312,10 +329,20 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
                     }
                 }
             }
-            if !sh.route_event_with(e, mut w, mut s, draw, on) { close_editors(mut editors); return 0u8 }
+            if !sh.route_event_with(e, mut w, mut s, draw, on) {
+                keep_open_instruments(mut editors, mut s)
+                let _ = forward(mut s, cmds)
+                close_editors(mut editors)
+                return 0u8
+            }
         }
         let now = std.perf.now_ns()
-        if poll_editors(mut editors,mut s,controls,now,background) { w.invalidate() }
+        if poll_editors(mut editors,mut s,controls,now,offscreen) { w.invalidate() }
+        sync_processor_monitors(s,controls)
+        if flush_kept_instruments(mut s) { w.invalidate() }
+        if flush_pending_auto_saves(mut s) { w.invalidate() }
+        sync_live_editors(mut live_tracker, editors, s, live_cmds)
+        if s.audition.take() is .Some(note) { let _ = auditions.try_send(.Some(move note)) }
 
         // Poll hardware MIDI timestamps for recording & UI (audio thread already plays them directly).
         let mn = MidiInput.poll_ui(mut midi_buf.items.slice_mut(0, 64), mut midi_times.items.slice_mut(0, 64))
@@ -359,7 +386,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
             let reopened = item is .Reopened
             apply_event(mut s, move item)
             if reopened {
-                if !background { Background.order_front() }
+                if !offscreen { Background.order_front() }
                 if s.cur is .Some(v) { say("retake: showing take ${v.take} in the existing window") }
             }
             menu_due = s.native_menu
@@ -371,7 +398,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
         }
 
         // ---- the menu bar ----
-        while true {
+        while !offscreen {
             let code = Menus.next()
             if code == 0 { break }
             if menu_msg(code) is .Some(msg) {
@@ -387,10 +414,10 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
             menu_due = false
             fill_take_menu(s)
         }
-        if s.native_menu {
+        if s.native_menu && !offscreen {
             let on: u64 = if s.cur is .Some(_) { 1 } else { 0 }
-            let can_panel: u64 = if layout_of(s).side_inline { 0 } else { 1 }
-            let panel_open: u64 = if s.drawer { 1 } else { 0 }
+            let can_panel: u64 = if s.console { 0 } else { 1 }
+            let panel_open: u64 = if side_shown(s) { 1 } else { 0 }
             let now_menu = on + can_panel * 2 + panel_open * 4
             if now_menu != menu_seen {
                 menu_seen = now_menu
@@ -413,7 +440,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
 
         if !o.probe_ui.is_empty() && now >= script.due && last_present != 0 {
             if now - start > 90000000000 { say("UI timeout at step ${script.stage}: ${s.notice}"); return 1u8 }
-            match script.step(mut w, mut s, seen_reconfig,mut editors) {
+            match script.step(mut w, mut s, seen_reconfig,mut editors,out) {
                 .Wait => {},
                 .Failed { why } => { say("UI step ${script.stage} failed: ${why}"); return 1u8 },
                 .Done => { say("UI completed: ${s.notice}"); return 0u8 },
@@ -445,7 +472,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
                     if st.mark_latency_ns > 0 { figures.latency.push(st.mark_latency_ns) }
                 }
                 probe_up = !probe_up
-                if o.pinch { Gestures.post_test(0.25) }
+                if o.pinch { update(mut s,Msg.Zoom { factor:0.7788008,frac:0.5 }); w.invalidate() }
                 out.mark()
                 update(mut s, Msg.Slide { lane: o.open, control: .Level, ev: .Step { dir: if probe_up { 1 } else { -1 }, fine: false } })
                 figures.moves += 1
@@ -474,11 +501,13 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
                 .LoadReplay { job } => replay.submit(job),
                 .Io { cmd: _ } => {},
                 .AudioClip { lane, note } => {
-                    choose_audio_clip(mut s, o.dir, lane, note)
+                    if !offscreen { choose_audio_clip(mut s, o.dir, lane, note) }
                     w.invalidate()
                 },
                 .ChooseExportFolder { take } => {
-                    let choice = if o.probe_ui.is_empty() { choose_export_folder() } else { script.choice(o.probe_ui) }
+                    let choice = if !offscreen { choose_export_folder() }
+                        else if !o.probe_ui.is_empty() { script.choice(o.probe_ui) }
+                        else { ExportChoice.Cancel }
                     export_choice(mut s, take, move choice)
                     w.invalidate()
                 },
@@ -489,7 +518,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
                 .Loop { start: a, end: b } => controls.set_loop(a, b),
                 .NoLoop => controls.clear_loop(),
                 .Reopen => link.reopen.store(true, std.sync.Ordering.Release),
-                .Copy { text } => { let _ = sh.clipboard_write(text) },
+                .Copy { text } => { if !offscreen { let _ = sh.clipboard_write(text) } },
                 .MidiLive { ev: me } => { let _ = midi_live.try_send(me) },
                 .ApplyAudio { device, buffer_frames } => {
                     let _ = reconfig.try_send(AudioReconfig {
@@ -503,7 +532,12 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
                     s.devices = snapshot_devices(out)
                 },
                 .UpdateRetake { request } => { let _ = updates.try_send(.Some(request.clone())) },
-                .RestartRetake => { close_editors(mut editors); return retake.song.RESTART_WINDOW },
+                .RestartRetake => {
+                    keep_open_instruments(mut editors, mut s)
+                    let _ = forward(mut s, cmds)
+                    close_editors(mut editors)
+                    return retake.song.RESTART_WINDOW
+                },
                 .RefreshDevices => {
                     s.devices = snapshot_devices(out)
                 },
@@ -520,7 +554,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
         if cc_filter_cache.sync(s) is .Some(cur_cc_filter) {
             let _ = cc_filters.try_send(cur_cc_filter)
         }
-        link.click.store(s.recording.is_some() && s.settings.rec_click, std.sync.Ordering.Release)
+        link.click.store(click_enabled(s), std.sync.Ordering.Release)
         if s.cur is .Some(t) {
             link.tempo_x100.store((t.tempo * 100.0).round().to_u64(), std.sync.Ordering.Release)
             link.bpb.store(std.num.max(t.beats_per_bar, 1), std.sync.Ordering.Release)
@@ -550,6 +584,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
             let ids = active.lane_ids.clone()
             let routes = retake.mixer.resolve_routes(ids.view_of(), active.lane_buses.view_of(), active.lane_groups.view_of())
             controls.apply(s.mix, ids.view_of())
+            insert_publisher.publish(inserts,controls)
             controls.set_routing(active.lane_buses.view_of(), routes.view_of())
             mix_due = false
             // Input event to the value in the graph.
@@ -588,6 +623,10 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
             second = sec
             w.invalidate()
         }
+        if s.playing && !s.auto_lanes.is_empty() && now - last_auto_draw > 50000000 {
+            last_auto_draw = now
+            w.invalidate()
+        }
         if s.playing && now - last_lufs > 250000000 {
             last_lufs = now
             s.rack_levels = [controls.momentary_lufs(),controls.integrated_lufs(),
@@ -610,6 +649,8 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
 
         // ---- draw ----
         if !s.mix_notice.is_empty() && s.clock >= s.mix_until { s.mix_notice = ""; w.invalidate() }
+        // Offscreen windows have no OS display link.
+        if offscreen && now-last_tick >= 16666667 { ticked = true }
         if ticked { last_tick = now } else if now - last_tick < 50000000 && last_present != 0 { continue }
         let t_step = std.perf.now_ns()
         let kind = w.step_host_with(s, mut sh, draw)
@@ -624,16 +665,16 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
         let count = live_values(s, palette(s.dark), controls, mut values)
         if s.cur is .Some(_) { let _ = show_live(mut sh.core.fb, mut values[0..count]) }
         let t_mid = std.perf.now_ns()
-        let _ = sh.present(mut w, kind, true)
+        let _ = sh.present(mut w, kind, !offscreen)
         // Only on a change: a text field sets its own shape. A hand or a cross goes on top of
         // the arrow, and again each frame, because the system may put the arrow back.
         // The hands and the cross exist on macOS and Windows. Linux shows its pointing hand.
         let shape = if std.os.target() is .Linux && (s.grab.raw() == 1 || s.grab.raw() == 2) { ui.PointerCursor.Pointer } else { s.cursor }
-        if shape != cursor {
+        if !offscreen && shape != cursor {
             cursor = shape
             let _ = sh.set_cursor(cursor)
         }
-        if s.grab != .None && !background { Gestures.cursor(s.grab.raw()) } else if grabbed && s.cursor == .Default && !background { Gestures.cursor(0) }
+        if s.grab != .None && !offscreen { Gestures.cursor(s.grab.raw()) } else if grabbed && s.cursor == .Default && !offscreen { Gestures.cursor(0) }
         grabbed = s.grab != .None
         if probing && !pictured && !o.probe_shot.is_empty() && now - probe_started > 3000000000 {
             pictured = true
@@ -646,6 +687,8 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
         }
         last_present = t_end
     }
+    keep_open_instruments(mut editors, mut s)
+    let _ = forward(mut s, cmds)
     close_editors(mut editors)
     if o.probe > 0 {
         let st = o_stats(out)
@@ -679,7 +722,7 @@ priv const CAPTURE_FRAMES: u64 = 15 * 48000
 priv fn o_stats(o: retake.audio.Output) -> retake.audio.Stats needs { retake.audio.Device } { o.stats() }
 
 /// Opens the sound device and the window, and runs until the window closes.
-priv fn start(o: Options, reopen: str) -> u8 needs { ui.WindowHost, Background, Gestures, Menus, MidiInput, retake.audio.Device, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+priv fn start(o: Options, reopen: str, offscreen: bool) -> u8 needs { ui.WindowHost, Background, Gestures, Menus, MidiInput, retake.audio.Device, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let saved = load_settings()
     let config = retake.audio.Config { target_frames: target_for_buffer(saved.buffer_frames), device_frames: saved.buffer_frames }
     let opened: Option<retake.audio.Output> = .None
@@ -694,30 +737,26 @@ priv fn start(o: Options, reopen: str) -> u8 needs { ui.WindowHost, Background, 
     if !saved.audio_device.is_empty() {
         try { out.configure(saved.audio_device.clone(), saved.buffer_frames, target_for_buffer(saved.buffer_frames))? } catch { _ => {} }
     }
-    if o.probe > 0 && !o.probe_capture.is_empty() {
+    if (o.probe > 0 && !o.probe_capture.is_empty()) || !o.probe_ui.is_empty() {
         try { out.capture_start(CAPTURE_FRAMES)? } catch { _ => { out.close(); return 2u8 } }
     }
     let title = "Retake"
     let dark = o.dark ?? system_dark()
     let chrome: ui.tokens.Theme = if dark { .Dark } else { .Light }
-    // In background mode a panel that never takes the keyboard. It does not activate the app.
-    let background = Background.wanted() == 1
-    let mode: ui.SurfaceMode = if background {
-        ui.SurfaceMode.FloatingPanel { focus: ui.PanelFocus.NoKey, ignores_mouse: true }
-    } else {
-        ui.SurfaceMode.Standard {}
-    }
+    // Test launches never create OS windows, including child editors.
+    let mode:ui.SurfaceMode = if offscreen { .Headless { scale:.Scale1x } } else { .Standard {} }
     let sh = ui.Window.open(o.width, o.height, title, chrome, mode)
     if !sh.is_open() {
         out.close()
         return 2u8
     }
-    let _ = sh.set_min_size(860.0, 600.0)
-    if background { Background.order_back() }
-    Gestures.start()
+    if !offscreen {
+        let _ = sh.set_min_size(860.0, 600.0)
+        Gestures.start()
+    }
     let _ = MidiInput.open()
     if !saved.midi_device.is_empty() { select_midi_source(saved.midi_device.clone()) }
-    let controls = retake.mixer.Controls.new()
+    let controls = retake.mixer.Controls.new(true)
     let link = Link.new()
     let cmds = std.sync.Channel<IoCmd>.new(0)
     let events = std.sync.Channel<IoEvent>.new(0)
@@ -731,29 +770,43 @@ priv fn start(o: Options, reopen: str) -> u8 needs { ui.WindowHost, Background, 
     let prep_to_audio = std.sync.Channel<PrepUpdate>.new(0)
     let prep_retired = std.sync.Channel<RetiredBuf>.new(0)
     let prep_status = std.sync.Channel<PrepStatus>.new(0)
+    let auditions = std.sync.Channel<Option<retake.engine.Trigger>>.new(0)
+    let live_cmds = std.sync.Channel<LiveRenderCmd>.new(0)
+    let live_lanes = std.sync.Channel<LiveLaneMsg>.new(0)
     let updates = std.sync.Channel<Option<str>>.new(0)
+    let inserts = retake.mixer.InsertPipe.new()
     let replay = ReplayPipe.new()
     let code: u8 = 0
     scope {
         let updater = fork { update_worker(updates, events) }
         let previews = fork { replay_worker(o.dir, replay, events) }
-        let audio = fork { produce(out, controls, link, sets, retired, midi_live, reconfig, cc_filters, prep_to_audio, prep_retired, prep_urgent, replay) }
+        let listening = fork { audition_worker(auditions, prep_to_audio) }
+        let live_render = fork { live_instrument_worker(o.dir, controls, live_cmds, live_lanes) }
+        let audio = fork { produce(out, controls, link, sets, retired, midi_live, reconfig, cc_filters, prep_to_audio, prep_retired, prep_urgent, replay, live_lanes, inserts) }
         let files = fork { io_task(o.dir, cmds, events, sets, retired, o.dark is .None, reopen) }
         let prep = fork { prep_task(prep_cmds, prep_urgent, prep_to_audio, prep_retired, prep_status) }
-        code = run(o, out, controls, link, cmds, events, midi_live, reconfig, cc_filters, prep_cmds, prep_status, updates, replay, saved, mut sh)
+        code = run(o, out, controls, link, cmds, events, midi_live, reconfig, cc_filters, prep_cmds, prep_status, auditions, live_cmds, updates, replay, inserts, saved, mut sh, offscreen)
+        let _ = auditions.try_send(.None)
+        let _ = live_cmds.try_send(.Stop)
         let _ = updates.try_send(.None)
         replay.wanted.store(0u64, std.sync.Ordering.Release)
         let _ = replay.jobs.try_send(.None)
         let _ = cmds.try_send(.Quit)
         let _ = prep_cmds.try_send(.Stop)
         std.tasks.Task.join_ok(move files)
+        std.tasks.Task.join_ok(move live_render)
         link.stop.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move audio)
         std.tasks.Task.join_ok(move prep)
         std.tasks.Task.join_ok(move updater)
         std.tasks.Task.join_ok(move previews)
+        std.tasks.Task.join_ok(move listening)
     }
+    retake.mixer.InsertPipe.close(move inserts)
     ReplayPipe.close(move replay)
+    std.sync.Channel.close_drain(move auditions) { move item => let _ = item }
+    std.sync.Channel.close_drain(move live_cmds) { move item => let _ = item }
+    std.sync.Channel.close_drain(move live_lanes) { move item => let _ = item }
     std.sync.Channel.close_drain(move updates) { move item => let _ = item }
     MidiInput.close()
     std.sync.Channel.close_drain(move cmds) { move item => let _ = item }
@@ -776,16 +829,18 @@ priv fn start(o: Options, reopen: str) -> u8 needs { ui.WindowHost, Background, 
     out.close()
     // The program ends here, and everything is saved. On Windows the system frees the window:
     // the software graphics driver (WARP) sometimes waits forever when a program frees its queue.
-    if std.os.target() is .Windows { sh.set_visible(false) } else { sh.close() }
+    if std.os.target() is .Windows && !offscreen { sh.set_visible(false) } else { sh.close() }
     code
 }
 
 /// Keep the lock in user state so opening a read-only render still works.
 /// Only the owner starts audio, MIDI, the mixer writer and the window. An
 /// abandoned lock file is harmless because the OS drops the lock on exit.
-priv fn show_song(o: Options) -> u8 needs { ui.WindowHost, Background, Gestures, Menus, MidiInput, retake.audio.Device, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let .Some(settings) = settings_path() else { return start(o, "") }
-    let folder = std.path.join(retake.song.parent_folder(settings, std.path.host_flavor()), "windows")
+priv fn show_song(o: Options, offscreen: bool) -> u8 needs { ui.WindowHost, Background, Gestures, Menus, MidiInput, retake.audio.Device, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let .Some(settings) = settings_path() else { return start(o, "", offscreen) }
+    // Test the same instance handoff without sending a signal to a visible studio.
+    let folder = std.path.join(retake.song.parent_folder(settings, std.path.host_flavor()),
+        if offscreen { "headless-windows" } else { "windows" })
     std.sys.Fs.make_dir_all(folder)?
     let key = retake.engine.seed_of(std.sys.Fs.resolve(o.dir)?)
     let signal = std.path.join(folder, "${key}.reopen")
@@ -797,7 +852,7 @@ priv fn show_song(o: Options) -> u8 needs { ui.WindowHost, Background, Gestures,
         let owner = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => false, _ => ?,
         }
-        if owner { return start(o, signal) }
+        if owner { return start(o, signal, offscreen) }
         if !sent {
             std.sys.Fs.write(signal, [])?
             sent = true
@@ -814,8 +869,20 @@ priv fn show_song(o: Options) -> u8 needs { ui.WindowHost, Background, Gestures,
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, retake.audio.Device } {
         let args = std.os.args()
-        // Exercise the real desktop process and its reply without loading a song.
+        if args.len() == 1 && args[0] == "--probe-instruments" {
+            provide { ui.WindowHost, Background } { return probe_instruments() }
+        }
+        if args.len() >= 2 && args[0] == "--instrument-shots" {
+            provide { ui.WindowHost } {
+                return instrument_shots(args[1],if args.len() > 2 { args[2].clone() } else { "" })
+            }
+        }
+        // A private virtual display hosts the Linux picker and its automation.
         if args.len() == 1 && args[0] == "--probe-picker" && std.os.target() is .Linux {
+            if std.sys.Env.var("RETAKE_XVFB") != .Some("1") {
+                say("Run the picker test through tests/native.py on its private display.")
+                return 2u8
+            }
             provide { Menus } {
                 match choose_export_folder() {
                     .Cancel => { say("cancelled"); return 0u8 },
@@ -841,12 +908,13 @@ pub fn main() -> u8 {
                     2u8
                 } else {
                     provide { ui.WindowHost, Background, Gestures, Menus, MidiInput } {
+                        let offscreen = o.offscreen(std.sys.Env.var("RETAKE_BACKGROUND") == .Some("1"))
                         if !o.shot.is_empty() {
                             let dir = o.shot.clone()
                             shots(o, dir)
-                        } else if o.probe > 0 || !o.probe_ui.is_empty() { start(o, "") }
+                        } else if o.probe > 0 || !o.probe_ui.is_empty() { start(o, "", offscreen) }
                         else {
-                            try { show_song(o)? } catch {
+                            try { show_song(o, offscreen)? } catch {
                                 e => { say("retake: cannot open the song window (${e.kind})"); 1u8 },
                             }
                         }

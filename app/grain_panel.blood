@@ -1,0 +1,86 @@
+namespace retake.app
+
+/// Reduce each of STRATA's generated stereo sources to a cached, signed
+/// min/max display. The source remains a property of the synth patch.
+priv fn Instrument.grains(mut d:Instrument, id:u64) -> u64 {
+    for i in 0..d.scopes.len() { if d.scopes[i].id == id { return i } }
+    let bank = retake.instruments.grainy.GrainyBank.for_subset([id.to_i64()],[])
+    let points:Vec<f32> = []
+    let peak = 0.0001f32
+    if bank.sources[id] is .Some(sample) {
+        for j in 0..246u64 {
+            let lo = 0.0f32
+            let hi = 0.0f32
+            for k in j*sample.left.len()/246..(j+1)*sample.left.len()/246 {
+                lo = std.f32.min(lo,std.f32.min(sample.left[k],sample.right[k]))
+                hi = std.f32.max(hi,std.f32.max(sample.left[k],sample.right[k]))
+            }
+            peak = std.f32.max(peak,std.f32.max(hi,-lo))
+            points.push(lo)
+            points.push(hi)
+        }
+    }
+    for p in mut points { p /= peak }
+    d.scopes.push(ScopeData { id,data:points })
+    d.scopes.len()-1
+}
+
+priv fn grain_display(mut d:Instrument) {
+    let src = d.value("source_index").to_u64()
+    let idx = d.grains(src)
+    let w = 535.0f32
+    let x = 38.0f32
+    let y = 201.0f32
+    let pos = d.position("position")
+    let width = d.value("grain_size_ms").to_f32()/2000.0
+    let jitter = d.position("pos_spray")
+    d.display(x,126.0,w,150.0,d.accent,0x141321)
+    d.box(x+std.f32.max(pos-jitter,0.0)*w,126.0,(std.f32.min(pos+jitter,1.0)-std.f32.max(pos-jitter,0.0))*w,150.0,0x957af4,0.0,0.17)
+    for i in 0..d.scopes[idx].data.len()/2 {
+        let t = i.to_f32()/246.0
+        let min = d.scopes[idx].data[i*2]*61.0
+        let max = d.scopes[idx].data[i*2+1]*61.0
+        let active = t >= pos && t <= pos+width
+        d.box(x+1.0+t*(w-2.0),y-max,1.7,max-min,if active { 0xffc48d } else { 0xb7a3ff },0.5,if active { 1.0 } else { 0.72 })
+    }
+    d.box(x+w*pos-0.8,126.0,1.6,149.0,0xffd6b1)
+    d.disc(x+w*pos,132.0,4.0,0xffd6b1)
+    d.bind_at("position",x,126.0,w,150.0,.None,false,.Horizontal { travel:w })
+}
+
+fn panel_strata(mut d:Instrument) {
+    d.width = 1088.0
+    d.height = 584.0
+    let lavender = 0xc2afffu32
+    let violet = 0x38334cu32
+    let slate = 0x282639u32
+    let apricot = 0xffb27au32
+    let paper = 0xf3edfdu32
+    d.metal_edges(0x171621,0x272436,10.0)
+    d.ink = paper
+    d.accent = lavender
+    for i in 0..4u64 {
+        d.box(29.0+i.to_f32()*5.0,22.0+i.to_f32()*8.0,34.0-i.to_f32()*5.0,4.0,lavender,2.0)
+    }
+    d.print(79.0,36.0,237.0,"S T R A T A",25.0,paper,ui.FACE_MEDIUM,.Left)
+    d.print(1055.0,36.0,300.0,"G R A N U L A R    S Y N T H E S I Z E R",11.0,lavender,ui.FACE_SEMIBOLD,.Right)
+    d.module(22.0,70.0,566.0,225.0,"SOURCE","",slate)
+    d.pager(38.0,97.0,220.0,"source_index",["Bowed Glass","Nordic Strings","Cathedral Choir","Felt Piano","Submerged Brass","Metallophone","Tape Drift","Eolian Harp"],lavender)
+    d.print(571.0,108.0,290.0,"${(d.value("position")*2000.0).round().to_u64()} ms   /   2000 ms",11.0,apricot,ui.FACE_MONO,.Right)
+    grain_display(mut d)
+    d.module(596.0,70.0,470.0,225.0,"GRAINS","",violet)
+    d.dials(653.0,138.0,118.0,18.0,"position pos_spray scan_speed reverse_prob","POSITION|SPRAY|SCAN|REVERSE",.Black,11,false)
+    d.dials(653.0,231.0,118.0,18.0,"grain_size_ms density stereo_spread","SIZE|DENSITY|WIDTH",.Black,11,false)
+    d.pager(944.0,220.0,111.0,"window_type",["Hann","Gaussian","Tukey","Triangle","Percussive"],lavender)
+    d.legend(1000.0,260.0,"WINDOW")
+    d.module(22.0,302.0,331.0,144.0,"PITCH","",slate)
+    d.dials(57.0,384.0,66.0,14.5,"pitch_semi pitch_spray harmonic_halo sub_octave sub_level","TRANS|SPRAY|HALO|OCT|SUB",.Black,9,false)
+    d.module(361.0,302.0,330.0,144.0,"FILTER","",slate)
+    d.pager(551.0,304.0,130.0,"filter_mode",["Low Pass","Band Pass","High Pass"],lavender)
+    d.dials(407.0,384.0,80.0,16.0,"filter_cutoff filter_res filter_drive filter_env_amt","CUTOFF|RES|DRIVE|ENV",.Black,11,false)
+    d.module(699.0,302.0,367.0,144.0,"ENVELOPE","",violet)
+    d.envelope(709.0,336.0,347.0,41.0,"env_attack env_decay env_sustain env_release",apricot)
+    d.dials(751.0,406.0,87.0,11.0,"env_attack env_decay env_sustain env_release","ATTACK|DECAY|SUSTAIN|RELEASE",.Black,7,false)
+    d.knob(85.0,510.0,19.5,"output_gain","OUTPUT",.Moog,11,false)
+    d.piano(145.0,457.0,917.0,116.0,29,36)
+}

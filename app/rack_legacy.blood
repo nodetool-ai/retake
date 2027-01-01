@@ -1,0 +1,212 @@
+namespace retake.app
+
+// The two dynamics panels share a dB transfer plot on the left. The right
+// side is reserved for measured gain changes, on its own scale.
+priv fn legacy_history(mut g:FxSketch,s:State,left:f32,comp:bool,on:bool) {
+    let right=g.x(1.0)
+    let range=if comp { 24.0f32 } else { 12.0f32 }
+    g.tag(left+4.0,98.0,"Reduction · dB")
+    if !s.playing || !on { return }
+    let xs:Vec<f32> = []
+    let ys:Vec<f32> = []
+    for i in 0..90u64 {
+        let k=(s.panel.history_pos+i)%90
+        let db=if comp { s.panel.comp_history[k] } else { s.panel.limit_history[k] }
+        let x=left+(right-left)*i.to_f32()/89.0
+        let y=12.0+104.0*std.f32.clamp(-db/range,0.0,1.0)
+        if s.still {
+            if i==89 { g.bar(right-6.0,12.0,right,y,g.live) }
+            continue
+        }
+        if i>0 {
+            quad(mut g.shapes,xs[i-1],12.0,ys[i-1],x,12.0,y,ui.Color.scale_alpha(g.live,0.2))
+        }
+        xs.push(x)
+        ys.push(y)
+    }
+    if !s.still { stroke(mut g.shapes,xs,ys,0.9,g.live) }
+}
+
+priv fn dynamics_picture(mut g:FxSketch,s:State,comp:bool,on:bool) {
+    let width=g.width*0.5
+    let ratio=panel_value(s,.Ratio)
+    let threshold=panel_value(s,.Threshold)
+    let depth=panel_value(s,.Depth)*0.01
+    let up=panel_value(s,.Up)*0.01
+    let down=panel_value(s,.Down)*0.01
+    let xs:Vec<f32> = []
+    let ys:Vec<f32> = []
+    g.line(12.0,116.0,g.x(0.5),12.0,g.faint,0.7)
+    for i in 0..120u64+1 {
+        let f=i.to_f32()/120.0
+        let db=60.0*(f-1.0)
+        let y=db
+        if comp {
+            let over=std.f32.max(0.0,db-threshold)
+            y-=(1.0-1.0/ratio)*(if over<9.0 { over*over/18.0 } else { over-4.5 })
+        } else {
+            let gain=retake.mixer.ott_target(db,up,down)
+            y+=retake.mixer.gain_to_db(1.0+depth*(retake.mixer.db_to_gain(gain)-1.0))
+        }
+        xs.push(12.0+width*f)
+        ys.push(std.f32.clamp(12.0-y*104.0/60.0,12.0,116.0))
+    }
+    stroke(mut g.shapes,xs,ys,1.0,g.ink)
+    g.line(g.x(0.5)+8.0,12.0,g.x(0.5)+8.0,116.0,g.faint,0.7)
+    g.tag(17.0,16.0,"Model")
+    g.status=""
+    if comp {
+        g.axis=["−60 dB","−30","0","−1.5 s","Now"]
+        legacy_history(mut g,s,g.x(0.5)+12.0,true,on)
+        let db=if on { s.panel.meters.detector } else { s.panel.meters.before }
+        if s.playing && db > -60.0 {
+            let x=12.0+width*std.f32.clamp(1.0+db/60.0,0.0,1.0)
+            g.line(x,12.0,x,116.0,g.live)
+        }
+        g.handles.push(FxHandle {x:12.0+width*(1.0+threshold/60.0),y:12.0-threshold*104.0/60.0,
+            horizontal:.Some(.Threshold),vertical:.Some(.Ratio),dx:1.5/width,dy:-1.0/104.0})
+    } else {
+        g.axis=["−60 dB","−30","0","Gain change","±24 dB"]
+        let names=["Low","Mid","High"]
+        let center=g.x(0.8)
+        let half=g.width*0.19
+        for i in 0..3u64 {
+            let y=30.0+34.0*i.to_f32()
+            g.tag(g.x(0.5)+14.0,y-6.0,names[i])
+            g.bar(center-half,y-5.0,center+half,y+5.0,ui.Color.scale_alpha(g.faint,0.18))
+            if s.playing && on {
+                let x=center+half*std.f32.clamp(s.panel.meters.bands[i]/24.0,-1.0,1.0)
+                g.bar(std.f32.min(x,center),y-5.0,std.f32.max(x,center),y+5.0,g.live)
+            }
+            g.line(center,y-9.0,center,y+9.0,g.ink,1.0)
+        }
+    }
+}
+
+// Probe the actual linear filters with an impulse. The clipper and
+// stereo width have no single frequency response and stay out of this model.
+priv fn finish_impulse(s:State,cut:f32) -> Vec<f32> {
+    let hp=retake.mixer.HighPass.new()
+    let tilt=retake.mixer.Tilt.new()
+    if cut>0.0 { hp.tune(cut) }
+    tilt.tune(panel_value(s,.LaneTilt))
+    let h:Vec<f32> = Vec.with_capacity(4096)
+    for i in 0..4096u64 {
+        let x=if i==0 { 1.0f32 } else { 0.0f32 }
+        h.push(tilt.left(if cut>0.0 { hp.left(x) } else { x }))
+    }
+    h
+}
+
+priv fn response_at(h:[f32],hz:f32) -> f32 {
+    // Evaluate a single DFT bin with the Goertzel recurrence.
+    let k=2.0*std.f64.cos(2.0*std.f64.PI*hz.to_f64()/48000.0)
+    let a=0.0f64
+    let b=0.0f64
+    for sample in h {
+        let next=sample.to_f64()+k*a-b
+        b=a
+        a=next
+    }
+    retake.mixer.gain_to_db(std.f64.sqrt(std.f64.max(0.0,a*a+b*b-k*a*b)).to_f32())
+}
+
+priv fn tone_picture(mut g:FxSketch,s:State,amp:bool) {
+    let cut=panel_value(s,.LaneRumble)
+    let mono=panel_value(s,.LaneMono)
+    let cab=panel_value(s,.AmpCab)
+    let bass=panel_value(s,.AmpBass)
+    let mid=panel_value(s,.AmpMid)
+    let treble=panel_value(s,.AmpTreble)
+    let h:Vec<f32> = []
+    let lo=if amp { 20.0f32 } else { 15.0f32 }
+    let span=std.f32.ln(20000.0/lo)
+    if amp {
+        g.axis=["20 Hz","112","632","3.56k","20 kHz"]
+        g.tag(18.0,16.0,retake.mixer.Control.AmpCab.spec().format(cab))
+    } else {
+        g.axis=["15 Hz","91","548","3.31k","20 kHz"]
+        h=finish_impulse(s,cut)
+        for c in [retake.mixer.Control.LaneMono,retake.mixer.Control.LaneRumble] {
+            let hz=if c==.LaneMono { mono } else { cut }
+            let x=g.x(std.f32.ln(std.f32.max(lo,hz)/lo)/span)
+            let y=if c==.LaneMono { 28.0f32 } else { 93.0f32 }
+            if hz>0.0 {
+                if c==.LaneMono { g.bar(12.0,12.0,x,116.0,ui.Color.scale_alpha(g.ink,0.12)) }
+                g.line(x,12.0,x,116.0,g.faint,1.0)
+            }
+            g.tag(x+9.0,y-6.0,if c==.LaneMono { "Mono" } else { "Low cut" })
+            let spec=c.spec()
+            let scale=span*(1.0-spec.to_position(spec.min))/std.f32.ln(spec.max/spec.min)
+            g.handles.push(FxHandle {x,y,horizontal:.Some(c),dx:scale/g.width})
+        }
+    }
+    let xs:Vec<f32> = []
+    let ys:Vec<f32> = []
+    for i in 0..101u64 {
+        let f=i.to_f32()/100.0
+        let hz=lo*std.f32.exp(span*f)
+        let db=if amp { retake.mixer.amp_cab_response_db(cab,bass,mid,treble,hz) } else { response_at(h.view_of(),hz) }
+        xs.push(g.x(f))
+        ys.push(std.f32.clamp(64.0-db*52.0/15.0,12.0,116.0))
+    }
+    g.line(12.0,64.0,g.x(1.0),64.0,g.faint,0.8)
+    stroke(mut g.shapes,xs,ys,1.0,g.ink)
+}
+
+priv fn saturation_picture(mut g:FxSketch,s:State,p:Palette,on:bool) {
+    g.status=""
+    g.tag(17.0,16.0,"Model")
+    g.axis=["−1","−0.5","0","+0.5","+1"]
+    g.line(12.0,116.0,g.x(1.0),12.0,g.faint,0.7)
+    if on { rack_signal(mut g.shapes,s,p,4,g.width,on) }
+    let xs:Vec<f32> = []
+    let ys:Vec<f32> = []
+    let drive=panel_value(s,.SatDrive)
+    let mode=panel_value(s,.SatMode)
+    let mix=panel_value(s,.SatMix)*0.01
+    for i in 0..161u64 {
+        let f=i.to_f32()/160.0
+        xs.push(g.x(f))
+        ys.push(64.0-52.0*retake.mixer.sat_curve(2.0*f-1.0,drive,mode,mix))
+    }
+    stroke(mut g.shapes,xs,ys,1.0,g.ink)
+}
+
+priv fn return_picture(mut g:FxSketch,s:State) {
+    let decay=panel_value(s,.Reverb)
+    let extent=g.x(decay/6.0)
+    g.axis=["0","1.5","3","4.5","6 s"]
+    g.line(12.0,116.0,12.0,12.0,g.faint,1.0)
+    g.line(12.0,12.0,extent,116.0,g.ink,2.0)
+    g.tag(extent+8.0,94.0,"−60 dB")
+    g.handles.push(FxHandle {x:extent,y:116.0,horizontal:.Some(.Reverb),dx:6.0/(5.7*g.width)})
+    if s.playing { g.level(s.panel.meters.wet) }
+}
+
+fn legacy_picture(mut v:ui.View<Msg>,s:State,p:Palette,panel:u64,w:f32,on:bool) {
+    let g=FxSketch {mode:panel,base:0,width:w-24.0,span:1.0,ink:if on { p.text } else { p.muted },
+        faint:p.muted,live:if on { signal_ink(p) } else { p.muted }}
+    for i in 0..5u64 {
+        let y=12.0+26.0*i.to_f32()
+        let x=g.x(i.to_f32()/4.0)
+        g.line(12.0,y,w-12.0,y,ui.Color.scale_alpha(p.muted,0.16),0.8)
+        g.line(x,12.0,x,116.0,ui.Color.scale_alpha(p.muted,0.16),0.8)
+    }
+    match panel {
+        1 | 2 => dynamics_picture(mut g,s,panel==2,on),
+        3 | 5 => tone_picture(mut g,s,panel==5),
+        4 => saturation_picture(mut g,s,p,on),
+        7 => {
+            g.status=""
+            g.axis=["−3 s","−2.25","−1.5","−0.75","Now"]
+            legacy_history(mut g,s,12.0,false,on)
+            let y=12.0-104.0*panel_value(s,.Ceiling)/12.0
+            g.line(12.0,y,w-12.0,y,g.ink)
+            g.tag(16.0,y+3.0,"Ceiling")
+            g.handles.push(FxHandle {x:g.x(0.9),y,vertical:.Some(.Ceiling),dy:-12.0/(104.0*5.0)})
+        },
+        _ => return_picture(mut g,s),
+    }
+    draw_sketch(mut v,s,p,w,mut g)
+}

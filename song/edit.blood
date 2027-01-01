@@ -524,6 +524,7 @@ pub fn hand_op_copy(op: HandOp) -> HandOp {
         .Clip { edit } => .Clip {
             edit: ClipEdit {
                 removed: [clip_copy(c) for c in edit.removed],
+                transfers: edit.transfers.clone(), undo_transfers: edit.undo_transfers,
                 added: [clip_copy(c) for c in edit.added],
                 restore: edit.restore.clone(),
             },
@@ -545,6 +546,7 @@ pub fn ordered_hand_ops(file: HandFile) -> Vec<HandOp> {
         out.push(.Clip {
             edit: ClipEdit {
                 removed: [clip_copy(x) for x in c.removed],
+                transfers: c.transfers.clone(), undo_transfers: c.undo_transfers,
                 added: [clip_copy(x) for x in c.added],
                 restore: c.restore.clone(),
             },
@@ -634,6 +636,10 @@ pub fn merge_hand_ops(working: str, initial_text: str, rendered_text: str, ops: 
                 }
             },
             .Track { edit } => {
+                if edit.voice.is_some() {
+                    merged = apply_track(merged, edit)?.text
+                    continue
+                }
                 let ok = true
                 try { merged = apply_track_with(merged, edit, false, .None)?.text } catch { _ => ok = false }
                 if !ok && edit.add {
@@ -671,8 +677,14 @@ pub fn apply_automation(text: str, edit: AutomationEdit) -> Applied fails { Song
     if p.lane != edit.lane || p.bars * song.beats_per_bar != edit.beats {
         fail problem("song.json",field,"Pattern changed. Reopen automation.")
     }
-    let known = false
-    for target in automation_targets() { if target.cc == edit.cc { known = true } }
+    let known = match edit.param {
+        .Some(name) => is_param_controller(name),
+        .None => {
+            let ok = false
+            for target in automation_targets() { if target.cc == edit.cc { ok = true } }
+            ok
+        },
+    }
     if !known { fail problem("song.json",field,"Unknown automation target.") }
     let saved: Option<Pattern> = if edit.restore is .Some(raw) {
         .Some(decode_json<Pattern>("automation undo",raw)?)
@@ -680,7 +692,7 @@ pub fn apply_automation(text: str, edit: AutomationEdit) -> Applied fails { Song
     let curves: Vec<Controller> = []
     let found = false
     for c in p.controllers {
-        if !matches_target(c,edit.cc) { curves.push(controller_copy(c)); continue }
+        if !matches_edit(c,edit) { curves.push(controller_copy(c)); continue }
         if found || !(edit.before is .Some(old) && same_controller(c,old)) {
             fail problem("song.json",field,"Automation changed or is ambiguous. Reopen the pattern.")
         }
@@ -689,7 +701,7 @@ pub fn apply_automation(text: str, edit: AutomationEdit) -> Applied fails { Song
     }
     if !found && edit.before.is_some() { fail problem("song.json",field,"Automation was removed.") }
     if edit.after is .Some(next) {
-        if !matches_target(next,edit.cc) || next.points.is_empty() { fail problem("song.json",field,"Invalid controller.") }
+        if !matches_edit(next,edit) || next.points.is_empty() { fail problem("song.json",field,"Invalid controller.") }
         if !found {
             // A cleared controller goes back in its original slot on undo.
             let at = curves.len()

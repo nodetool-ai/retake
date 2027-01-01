@@ -1,4 +1,4 @@
-/// Zero-allocation, audio-thread-safe 8-voice live MIDI playback engine & recording metronome.
+/// Zero-allocation, audio-thread-safe 8-voice live MIDI playback engine & metronome.
 /// Plays prepared Blood instrument notes from memory (with fractional resampling for pitch bend
 /// and vibrato, crossfade looping for notes longer than 4 s, measured release, and one-shot
 /// drum support), falling back seamlessly to a plain PolyBLEP synth until a key is prepared.
@@ -23,6 +23,7 @@ pub enum LiveMidi {
 
 /// Incremental updates from the background note preparer to the audio thread.
 pub enum PrepUpdate {
+    Audition { samples: Vec<f32> }
     /// Allocated by the preparation worker and transferred to the producer.
     Concert { player: retake.physical.Player }
     /// Start a new sound (or updated instrument). Old keys are retired once voices finish.
@@ -81,6 +82,7 @@ pub fn PreparedBank.has_key(b: PreparedBank, midi: u8) -> bool {
 }
 
 pub struct MonitorSynth {
+    preview: AuditionPlayer = AuditionPlayer {}
     pub concert: Option<retake.physical.Player> = .None
     voices: [MonVoice; 8] = [MonVoice {}; 8]
     bank: PreparedBank
@@ -128,7 +130,6 @@ pub struct MonitorSynth {
     click_env: f64 = 0.0
     click_phase: f64 = 0.0
     click_hz: f64 = 1000.0
-    last_beat: i64 = -1
 }
 
 pub fn MonitorSynth.new() -> MonitorSynth {
@@ -170,6 +171,7 @@ pub fn MonitorSynth.reset_cc(mut m: MonitorSynth, cc: u64) {
 }
 
 pub fn MonitorSynth.panic(mut m: MonitorSynth) {
+    m.preview.stop()
     for i in 0..MONITOR_VOICES {
         m.voices[i].active = false
         m.voices[i].held = false
@@ -300,6 +302,7 @@ priv fn MonitorSynth.clear_pending_keys(mut m: MonitorSynth, retired: std.sync.C
 /// 128-slot storage (zero RT allocations) and queues old buffers for bounded off-thread retirement.
 pub fn MonitorSynth.apply_prep(mut m: MonitorSynth, move upd: PrepUpdate, retired: std.sync.Channel<RetiredBuf>) {
     match move upd {
+        .Audition { samples } => m.preview.play(move samples, retired),
         .Concert { player } => {
             m.panic()
             m.retire_concert(retired)
@@ -393,9 +396,8 @@ pub fn MonitorSynth.flush_pending(mut m: MonitorSynth, retired: std.sync.Channel
 /// Maps incoming MIDI note to prepared key slot (for drum tracks, wraps across `drum_sounds`).
 priv fn MonitorSynth.slot_for(m: MonitorSynth, note: u8) -> u8 {
     if m.bank.meta is .Some(meta) && !meta.pitched && !meta.drum_sounds.is_empty() {
-        let n = meta.drum_sounds.len()
         let k = note.to_u64()
-        let idx = if k >= retake.engine.PREP_LOW_MIDI { (k - retake.engine.PREP_LOW_MIDI) % n } else { k % n }
+        let idx = drum_index(meta.drum_sounds.view_of(), k)
         return (retake.engine.PREP_LOW_MIDI + idx).to_u8()
     }
     note
@@ -444,6 +446,8 @@ priv fn MonitorSynth.note_on(mut m: MonitorSynth, note: u8, vel: f64) -> Option<
     let use_prep = m.bank.has_key(slot_key)
     let one_shot = match m.bank.meta { .Some(meta) => meta.one_shot, .None => false }
     let is_mono = match m.bank.meta { .Some(meta) => meta.mono, .None => false }
+    // Request the missing key without sounding a pitched placeholder on drums.
+    if one_shot && !use_prep { return .Some(slot_key) }
     if is_mono {
         // Match render_lane_rings's mono cutoff while letting simultaneous chords (<25 ms) ring together.
         for i in 0..MONITOR_VOICES {
@@ -726,10 +730,9 @@ pub fn MonitorSynth.render_live(mut m: MonitorSynth, mut out: [f32]) -> bool {
     true
 }
 
-/// Mixes the beat-synced recording click cleanly AFTER the master chain.
+/// Mixes the beat-synced click cleanly AFTER the master chain.
 pub fn MonitorSynth.mix_click(mut m: MonitorSynth, mut buf: [f32], click_on: bool, pos_frame: u64, tempo: f64, bpb: u64) {
     if !click_on && m.click_env <= 0.0001 {
-        m.last_beat = -1
         return
     }
     let frames = buf.len() / 2
@@ -738,15 +741,14 @@ pub fn MonitorSynth.mix_click(mut m: MonitorSynth, mut buf: [f32], click_on: boo
     let bar_beats = std.num.max(bpb, 1)
     for f in 0..frames {
         if click_on {
-            let beat_idx = ((pos_frame + f).to_f64() / beat_frames).floor().to_i64()
-            if beat_idx != m.last_beat {
-                m.last_beat = beat_idx
-                m.click_env = if beat_idx >= 0 && (beat_idx.to_u64() % bar_beats) == 0 { 0.24 } else { 0.14 }
-                m.click_hz = if beat_idx >= 0 && (beat_idx.to_u64() % bar_beats) == 0 { 1100.0 } else { 780.0 }
+            // Trigger only on grid frames. Enabling or seeking mid-beat must stay quiet.
+            let frame = (pos_frame + f).to_f64()
+            let beat_idx = (frame / beat_frames).round()
+            if frame == (beat_idx * beat_frames).round() {
+                m.click_env = if (beat_idx.to_u64() % bar_beats) == 0 { 0.24 } else { 0.14 }
+                m.click_hz = if (beat_idx.to_u64() % bar_beats) == 0 { 1100.0 } else { 780.0 }
                 m.click_phase = 0.0
             }
-        } else {
-            m.last_beat = -1
         }
         if m.click_env > 0.0001 {
             let c = ((m.click_phase * std.f64.TAU).sin() * m.click_env).to_f32()
