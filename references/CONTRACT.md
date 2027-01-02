@@ -79,7 +79,7 @@ A choice sets `scope` and `scope_by_person`. The window writes it through `retak
 A person's touch sets `held`. `retake.mixer` exposes one pure merge function: (current, proposal) -> new state, where a held value never changes and a proposal for it becomes `suggested`. All agent-originated mixer changes go through it.
 
 ## Rules for all work
-- Toolchain: the installed Blood 0.0.25. Do not download another.
+- Toolchain: the installed Blood 0.0.29. Do not download another.
 - Read `blood guide` plus the topics you need before writing. `blood show`/`blood map` give exact signatures. Do not guess APIs.
 - Edit only the folders assigned to you. Others work in this workspace at the same time, so check and test your own package by name; an error in another folder is not yours to fix.
 - Tests must assert behavior with real numbers. Never weaken a test to pass. Report what fails or is unverified.

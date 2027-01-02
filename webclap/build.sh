@@ -13,7 +13,7 @@ case "$mode" in
         ;;
 esac
 
-export BLOOD_TOOLCHAIN=0.0.25
+export BLOOD_TOOLCHAIN=0.0.29
 unset BLOOD_CPU  # A native desktop CPU override is not a wasm32 CPU.
 
 # Debian/Ubuntu install versioned executables. Keep the driver's wasm-ld name
@@ -59,14 +59,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 ws="$scratch/ws"
 mkdir -p "$ws"
-cat > "$ws/workspace.blood" <<'EOF'
-Workspace { members: ["song", "engine", "physical", "instruments", "webclap"], toolchain: "0.0.25" }
-EOF
-cat > "$ws/package.lock" <<'EOF'
-Lock {
-  deps: []
-}
-EOF
+python3 "$repo/webclap/export.py" workspace "$ws"
 
 # Blood requires real directories inside the staged workspace (no symlinks).
 for pkg in song engine physical instruments; do
@@ -98,7 +91,7 @@ export RETAKE_WEBCLAP_DIR="$ws/webclap"
 export RETAKE_CATALOG_OBJ="$scratch/catalog.o"
 
 stage_webclap
-(cd "$ws" && blood run --frozen retake.webclap.main) > "$scratch/voices.txt"
+(cd "$ws" && blood --db .db run --frozen retake.webclap.main) > "$scratch/voices.txt"
 
 if [ "$mode" = "local" ]; then
     python3 -B "$repo/webclap/local/generate.py" "$repo" "$scratch/local-src" > "$scratch/banks.txt"
@@ -120,7 +113,7 @@ if [ "$mode" = "local" ]; then
             cd "$ws"
             export RETAKE_CATALOG="$bank_dir/models.inc"
             export RETAKE_SINGLES=""
-            blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib \
+            blood --db .db build --frozen --release --target wasm32-unknown-unknown --emit cdylib \
                 retake.webclap.open -o "$scratch/local-out/Retake-$bank.wclap"
         )
         bank_count=$((bank_count + 1))
@@ -157,7 +150,7 @@ mkdir -p "$scratch/singles"
     cd "$ws"
     export RETAKE_CATALOG="$ws/webclap/models.inc"
     export RETAKE_SINGLES="$scratch/singles"
-    blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib \
+    blood --db .db build --frozen --release --target wasm32-unknown-unknown --emit cdylib \
         retake.webclap.open -o "$scratch/Retake.wclap"
 )
 
@@ -175,7 +168,7 @@ cp "$repo/webclap/renderer.blood" "$ws/webclap/renderer.blood"
     cd "$ws"
     export RETAKE_CATALOG="$scratch/presets.inc"
     export RETAKE_SINGLES=""
-    blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib \
+    blood --db .db build --frozen --release --target wasm32-unknown-unknown --emit cdylib \
         retake.webclap.open -o "$scratch/Retake-Presets.wclap"
 )
 
@@ -187,6 +180,8 @@ mv "$scratch/Retake.wclap" "$scratch/Retake-Presets.wclap" "$scratch/presets.jso
 {
     printf 'Retake\n\n'
     cat "$repo/LICENSE"
+    printf '\nblood-sound\n\n'
+    cat "$repo/licenses/blood-sound-LICENSE.txt" "$repo/licenses/blood-sound-THIRD-PARTY-NOTICES.md"
     printf '\nCremona bowed strings (AGPL-3.0-only)\n'
     printf 'https://github.com/georgi/violin/tree/4d498b1\n'
     printf 'Retake adapted the player, waveguides and body to stream audio in Blood.\n'

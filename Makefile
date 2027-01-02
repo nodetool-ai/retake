@@ -30,7 +30,7 @@ webclap-site-test: webclap/node_modules/.installed
 	node site/test.cjs
 
 webclap-test: webclap webclap/node_modules/.installed
-	BLOOD_TOOLCHAIN=0.0.25 blood test webclap
+	BLOOD_TOOLCHAIN=0.0.29 blood test --release webclap
 	node webclap/test/plugin.mjs
 
 webclap-local-test: webclap-local webclap/node_modules/.installed

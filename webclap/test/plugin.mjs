@@ -48,6 +48,7 @@ const physicalKeys = {
 
 function keyFor(sound) {
   if (sound.startsWith("kit_")) return 48;
+  if (sound === "rt_bs_analog_drum_kit") return 36; // GM kick
   return /bass|_sc_b|_bl1_|_tb303_/.test(sound) ? 36 : 60;
 }
 
@@ -68,8 +69,8 @@ async function checkModule(module, label) {
   assert(passed > 0);
 }
 
-// Exercise the two drum octaves through CLAP, including the four additional
-// Modern sounds. Releasing a pad immediately must leave its one-shot intact.
+// Exercise the two drum octaves through CLAP, including additional
+// articulations. Releasing a pad immediately must leave its one-shot intact.
 function checkKit(plugin, block, reference, start) {
   const attacks = [];
   const label = plugin.descriptor.name;
@@ -113,9 +114,12 @@ function checkAudio(plugin, key, rate, { checkTail, checkPads } = {}) {
   const before = plugin.memoryBytes();
   assert.equal(plugin.latency(), rate === 48000 ? 0 : Math.ceil((32 * rate) / 48000));
   assert(plugin.startProcessing());
-  const output = [new Float32Array(rate + start), new Float32Array(rate + start)];
-  for (let i = 0; i < rate + start; i += block) {
-    plugin.render(output, i, Math.min(block, rate + start - i), i === 0 ? [on(key, start)] : []);
+  // The cinematic swell reaches its peak after the first second.
+  const swell = plugin.descriptor.id === "ai.nodetool.retake.preset.bs-swell";
+  const frames = (swell ? 2 : 1) * rate + start;
+  const output = [new Float32Array(frames), new Float32Array(frames)];
+  for (let i = 0; i < frames; i += block) {
+    plugin.render(output, i, Math.min(block, frames - i), i === 0 ? [on(key, start)] : []);
   }
   for (const channel of output) {
     assert.equal(peak(channel.subarray(0, start)), 0);
@@ -129,7 +133,7 @@ function checkAudio(plugin, key, rate, { checkTail, checkPads } = {}) {
   assert.equal(peak(plugin.process()[0]), 0);
 
   let maximum = 0;
-  for (let i = 0; i < rate / 4; i += block) {
+  for (let i = 0; i < (swell ? 2 * rate : rate / 4); i += block) {
     const [left] = plugin.process(i === 0 ? [midi(13, 0x91, key, 102)] : []);
     maximum = Math.max(maximum, peak(left));
   }
@@ -221,7 +225,7 @@ async function checkCollection(dir) {
     );
     plugin.destroy();
   }
-  assert.equal(hits, 96, "distinct one-shots across the drum kits");
+  assert.equal(hits, 148, "distinct one-shots across the drum kits");
   checkVoices(host);
   host.destroy();
   await checkModule(mod, "WebCLAP collection");

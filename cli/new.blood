@@ -75,20 +75,18 @@ priv fn starter(title: str) -> retake.song.Song {
 /// build_song supplies the package, entry point and workspace. The app owns the mix.
 fn scaffold(root: str, title: str) -> str needs { std.sys.Fs } fails { Stop } {
     let slug = song_slug(title)?
-    // Only the bundled example is trusted automatically.
-    if slug == "how-low-60s" { fail stop("songs/how-low-60s is reserved for the bundled example. Choose a different name.") }
-    let songs = std.path.join(root, "songs")
-    let dir = std.path.join(songs, slug)
+    let projects = std.path.join(root, "projects")
+    let dir = std.path.join(projects, slug)
     try {
-        std.sys.Fs.make_dir_all(songs)?
+        std.sys.Fs.make_dir_all(projects)?
         std.sys.Fs.create_dir_mode(dir, 448u32)?
     } catch {
-        std.sys.IoError { kind: .Exists, .. } => { fail stop("songs/${slug} already exists. Choose a different name.") },
-        e => { fail stop("cannot create songs/${slug} (${e.kind})") },
+        std.sys.IoError { kind: .Exists, .. } => { fail stop("projects/${slug} already exists. Choose a different name.") },
+        e => { fail stop("cannot create projects/${slug} (${e.kind})") },
     }
     try {
         retake.song.atomic_write_text(std.path.join(dir, "instruments/band.blood"), starter_band(slug))?
         retake.song.write_json(retake.song.song_path(dir), starter(title.trim()))?
-    } catch { e => { fail stop("could not finish songs/${slug}. ${one_line(e)}") } }
-    "songs/${slug}"
+    } catch { e => { fail stop("could not finish projects/${slug}. ${one_line(e)}") } }
+    "projects/${slug}"
 }

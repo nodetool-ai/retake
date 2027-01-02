@@ -91,13 +91,14 @@ test "Instrument panel starters cover every program once and fit the native wind
 
 // Each render includes the note and release. Split the catalog so even a
 // debug build checks every factory program within the per-test time limit.
-priv fn check_auditions(first:u64, end:u64) {
+priv fn check_auditions(first:u64, end:u64, shard:u64=0, shards:u64=1) {
     let s = loaded()
     let quiet:Vec<str> = []
     let starters = panel_starters()
     for model in first..end {
         let d = Instrument.load(starters[model],1,120.0,[])
         for i in 0..d.voices.len() {
+            if i%shards!=shard { continue }
             d.select(i)
             audition(mut s,mut d,default_key(d),1.0)
             let .Some(t) = s.audition.take() else { assert false; return }
@@ -144,11 +145,26 @@ test "Instrument panel auditions from modern drums through the remaining program
     check_auditions(25,30)
 }
 
+@timeout(ms: 120000)
 test "Studio Synths auditions cover polyphonic, modern and Score engines" {
     let d = Instrument.load("rt_bs_pd_glass_keys",1,120.0,[])
     assert d.voices.len() == 42
-    check_auditions(30,panel_starters().len())
+    check_auditions(30,31)
 }
+
+// The Orchestra bank includes physical models, sections and the full
+// acoustic catalog. Stripe voices so new additions are always exercised.
+@timeout(ms: 120000)
+test "Orchestra auditions group one" { check_auditions(31,panel_starters().len(),0,4) }
+
+@timeout(ms: 120000)
+test "Orchestra auditions group two" { check_auditions(31,panel_starters().len(),1,4) }
+
+@timeout(ms: 120000)
+test "Orchestra auditions group three" { check_auditions(31,panel_starters().len(),2,4) }
+
+@timeout(ms: 120000)
+test "Orchestra auditions group four" { check_auditions(31,panel_starters().len(),3,4) }
 
 test "Instrument panel player fades a retrigger, retires old data and respects panic" {
     let retired = std.sync.Channel<RetiredBuf>.new(8)
@@ -693,6 +709,36 @@ test "Instrument panel live spec tracks edits, preset previews and multi-family 
     update(mut s, .Surface { action: .Revert })
     let .Some(reverted) = s.panel.instrument else { assert false; return }
     assert instrument_live_spec(s, 0, reverted).is_none()
+}
+
+test "Instrument replacement preview matches the rendered lane inside a shifted sustained chord" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp()
+        defer drop_dir(dir)
+        let path = retake.song.song_path(dir)
+        let source = "{\"format\":1,\"name\":\"Replacement\",\"engine_version\":\"0.1.0\",\"tempo\":120,\"beats_per_bar\":4,\"sections\":[{\"name\":\"A\",\"bars\":1}],\"lanes\":[{\"id\":\"keys\",\"name\":\"Keys\",\"sounds\":[\"rt_juno_strings\"]}],\"patterns\":[{\"name\":\"k\",\"lane\":\"keys\",\"bars\":1,\"notes\":[{\"at\":\"1.1.1\",\"shift\":0.125,\"len\":3,\"pitch\":\"C4 E4 G4\"}]}],\"arrangement\":[{\"pattern\":\"k\",\"bar\":1}]}"
+        try { retake.song.atomic_write_text(path,source)? } catch { _ => { assert false; return } }
+        // Start after the attack so a phase reset or a missed overlapping
+        // note cannot hide behind an otherwise correct note-on.
+        let from = 18000u64
+        let end = 34000u64
+        let preview = render_live_lane_for_test(dir,LivePatchSpec {
+            take:1,gen:1,slot:0,lane_idx:0,lane_id:"keys",
+            replace_from:"rt_juno_strings",replace_to:"rt_juno_pad",
+        },from,end)
+        try { retake.song.atomic_write_text(path,source.replace("rt_juno_strings","rt_juno_pad"))? } catch { _ => { assert false; return } }
+        let song = try { retake.song.load_song(dir)? } catch { _ => { assert false; return } }
+        let infos = retake.instruments.builtin_sounds()
+        let hits = try { retake.engine.plan(song,infos,Vec.filled(infos.len(),""))? } catch { _ => { assert false; return } }
+        let lane = retake.engine.render_lane_rings(LiveKit {},hits,"keys",song.song.length().frames()+retake.engine.TAIL_FRAMES,false)
+        assert preview.len() == 2*(end-from)
+        let peak = 0.0f32
+        for i in 0..preview.len() {
+            assert preview[i] == lane.audio[2*from+i]
+            peak = std.f32.max(peak,preview[i].abs())
+        }
+        assert peak > 0.001
+    }
 }
 
 test "Instrument panel live worker renders bit-identical drafts and updates mixer output in realtime" {

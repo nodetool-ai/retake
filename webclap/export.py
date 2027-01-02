@@ -6,6 +6,9 @@ import sys
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from sounds_lock import sounds_lock
+
 output = Path("build/webclap")
 source = output / "Retake-source.zip"
 
@@ -229,17 +232,24 @@ def local_catalog(registry_path: Path, json_out: Path, bank_dirs):
     print(f"Generated {len(manifest)} local presets across {len(bank_dirs)} banks")
 
 
-def sources():
+def plugin_workspace():
     # Minimal standalone Blood workspace. Do not copy songs, native app
     # dependencies, private study recordings, generated local sources, or npm packages.
     workspace = (
         b'Workspace { members: ["song", "engine", "physical", "instruments", "webclap"], '
-        b'toolchain: "0.0.25" }\n'
+        b'toolchain: "0.0.29" }\n'
     )
+    lock = Path("package.lock").read_text(encoding="utf-8")
+    return workspace, sounds_lock(lock).encode()
+
+
+def sources():
+    workspace, lock = plugin_workspace()
     patterns = [
         "Makefile",
+        "tools/sounds_lock.py",
         "LICENSE",
-        "licenses/Cremona-AGPL-3.0.txt",
+        "licenses/*",
         "song/*.blood",
         "engine/*.blood",
         "physical/*.blood",
@@ -266,7 +276,7 @@ def sources():
     added = set()
     with ZipFile(source, "w") as archive:
         add(archive, "Retake-source/workspace.blood", workspace)
-        add(archive, "Retake-source/package.lock", b"Lock {\n  deps: []\n}\n")
+        add(archive, "Retake-source/package.lock", lock)
         for pattern in patterns:
             for path in sorted(Path().glob(pattern)):
                 if not path.is_file():
@@ -312,7 +322,12 @@ def bundle():
 
 if __name__ == "__main__":
     cmd = sys.argv[1]
-    if cmd == "source":
+    if cmd == "workspace":
+        workspace, lock = plugin_workspace()
+        target = Path(sys.argv[2])
+        (target / "workspace.blood").write_bytes(workspace)
+        (target / "package.lock").write_bytes(lock)
+    elif cmd == "source":
         sources()
     elif cmd == "bundle":
         bundle()

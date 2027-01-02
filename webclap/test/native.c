@@ -264,7 +264,7 @@ static int16_t key_for_model(const char *slug, const char *sound) {
     }
     if (strncmp(sound, "kit_", 4) == 0)
         return 48;
-    if (strstr(sound, "bass") || strstr(sound, "_sc_b") || strstr(sound, "_bl1_") ||
+    if (strcmp(sound, "rt_bs_analog_drum_kit") == 0 || strstr(sound, "bass") || strstr(sound, "_sc_b") || strstr(sound, "_bl1_") ||
         strstr(sound, "_tb303_"))
         return 36;
     return 60;
@@ -360,7 +360,8 @@ static void check_instrument_at_rate(const clap_plugin_t *plugin, const char *la
         (const clap_plugin_latency_t *)plugin->get_extension(plugin, CLAP_EXT_LATENCY);
     const uint32_t block = (rate == 96000.0) ? 511 : 128;
     const uint32_t start_offset = 37;
-    const uint32_t total_frames = (uint32_t)rate + start_offset;
+    const bool swell = strcmp(label, "ai.nodetool.retake.preset.bs-swell") == 0;
+    const uint32_t total_frames = (swell ? 2u : 1u) * (uint32_t)rate + start_offset;
 
     CHECK(plugin->activate(plugin, rate, 1, 512), "%s @ %.0f Hz: activate failed", label, rate);
 
@@ -434,7 +435,7 @@ static void check_instrument_at_rate(const clap_plugin_t *plugin, const char *la
         }
 
         // MIDI Note-On followed by MIDI CC 120 (All Sound Off).
-        uint32_t midi_frames = (uint32_t)(rate / 4.0);
+        uint32_t midi_frames = (uint32_t)(swell ? 2.0 * rate : rate / 4.0);
         uint32_t mpos = 0;
         float mpeak_l = 0.0f;
         float mpeak_r = 0.0f;

@@ -14,6 +14,9 @@ from pathlib import Path
 
 import hand_scenarios
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from sounds_lock import sounds_lock
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The CLI builds songs from these source packages in each isolated installation.
 EXE = ".exe" if os.name == "nt" else ""
@@ -53,19 +56,12 @@ def make_template(base):
     write(os.path.join(t, "workspace.blood"), f'Workspace {{ members: {members}, toolchain: "0.0.29" }}\n')
     # Extract only the `sounds` lock entry so isolated song/CLI templates do not carry `ui`.
     root_lock = read(os.path.join(ROOT, "package.lock")).decode("utf-8")
-    sounds_entry = ""
-    start = root_lock.find('    LockedDep {\n      name: "sounds"')
-    if start != -1:
-        end = root_lock.find("\n    }", start)
-        if end != -1:
-            sounds_entry = root_lock[start:end + len("\n    }")]
-    if sounds_entry:
-        write(os.path.join(t, "package.lock"), f"Lock {{\n  deps: [\n{sounds_entry}\n  ]\n}}\n")
+    write(os.path.join(t, "package.lock"), sounds_lock(root_lock))
     build_env = dict(os.environ)
     if not build_env.get("BLOOD_CPU", "").strip():
         build_env["BLOOD_CPU"] = "native"
     for entry, out in [("retake.cli.main", "retake"), ("retake.appsim.main", "appsim")]:
-        done = sh(["blood", "build", "--release", entry, "-o", "build/" + out + EXE], cwd=t, env=build_env)
+        done = sh(["blood", "--db", ".db", "build", "--release", entry, "-o", "build/" + out + EXE], cwd=t, env=build_env)
         check(done.returncode == 0, done.stdout + done.stderr)
     pristine(os.path.join(t, "songs/how-low"))
     return t
@@ -128,9 +124,9 @@ class Copy:
         self.song = os.path.join(self.root, "songs", "how-low")
         self.cli = os.path.join(self.root, "build", "retake" + EXE)
         self.sim = os.path.join(self.root, "build", "appsim" + EXE)
-        # Keep the compiler's scratch files and cache private to this copy.
-        self.env = dict(os.environ, RETAKE_HOME=os.path.join(base, name + "-home"),
-                        XDG_CACHE_HOME=os.path.join(self.root, ".cache"))
+        # Compiler databases live inside each temporary workspace. Reuse Blood's
+        # pinned package downloads so scenarios don't require independent fetches.
+        self.env = dict(os.environ, RETAKE_HOME=os.path.join(base, name + "-home"))
         # The test song is not the bundled one, so it needs trust.
         write(os.path.join(self.env["RETAKE_HOME"], "trusted"), self.song + "\n")
         self.times = {}
@@ -1042,7 +1038,7 @@ def new_song(c):
     c.install_window()
     made = sh([c.cli, "new", "First Flight"], env=c.env)
     check(made.returncode == 0, made.stdout + made.stderr)
-    c.song = os.path.join(c.root, "songs", "first-flight")
+    c.song = os.path.join(c.root, "projects", "first-flight")
     original = c.sources()
     check(c.load("song.json")["name"] == "First Flight", made.stdout)
     again = sh([c.cli, "new", "First Flight"], env=c.env)

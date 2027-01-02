@@ -71,7 +71,7 @@ fn stage_plan(s: State, lanes: Vec<u64>) -> retake.mixer.StagePlan {
 fn stage_select(mut s: State, lane: u64) {
     s.stage_track = lane_id(s,lane)
     update(mut s,Msg.PickStrip { lane,go:false })
-    s.mix_page = lane / console_geometry(s).capacity
+    console_page(mut s, lane / console_geometry(s).capacity)
 }
 
 fn stage_history(mut s: State) {

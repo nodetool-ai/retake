@@ -12,3 +12,6 @@ songs/*/export/
 songs/*/proposals.json
 smoke/
 .wrangler/
+
+# Personal projects created by retake new
+/projects/

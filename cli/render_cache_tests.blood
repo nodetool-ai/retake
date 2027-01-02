@@ -1,0 +1,63 @@
+namespace retake.cli
+
+test "renderer cleanup only evicts a bounded number of owned stale compiler stores" {
+    provide { std.sys.MemFs } {
+        for i in 0..12u64 {
+            let folder = "work/${i}"
+            retake.song.atomic_write_text("${folder}/render","preserve")?
+            prepare_renderer_db(folder)?
+            retake.song.atomic_write_text("${folder}/.db/k2-cache/build","generated")?
+        }
+        let stamp = std.sys.Fs.stat("work/11/.db/retake")?.modified.ns
+        trim_renderers("work","work/0",stamp)
+        for i in 0..12u64 { assert retake.song.file_exists("work/${i}/.db/k2-cache/build") }
+        retake.song.atomic_write_text("work/1/.db/retake","not generated")?
+        retake.song.atomic_write_text("work/2/.db/other","not generated")?
+        let refused = try { prepare_renderer_db("work/1")?; false } catch { Stop { .. } => true }
+        assert refused
+        let later = stamp+7200000000000
+        trim_renderers("work","work/0",later)
+        let count = 0u64
+        for i in 0..12u64 {
+            if retake.song.file_exists("work/${i}/.db/k2-cache/build") { count += 1 }
+            assert retake.song.read_file_text("work/${i}/render")? == "preserve"
+        }
+        assert count == 10
+        for _ in 0..5u64 { trim_renderers("work","work/0",later) }
+        for name in ["0","1","2"] { assert retake.song.file_exists("work/${name}/.db/k2-cache/build") }
+        count = 0
+        for i in 0..12u64 { if retake.song.file_exists("work/${i}/.db/k2-cache/build") { count += 1 } }
+        assert count >= 5
+    }
+}
+
+test "renderer cleanup only unlinks stale generated programs and never their sources" {
+    provide { std.sys.MemFs } {
+        let exe = retake.song.program_name("render")
+        for i in 0..18u64 {
+            let folder = "work/${i}"
+            retake.song.atomic_write_text("${folder}/workspace.blood",render_workspace(i%2 == 0))?
+            retake.song.atomic_write_text("${folder}/fingerprint","${i}")?
+            retake.song.atomic_write_text("${folder}/${exe}","built")?
+            retake.song.atomic_write_text("${folder}/s/instruments/band.blood","preserve")?
+        }
+        let stamp = std.sys.Fs.stat("work/17/fingerprint")?.modified.ns
+        trim_renderers("work","work/0",stamp+7200000000000)
+        for i in 0..18u64 { assert retake.song.file_exists("work/${i}/${exe}") }
+        retake.song.atomic_write_text("work/1/workspace.blood","not generated")?
+        retake.song.atomic_write_text("work/2/fingerprint","not generated")?
+        let later = stamp+700000000000000
+        trim_renderers("work","work/0",later)
+        let count = 0u64
+        for i in 0..18u64 {
+            if retake.song.file_exists("work/${i}/${exe}") { count += 1 }
+            assert retake.song.read_file_text("work/${i}/s/instruments/band.blood")? == "preserve"
+        }
+        assert count == 16
+        for _ in 0..5u64 { trim_renderers("work","work/0",later) }
+        for name in ["0","1","2"] { assert retake.song.file_exists("work/${name}/${exe}") }
+        count = 0
+        for i in 0..18u64 { if retake.song.file_exists("work/${i}/${exe}") { count += 1 } }
+        assert count >= 14
+    }
+}

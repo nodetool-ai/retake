@@ -404,7 +404,7 @@ const retakeInstruments = [
         "note": 50
       },
       {
-        "name": "Cymbal",
+        "name": "Maracas",
         "note": 51
       },
       {
@@ -420,7 +420,7 @@ const retakeInstruments = [
         "note": 54
       },
       {
-        "name": "Snare",
+        "name": "Rim",
         "note": 55
       },
       {
@@ -428,7 +428,7 @@ const retakeInstruments = [
         "note": 56
       },
       {
-        "name": "Cymbal",
+        "name": "Clave",
         "note": 57
       },
       {
@@ -436,7 +436,7 @@ const retakeInstruments = [
         "note": 58
       },
       {
-        "name": "Cymbal",
+        "name": "High tom",
         "note": 59
       }
     ]
@@ -460,7 +460,7 @@ const retakeInstruments = [
         "note": 50
       },
       {
-        "name": "Cymbal",
+        "name": "High tom",
         "note": 51
       },
       {
@@ -476,7 +476,7 @@ const retakeInstruments = [
         "note": 54
       },
       {
-        "name": "Snare",
+        "name": "Low tom",
         "note": 55
       },
       {
@@ -536,11 +536,11 @@ const retakeInstruments = [
         "note": 55
       },
       {
-        "name": "Ride",
+        "name": "Low tom",
         "note": 56
       },
       {
-        "name": "Crash",
+        "name": "Mid tom",
         "note": 57
       },
       {
@@ -548,7 +548,7 @@ const retakeInstruments = [
         "note": 58
       },
       {
-        "name": "Ride",
+        "name": "High tom",
         "note": 59
       }
     ]
@@ -576,11 +576,11 @@ const retakeInstruments = [
         "note": 51
       },
       {
-        "name": "Snare",
+        "name": "Tambourine",
         "note": 52
       },
       {
-        "name": "Kick",
+        "name": "Maracas",
         "note": 53
       },
       {
@@ -588,23 +588,23 @@ const retakeInstruments = [
         "note": 54
       },
       {
-        "name": "Metal",
+        "name": "Rim",
         "note": 55
       },
       {
-        "name": "Güiro",
+        "name": "Cowbell",
         "note": 56
       },
       {
-        "name": "Metal",
+        "name": "Cymbal",
         "note": 57
       },
       {
-        "name": "Closed hat",
+        "name": "Open hat",
         "note": 58
       },
       {
-        "name": "Güiro",
+        "name": "Clave",
         "note": 59
       }
     ]
@@ -620,7 +620,7 @@ const retakeInstruments = [
         "note": 48
       },
       {
-        "name": "Open hat",
+        "name": "Cymbal",
         "note": 49
       },
       {
@@ -688,11 +688,11 @@ const retakeInstruments = [
         "note": 51
       },
       {
-        "name": "Snare",
+        "name": "Conga",
         "note": 52
       },
       {
-        "name": "Tom",
+        "name": "Low tom",
         "note": 53
       },
       {
@@ -700,23 +700,23 @@ const retakeInstruments = [
         "note": 54
       },
       {
-        "name": "Tom",
+        "name": "Rim",
         "note": 55
       },
       {
-        "name": "Cabasa",
+        "name": "Cowbell",
         "note": 56
       },
       {
-        "name": "Cabasa",
+        "name": "Cymbal",
         "note": 57
       },
       {
-        "name": "Closed hat",
+        "name": "Open hat",
         "note": 58
       },
       {
-        "name": "Tom",
+        "name": "High tom",
         "note": 59
       }
     ]
@@ -796,7 +796,7 @@ const retakeInstruments = [
         "note": 50
       },
       {
-        "name": "Crash",
+        "name": "Ride",
         "note": 51
       },
       {
@@ -812,7 +812,7 @@ const retakeInstruments = [
         "note": 54
       },
       {
-        "name": "Tom",
+        "name": "Rim",
         "note": 55
       },
       {
@@ -820,7 +820,7 @@ const retakeInstruments = [
         "note": 56
       },
       {
-        "name": "Crash",
+        "name": "Low tom",
         "note": 57
       },
       {
@@ -828,7 +828,7 @@ const retakeInstruments = [
         "note": 58
       },
       {
-        "name": "Crash",
+        "name": "High tom",
         "note": 59
       }
     ]
@@ -852,7 +852,7 @@ const retakeInstruments = [
         "note": 50
       },
       {
-        "name": "Crash",
+        "name": "Ride",
         "note": 51
       },
       {
@@ -872,11 +872,11 @@ const retakeInstruments = [
         "note": 55
       },
       {
-        "name": "Tom",
+        "name": "Low tom",
         "note": 56
       },
       {
-        "name": "Crash",
+        "name": "High tom",
         "note": 57
       },
       {
@@ -884,7 +884,7 @@ const retakeInstruments = [
         "note": 58
       },
       {
-        "name": "Crash",
+        "name": "Tambourine",
         "note": 59
       }
     ]
@@ -900,7 +900,7 @@ const retakeInstruments = [
         "note": 48
       },
       {
-        "name": "Cowbell",
+        "name": "Crash",
         "note": 49
       },
       {
@@ -916,7 +916,7 @@ const retakeInstruments = [
         "note": 52
       },
       {
-        "name": "Tom",
+        "name": "Tom 2",
         "note": 53
       },
       {
@@ -932,7 +932,7 @@ const retakeInstruments = [
         "note": 56
       },
       {
-        "name": "Tom",
+        "name": "Ride",
         "note": 57
       },
       {
@@ -940,7 +940,7 @@ const retakeInstruments = [
         "note": 58
       },
       {
-        "name": "Cowbell",
+        "name": "Tambourine",
         "note": 59
       }
     ]

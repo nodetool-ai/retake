@@ -1,0 +1,122 @@
+namespace retake.cli
+
+/// Only a CLI workspace can be a candidate. Hand/take staging directories,
+/// lock files, symlinks and unrelated build outputs are never traversed.
+priv fn decimal_key(name:str) -> bool {
+    if name.is_empty() || name.len() > 20 { return false }
+    let bytes:[u8] = name
+    for b in bytes { if b < '0' || b > '9' { return false } }
+    true
+}
+
+fn render_workspace(concert:bool) -> str {
+    let member = if concert { "\"physical\", " } else { "" }
+    "Workspace { members: [\"song\", \"engine\", \"instruments\", ${member}\"s\"], toolchain: \"0.0.29\" }\n"
+}
+
+/// Keep the compiler store relative to the generated workspace for short
+/// Windows paths. Blood otherwise allocates a large global store per song.
+const RENDER_DB:str = ".db"
+priv const DB_OWNER:str = "Retake song compiler cache v1\n"
+
+priv fn db_stamp(folder:str) -> Option<i64> needs { std.sys.Fs } {
+    let db = std.path.join(folder,RENDER_DB)
+    let marker = std.path.join(db,"retake")
+    try {
+        if std.sys.Fs.stat(folder)?.kind != .Dir || std.sys.Fs.stat(db)?.kind != .Dir { return .None }
+        let info = std.sys.Fs.stat(marker)?
+        if info.kind != .File || info.len != DB_OWNER.len() { return .None }
+        if retake.song.read_file_text(marker)? != DB_OWNER { return .None }
+        .Some(info.modified.ns)
+    } catch { _ => .None }
+}
+
+fn prepare_renderer_db(folder:str) needs { std.sys.Fs } fails { Stop } {
+    let db = std.path.join(folder,RENDER_DB)
+    if db_stamp(folder).is_none() {
+        // Never adopt a pre-existing store or follow a link to another one.
+        try { std.sys.Fs.create_dir_mode(db,448u32)? } catch {
+            e => { fail stop("cannot create the compiler cache at ${line(db)} (${e.kind})") }
+        }
+    }
+    try { retake.song.atomic_write_text(std.path.join(db,"retake"),DB_OWNER)? } catch {
+        e => { fail stop(one_line(e)) }
+    }
+}
+
+priv fn renderer_stamp(folder:str) -> Option<i64> needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(folder)?.kind != .Dir { return .None }
+        let mark = std.path.join(folder,"fingerprint")
+        let info = std.sys.Fs.stat(mark)?
+        if info.kind != .File || info.len > 20 { return .None }
+        if std.sys.Fs.stat(std.path.join(folder,retake.song.program_name("render")))?.kind != .File { return .None }
+        let workspace = std.path.join(folder,"workspace.blood")
+        let manifest = std.sys.Fs.stat(workspace)?
+        if manifest.kind != .File || manifest.len > 256 { return .None }
+        let text = retake.song.read_file_text(workspace)?
+        if text != render_workspace(false) && text != render_workspace(true) { return .None }
+        if !decimal_key(retake.song.read_file_text(mark)?) { return .None }
+        .Some(info.modified.ns)
+    } catch { _ => .None }
+}
+
+priv fn evict_renderer(folder:str,stamp:i64,compiler:bool) -> bool needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(folder)?.kind != .Dir { return false }
+        let fd = std.sys.Fs.open(std.path.join(folder,".build"),.ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?
+        if !compiler {
+            if renderer_stamp(folder) != .Some(stamp) { return false }
+            std.sys.Fs.remove(std.path.join(folder,retake.song.program_name("render")))?
+            return true
+        }
+        if db_stamp(folder) != .Some(stamp) { return false }
+        let db = std.path.join(folder,RENDER_DB)
+        for e in std.sys.Fs.list(db)? {
+            if e.name == "retake" && e.kind == .File { continue }
+            if e.kind != .Dir || (e.name != "k2-cache" && e.name != "k2-objects") { return false }
+        }
+        // Keep the owner marker if interrupted during cleanup.
+        for part in ["k2-cache","k2-objects"] { std.sys.Fs.remove_tree(std.path.join(db,part))? }
+        true
+    } catch { _ => false }
+}
+
+priv fn evict_old(mut entries:Vec<(i64,str)>,current:str,keep:u64,before:i64,compiler:bool) needs { std.sys.Fs } {
+    if entries.len() <= keep { return }
+    entries.sort_by { a,b => a.0.cmp(b.0) }
+    let removed = 0u64
+    for i in 0..entries.len()-keep {
+        let (stamp,folder) = entries[i]
+        if stamp >= before || removed == 2 { break }
+        if folder != current && evict_renderer(folder,stamp,compiler) { removed += 1 }
+    }
+}
+
+/// Keep four recent compiler stores and twelve recent executables, plus
+/// grace periods of an hour and a week respectively. Project files, source
+/// copies and the user's shared Blood cache are outside the eviction set.
+fn trim_renderers(parent:str,current:str,now:i64) needs { std.sys.Fs } {
+    let databases:Vec<(i64,str)> = []
+    let programs:Vec<(i64,str)> = []
+    try {
+        if std.sys.Fs.stat(parent)?.kind != .Dir { return }
+        for e in std.sys.Fs.list(parent)? {
+            if e.kind != .Dir || !decimal_key(e.name) { continue }
+            let folder = std.path.join(parent,e.name)
+            if renderer_stamp(folder) is .Some(stamp) { programs.push((stamp,folder.clone())) }
+            if db_stamp(folder) is .Some(stamp) {
+                let db = std.path.join(folder,RENDER_DB)
+                if retake.song.file_exists(std.path.join(db,"k2-cache")) || retake.song.file_exists(std.path.join(db,"k2-objects")) {
+                    databases.push((stamp,folder.clone()))
+                }
+            }
+        }
+    } catch { _ => return }
+    let hour = 3600000000000i64
+    if now < 0 { return }
+    evict_old(mut databases,current,4,now-hour,true)
+    evict_old(mut programs,current,12,now-168*hour,false)
+}

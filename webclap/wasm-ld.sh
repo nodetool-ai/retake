@@ -5,6 +5,12 @@ set -eu
 webclap_dir="${RETAKE_WEBCLAP_DIR:-webclap}"
 set -- "$@" --export=clap_entry --export=malloc --export=free --export-table --growable-table
 
+# The full preset factory constructs the acoustic instrument state on the
+# Wasm stack during activation. The default 1 MiB traps on harpsichord.
+case "${RETAKE_CATALOG:-}" in
+    */presets.inc) set -- "$@" -z stack-size=16777216 ;;
+esac
+
 # Reuse Blood's link inputs for hosts that can only load the first plugin.
 # A strong catalog replaces the default one without recompiling the DSP.
 if [ -n "${RETAKE_SINGLES:-}" ]; then

@@ -145,6 +145,28 @@ fn program(sound: str) -> Option<Program> {
         "rt_wt_ice_pluck" => .Some(.Wave { p: fablesynth.ice_pluck() }),
         "rt_wt_haze_pad" => .Some(.Wave { p: fablesynth.haze_pad() }),
         "rt_wt_sub_reese" => .Some(.Wave { p: fablesynth.sub_reese() }),
+        "rt_bass_808" => .Some(.Bass { p: modern.Bass {} }),
+        "rt_sampler_break" => .Some(.Sampler { p:sampler.break_chop(), source:sampler.SRC_BREAK }),
+        "rt_sampler_drill" => .Some(.Sampler { p:sampler.drill_snare(), source:sampler.SRC_SNARE }),
+        "rt_sampler_bounce" => .Some(.Sampler { p:sampler.bouncing_ball(), source:sampler.SRC_SNARE }),
+        "rt_sampler_stretch" => .Some(.Sampler { p:sampler.window_stretch(), source:sampler.SRC_VOCAL }),
+        "rt_sampler_brake" => .Some(.Sampler { p:sampler.tape_brake(), source:sampler.SRC_ACID_SUB }),
+        "rt_sampler_glitch" => .Some(.Sampler { p:sampler.micro_glitch(), source:sampler.SRC_BREAK }),
+        "rt_sampler_comb" => .Some(.Sampler { p:sampler.acid_comb(), source:sampler.SRC_METAL }),
+        "rt_sampler_lofi" => .Some(.Sampler { p:sampler.lofi_12bit(), source:sampler.SRC_VOCAL }),
+        "rt_sampler_wl_vocal" => .Some(.Sampler { p:sampler.wl_vocal_chop(), source:sampler.SRC_VOCAL }),
+        "rt_sampler_wl_drill" => .Some(.Sampler { p:sampler.wl_drill_rush(), source:sampler.SRC_SNARE }),
+        "rt_sampler_wl_brake" => .Some(.Sampler { p:sampler.wl_stutter_brake(), source:sampler.SRC_VOCAL }),
+        "rt_sampler_wl_bubble" => .Some(.Sampler { p:sampler.wl_bubble_pop(), source:sampler.SRC_DROP }),
+        "rt_sampler_wl_outro" => .Some(.Sampler { p:sampler.wl_outro_crush(), source:sampler.SRC_CHOIR_WALL }),
+        _ => drum_program(sound),
+    }
+}
+
+// The slim plugin factory must use the same patches as desktop without
+// linking every pitched synthesizer into each individual drum machine.
+fn drum_program(sound: str) -> Option<Program> {
+    match sound {
         "rt_kick_knock" => .Some(.Kick { p: modern.Kick { hz: 65.0, tail: 0.064, sweep: 102.0, bite: 0.83, drive: 1.56 } }),
         "rt_kick_club" => .Some(.Kick { p: modern.Kick { hz: 53.0, tail: 0.096, sweep: 72.0, bite: 0.54, drive: 1.22 } }),
         "rt_kick_felt" => .Some(.Kick { p: modern.Kick { hz: 59.0, tail: 0.074, sweep: 43.0, bite: 0.16, drive: 1.15 } }),
@@ -161,7 +183,6 @@ fn program(sound: str) -> Option<Program> {
         "rt_hat_trap" => .Some(.Hat { p: modern.Hat { hp_hz: 7400.0, air_hz: 12200.0, decay: 0.029, choke: 0.029, width: 0.0, metal: 0.14, level: 0.26 } }),
         "rt_hat_trap_open" => .Some(.Hat { p: modern.Hat { hp_hz: 6200.0, air_hz: 8600.0, decay: 0.145, choke: 0.022, width: 0.56, metal: 0.13, level: 0.25 } }),
         "rt_hat_shaker" => .Some(.Hat { p: modern.Hat { hp_hz: 3800.0, air_hz: 9600.0, decay: 0.042, choke: 0.042, width: 0.30, metal: 0.0, level: 0.25 } }),
-        "rt_bass_808" => .Some(.Bass { p: modern.Bass {} }),
         "rt_hat_tick" => .Some(.Drums { p: drumx.VoicePatch { decay: 0.04, tone: 0.83, snap: 0.88, tune: 2.0, ..drumx.hat_closed_crisp() } }),
         "rt_hat_silk" => .Some(.Drums { p: drumx.VoicePatch { decay: 0.19, tone: 0.24, snap: 0.31, tune: -4.0, ..drumx.hat_closed_crisp() } }),
         "rt_kick" => .Some(.Drums { p: drumx.kick_acoustic() }),
@@ -289,19 +310,6 @@ fn program(sound: str) -> Option<Program> {
         "rt_drumtraks_cabasa" => .Some(.Drumtraks { p: drumtraks.cabasa_patch() }),
         "rt_drumtraks_cr" => .Some(.Drumtraks { p: drumtraks.crash_patch() }),
         "rt_drumtraks_rd" => .Some(.Drumtraks { p: drumtraks.ride_patch() }),
-        "rt_sampler_break" => .Some(.Sampler { p:sampler.break_chop(), source:sampler.SRC_BREAK }),
-        "rt_sampler_drill" => .Some(.Sampler { p:sampler.drill_snare(), source:sampler.SRC_SNARE }),
-        "rt_sampler_bounce" => .Some(.Sampler { p:sampler.bouncing_ball(), source:sampler.SRC_SNARE }),
-        "rt_sampler_stretch" => .Some(.Sampler { p:sampler.window_stretch(), source:sampler.SRC_VOCAL }),
-        "rt_sampler_brake" => .Some(.Sampler { p:sampler.tape_brake(), source:sampler.SRC_ACID_SUB }),
-        "rt_sampler_glitch" => .Some(.Sampler { p:sampler.micro_glitch(), source:sampler.SRC_BREAK }),
-        "rt_sampler_comb" => .Some(.Sampler { p:sampler.acid_comb(), source:sampler.SRC_METAL }),
-        "rt_sampler_lofi" => .Some(.Sampler { p:sampler.lofi_12bit(), source:sampler.SRC_VOCAL }),
-        "rt_sampler_wl_vocal" => .Some(.Sampler { p:sampler.wl_vocal_chop(), source:sampler.SRC_VOCAL }),
-        "rt_sampler_wl_drill" => .Some(.Sampler { p:sampler.wl_drill_rush(), source:sampler.SRC_SNARE }),
-        "rt_sampler_wl_brake" => .Some(.Sampler { p:sampler.wl_stutter_brake(), source:sampler.SRC_VOCAL }),
-        "rt_sampler_wl_bubble" => .Some(.Sampler { p:sampler.wl_bubble_pop(), source:sampler.SRC_DROP }),
-        "rt_sampler_wl_outro" => .Some(.Sampler { p:sampler.wl_outro_crush(), source:sampler.SRC_CHOIR_WALL }),
         _ => .None,
     }
 }
@@ -324,10 +332,18 @@ fn Program.render(pr: Program, t: retake.engine.Trigger, grains: Option<grainy.G
         .Strata { p } => if grains is .Some(bank) { grainy.play_bank(t,p,bank) } else { grainy.play(t,p) },
         .BassLine { p } => if tables is .Some(bank) { bl1.play_bank(t,p,bank) } else { bl1.play(t,p) },
         .Wave { p } => if tables is .Some(bank) { fablesynth.play_bank(t,p,bank) } else { fablesynth.play(t,p) },
+        .Bass { p } => modern.bass(t,p),
+        .Sampler { p,source } => if samples is .Some(bank) { sampler.play_builtin_cached(t,source,p,bank) }
+            else { sampler.play_builtin(t,source,p) },
+        _ => pr.render_drum(t),
+    }
+}
+
+fn Program.render_drum(pr: Program, t: retake.engine.Trigger) -> retake.engine.Sound {
+    match pr {
         .Kick { p } => modern.kick(t,p),
         .Backbeat { p } => modern.backbeat(t,p),
         .Hat { p } => modern.hat(t,p),
-        .Bass { p } => modern.bass(t,p),
         .Drums { p } => match t.sound {
             "rt_kick" => drumx.kick(t,p), "rt_snare" => drumx.snare(t,p),
             "rt_clap" => drumx.clap(t,p), "rt_tom" => drumx.tom(t,p),
@@ -344,7 +360,6 @@ fn Program.render(pr: Program, t: retake.engine.Trigger, grains: Option<grainy.G
         .Linn { p } => linndrum.play(t, p),
         .Dmx { p } => dmx.play(t, p),
         .Drumtraks { p } => drumtraks.play(t, p),
-        .Sampler { p,source } => if samples is .Some(bank) { sampler.play_builtin_cached(t,source,p,bank) }
-            else { sampler.play_builtin(t,source,p) },
+        _ => { assert false; retake.engine.Sound.new(0.0) },
     }
 }

@@ -575,29 +575,6 @@ pub fn layout_of(s: State) -> Layout {
     fit_lanes(l, heights, s.lane_start, s.lane_anchor)
 }
 
-fn reveal_lane(mut s: State, lane: u64) {
-    if lane >= lane_count(s) { return }
-    s.lane_start = layout_of(s).first_lane
-    s.lane_anchor = lane
-    s.wheel_y = 0.0
-}
-
-priv fn scroll_lanes(mut s: State, dy: f32, precise: bool) {
-    if dy == 0.0 || s.drag.is_some() || s.clip_drag.is_some() || s.note_drag.is_some() || s.curve_drag.is_some() { return }
-    let l = layout_of(s)
-    if l.after_lane == 0 || (l.first_lane == 0 && l.after_lane == lane_count(s)) { return }
-    if !precise || s.wheel_y * dy < 0.0 { s.wheel_y = 0.0 }
-    s.wheel_y = s.wheel_y + if precise { dy } else if dy < 0.0 { -l.row_h } else { l.row_h }
-    let steps = (s.wheel_y.abs() / l.row_h).to_u64()
-    if steps == 0 { return }
-    let first = if dy > 0.0 { std.num.min(l.first_lane + steps, lane_count(s) - 1) } else { l.first_lane - std.num.min(l.first_lane, steps) }
-    s.wheel_y = s.wheel_y - steps.to_f32() * l.row_h * if dy > 0.0 { 1.0 } else { -1.0 }
-    s.lane_start = first
-    s.lane_anchor = first
-    s.hover = .None
-    point_at_mark(mut s, .None)
-}
-
 /// A fitted view always shows the whole take, including on narrow screens.
 pub fn shown_span(s: State) -> Span { s.span }
 
@@ -1324,26 +1301,6 @@ priv fn pin_at(mut s: State, x: f32, w: f32) {
     if found is .Some(id) { open_mark(mut s, id) }
 }
 
-priv fn toggle_lane(mut s: State, lane: u64, keep: bool) {
-    if lane >= s.open.len() { return }
-    reveal_lane(mut s, lane)
-    if s.open[lane] {
-        s.open[lane] = false
-        return
-    }
-    if !keep { for i in 0..s.open.len() { s.open[i] = false } }
-    s.open[lane] = true
-    s.last_open = lane
-}
-
-/// One selected track. The timeline and the mixer share it.
-priv fn select_lane(mut s: State, lane: u64) {
-    if lane >= s.open.len() { return }
-    for i in 0..s.open.len() { s.open[i] = i == lane }
-    s.last_open = lane
-    reveal_lane(mut s, lane)
-}
-
 priv fn undo_mark(mut s: State, id: u64) {
     s.b_on = false
     let k: u64 = 0
@@ -1660,32 +1617,16 @@ pub fn update(mut s: State, move msg: Msg) {
             reveal_lane(mut s, lane)
         },
         .Stage { action } => stage_action(mut s, action),
-        .ShowView { mixer } => {
-            s.stage_drag = .None
-            s.stage_view = false
-            if s.console != mixer { update(mut s, Msg.Mixer) }
-        },
-        .FocusLane { lane } => { reveal_lane(mut s, lane); s.focus = .Some(lane_button_id(lane)) },
+        .ShowView { mixer } => show_view(mut s, mixer),
+        .FocusLane { lane } => focus_lane(mut s, lane),
         .ScrollLanes { dy, precise } => scroll_lanes(mut s, dy, precise),
         .OpenMaster => {
             s.master_open = !s.master_open
         },
         .MixScroll { delta, precise } => scroll_console(mut s,delta,precise),
-        .MixPage { page } => { s.mix_page = page; s.mix_first = .None; s.mix_wheel = 0.0; s.insert_menu = .None },
+        .MixPage { page } => console_page(mut s, page),
         .Insert { action } => insert_action(mut s,action),
-        .Mixer => {
-            insert_action(mut s,.Cancel)
-            s.stage_view = false
-            s.stage_drag = .None
-            s.console = !s.console
-            s.grip = .None
-            s.typing = .None
-            close_drawer(mut s)
-            // The selected track stays in view on both sides.
-            if strip_lane(s) is .Some(lane) {
-                if s.console { s.mix_first = .None; s.mix_wheel = 0.0; s.mix_page = lane / console_geometry(s).capacity } else { reveal_lane(mut s, lane) }
-            }
-        },
+        .Mixer => show_view(mut s, !s.console),
         .OpenPlugin { lane, slot } => open_plugin(mut s,lane,slot),
         .OpenInstrument { lane } => open_instrument(mut s,lane),
         .Surface { .. } => {},

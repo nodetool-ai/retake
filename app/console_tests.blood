@@ -256,3 +256,22 @@ test "console horizontal wheel crosses pages over controls and keeps master pinn
     update(mut s,.MixPage { page:0 })
     assert console_geometry(s).start == 0 && s.undo.is_empty()
 }
+
+test "Stage selection replaces a manual console offset and returns to the same lane" {
+    let s = loaded()
+    s.win_w = 420.0
+    update(mut s, .Mixer)
+    assert console_geometry(s).capacity == 1
+    update(mut s, .MixScroll { delta: 1.0, precise: false })
+    update(mut s, .MixScroll { delta: -8.0, precise: true })
+    assert s.mix_first == .Some(1) && s.mix_wheel < 0.0
+    update(mut s, .Stage { action: .Open })
+    update(mut s, .MixScroll { delta: -1.0, precise: false })
+    assert s.mix_first == .Some(1)
+    update(mut s, .Stage { action: .Pick { lane: 0 } })
+    update(mut s, .ShowView { mixer: true })
+    assert !s.stage_view && s.console && console_geometry(s).start == 0
+    assert s.mix_first.is_none() && s.mix_wheel == 0.0
+    update(mut s, .ShowView { mixer: false })
+    assert !s.console && strip_lane(s) == .Some(0) && s.lane_anchor == 0
+}

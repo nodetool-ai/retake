@@ -228,21 +228,70 @@ fn run_with(move set: LaneSet, state: MixerState, frames: u64, at: u64, fx_mask:
     out
 }
 
-// Two full seconds of stereo DSP per control can exceed 30 s on a shared runner.
-@timeout(ms: 120000)
-test "no control move makes a step larger than the signal itself plus a small margin" {
+// Inserts not in the chain cannot affect audio. Exercise every address on
+// both strips together and compare every sample, then test active controls
+// independently below. Active processor endpoints have their own bank test.
+test "inactive insert controls leave the dry signal bit-identical" {
+    let source = sine(8192,200.0,0.25)
+    for high in [false,true] {
+        let out = run_with(one_lane(source.clone()),state_with([],true),8192,4096,0,{ c =>
+            for i in 0..CONTROL_COUNT {
+                let control = control_at(i)
+                if control is .Parameter { .. } {
+                    let spec = control.spec()
+                    c.set(0,control,if high { spec.max } else { spec.min })
+                }
+            }
+        })
+        for i in LIMITER_LATENCY*2..out.len() { assert out[i] == source[i-LIMITER_LATENCY*2] }
+    }
+}
+
+test "live input and offline rendering agree through lane and master processing" {
+    let frames = 12731u64
+    let dry = noise(frames,0.15,81)
+    let state = state_with([(.Level,-2.0),(.Pan,35.0),(.Tone,1.5),(.Drive,20.0),(.Space,-12.0)],true)
+    state.set_by_hand("",.MasterSatOn,1.0)
+    state.set_by_hand("",.MasterSatDrive,8.0)
+    let ids = lane_ids()
+    let expected = render_mix(one_lane(dry.clone()),state,ids.view_of(),118.0,0)
+    assert expected != dry && peak(expected.view_of(),0,0,frames)>0.01
+    // Inject the same stereo samples over an empty playing lane, then flush
+    // limiter lookahead. Irregular callback sizes cross the DSP boundaries.
+    let c = Controls.new()
+    c.apply(state,ids.view_of())
+    c.set_tempo(118.0)
+    let m = Mixer.prepared(one_lane(Vec.filled(frames*2,0.0f32)),0)
+    c.play()
+    m.start_at(c,0)
+    let latency = m.latency_frames()
+    for _ in 0..latency*2 { dry.push(0.0) }
+    let live:Vec<f32> = Vec.filled(dry.len(),0.0f32)
+    let at = 0u64
+    while at<frames+latency {
+        let end = std.num.min(frames+latency,at+137)
+        process_with_live(mut m,c,.Some(0),dry.view_of()[at*2..end*2],mut live.items.slice_mut(at*2,end*2))
+        at = end
+    }
+    for i in 0..expected.len() { assert live[i+2*latency] == expected[i] }
+}
+
+// Keep a full second of warm-up and post-change audio for both endpoints.
+priv fn check_control_moves(first:u64,end:u64) {
     // 200 Hz at 0.25: neighbour samples differ by at most 0.0065.
     let steady = 0.25 * 6.2831853 * 200.0 / 48000.0
-    for i in 0..CONTROL_COUNT {
+    let input = sine(48000,200.0,0.25)
+    let state = state_with([(.Space, -12.0), (.Echo, -12.0)],true)
+    for i in first..end {
+        if control_at(i) is .Parameter { .. } { continue }
         let spec = control_at(i).spec()
         let targets: [f32; 2] = [spec.min, spec.max]
         for k in 0..2u64 {
             let control = spec.control
             let to = if control == .Mute || control == .Solo { 1.0f32 } else { targets[k] }
-            let state = state_with([(.Space, -12.0), (.Echo, -12.0)], true)
             // Only a power change can wake an FX bank on this otherwise dry chain.
             let mask = if control == .FxOn { 1u64 } else if control == .MasterFxOn { 1u64 << MAX_LANES } else { 0u64 }
-            let out = run_with(one_lane(sine(48000, 200.0, 0.25)), state, 48000, 24576, mask, { c => c.set(0, control, to) })
+            let out = run_with(one_lane(input.clone()), state, 48000, 24576, mask, { c => c.set(0, control, to) })
             // Sound at full drive or +12 dB has a steeper wave of its own; compare with that.
             let body = std.f32.max(peak(out.view_of(), 0, 36000, 48000), peak(out.view_of(), 1, 36000, 48000))
             let own = steady * std.f32.max(1.0, body / 0.25) * (if control == .Drive { 3.0 } else if control == .Tone { 1.3 } else { 1.0 })
@@ -254,6 +303,16 @@ test "no control move makes a step larger than the signal itself plus a small ma
         }
     }
     assert steady > 0.0
+}
+
+@timeout(ms: 120000)
+test "no control move makes a step larger than the signal itself on a lane" {
+    check_control_moves(0,LANE_CONTROL_COUNT)
+}
+
+@timeout(ms: 120000)
+test "no control move makes a step larger than the signal itself on the master" {
+    check_control_moves(LANE_CONTROL_COUNT,CONTROL_COUNT)
 }
 
 test "pause, play, seek, loop and A/B are free of clicks" {

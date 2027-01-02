@@ -13,44 +13,44 @@ priv fn kit_pads(kit: str) -> Vec<str> {
             "rt_hat_trap", "rt_rim", "rt_hat_shaker", "rt_kick_crush", "rt_hat_trap_open", "rt_clap_trap",
         ],
         "kit_tr808" => [
-            "rt_808_bd", "rt_808_cy", "rt_808_sd", "rt_808_cy", "rt_808_cp", "rt_808_bd_sub",
-            "rt_808_ch", "rt_808_sd", "rt_808_cb", "rt_808_cy", "rt_808_oh", "rt_808_cy",
+            "rt_808_bd", "rt_808_cy", "rt_808_sd", "rt_808_ma", "rt_808_cp", "rt_808_bd_sub",
+            "rt_808_ch", "rt_808_rs", "rt_808_cb", "rt_808_cl", "rt_808_oh", "rt_808_ht",
         ],
         "kit_tr606" => [
-            "rt_606_bd", "rt_606_cy", "rt_606_sd", "rt_606_cy", "rt_606_sd", "rt_606_bd",
-            "rt_606_ch", "rt_606_sd", "rt_606_cy", "rt_606_cy", "rt_606_oh", "rt_606_cy",
+            "rt_606_bd", "rt_606_cy", "rt_606_sd", "rt_606_ht", "rt_606_sd", "rt_606_bd",
+            "rt_606_ch", "rt_606_lt", "rt_606_cy", "rt_606_cy", "rt_606_oh", "rt_606_cy",
         ],
         "kit_tr909" => [
             "rt_909_bd", "rt_909_cr", "rt_909_sd", "rt_909_rd", "rt_909_hc", "rt_909_bd_punchy",
-            "rt_909_ch", "rt_909_rs", "rt_909_rd", "rt_909_cr", "rt_909_oh", "rt_909_rd",
+            "rt_909_ch", "rt_909_rs", "rt_909_lt", "rt_909_mt", "rt_909_oh", "rt_909_ht",
         ],
         "kit_cr78" => [
-            "rt_cr78_bd", "rt_cr78_metal", "rt_cr78_sd", "rt_cr78_guiro", "rt_cr78_sd", "rt_cr78_bd",
-            "rt_cr78_ch", "rt_cr78_metal", "rt_cr78_guiro", "rt_cr78_metal", "rt_cr78_ch", "rt_cr78_guiro",
+            "rt_cr78_bd", "rt_cr78_metal", "rt_cr78_sd", "rt_cr78_guiro", "rt_cr78_tamb", "rt_cr78_maracas",
+            "rt_cr78_ch", "rt_cr78_rs", "rt_cr78_cb", "rt_cr78_cy", "rt_cr78_oh", "rt_cr78_clave",
         ],
         "kit_dr110" => [
-            "rt_dr110_bd", "rt_dr110_oh", "rt_dr110_sd", "rt_dr110_ch", "rt_dr110_cp", "rt_dr110_bd",
+            "rt_dr110_bd", "rt_dr110_cy", "rt_dr110_sd", "rt_dr110_ch", "rt_dr110_cp", "rt_dr110_bd",
             "rt_dr110_ch", "rt_dr110_sd", "rt_dr110_cp", "rt_dr110_oh", "rt_dr110_oh", "rt_dr110_ch",
         ],
         "kit_kr55" => [
-            "rt_kr55_bd", "rt_kr55_cabasa", "rt_kr55_sd", "rt_kr55_tom", "rt_kr55_sd", "rt_kr55_tom",
-            "rt_kr55_ch", "rt_kr55_tom", "rt_kr55_cabasa", "rt_kr55_cabasa", "rt_kr55_ch", "rt_kr55_tom",
+            "rt_kr55_bd", "rt_kr55_cabasa", "rt_kr55_sd", "rt_kr55_tom", "rt_kr55_conga", "rt_kr55_lt",
+            "rt_kr55_ch", "rt_kr55_rs", "rt_kr55_cb", "rt_kr55_cy", "rt_kr55_oh", "rt_kr55_ht",
         ],
         "kit_sdsv" => [
             "rt_sdsv_bass", "rt_sdsv_tom_high", "rt_sdsv_snare", "rt_sdsv_tom_mid", "rt_sdsv_snare", "rt_sdsv_tom_low",
             "rt_sdsv_tom_high", "rt_sdsv_tom_mid", "rt_sdsv_tom_low", "rt_sdsv_tom_high", "rt_sdsv_tom_mid", "rt_sdsv_tom_high",
         ],
         "kit_linndrum" => [
-            "rt_linn_bd", "rt_linn_cr", "rt_linn_sd", "rt_linn_cr", "rt_linn_cp", "rt_linn_tom",
-            "rt_linn_ch", "rt_linn_tom", "rt_linn_cb", "rt_linn_cr", "rt_linn_oh", "rt_linn_cr",
+            "rt_linn_bd", "rt_linn_cr", "rt_linn_sd", "rt_linn_rd", "rt_linn_cp", "rt_linn_tom",
+            "rt_linn_ch", "rt_linn_rs", "rt_linn_cb", "rt_linn_lt", "rt_linn_oh", "rt_linn_ht",
         ],
         "kit_dmx" => [
-            "rt_dmx_bd", "rt_dmx_cr", "rt_dmx_sd", "rt_dmx_cr", "rt_dmx_cp", "rt_dmx_tom",
-            "rt_dmx_ch", "rt_dmx_rim", "rt_dmx_tom", "rt_dmx_cr", "rt_dmx_oh", "rt_dmx_cr",
+            "rt_dmx_bd", "rt_dmx_cr", "rt_dmx_sd", "rt_dmx_rd", "rt_dmx_cp", "rt_dmx_tom",
+            "rt_dmx_ch", "rt_dmx_rim", "rt_dmx_lt", "rt_dmx_ht", "rt_dmx_oh", "rt_dmx_tamb",
         ],
         "kit_drumtraks" => [
-            "rt_drumtraks_bd", "rt_drumtraks_cb", "rt_drumtraks_sd", "rt_drumtraks_tom", "rt_drumtraks_cp", "rt_drumtraks_tom",
-            "rt_drumtraks_ch", "rt_drumtraks_rim", "rt_drumtraks_cb", "rt_drumtraks_tom", "rt_drumtraks_oh", "rt_drumtraks_cb",
+            "rt_drumtraks_bd", "rt_drumtraks_cr", "rt_drumtraks_sd", "rt_drumtraks_tom", "rt_drumtraks_cp", "rt_drumtraks_tom2",
+            "rt_drumtraks_ch", "rt_drumtraks_rim", "rt_drumtraks_cb", "rt_drumtraks_rd", "rt_drumtraks_oh", "rt_drumtraks_tamb",
         ],
         "kit_breakbeat" => [
             "rt_brk_kick", "rt_brk_hat_open", "rt_brk_ghost", "rt_brk_hat", "rt_brk_clap", "rt_brk_kick",
@@ -60,8 +60,9 @@ priv fn kit_pads(kit: str) -> Vec<str> {
     }
 }
 
-// Keep the familiar General MIDI drum keys below the browser octave. Modern
-// has four extra voices, accessible from C2 as well as an alternate kick on B1.
+// Preserve the main General MIDI assignments below the browser octave.
+// Extended kits use the remaining lower keys for alternate articulations.
+// Keep these names static: the callback only indexes precomputed slots.
 priv fn drum_key(kit: str, pads: [str], key: u64) -> str {
     if kit == "kit_modern" {
         match key {
@@ -73,7 +74,40 @@ priv fn drum_key(kit: str, pads: [str], key: u64) -> str {
             _ => {},
         }
     }
-    if kit == "kit_cr78" && (key == 73 || key == 74) { return "rt_cr78_guiro" }
+    if kit == "kit_tr808" {
+        match key {
+            40 => return "rt_808_hc",
+            41 => return "rt_808_lt",
+            43 => return "rt_808_lc",
+            45 => return "rt_808_mt",
+            47 => return "rt_808_mc",
+            _ => {},
+        }
+    }
+    if kit == "kit_cr78" {
+        match key {
+            41 => return "rt_cr78_low_bongo",
+            43 => return "rt_cr78_conga",
+            45 => return "rt_cr78_high_bongo",
+            73 | 74 => return "rt_cr78_guiro",
+            _ => {},
+        }
+    }
+    if kit == "kit_kr55" {
+        if key == 40 { return "rt_kr55_clave" }
+        if key == 47 { return "rt_kr55_bongo" }
+    }
+    if kit == "kit_linndrum" {
+        match key {
+            40 => return "rt_linn_tamb",
+            41 => return "rt_linn_low_conga",
+            43 => return "rt_linn_cabasa",
+            47 => return "rt_linn_high_conga",
+            _ => {},
+        }
+    }
+    if kit == "kit_dmx" && key == 40 { return "rt_dmx_shaker" }
+    if kit == "kit_drumtraks" && key == 40 { return "rt_drumtraks_cabasa" }
     let pad = match key {
         35 => if kit == "kit_tr808" || kit == "kit_tr909" { 5u64 } else { 0u64 },
         37 => 7, // side stick

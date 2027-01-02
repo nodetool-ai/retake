@@ -182,8 +182,8 @@ test "generated song main builds WithBuiltins banks conditionally per dispatch p
 
 test "new scaffolds a playable score without touching another song or claiming trust" {
     provide { std.sys.MemFs } {
-        assert scaffold("root", "  7th   Avenue!  ")? == "songs/7th-avenue"
-        let dir = "root/songs/7th-avenue"
+        assert scaffold("root", "  7th   Avenue!  ")? == "projects/7th-avenue"
+        let dir = "root/projects/7th-avenue"
         let loaded = retake.song.load_song(dir)?
         assert loaded.song.name == "7th   Avenue!"
         assert loaded.song.bars() == 4 && loaded.song.lanes.len() == 2 && loaded.song.patterns[0].notes.len() > 0
@@ -298,6 +298,12 @@ test "hand commit rebases after snapshot and refuses a late conflicting save or 
 test "sounds_lock extracts only the blood-sound entry and song program wires whole-lane rendering" {
     let sample_lock = "Lock {\n  deps: [\n    LockedDep {\n      name: \"sounds\"\n      url: \"https://github.com/anomalyco/blood-sound.git\"\n    }\n    LockedDep {\n      name: \"ui\"\n      url: \"https://github.com/anomalyco/blood.git\"\n    }\n  ]\n}\n"
     let sub = sounds_lock(sample_lock)
+    assert sounds_lock(sample_lock.replace("\n"," \r\n").replace("    ","\t")) == sub
+    assert sounds_lock("LockedDep {\r\n name: \"sounds.verify\"\r\n }\r\n") == ""
+    assert sounds_lock("LockedDep {\n name: \"sounds\"\n") == ""
+    assert sounds_lock(sample_lock.replace("\"ui\"","\"sounds\"")) == ""
+    let spaced = sounds_lock("LockedDep   {\n url: \"test\"\n name  :  \"sounds\"\n },")
+    assert spaced.contains("url: \"test\"")
     assert sub.contains("name: \"sounds\"") && !sub.contains("name: \"ui\"")
     let bs_only = program("song.demo", false, false, true)
     assert bs_only.contains("retake.instruments.blood_sound.render_song(")

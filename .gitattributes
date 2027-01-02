@@ -9,3 +9,5 @@ docs/webclap/*.zip binary linguist-generated
 *.json text eol=lf
 *.sh text eol=lf
 *.py text eol=lf
+
+package.lock text eol=lf

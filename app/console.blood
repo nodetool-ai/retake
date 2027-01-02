@@ -28,35 +28,6 @@ pub fn console_layout(width: f32, height: f32, lanes: u64, page: u64, learn: boo
         master_w, height, header, name_h, slot_h, row_h, fader_h }
 }
 
-pub fn console_geometry(s: State) -> ConsoleLayout {
-    let lanes = lane_count(s)
-    let g = console_layout(s.win_w,layout_of(s).body_h,lanes,s.mix_page,s.midi_learn)
-    // Keep a full bank at the right edge, including after a resize.
-    g.count = std.num.min(lanes,g.capacity)
-    g.start = std.num.min(s.mix_first ?? g.start,lanes-g.count)
-    g
-}
-
-fn scroll_console(mut s: State, delta: f32, precise: bool) {
-    if !s.console || delta == 0.0 || s.grip.is_some() || s.insert_drag.is_some() ||
-        s.insert_menu.is_some() || s.typing.is_some() { return }
-    let g = console_geometry(s)
-    if g.last == 0 { return }
-    if !precise || delta*s.mix_wheel < 0.0 { s.mix_wheel = 0.0 }
-    // Accumulate small trackpad events. A wheel notch moves one channel.
-    let stride = g.width*0.5
-    s.mix_wheel += if precise { delta } else if delta < 0.0 { -stride } else { stride }
-    let steps = (s.mix_wheel.abs()/stride).to_u64()
-    if steps == 0 { return }
-    let last = lane_count(s)-g.capacity
-    let first = if delta < 0.0 { g.start-std.num.min(g.start,steps) }
-        else { std.num.min(g.start+steps,last) }
-    if first == g.start { s.mix_wheel = 0.0; return }
-    s.mix_wheel -= steps.to_f32()*stride*if delta < 0.0 { -1.0 } else { 1.0 }
-    s.mix_first = .Some(first)
-    s.mix_page = first/g.capacity
-}
-
 pub fn ConsoleLayout.x(g: ConsoleLayout, lane: u64) -> f32 {
     if lane == MASTER { g.master_x } else { (lane-std.num.min(lane,g.start)).to_f32()*g.width }
 }

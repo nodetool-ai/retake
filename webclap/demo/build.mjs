@@ -43,6 +43,8 @@ const padNames = {
   ch: "Closed hat", hat: "Closed hat", oh: "Open hat", hat_open: "Open hat",
   cy: "Cymbal", cb: "Cowbell", cr: "Crash", crash: "Crash", rd: "Ride", rs: "Rim", rim: "Rim",
   tom: "Tom", tom_low: "Low tom", tom_mid: "Mid tom", tom_high: "High tom",
+  ht: "High tom", lt: "Low tom", mt: "Mid tom", tom2: "Tom 2", ma: "Maracas", cl: "Clave",
+  maracas: "Maracas", tamb: "Tambourine", clave: "Clave", conga: "Conga",
   metal: "Metal", guiro: "Güiro", cabasa: "Cabasa", hat_tick: "Tick", hat_silk: "Silk",
   kick_knock: "Knock kick", kick_club: "Club kick", kick_felt: "Felt kick", kick_crush: "Crush kick",
   snare_break: "Break snare", snare_stack: "Stack snare", clap_pop: "Pop clap", clap_trap: "Trap clap",

@@ -44,6 +44,14 @@ irm https://nodetool-ai.github.io/retake/install.ps1 | iex
 
 The installer and later song builds look there automatically. This leaves your system PATH unchanged. In Visual Studio Build Tools, choose **Desktop development with C++** to install the C toolchain and Windows SDK used by the audio, MIDI and window code. Retake compiles no C++ source.
 
+### Desktop archives
+
+The [CI workflow](.github/workflows/ci.yml) builds desktop archives on manual runs, nightly and for version tags. It targets macOS arm64, Linux arm64 and x64, and Windows x64. Each archive contains the CLI, desktop app, bundled examples, source used for song builds and licenses.
+
+Extract the whole archive into a writable folder. Keep the two executables together in `build/`. Song rendering still requires Blood 0.0.29, platform build tools and the dependencies listed above. Run `blood pkg fetch` in the extracted folder before opening the example with `build/retake open songs/how-low-60s`. These archives are unsigned. The Git updater requires a checkout, so extract upgrades separately and keep your projects.
+
+A pushed version tag such as `v0.3.0` publishes the four archives and `SHA256SUMS` to GitHub Releases after all matrix jobs succeed. A suffix such as `-rc.1` marks a prerelease. Manual and nightly artifacts expire after seven days. The packaging check unpacks each archive, creates a temporary project and renders a note from the example. No release is created on a normal push.
+
 ### Build it by hand
 
 With Blood 0.0.29 on macOS (on Linux and Windows, use the script):
@@ -61,7 +69,7 @@ On Linux and Windows, use `Ctrl` where this page says `Cmd`. To zoom, hold `Ctrl
 
 ### Build the WebCLAP instruments
 
-Run `make webclap` with Blood 0.0.25, Clang, LLVM's `wasm-ld` and Python 3.
+Run `make webclap` with Blood 0.0.29, Clang, LLVM's `wasm-ld` and Python 3.
 It exports all 51 named instruments and drum kits as one collection in
 `build/webclap/Retake.wclap` and as separate plugins in `build/webclap/individual/`,
 plus the self-contained preset factory in `build/webclap/Retake-Presets.wclap`
@@ -93,17 +101,19 @@ If your version predates `retake update`, run `git pull --ff-only` in the Retake
 
 ## Create and reopen a song
 
+Retake creates new songs in `projects/`, which Git ignores. The tracked examples stay in `songs/`. Existing songs open at their current paths. Back up your projects separately before replacing a downloaded installation.
+
 ```sh
 build/retake new "Night Train"
 ```
 
-This creates a four-bar electric piano and bass starter in `songs/night-train/`. Edit `song.json` and `instruments/band.blood`. Retake generates the build files and supplies the default mix. The command leaves existing folders, the active mark and your trust settings alone.
+This creates a four-bar electric piano and bass starter in `projects/night-train/`. Edit `song.json` and `instruments/band.blood`. Retake generates the build files and supplies the default mix. The command leaves existing folders, the active mark and your trust settings alone.
 
 Review the instrument code first. If you trust it, run the following from the Retake folder.
 
 ```sh
-build/retake trust songs/night-train
-build/retake open songs/night-train
+build/retake trust projects/night-train
+build/retake open projects/night-train
 ```
 
 Run `open` again to return to the current take in the same window. Retake renders edits to trusted songs when no mark is in progress. Opening a different song gives it a separate window.

@@ -15,7 +15,7 @@ test "WebCLAP kits cover every registered drum hit exactly once in the bank" {
         assert slots.len() == 128
         for slot in slots { assert slot < sounds.len() }
 
-        // Every hit is reachable within C2–B3, including the Modern variants.
+        // Every hit is reachable within C2–B3, including extended kits.
         let reachable: Set<str> = Set.new()
         for key in 48..60 { let _ = reachable.insert(sounds[slots[key]].clone()) }
         assert reachable.len() == std.num.min(sounds.len(), 12)
@@ -39,7 +39,7 @@ test "WebCLAP kits cover every registered drum hit exactly once in the bank" {
         }
         assert !is_hat(sounds[slots[36]]) && !is_hat(sounds[slots[38]])
     }
-    assert total == 96
+    assert total == 148
 }
 
 test "WebCLAP kit MIDI notes select the expected articulations" {
@@ -50,6 +50,10 @@ test "WebCLAP kit MIDI notes select the expected articulations" {
         ("kit_modern", 41u64, "rt_kick_trap"), ("kit_modern", 43u64, "rt_kick_future"),
         ("kit_modern", 47u64, "rt_snare_future"), ("kit_modern", 70u64, "rt_hat_shaker"),
         ("kit_tr808", 35u64, "rt_808_bd_sub"), ("kit_tr808", 56u64, "rt_808_cb"),
+        ("kit_tr808", 37u64, "rt_808_rs"), ("kit_tr808", 45u64, "rt_808_mt"),
+        ("kit_cr78", 41u64, "rt_cr78_low_bongo"), ("kit_kr55", 47u64, "rt_kr55_bongo"),
+        ("kit_linndrum", 47u64, "rt_linn_high_conga"), ("kit_dmx", 40u64, "rt_dmx_shaker"),
+        ("kit_drumtraks", 40u64, "rt_drumtraks_cabasa"),
         ("kit_tr909", 35u64, "rt_909_bd_punchy"), ("kit_tr909", 37u64, "rt_909_rs"),
         ("kit_tr909", 39u64, "rt_909_hc"), ("kit_tr909", 49u64, "rt_909_cr"),
         ("kit_tr909", 51u64, "rt_909_rd"), ("kit_cr78", 73u64, "rt_cr78_guiro"),

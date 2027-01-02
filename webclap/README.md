@@ -100,7 +100,7 @@ the 51 named models.
 
 ## Setup
 
-Use a POSIX shell, Make, Python 3, Blood 0.0.25, Clang with WebAssembly support
+Use a POSIX shell, Make, Python 3, Blood 0.0.29, Clang with WebAssembly support
 and LLVM LLD. Retake's [installer](https://github.com/nodetool-ai/retake/blob/main/docs/install.sh)
 provides the Blood toolchain. The first build in the full repository uses Git
 to fetch the workspace's locked dependencies. The source archive contains a
@@ -126,7 +126,7 @@ changes.
 | `make webclap` | Builds `Retake.wclap`, 51 `individual/Retake-<slug>.wclap` plugins, `Retake-Presets.wclap`, `presets.json`, `LICENSES.txt` and `Retake-source.zip` in `build/webclap/`. |
 | `make webclap-demo` | Builds offline `build/webclap/Audition.html` with the plugin and AudioWorklet host embedded. |
 | `make webclap-export` | Creates `build/Retake-WebCLAP.zip` with the collection, 51 individual plugins, `Retake-Presets.wclap`, `presets.json`, offline demo (`Audition.html`), guide, licenses and source. |
-| `make webclap-test` | Runs Blood unit tests and `node webclap/test/plugin.mjs` across all 51 named instruments (44.1, 48 and 96 kHz), all 51 singles (48 kHz), 96 distinct drum hits, every self-contained preset and the WebCLAP validator. |
+| `make webclap-test` | Runs Blood unit tests and `node webclap/test/plugin.mjs` across all 51 named instruments (44.1, 48 and 96 kHz), all 51 singles (48 kHz), 148 distinct drum hits, every self-contained preset and the WebCLAP validator. |
 | `make webclap-browser-test` | Checks offline Chromium playback across all 51 instruments, drum pads, note input, Stop, the mobile layout and downloads. |
 | `make webclap-site` | Refreshes the static website assets, catalog, worklet and downloads in `docs/webclap/`. |
 | `make webclap-site-test` | Serves and verifies the static site under `/retake/` in Chromium. |

@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")/.."
 repo="$PWD"
 
-export BLOOD_TOOLCHAIN=0.0.25
+export BLOOD_TOOLCHAIN=0.0.29
 # Respect BLOOD_CPU if set by the caller; leave unset for native host default.
 
 find_tool() {
@@ -35,14 +35,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 ws="$scratch/ws"
 mkdir -p "$ws"
-cat > "$ws/workspace.blood" <<'EOF'
-Workspace { members: ["song", "engine", "physical", "instruments", "webclap"], toolchain: "0.0.25" }
-EOF
-cat > "$ws/package.lock" <<'EOF'
-Lock {
-  deps: []
-}
-EOF
+python3 "$repo/webclap/export.py" workspace "$ws"
 
 # Blood requires real directories inside the staged workspace (no symlinks).
 for pkg in song engine physical instruments; do
@@ -71,7 +64,7 @@ stage_webclap() {
 }
 
 stage_webclap
-(cd "$ws" && blood run --frozen retake.webclap.main) > "$scratch/voices.txt"
+(cd "$ws" && blood --db .db run --frozen retake.webclap.main) > "$scratch/voices.txt"
 
 python3 -B "$repo/webclap/export.py" presets-catalog \
     "$scratch/voices.txt" "$scratch/presets.inc" "$scratch/presets.json"
@@ -88,12 +81,12 @@ fn render_source(t: retake.engine.Trigger) -> Option<retake.engine.Sound> {
     retake.instruments.play_drum(t)
 }
 EOF
-(cd "$ws" && blood build --frozen --release --emit staticlib \
+(cd "$ws" && blood --db .db build --frozen --release --emit staticlib \
     retake.webclap.open -o "$scratch/libretake-named.a")
 
 # 2. Full preset engine: all self-contained registry presets.
 cp "$repo/webclap/renderer.blood" "$ws/webclap/renderer.blood"
-(cd "$ws" && blood build --frozen --release --emit staticlib \
+(cd "$ws" && blood --db .db build --frozen --release --emit staticlib \
     retake.webclap.open -o "$scratch/libretake-presets.a")
 
 # Compile CLAP adapter and catalogs with hidden visibility and native atomics.

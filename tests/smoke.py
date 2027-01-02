@@ -207,7 +207,12 @@ def instrument_pictures(folder, env):
     folder.mkdir(exist_ok=True)
     code, text = run([APP, "--instrument-shots", str(folder)], env, 180)
     rows = [s for s in text.splitlines() if s.startswith("true ") and s.endswith(" triangles")]
-    check(code == 0 and len(rows) == 30, "rendered all 30 instrument families offscreen")
+    if code != 0:
+        sys.exit(f"FAIL instrument screenshots exited with {code}\n{text[-2000:]}")
+    # Both the synthesis and orchestra panels joined the original 30 families.
+    names = {Path(row[5:].rsplit(" ", 3)[0]).stem for row in rows}
+    check(len(rows) == len(names) == 32 and {"rt_bs_pd_glass_keys", "rt_bs_section_strings"} <= names,
+          f"rendered all 32 instrument families offscreen (got {len(names)} distinct panels)")
     hashes = set()
     for row in rows:
         path, _, count, _ = row[5:].rsplit(" ", 3)

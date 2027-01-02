@@ -1,5 +1,7 @@
 namespace retake.audition
 
+// Three full-length perceptual analyses run on the native debug backend.
+@timeout(ms: 120000)
 test "audition native descriptors and scores distinguish a changed filter" {
     let .Some(reference) = example("rt_moog_bass",[]) else { assert false; return }
     let .Some(candidate) = example("rt_moog_bass",[

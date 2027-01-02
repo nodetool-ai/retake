@@ -2,7 +2,7 @@ namespace retake.cli
 
 priv const HELP: str = "retake: direct a song by listening. SONG is a song folder.
   retake update [--check]          update this installation, or just check for updates
-  retake new NAME                  create a starter in songs/ (quote names with spaces)
+  retake new NAME                  create a starter in projects/ (quote names with spaces)
   retake open SONG                 build if needed and show the current take
   retake next [--timeout SECONDS]  wait for a mark and print it as JSON
   retake scope MARK moment|sound TEXT   say how you understood the mark

@@ -104,26 +104,35 @@ fn has_load_band(band: str) -> bool {
 /// Extracts only the `sounds` lock entry from the workspace `package.lock` so isolated
 /// song render workspaces depend on `blood-sound` without pulling desktop `ui` entries.
 pub fn sounds_lock(root_lock: str) -> str {
-    let lines = root_lock.split("\n")
-    let out: Vec<str> = []
-    let capturing = false
-    for line in lines {
-        if !capturing && line == "    LockedDep {" {
-            out = [line.clone()]
-            capturing = true
-        } else if capturing {
-            out.push(line.clone())
-            if line == "    }" {
-                let block = std.text.join(out, "\n")
-                if block.contains("name: \"sounds\"") {
-                    return "Lock {\n  deps: [\n${block}\n  ]\n}\n"
-                }
-                capturing = false
-                out = []
+    let fields: Vec<str> = []
+    let inside = false
+    let sounds = false
+    let result = ""
+    for raw in root_lock.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let token = line.replace(" ", "").replace("\t", "")
+        if token == "LockedDep{" {
+            fields = []
+            inside = true
+            sounds = false
+        } else if inside && (token == "}" || token == "},") {
+            if sounds {
+                if !result.is_empty() { return "" }
+                let body = std.text.join(fields,"\n")
+                result = "Lock {\n  deps: [\n    LockedDep {\n${body}\n    }\n  ]\n}\n"
             }
+            inside = false
+        } else if inside {
+            let pair = line.split(":")
+            if pair.len() == 2 && pair[0].trim() == "name" {
+                let value = pair[1].trim()
+                sounds = value == "\"sounds\"" || value == "\"sounds\","
+            }
+            fields.push("      ${line}")
         }
     }
-    ""
+    result
 }
 
 fn program(ns: str, concert: bool = false, loads_band: bool = false, has_bs: bool = false) -> str {
@@ -158,17 +167,13 @@ priv fn sources(root: str, song: str) -> Vec<Source> needs { std.sys.Fs } fails 
         if retake.engine.concert_patch(name) != 0 { concert = true }
         if name.starts_with("rt_bs_") && !name.starts_with("rt_bs_drum_") && !name.starts_with("rt_bs_sfx_") { has_bs = true }
     }
-    let member = if concert { "\"physical\", " } else { "" }
     let dep = if concert { ", Dep { name: \"retake.physical\" }" } else { "" }
     let sounds_dep = ", Dep { name: \"sounds\", source: .Git { url: \"https://github.com/anomalyco/blood-sound.git\", branch: \"main\", path: \"pkg/sounds\" } }"
-    out.push(Source { name: "workspace.blood", text: "Workspace { members: [\"song\", \"engine\", \"instruments\", ${member}\"s\"], toolchain: \"0.0.29\" }\n" })
+    out.push(Source { name: "workspace.blood", text: render_workspace(concert) })
     let lock_path = std.path.join(root, "package.lock")
-    if retake.song.file_exists(lock_path) {
-        let lock_subset = sounds_lock(read(lock_path)?)
-        if !lock_subset.is_empty() {
-            out.push(Source { name: "package.lock", text: lock_subset })
-        }
-    }
+    let lock_subset = sounds_lock(read(lock_path)?)
+    if lock_subset.is_empty() { fail stop("Expected one pinned sounds dependency in ${line(lock_path)}. Restore Retake's package.lock before building a song.") }
+    out.push(Source { name: "package.lock", text: lock_subset })
     for package in ["song", "engine", "instruments", "physical"] {
         if package == "physical" && !concert { continue }
         let folder = std.path.join(root, package)
@@ -286,10 +291,19 @@ pub fn build_song(root: str, song: str) -> Built needs { std.sys.Fs, std.sys.Pro
         parts.push(f.text.clone())
     }
     let fingerprint = "${print_of(parts)}"
-    let work = std.path.join(root, "build/work/${retake.engine.seed_of(song)}")
+    let parent = std.path.join(root,"build/work")
+    let work = std.path.join(parent,"${retake.engine.seed_of(song)}")
+    let fd = try {
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.open(std.path.join(work,".build"),.ReadWriteCreateNoFollow)?
+    } catch { e => { fail stop("cannot open the build folder (${e.kind})") } }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd,.Exclusive)? } catch { e => { fail stop("cannot lock the build folder (${e.kind})") } }
     let program = std.path.join(work, retake.song.program_name("render"))
     let mark = std.path.join(work, "fingerprint")
     if retake.song.file_exists(program) && retake.song.file_exists(mark) && read(mark)? == fingerprint {
+        // The fingerprint also records when this executable was last used.
+        try { write(mark,fingerprint)? } catch { _ => {} }
         return Built { program, fingerprint, fresh: false }
     }
     for part in ["song", "engine", "instruments", "physical", "s", "fingerprint", "package.lock"] {
@@ -299,12 +313,14 @@ pub fn build_song(root: str, song: str) -> Built needs { std.sys.Fs, std.sys.Pro
     }
     for f in files { write(std.path.join(work, f.name), f.text)? }
     let ns = song_namespace(read(std.path.join(song, "instruments/band.blood"))?)?
-    let done = run_blood(["build", "--release", "${ns}.main", "-o", retake.song.program_name("render.new")], work)?
+    prepare_renderer_db(work)?
+    let args:Vec<str> = ["--db",RENDER_DB.clone(),"build","--release","${ns}.main","-o",retake.song.program_name("render.new")]
+    let done = run_blood(args, work)?
     // A build that was cut off can still hold the folder for a moment.
     let tries: u64 = 0
     while tries < 20 && done.status != (std.sys.Exit.Code { code: 0 }) && done.stderr.contains("superseded") {
         std.sys.Clock.sleep(std.time.Duration { ns: 500000000 })
-        done = run_blood(["build", "--release", "${ns}.main", "-o", retake.song.program_name("render.new")], work)?
+        done = run_blood(args, work)?
         tries += 1
     }
     if done.status != (std.sys.Exit.Code { code: 0 }) { fail stop(compile_words(done)) }
@@ -312,6 +328,7 @@ pub fn build_song(root: str, song: str) -> Built needs { std.sys.Fs, std.sys.Pro
         e => { fail stop("cannot install the built program (${e.kind})") }
     }
     write(mark, fingerprint)?
+    trim_renderers(parent,work,std.time.wall_ns())
     Built { program, fingerprint, fresh: true }
 }
 
