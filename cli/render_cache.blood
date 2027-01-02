@@ -34,9 +34,27 @@ priv fn db_stamp(folder:str) -> Option<i64> needs { std.sys.Fs } {
 fn prepare_renderer_db(folder:str) needs { std.sys.Fs } fails { Stop } {
     let db = std.path.join(folder,RENDER_DB)
     if db_stamp(folder).is_none() {
-        // Never adopt a pre-existing store or follow a link to another one.
-        try { std.sys.Fs.create_dir_mode(db,448u32)? } catch {
-            e => { fail stop("cannot create the compiler cache at ${line(db)} (${e.kind})") }
+        // A killed compiler must never expose an unmarked .db. Under the
+        // workspace build lock, publish a complete directory in one rename.
+        try {
+            let entries = std.sys.Fs.list(folder)?
+            for item in entries {
+                if item.name == RENDER_DB { fail stop("unrecognized compiler cache at ${line(db)}") }
+            }
+            let stage = ""
+            for i in 0..(entries.len()+1) {
+                let name = ".db-new-${i}"
+                let used = false
+                for item in entries { if item.name == name { used = true; break } }
+                if !used { stage = std.path.join(folder,name); break }
+            }
+            std.sys.Fs.create_dir_mode(stage,448u32)?
+            std.sys.Fs.write(std.path.join(stage,"retake"),std.bytes.of_str(DB_OWNER))?
+            std.sys.Fs.rename(stage,db)?
+            return
+        } catch {
+            std.sys.IoError { kind, .. } => { fail stop("cannot create the compiler cache at ${line(db)} (${kind})") },
+            _ => ?
         }
     }
     try { retake.song.atomic_write_text(std.path.join(db,"retake"),DB_OWNER)? } catch {

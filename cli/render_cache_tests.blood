@@ -61,3 +61,15 @@ test "renderer cleanup only unlinks stale generated programs and never their sou
         assert count >= 14
     }
 }
+
+test "interrupted compiler cache initialization leaves the next build usable" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("work/1/.db-new-0")?
+        prepare_renderer_db("work/1")?
+        prepare_renderer_db("work/1")?
+        assert retake.song.file_exists("work/1/.db/retake")
+        std.sys.Fs.make_dir_all("work/2/.db")?
+        let refused = try { prepare_renderer_db("work/2")?; false } catch { Stop { .. } => true }
+        assert refused
+    }
+}
