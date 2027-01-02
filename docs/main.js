@@ -36,7 +36,7 @@ if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
   setTimeout(() => { sign.textContent = "✓"; hero.classList.remove("working"); }, 5100);
 }
 
-// Only load the movie on demand. Pick the cut that fits the screen.
+// Only load the movie on demand.
 const film = $("#film");
 const pauseFilm = () => $("video", film)?.pause();
 const keyboard = $("#live-keys");
@@ -49,9 +49,8 @@ keyboard.addEventListener("instrumentplay", () => {
 $("a", film).addEventListener("click", event => {
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
-  const square = matchMedia("(max-width: 860px)").matches;
   const video = Object.assign(document.createElement("video"), {
-    src: square ? "video/launch-square.mp4" : "video/launch.mp4",
+    src: "video/one-note.mp4", poster: "img/one-note.jpg",
     controls: true, playsInline: true,
   });
   video.setAttribute("aria-label", "Retake launch video");

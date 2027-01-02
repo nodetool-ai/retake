@@ -266,7 +266,8 @@ summary { cursor: pointer; font-weight: 600; }
 #film a, #film video {
   display: block;
   position: relative;
-  width: min(100%, 1400px, 150vh);
+  width: min(100%, 1080px, 88vh);
+  aspect-ratio: 1;
   margin: auto;
   border-radius: 1rem;
   overflow: hidden;
@@ -290,5 +291,4 @@ summary { cursor: pointer; font-weight: 600; }
 #film a:hover span { background: var(--text); }
 @media (max-width: 860px) {
   #film a, #film video { max-width: 640px; }
-  #film img { aspect-ratio: 1; }
 }
