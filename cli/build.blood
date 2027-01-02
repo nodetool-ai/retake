@@ -159,10 +159,10 @@ fn program(ns: str, concert: bool = false, loads_band: bool = false, has_bs: boo
     "${top}${prep}${call}${end}"
 }
 
-priv fn sources(root: str, song: str) -> Vec<Source> needs { std.sys.Fs } fails { Stop } {
+priv fn sources(root: str, song: str, universal: bool) -> Vec<Source> needs { std.sys.Fs } fails { Stop } {
     let out: Vec<Source> = []
-    let concert = false
-    let has_bs = false
+    let concert = universal
+    let has_bs = universal
     for name in retake.engine.song_lane_sounds(song) {
         if retake.engine.concert_patch(name) != 0 { concert = true }
         if name.starts_with("rt_bs_") && !name.starts_with("rt_bs_drum_") && !name.starts_with("rt_bs_sfx_") { has_bs = true }
@@ -263,7 +263,7 @@ priv fn run_blood(args: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Pr
                 std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? "", "Programs/Blood/bin/blood.exe")
             } else { std.path.join(user_home() ?? "", ".blood/bin/blood") }
             try { command(place, args, cwd, 300, env)? } catch {
-                e => { fail stop("cannot run `blood` (${e.kind}); install Blood 0.0.29, see SKILL.md") }
+                e => { fail stop("this song needs a custom instrument build. Install Blood 0.0.29 and the platform build tools (see README.md). Cannot run blood (${e.kind})") }
             }
         }
     }
@@ -281,9 +281,52 @@ priv fn compile_words(output: std.sys.Output) -> str {
 
 pub struct Built { pub program: str, pub fresh: bool, pub fingerprint: str = "" }
 
+/// A release ships the renderer and a separate, immutable copy of its instrument
+/// inputs. Compare the complete file set, including files added by the user.
+/// Never use the editable example itself as the reference or run a song-local binary.
+fn is_starter_band(text: str) -> bool {
+    let source = text.replace("\r\n", "\n")
+    let ns = try { song_namespace(source)? } catch { _ => { return false } }
+    if !ns.starts_with("song.track_") { return false }
+    source == starter_band(ns[11..ns.len()])
+}
+
+priv fn packaged_renderer(root: str, song: str) -> Option<Built> needs { std.sys.Fs } fails { Stop } {
+    let base = std.path.join(root, "build/renderers")
+    let revision = std.path.join(root, "REVISION")
+    if !retake.song.file_exists(revision) || !retake.song.file_exists(base) { return .None }
+    let folder = std.path.join(song, "instruments")
+    let files = names(folder)?
+    for id in ["starter", "how-low-60s", "nodetool-showcase", "fablesynth-showcase"] {
+        let dir = std.path.join(base, id)
+        let exe = std.path.join(dir, retake.song.program_name("render"))
+        if !retake.song.file_exists(exe) { continue }
+        if id == "starter" {
+            if files.len() != 1 || files[0] != "band.blood" || !is_starter_band(read(std.path.join(folder, "band.blood"))?) { continue }
+        } else {
+            let reference = std.path.join(dir, "instruments")
+            if names(reference)? != files { continue }
+            let matches = true
+            for file in files {
+                if read(std.path.join(folder, file))?.replace("\r\n","\n") != read(std.path.join(reference, file))?.replace("\r\n","\n") {
+                    matches = false
+                    break
+                }
+            }
+            if !matches { continue }
+        }
+        let rev = read(revision)?.trim()
+        return .Some(Built { program: exe, fresh: false, fingerprint: "release-${rev}-${id}" })
+    }
+    .None
+}
+
 /// Builds the render program of a song, or returns the one that already matches its source.
-pub fn build_song(root: str, song: str) -> Built needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Stop } {
-    let files = sources(root, song)?
+pub fn build_song(root: str, song: str, universal: bool = false) -> Built needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Stop } {
+    if !universal {
+        if packaged_renderer(root, song)? is .Some(built) { return built }
+    }
+    let files = sources(root, song, universal)?
     let parts: Vec<str> = []
     parts.push("blood_cpu=${effective_blood_cpu()}")
     for f in files {

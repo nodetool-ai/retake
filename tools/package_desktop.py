@@ -1,4 +1,4 @@
-"""Bundle the tested desktop pair and its song compiler inputs. Never scan user projects."""
+"""Package the desktop, renderers and optional extension sources from a clean revision."""
 import argparse
 import hashlib
 import io
@@ -11,10 +11,9 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-# Include the desktop source and its licenses. Retake compiles song-specific
-# renderers next to the executable, so distributing just two binaries fails.
+# Source remains available for instrument extensions and their license notices.
 SOURCE = [
-    "LICENSE", "licenses", "README.md", "SKILL.md", "references",
+    "LICENSE", "licenses", "README.md", "SKILL.md", "AGENTS.md", "references",
     "workspace.blood", "package.lock", "app", "cli", "song", "engine",
     "mixer", "physical", "instruments", "audition", "checks", "webclap",
     "tools/sounds_lock.py", "tests/how-low", "songs/how-low-60s", "songs/nodetool-showcase",
@@ -26,6 +25,90 @@ def target():
     system = {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}[platform.system()]
     cpu = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x64", "amd64": "x64"}[platform.machine().lower()]
     return f"{system}-{cpu}"
+
+
+EXE = ".exe" if os.name == "nt" else ""
+EXAMPLES = ("how-low-60s", "nodetool-showcase", "fablesynth-showcase")
+
+
+def build_renderers(folder, env):
+    """Compile from the archived inputs, never a developer's working song."""
+    cli = folder / "build" / ("retake" + EXE)
+    def run(*args):
+        return subprocess.run([cli, *args], cwd=folder, env=env, text=True,
+                              stdout=subprocess.PIPE, check=True, timeout=420).stdout.strip()
+
+    run("new", "Starter")
+    # Reuse a single short scratch path and compiler database across all kits.
+    scratch = folder / "projects" / "starter"
+    run("trust", scratch)
+    for name in ("starter", *EXAMPLES):
+        dest = folder / "build" / "renderers" / name
+        dest.mkdir(parents=True)
+        if name != "starter":
+            song = folder / "songs" / name
+            shutil.copy2(song / "song.json", scratch)
+            shutil.rmtree(scratch / "instruments")
+            shutil.copytree(song / "instruments", scratch / "instruments")
+            shutil.copytree(song / "instruments", dest / "instruments")
+        print("Building renderer", name, flush=True)
+        built = Path(run("precompile", scratch))
+        shutil.copy2(built, dest / ("render" + EXE))
+    shutil.rmtree(folder / "projects")
+    shutil.rmtree(folder / "build" / "work")
+    if platform.system() == "Linux":
+        # Load the pinned GPU runtime next to the window binary on a clean host.
+        app = folder / "build" / "retake-app"
+        shutil.copy2("/usr/local/lib/libwgpu_native.so", app.parent)
+        needed = subprocess.check_output(["patchelf", "--print-needed", app], text=True)
+        for lib in needed.splitlines():
+            if lib.endswith("/libwgpu_native.so"):
+                subprocess.run(["patchelf", "--replace-needed", lib, "libwgpu_native.so", app], check=True)
+        subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", app], check=True)
+        deps = subprocess.check_output(["ldd", app], text=True)
+        if "not found" in deps or ("libwgpu_native" in deps and str(app.parent / "libwgpu_native.so") not in deps):
+            raise RuntimeError(deps)
+
+
+def verify_install(app, tmp, first_start=None):
+    """Exercise extracted release files with no toolchain or shared caches."""
+    home = tmp / "empty-home"
+    home.mkdir()
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home),
+               RETAKE_HOME=str(home / "prefs"), RETAKE_BACKGROUND="1", RETAKE_AUDIO="null",
+               RETAKE_MIDI="null", PATH=os.environ.get("SystemRoot", "") + r"\System32" if EXE else "/usr/bin:/bin")
+    cli = app / "build" / ("retake" + EXE)
+    def run(*args):
+        subprocess.run([cli, *args], cwd=app, env=env, check=True, timeout=180)
+    run("new", "Package Check")
+    starter = app / "projects/package-check"
+    for name, lane in zip(("starter", *EXAMPLES), ("keys", "lead", "keys", "lead")):
+        song = starter if name == "starter" else app / "songs" / name
+        run("trust", song)
+        notes = tmp / ("notes-" + name)
+        run("prepare", song, lane, "rt_moog_lead", notes, "60")
+        if not any((notes / "60.f32").read_bytes()):
+            raise RuntimeError("The packaged renderer returned no audio for " + name)
+    # Verify a full take with simultaneous physical and blood-sound instruments.
+    score = starter / "song.json"
+    score.write_text(score.read_text().replace("rt_epiano", "rt_violin")
+                     .replace("rt_moog_bass", "rt_bs_close_grand"), encoding="utf-8")
+    renderer = app / "build/renderers/starter" / ("render" + EXE)
+    subprocess.run([renderer, starter, tmp / "mix"], cwd=app, env=env, check=True, timeout=180)
+    if not (tmp / "mix/render.json").is_file() or (app / "build/work").exists():
+        raise RuntimeError("Missing compiled take or unexpected compiler invocation")
+    subprocess.run([app / "build" / ("retake-app" + EXE), "--probe-instruments"],
+                   cwd=app, env=env, check=True, timeout=120)
+    if first_start:
+        first_start(str(starter), env, str(cli))
+        if list((app / "build/work").glob("*/.db")):
+            raise RuntimeError("The first take invoked the compiler")
+    # A changed band must never silently use the stock binary.
+    (starter / "instruments/extra.blood").write_text("invalid custom code\n")
+    reject = subprocess.run([cli, "prepare", starter, "keys", "rt_violin", tmp / "reject", "60"],
+                            cwd=app, env=env, capture_output=True, timeout=60)
+    if not reject.returncode or not list((app / "build/work").glob("*/.db")):
+        raise RuntimeError("Custom code was ignored")
 
 
 def package():
@@ -48,29 +131,20 @@ def package():
         (folder / "REVISION").write_text(revision + "\n", encoding="ascii")
         (folder / "START.txt").write_text(
             "Extract the complete folder into a writable location.\n"
-            "Song rendering requires Blood 0.0.29 and the platform tools in README.md.\n"
-            "Run blood pkg fetch here before first use. Linux also requires libwgpu_native.\n"
+            "Built-in sounds and bundled examples need no compiler.\n"
+            "For custom instrument code see README.md.\n"
             "Run build/retake open songs/how-low-60s to open the bundled example.\n"
             "Keep your projects when upgrading. Extract new versions into separate folders.\n",
             encoding="utf-8")
         env = dict(os.environ, RETAKE_HOME=str(Path(tmp) / "prefs"), RETAKE_BACKGROUND="1",
                    RETAKE_AUDIO="null", RETAKE_MIDI="null")
+        build_renderers(folder, dict(env, BLOOD_CPU="generic"))
         # Validate layout and the actual shipped CLI, without modifying the archive.
         archive = Path(shutil.make_archive(str(out / stem), "zip" if windows else "gztar", tmp, "Retake"))
         check = Path(tmp) / "extracted"
         shutil.unpack_archive(archive, check)
         app = check / "Retake"
-        cli = app / "build" / ("retake.exe" if windows else "retake")
-        subprocess.run([str(cli), "new", "Package Check"], cwd=app, env=env, check=True)
-        for rel in ("projects/package-check/song.json", "songs/how-low-60s/song.json",
-                    "instruments/package.blood", "package.lock", "engine/render.blood"):
-            if not (app / rel).is_file():
-                raise RuntimeError(f"Missing package file: {rel}")
-        notes = Path(tmp) / "notes"
-        subprocess.run([str(cli), "prepare", "songs/how-low-60s", "lead", "rt_moog_lead",
-                        str(notes), "60"], cwd=app, env=env, check=True, timeout=360)
-        if not (notes / "60.f32").stat().st_size:
-            raise RuntimeError("The packaged song renderer returned no audio")
+        verify_install(app, Path(tmp))
         print(archive)
 
 

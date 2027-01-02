@@ -690,6 +690,7 @@ test "joined steps keep the ends and the corners of a shape, and drop what a str
     // A change of shade stays visible on a straight note.
     let shades: Vec<f32> = [0.0, 0.0, 1.0, 1.0, 1.0]
     assert joined(xs, [5.0, 5.0, 5.0, 5.0, 5.0], [9.0, 9.0, 9.0, 9.0, 9.0], shades, 0.5).len() > 2
+    assert joined(xs, flat, flat, shades, 12.0) == [0u64, 4]
     // Unshaded curves simplify to the geometric tolerance instead of a fixed shade step.
     let bend: Vec<f32> = [10.0, 11.0, 12.0, 11.0, 10.0]
     assert joined(xs, bend.clone(), bend, [], 2.5) == [0u64, 4]

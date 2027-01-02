@@ -85,11 +85,11 @@ def main():
             interact(out, song, env)
 
 
-def first_start(song, env):
+def first_start(song, env, cli=RETAKE):
     # The first start builds and renders the song, then opens the window.
     start = time.time()
     rendered = os.path.join(song, "cache", "001", "render.json")
-    first = subprocess.Popen([RETAKE, "open", song], env=env)
+    first = subprocess.Popen([cli, "open", song], env=env)
     try:
         while first.poll() is None and not os.path.exists(rendered) and time.time() - start < 240:
             time.sleep(0.2)
@@ -99,7 +99,7 @@ def first_start(song, env):
         home = Path(env["RETAKE_HOME"])
         check(any((home / "headless-windows").glob("*.lock")) and not (home / "windows").exists(),
               "startup uses a separate offscreen window registry")
-        code, text = run([RETAKE, "open", song], env, 30)
+        code, text = run([cli, "open", song], env, 30)
         check(code == 0 and "existing window" in text and first.poll() is None,
               "reopening the same song hands it to the existing window")
     finally:

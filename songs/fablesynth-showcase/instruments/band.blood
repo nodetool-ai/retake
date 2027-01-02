@@ -9,6 +9,10 @@ pub fn Band.new() -> Band {
     Band { bank: retake.instruments.fablesynth.Bank.new() }
 }
 
+pub fn load_band(song_dir: str) -> Band fails { retake.song.SongError } {
+    Band.new()
+}
+
 impl retake.engine.Kit for Band {
     fn sounds(kit: Band) -> Vec<retake.engine.SoundInfo> {
         [

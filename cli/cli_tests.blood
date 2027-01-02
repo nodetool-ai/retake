@@ -312,3 +312,12 @@ test "sounds_lock extracts only the blood-sound entry and song program wires who
     assert combined.contains("retake.instruments.blood_sound.mix_lane_all(")
     assert combined.contains("retake.physical.mix_player(")
 }
+
+test "only unmodified starter code uses the release renderer" {
+    let band = starter_band("a-new-song")
+    assert is_starter_band(band)
+    assert is_starter_band(band.replace("\n","\r\n"))
+    assert !is_starter_band(band.replace("Sound.new(0.0)", "Sound.new(1.0)"))
+    assert !is_starter_band("${band}\nfn extra() {}")
+    assert !is_starter_band("")
+}

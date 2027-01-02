@@ -23,15 +23,31 @@ curl -fsSL https://nodetool-ai.github.io/retake/install.sh | sh   # macOS, Linux
 irm https://nodetool-ai.github.io/retake/install.ps1 | iex        # Windows, in PowerShell
 ```
 
-| System | You need |
-|---|---|
-| macOS 15 or newer, Apple silicon | Xcode Command Line Tools |
-| Linux, x86-64 or arm64 | Clang 19 or newer, a Vulkan driver, `wgpu-native`, desktop development packages. The script says what is missing and how to get it |
-| Windows 10 or 11, x86-64 (experimental: the window sometimes stops when a computer has no graphics card) | Git, Clang, Visual Studio Build Tools for x64 and the Windows SDK |
+The installer downloads the [latest stable desktop release](https://github.com/nodetool-ai/retake/releases/latest), checks SHA-256, extracts into a new writable `~/retake` folder and links the agent skill. **No Blood, Git or compiler is needed** for new projects, bundled examples, built-in instruments, editing, mixing or export. To open the example directly, run `cd ~/retake` followed by `build/retake open songs/how-low-60s` (Windows runs `.\build\retake.exe open songs/how-low-60s`).
 
-The script ([macOS and Linux](docs/install.sh), [Windows](docs/install.ps1)) puts the source in `~/retake` and builds it there. It installs the [Blood](https://blood-lang.org) compiler 0.0.29 in `~/.blood` if you do not have it, fetches dependencies (including `blood-sound`), and links the skill for your agent. Run it again to update.
+| Platform | Release archive | Runtime |
+|---|---|---|
+| Apple silicon | [macOS arm64](https://github.com/nodetool-ai/retake/releases/latest/download/Retake-macos-arm64.tar.gz) | macOS 15 or newer |
+| Linux | [x64](https://github.com/nodetool-ai/retake/releases/latest/download/Retake-linux-x64.tar.gz) · [arm64](https://github.com/nodetool-ai/retake/releases/latest/download/Retake-linux-arm64.tar.gz) | Ubuntu 24.04 or compatible desktop, Vulkan driver, Wayland or X11, desktop audio and Zenity. The archive includes wgpu-native. |
+| Windows x64 | [Windows](https://github.com/nodetool-ai/retake/releases/latest/download/Retake-windows-x64.zip) | Windows 10 or 11, experimental |
 
-This is the first release: playback, mixer, lanes and marks. There is no account, server or built-in AI. We build and test it with Claude Code.
+For a manual install, verify the archive against [SHA256SUMS](https://github.com/nodetool-ai/retake/releases/latest/download/SHA256SUMS) and extract the whole folder. The binaries are unsigned. Set `RETAKE_VERSION` to an exact release tag to pin a version or install a prerelease. If no release is available, the installer stops before installing any build tools.
+
+### If the system blocks launch
+
+The CLI, studio and renderers can each trigger a publisher warning. A checksum verifies the download against the release manifest. It does not certify the publisher. Only proceed if you trust the release.
+
+- On macOS, review the warning under **System Settings → Privacy & Security**. Apple describes [how to approve a trusted app](https://support.apple.com/en-us/102445).
+- On Windows, review **Windows Security → App & browser control**. If organizational policy or Smart App Control blocks the executable, consult your administrator or use a source build.
+- On Linux, check the desktop dependencies above and use a filesystem that permits execution.
+
+Leave security protections enabled. If the installer already extracted the files, run `build/retake help` from that folder after resolving the warning, then open the example.
+
+### Custom instruments and source builds
+
+Changing notes, patches or the instrument IDs in `song.json` uses the shipped renderers. Adding or editing Blood files in a song’s `instruments/` folder requires Blood 0.0.29 and the platform build tools. Keep the folder intact for each example. Extra sample libraries still need their own audio files.
+
+For a development checkout set `RETAKE_INSTALL=source` before running the installer, or run `sh docs/install.sh --source` in a checkout (`pwsh docs/install.ps1 -FromSource` on Windows). This installs Blood, fetches the pinned dependencies and builds locally. Use Git and the Xcode Command Line Tools on macOS, Clang 19 or newer and the desktop development packages on Linux, or Git, Clang and Visual Studio Build Tools with the Windows SDK on Windows.
 
 ### Portable Clang on Windows
 
@@ -39,6 +55,7 @@ If Winget or the MSI installer stalls, download the Windows x64 `clang+llvm` arc
 
 ```powershell
 & "$env:LOCALAPPDATA\Programs\LLVM\bin\clang.exe" --version
+$env:RETAKE_INSTALL = "source"
 irm https://nodetool-ai.github.io/retake/install.ps1 | iex
 ```
 
@@ -46,15 +63,15 @@ The installer and later song builds look there automatically. This leaves your s
 
 ### Desktop archives
 
-The [CI workflow](.github/workflows/ci.yml) builds desktop archives on manual runs, nightly and for version tags. It targets macOS arm64, Linux arm64 and x64, and Windows x64. Each archive contains the CLI, desktop app, bundled examples, source used for song builds and licenses.
+The [CI workflow](.github/workflows/ci.yml) builds and tests desktop archives on every CI run. Manual runs, nightly builds and version tags retain the downloads. It targets macOS arm64, Linux arm64 and x64, and Windows x64. Each archive contains the CLI, desktop app, bundled examples, source used for song builds and licenses.
 
-Extract the whole archive into a writable folder. Keep the two executables together in `build/`. Song rendering still requires Blood 0.0.29, platform build tools and the dependencies listed above. Run `blood pkg fetch` in the extracted folder before opening the example with `build/retake open songs/how-low-60s`. These archives are unsigned. The Git updater requires a checkout, so extract upgrades separately and keep your projects.
+Each platform tests the installer against a local release server. It rejects a corrupt checksum and an occupied destination, then exercises the installed CLI, offscreen studio, a mixed physical and blood-sound take, and custom-code detection with an isolated home and toolchain-free path.
 
 A pushed version tag such as `v0.3.0` publishes the four archives and `SHA256SUMS` to GitHub Releases after all matrix jobs succeed. A suffix such as `-rc.1` marks a prerelease. Manual and nightly artifacts expire after seven days. The packaging check unpacks each archive, creates a temporary project and renders a note from the example. No release is created on a normal push.
 
 ### Build it by hand
 
-With Blood 0.0.29 on macOS (on Linux and Windows, use the script):
+With Blood 0.0.29 on macOS (on Linux and Windows, use the source installer):
 
 ```sh
 blood pkg fetch
@@ -84,6 +101,10 @@ See the [WebCLAP & plugin build guide](webclap/README.md) for setup, host suppor
 
 ## Update Retake
 
+**Desktop releases** install side by side. Set `RETAKE_DIR` to a new folder before running the installer again. Keep the previous folder and open existing projects by path. The installed Git revision is in `REVISION`.
+
+**Git checkouts** support the built-in updater.
+
 Open **Settings** and choose **Check for updates**. When an update is available, stop playback, finish any edits and choose **Install update**. Choose **Restart Retake** when you're ready to reopen the same song. If you started the window directly with `retake-app`, close and reopen it yourself.
 
 Ask your agent to **update Retake**, or close the window and run these commands from the Retake folder. The first checks for updates. The second downloads the changes and rebuilds both programs.
@@ -97,7 +118,7 @@ In Windows PowerShell, use `.\build\retake.exe update --check` and `.\build\reta
 
 Retake follows the current branch’s Git upstream and only fast-forwards. Your own song folders, takes and marks stay in place. If Git reports a conflict, save your edits separately before resolving it. If a build fails, fix the reported error and run the update again. It rebuilds even when the source is current.
 
-If your version predates `retake update`, run `git pull --ff-only` in the Retake folder, then `sh docs/install.sh` on macOS or Linux, or `.\docs\install.ps1` in PowerShell.
+If your version predates `retake update`, run `git pull --ff-only` in the Retake folder, then `sh docs/install.sh --source` on macOS or Linux, or `.\docs\install.ps1 -FromSource` in PowerShell.
 
 ## Create and reopen a song
 
@@ -107,7 +128,7 @@ Retake creates new songs in `projects/`, which Git ignores. The tracked examples
 build/retake new "Night Train"
 ```
 
-This creates a four-bar electric piano and bass starter in `projects/night-train/`. Edit `song.json` and `instruments/band.blood`. Retake generates the build files and supplies the default mix. The command leaves existing folders, the active mark and your trust settings alone.
+This creates a four-bar electric piano and bass starter in `projects/night-train/`. Edit `song.json` for notes and built-in sounds. Change `instruments/band.blood` only for custom code. Retake supplies the default mix. The command leaves existing folders, the active mark and your trust settings alone.
 
 Review the instrument code first. If you trust it, run the following from the Retake folder.
 

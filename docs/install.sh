@@ -3,12 +3,7 @@
 #
 #   curl -fsSL https://nodetool-ai.github.io/retake/install.sh | sh
 #
-# It does four things and needs no password:
-#   1. Installs the Blood compiler to ~/.blood, only if version 0.0.29 is missing.
-#   2. Puts the source in ~/retake (set RETAKE_DIR for another folder).
-#   3. Builds two programs in ~/retake/build.
-#   4. Links the skill for your agent in ~/.agents/skills and ~/.claude/skills.
-# Run it again to update.
+# Download the verified desktop release. Use RETAKE_INSTALL=source for a local build.
 set -eu
 
 BLOOD_VERSION=0.0.29
@@ -84,11 +79,66 @@ gpu_library() {
   say "The GPU library wgpu-native $WGPU_VERSION is in /usr/local."
 }
 
+install_binary() {
+  case "$(uname -sm)" in
+    "Darwin arm64")
+      [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ] || die "Retake needs macOS 15 or newer."
+      target=macos-arm64 ;;
+    "Linux x86_64") target=linux-x64 ;;
+    "Linux aarch64") target=linux-arm64 ;;
+    *) die "No desktop release for $(uname -sm). On Windows x64 use install.ps1." ;;
+  esac
+  DIR=${RETAKE_DIR:-$HOME/retake}
+  case "$DIR" in /*) ;; *) DIR="$(pwd -P)/$DIR" ;; esac
+  if [ -e "$DIR" ] || [ -L "$DIR" ]; then
+    die "$DIR already exists. Set RETAKE_DIR to a new folder to keep your projects and install side by side."
+  fi
+  base=https://github.com/nodetool-ai/retake/releases
+  if [ -n "${RETAKE_VERSION:-}" ]; then base="$base/download/$RETAKE_VERSION"; else base="$base/latest/download"; fi
+  base=${RETAKE_RELEASE_URL:-$base}
+  file=Retake-$target.tar.gz
+  parent=$(dirname "$DIR")
+  mkdir -p "$parent"
+  tmp=$(mktemp -d "$parent/.retake.XXXXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  say "Downloading $file"
+  for part in SHA256SUMS "$file"; do
+    curl -fsSL --retry 3 --connect-timeout 30 -o "$tmp/$part" "$base/$part" ||
+      die "Cannot download $part. Check the release version or set RETAKE_INSTALL=source to build locally."
+  done
+  expected=$(awk -v file="$file" 'NF==2 && $2==file {print $1}' "$tmp/SHA256SUMS")
+  if command -v sha256sum >/dev/null; then actual=$(sha256sum < "$tmp/$file")
+  else actual=$(shasum -a 256 < "$tmp/$file"); fi
+  [ "$expected" = "${actual%% *}" ] || die "Wrong or missing checksum for $file."
+  tar -xzf "$tmp/$file" -C "$tmp"
+  for program in retake retake-app renderers/starter/render; do
+    [ -x "$tmp/Retake/build/$program" ] || die "Incomplete release: $program"
+  done
+  [ ! -e "$DIR" ] && [ ! -L "$DIR" ] || die "$DIR already exists."
+  mv "$tmp/Retake" "$DIR"
+  if ! "$DIR/build/retake" help >/dev/null; then
+    say "The verified files remain in $DIR. This release has no publisher signature."
+    case "$target" in
+      macos-*) say "If macOS blocked launch, review Privacy & Security in System Settings. Only approve files you trust." ;;
+      linux-*) say "Check runtime dependencies and whether the installation drive allows execution." ;;
+    esac
+    die "See $DIR/README.md for launch help. Retry with $DIR/build/retake help."
+  fi
+  link_skill "$HOME/.agents/skills"
+  if [ -d "$HOME/.claude" ]; then link_skill "$HOME/.claude/skills"; fi
+  say "Ready in $DIR. Start a new agent session or run:"
+  say "cd \"$DIR\" && build/retake open songs/how-low-60s"
+}
+
 main() {
   case "${1:-}" in
     --rebuild) RETAKE_DIR=$(pwd -P) ;;
+    --source) ;;
+    "") if [ "${RETAKE_INSTALL:-binary}" != source ]; then install_binary; return; fi ;;
+    --binary) install_binary; return ;;
     --linux-packages) echo "$LINUX_PACKAGES"; return ;;
     --gpu-library) gpu_library; return ;;
+    *) die "Use --binary or --source." ;;
   esac
   case "$(uname -sm)" in
     "Darwin arm64")

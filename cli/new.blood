@@ -26,7 +26,7 @@ fn song_slug(title: str) -> str fails { Stop } {
     slug
 }
 
-priv fn starter_band(slug: str) -> str {
+fn starter_band(slug: str) -> str {
     let id = slug.replace("-", "_")
     "namespace song.track_${id}
 

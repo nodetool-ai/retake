@@ -16,6 +16,7 @@ priv const HELP: str = "retake: direct a song by listening. SONG is a song folde
   retake rebuild SONG TAKE         restore missing audio for a saved take of a trusted song
   retake restore-track SONG BASE SOURCE LANE   bring one track into a new take
   retake hand SONG EDIT-FILE       for the window: apply the person's note edits as a new take
+  retake precompile SONG           build a standalone renderer for a trusted band
   retake prepare SONG LANE SOUND OUT [KEY...]  prepare live MIDI notes of a sound
   retake help
 next, scope, check, offer, ask, stuck and propose take --song SONG. Without it they use the
@@ -109,6 +110,15 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.E
     if verb == "hand" {
         if n != 2 { fail stop(usage) }
         hand_command(canonical(a.words[1])?, a.words[2])?
+        return 0
+    }
+    if verb == "precompile" {
+        if n != 1 { fail stop(usage) }
+        let song = canonical(a.words[1])?
+        refuse_links(song)?
+        require_trust(song)?
+        let built = build_song(tool_root()?, song, true)?
+        say(built.program)
         return 0
     }
     if verb == "prepare" {

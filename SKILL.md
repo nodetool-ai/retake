@@ -10,18 +10,22 @@ Run every command from this folder. If you see it through a link in a skills fol
 
 ## Update Retake
 
-When the user asks to check for updates, run `build/retake update --check`. When they ask to update Retake, run `build/retake update` and report the revision. On Windows use `.\build\retake.exe`. Reopen the window to use the new build. If Git reports conflicting edits, preserve them and report the affected files.
+If `REVISION` exists, compare it with the [latest stable release](https://github.com/nodetool-ai/retake/releases/latest). For an upgrade, install into a fresh `RETAKE_DIR`, switch to that folder, and open the old projects by path. Preserve the previous folder.
+
+For Git checkouts, when the user asks to check for updates, run `build/retake update --check`. When they ask to update Retake, run `build/retake update` and report the revision. On Windows use `.\build\retake.exe`. Reopen the window to use the new build. If Git reports conflicting edits, preserve them and report the affected files.
 
 ## First run
 
 1. Check the platform. Retake runs on macOS 15 or newer (Apple silicon), Linux (x86-64, arm64) and Windows 10 or 11 (x86-64, experimental). On Windows the programs are `build/retake.exe` and `build/retake-app.exe`.
 2. If `build/retake` and `build/retake-app` exist, go to step 4.
-3. Run `sh docs/install.sh` from this folder (Windows: `pwsh docs/install.ps1`), or see "Install" below. It installs the Blood compiler 0.0.29 in `~/.blood` if it is missing, fetches packages (including `blood-sound`), builds both programs and links this skill. If the user did not ask you to install Retake, ask before you run it.
+3. Prefer a prebuilt desktop release. Run `sh docs/install.sh` (Windows uses `powershell -File docs/install.ps1`) or use the commands under Install. If `~/retake` is occupied, set `RETAKE_DIR` to a fresh folder. Change to the printed installation path before continuing. The installer verifies the archive and links this skill. If the user did not ask for installation, ask first.
 4. Open the example song. The window stays open, so run this in the background:
 
 ```sh
 build/retake open songs/how-low-60s
 ```
+
+These downloads lack a publisher signature. If the OS blocks any executable, stop and show the person the warning and the launch help in README.md. Leave security settings intact.
 
 The first start renders the song. This takes some seconds.
 
@@ -42,7 +46,7 @@ If the installer names missing packages, show its command to the user. Do not ru
 
 ## New songs and reopening
 
-Run `build/retake new "Night Train"` for a separate song. Edit the new folder’s `song.json` and `instruments/band.blood`. Retake generates the package, entry point and workspace on build. The window owns the mix. Creation leaves trust unchanged.
+Run `build/retake new "Night Train"` for a separate song in `projects/night-train`. Edit `song.json` to use the built-in instruments. A release handles these edits without Blood. Keep the generated band unchanged unless custom code is needed. Editing or adding instrument code requires Blood 0.0.29 and platform tools. Only use the source installer (`--source` or Windows `-FromSource`) when a development build is wanted. The window owns the mix. Creation leaves trust unchanged.
 
 A new song stays separate from a mark on the old one. Use `--song SONG` to address that mark explicitly. Repeating `build/retake open SONG` returns the existing window to the current take and shows the full song. Continue using `offer` for edits to a mark.
 
