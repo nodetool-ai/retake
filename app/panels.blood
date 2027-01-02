@@ -252,19 +252,19 @@ priv fn actions(mut v: ui.View<Msg>, s: State, p: Palette, i: u64) {
             small_button(mut v, "discard", "Discard", p, Msg.DiscardDraft { id })
         },
         .Working => if !m.claimed {
-            line(mut v, "cmd", next_command(s), 12.0, p.muted, 296.0)
+            line(mut v, "cmd", next_command(s), 12.0, p.muted, 296.0+sidebar_extra(s))
             v.row("a", ui.Box { gap: 8.0 }) { mut v =>
                 small_button(mut v, "copy", "Copy command", p, Msg.CopyCommand)
             }
         },
         .Question => {
-            line(mut v, "q", match m.question { .Some(q) => q.clone(), .None => "" }, 13.0, p.text, 296.0)
+            line(mut v, "q", match m.question { .Some(q) => q.clone(), .None => "" }, 13.0, p.text, 296.0+sidebar_extra(s))
             for k in 0..m.answers.len() {
                 v.row_ix(k, ui.Box {}) { mut v =>
                     small_button(mut v, "ans", m.answers[k], p, Msg.Answer { id, text: m.answers[k].clone() })
                 }
             }
-            v.field("own", "Your answer", s.answer, ui.FieldSpec { w: .Fixed { pt: 296.0 } }, { move text => Msg.AnswerText { text } })
+            v.field("own", "Your answer", s.answer, ui.FieldSpec { w: .Fixed { pt: 296.0+sidebar_extra(s) } }, { move text => Msg.AnswerText { text } })
             v.on_key(.Enter, ui.Mods {}, Msg.Answer { id, text: s.answer.clone() })
             v.row("a", ui.Box { gap: 8.0 }) { mut v => small_button(mut v, "dismiss", "Dismiss", p, Msg.Drop { id }) }
         },
@@ -280,7 +280,7 @@ priv fn actions(mut v: ui.View<Msg>, s: State, p: Palette, i: u64) {
                 let d = c.lufs - o.lufs
                 if d.abs() >= 0.1 {
                     let word = if d > 0.0 { "louder" } else { "quieter" }
-                    line(mut v, "loud", "Now ${number1(d.abs())} dB ${word}. Compared at matched levels.", 12.0, p.muted, 296.0)
+                    line(mut v, "loud", "Now ${number1(d.abs())} dB ${word}. Compared at matched levels.", 12.0, p.muted, 296.0+sidebar_extra(s))
                 }
             }
         },
@@ -310,7 +310,7 @@ pub fn scope_label(s: retake.song.MarkScope) -> str {
 priv fn scope_part(mut v: ui.View<Msg>, s: State, p: Palette, i: u64) {
     let m = s.marks[i]
     let .Some(sentence) = m.reading else { return }
-    line(mut v, "reading", sentence.clone(), 13.0, p.text, 296.0)
+    line(mut v, "reading", sentence.clone(), 13.0, p.text, 296.0+sidebar_extra(s))
     let choices = scope_choices(s, m.id)
     if choices.is_empty() { return }
     let present = retake.song.effective_scope(m)
@@ -369,12 +369,12 @@ priv fn mark_card(mut v: ui.View<Msg>, s: State, p: Palette, i: u64) {
         v.on_click(Msg.OpenMark { id: m.id })
         let words = if m.words.is_empty() { "New mark" } else { m.words.clone() }
         let st = v.style(ui.Style { font: ui.Font.sized(if open { 19.0 } else { 16.0 }, ui.FACE_SEMIBOLD), color: .Some(p.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(p.track), pad: ui.Insets.zero(), text_align: .Some(ui.TextAlign.Left), radius: 5.0, focus_for: v.scope_id().child("words") })
-        v.button_box("words", words, .Fixed { pt: 296.0 }, .Hug, st, Msg.OpenMark { id: m.id })
+        v.button_box("words", words, .Fixed { pt: 296.0+sidebar_extra(s) }, .Hug, st, Msg.OpenMark { id: m.id })
         v.row("now", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             badge(mut v, p, m, 1, BADGE)
             line(mut v, "state", state_line(s, m), 13.0, if m.state == .Stuck { p.red } else { p.muted }, 272.0)
         }
-        if m.reference is .Some(source) { line(mut v, "reference", "Reference  ·  ${moment_label(source)}", 12.0, p.accent, 296.0) }
+        if m.reference is .Some(source) { line(mut v, "reference", "Reference  ·  ${moment_label(source)}", 12.0, p.accent, 296.0+sidebar_extra(s)) }
         if !m.energy_by_bar.is_empty() { energy_thumbnail(mut v, p, m.energy_by_bar) }
         if s.replay.id == m.id {
             replay_card(mut v,s,p,m)
@@ -409,8 +409,8 @@ priv fn tab_button(mut v: ui.View<Msg>, key: str, label: str, tab: Tab, now: Tab
 }
 
 pub fn side_panel(mut v: ui.View<Msg>, s: State, p: Palette, height: f32) {
-    let pad = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 0.0 }, bg: .Some(p.panel) })
-    v.col("side", ui.Box { w: .Fixed { pt: 360.0 }, h: .Fixed { pt: height }, gap: 14.0, style: pad }) { mut v =>
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 9.0, top: 14.0, right: 16.0, bottom: 0.0 }, bg: .Some(p.panel) })
+    v.col("side", ui.Box { w: .Fixed { pt: 353.0+sidebar_extra(s) }, h: .Fixed { pt: height }, gap: 14.0, style: pad }) { mut v =>
         v.row("tabs", ui.Box { w: .Hug, gap: 2.0, style: groove(mut v, p) }) { mut v =>
             tab_button(mut v, "marks", "Marks", .Marks, s.tab, p)
             tab_button(mut v, "takes", "Takes", .Takes, s.tab, p)
@@ -446,21 +446,21 @@ pub fn side_panel(mut v: ui.View<Msg>, s: State, p: Palette, height: f32) {
                 },
                 .Rules => {
                     memory_panel(mut v, s, p)
-                    if s.rules.is_empty() { line(mut v, "none", "No rules for this song.", 13.0, p.muted, 328.0) }
+                    if s.rules.is_empty() { line(mut v, "none", "No rules for this song.", 13.0, p.muted, 328.0+sidebar_extra(s)) }
                     for i in 0..s.rules.len() {
                         v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
-                            line(mut v, "s", s.rules[i].sentence, 13.0, p.text, 328.0)
-                            line(mut v, "o", if s.rules[i].on { "On" } else { "Off" }, 12.0, p.muted, 328.0)
+                            line(mut v, "s", s.rules[i].sentence, 13.0, p.text, 328.0+sidebar_extra(s))
+                            line(mut v, "o", if s.rules[i].on { "On" } else { "Off" }, 12.0, p.muted, 328.0+sidebar_extra(s))
                         }
                     }
                 },
                 .Code => {
-                    if s.source.is_empty() { line(mut v, "none", "Select a sound to see its source lines.", 13.0, p.muted, 328.0) }
+                    if s.source.is_empty() { line(mut v, "none", "Select a sound to see its source lines.", 13.0, p.muted, 328.0+sidebar_extra(s)) }
                     for i in 0..s.source.len() {
                         v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
-                            line(mut v, "at", s.source[i].at, 12.0, p.muted, 328.0)
+                            line(mut v, "at", s.source[i].at, 12.0, p.muted, 328.0+sidebar_extra(s))
                             let mono = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(p.text) })
-                            v.text_box("src", s.source[i].text, .Fixed { pt: 328.0 }, .Hug, mono)
+                            v.text_box("src", s.source[i].text, .Fixed { pt: 328.0+sidebar_extra(s) }, .Hug, mono)
                         }
                     }
                 },
@@ -622,42 +622,55 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 energy_editor(mut v, s, p, lay, t)
             } else if roll_view(s) is .Some(roll) {
                 roll_editor(mut v, s, p, roll)
+            } else if s.console && lay.docked {
+                v.row("row",ui.Box.fill()) { mut v =>
+                    preset_browser(mut v,s,p,lay.body_h)
+                    console_view(mut v,s,p)
+                }
             } else if s.console && s.stage_view {
                 stage_view(mut v,s,p,lay.body_h)
             } else if s.console {
                 console_view(mut v,s,p)
             } else {
                 v.row("row", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    if lay.docked { preset_browser(mut v,s,p,lay.body_h) }
                     v.col("main", ui.Box { w: .Fixed { pt: lay.main_w }, h: .Fill }) { mut v =>
                         if replay_expanded(s) && mark_index(s,s.replay.id) is .Some(i) {
                             replay_stage(mut v, s, p, lay, s.marks[i])
                         } else {
                             upper(mut v, s, p, lay)
+                            if lay.time_bar {
+                                v.row("pan",ui.Box { w:.Fill,h:.Fixed { pt:SCROLL_W } }) { mut v =>
+                                    v.spacer("left",.Fixed { pt:lay.time_x },.Hug)
+                                    scroll_bar(mut v,s,p,"time",.Song,lay.time_w,s.span.dur,song_seconds(s),s.span.t0)
+                                }
+                            }
                             hline(mut v, "below", p)
                             lower(mut v, s, p, lay)
                         }
                     }
                     if lay.side_inline {
-                        vline(mut v, "split", p)
+                        panel_grip(mut v,s,p,true)
                         side_panel(mut v, s, p, lay.body_h)
                     }
                 }
+                if s.insert_menu.is_some() && s.detail == .Plugins { insert_overlay(mut v,s,p,console_geometry(s)) }
             }
             if s.take_menu { take_menu(mut v, s, p, lay) }
             if s.settings_open { settings_panel(mut v, s, p, lay) }
             if s.sound_menu { sound_menu(mut v, s, p, lay) }
             if s.midi_map_open { midi_map_menu(mut v, s, p, lay) }
             // A narrow window shows the side panel as a drawer over the timeline.
-            if !lay.side_inline && s.drawer {
-                let at = v.style(ui.Style { pad: ui.Insets { left: s.win_w - 361.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+            if !lay.docked && !lay.side_inline && s.drawer {
+                let at = v.style(ui.Style { pad: ui.Insets { left: s.win_w - 361.0 - lay.sidebar_extra, top: 0.0, right: 0.0, bottom: 0.0 } })
                 v.col("drawer", ui.Box { w: .Fixed { pt: s.win_w }, h: .Fill, style: at }) { mut v =>
                     v.row("edge", ui.Box { w: .Hug, h: .Fill }) { mut v =>
-                        vline(mut v, "split", p)
+                        panel_grip(mut v,s,p,true)
                         side_panel(mut v, s, p, lay.body_h)
                     }
                 }
             }
-            if s.track_menu { track_sheet(mut v, s, p, lay) }
+            if s.track_menu && !lay.docked { track_sheet(mut v, s, p, lay) }
         }
         transport(mut v, s, p, lay)
         if s.track_menu && !s.track_deleting {

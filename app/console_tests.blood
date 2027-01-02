@@ -100,7 +100,7 @@ test "console scene F3 palette drag click and vertical fader use the displayed g
     w.input_with(mut s,ui.Input.Up { x,y },draw,on)
     assert s.mix.chain("bass") == ["comp"]
     step(mut w,mut sh,s)
-    let strip = base.child("strips").index(0)
+    let strip = base.child("strips").child("window").child("bank").index(0)
     let .Some(r) = w.rect_of(strip.child("slots").index(0).child("line").child("name")) else { assert false; return }
     assert (r.y-(48.0+g.line(0))).abs() < 1.1
     w.input_with(mut s,ui.Input.Down { x,y },draw,on)
@@ -164,7 +164,7 @@ test "console menus add, reorder and copy across strips without dragging" {
     w.prefer(.Instant)
     let sh = ui.FakeShell {}
     let body = ui.key("root").child("body")
-    let slots = body.child("console").child("strips").index(0).child("slots")
+    let slots = body.child("console").child("strips").child("window").child("bank").index(0).child("slots")
     let menu = body.child("menu_at").child("choices")
     for key in [slots.index(0).child("line").child("empty"),menu.child("add2"),
         slots.index(1).child("line").child("empty"),menu.child("add0"),
@@ -245,7 +245,7 @@ test "console horizontal wheel crosses pages over controls and keeps master pinn
     for _ in 0..2u64 {
         w.input_with(mut s,ui.Input.Wheel { x,y,dx:g.width*0.3,dy:1.0,precise:true },draw,on)
     }
-    assert console_geometry(s).start == 1
+    assert (console_geometry(s).offset-g.width*0.6).abs() < 0.01
     step(mut w,mut sh,s)
     w.input_with(mut s,ui.Input.Wheel { x,y,dx:4000.0,dy:0.0,precise:true },draw,on)
     let end = console_geometry(s)
@@ -262,16 +262,16 @@ test "Stage selection replaces a manual console offset and returns to the same l
     s.win_w = 420.0
     update(mut s, .Mixer)
     assert console_geometry(s).capacity == 1
-    update(mut s, .MixScroll { delta: 1.0, precise: false })
-    update(mut s, .MixScroll { delta: -8.0, precise: true })
-    assert s.mix_first == .Some(1) && s.mix_wheel < 0.0
+    update(mut s, .WheelView { axis:.Mixer,dx:32.0,dy:0.0,precise:true })
+    update(mut s, .WheelView { axis:.Mixer,dx:-8.0,dy:0.0,precise:true })
+    assert s.mix_offset == .Some(24.0)
     update(mut s, .Stage { action: .Open })
-    update(mut s, .MixScroll { delta: -1.0, precise: false })
-    assert s.mix_first == .Some(1)
+    update(mut s, .WheelView { axis:.Mixer,dx:-1.0,dy:0.0,precise:true })
+    assert s.mix_offset == .Some(24.0)
     update(mut s, .Stage { action: .Pick { lane: 0 } })
     update(mut s, .ShowView { mixer: true })
     assert !s.stage_view && s.console && console_geometry(s).start == 0
-    assert s.mix_first.is_none() && s.mix_wheel == 0.0
+    assert s.mix_offset.is_none()
     update(mut s, .ShowView { mixer: false })
     assert !s.console && strip_lane(s) == .Some(0) && s.lane_anchor == 0
 }

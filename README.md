@@ -279,7 +279,11 @@ Use **Remember** on a kept mark to save a named before-and-after example. Subseq
 
 Double-click a clip to open its piano roll. You can also select a clip and press **P** or click **Notes** beside Mark. Pitched notes stand on a keyboard. Drums stand on one row per sound. Softer notes are paler, and a vertical line shows where the pattern repeats. Point at a note to read its pitch, position, length and level.
 
-The piano roll is read-only. Click the ruler to move the playhead. Scroll to move through the rows, pinch or press **G** and **H** to zoom, and press **Z** to fit the clip. **Space** plays the song and **L** loops the clip. **Esc** or **P** returns to the timeline, where you can edit notes.
+Drag a note sideways to move it, up or down to change pitch (level for drums), or drag its right edge to shorten or extend it. A chord moves together, and edits apply wherever the pattern repeats. Press **Cmd+Z** to undo.
+
+Click a note or drag across empty space to select a passage. **Shift**-drag starts a selection over notes. Drag a selected note to move the group. Tap **M** or click **Mark** to give feedback in the roll. **Enter** sends it and **Esc** discards the draft.
+
+Click the ruler to move the playhead. Scroll to move through the rows, pinch or press **G** and **H** to zoom, and press **Z** to fit the clip. **Space** plays the song and **L** loops the selection. **Esc** or **P** returns to the timeline.
 
 ### Draw pattern automation
 

@@ -12,7 +12,7 @@ pub const WAVE_H: f32 = 72.0
 pub const LANES_TOP: f32 = 148.0
 /// One curve row, and the channel strip with the sliders of one lane.
 pub const CURVE_H: f32 = 44.0
-pub const CHANNEL_H: f32 = 112.0
+pub fn channel_height(h:f32) -> f32 { if h < 800.0 { 112.0 } else { 144.0 } }
 pub const LINE_STRIP_H: f32 = 56.0
 pub const CLOSED_LOWER_H: f32 = 40.0
 pub const TOP_H: f32 = 48.0
@@ -212,6 +212,8 @@ pub const SIDE_MIN_W: f32 = 1300.0
 /// Where things are, for one window size and one set of open strips.
 @derive(Copy)
 pub struct Layout {
+    pub docked:bool = false
+    pub sidebar_extra:f32 = 0.0
     pub side_inline: bool
     pub main_w: f32
     pub time_x: f32
@@ -219,21 +221,26 @@ pub struct Layout {
     pub lower_h: f32
     pub row_h: f32
     pub body_h: f32
+    pub lane_offset:f32 = 0.0
+    pub lane_shift:f32 = 0.0
+    pub lane_room:f32 = 0.0
+    pub lane_total:f32 = 0.0
+    pub time_bar:bool = false
     pub first_lane: u64 = 0
     pub after_lane: u64
 }
 
 /// `strips` is the total height of the open curve rows. `channel`: the slider strip shows.
 /// `side`: a wide window shows the side panel beside the tracks.
-pub fn layout(win_w: f32, win_h: f32, lanes: u64, strips: f32, lower_open: u64, channel: bool = false, learn_bar: bool = false, side: bool = true) -> Layout {
-    let side_inline = side && win_w >= SIDE_MIN_W
-    let main_w = if side_inline { win_w - 361.0 } else { win_w }
+pub fn layout(win_w: f32, win_h: f32, lanes: u64, strips: f32, lower_open: u64, channel: bool = false, learn_bar: bool = false, side: bool = true, extra: f32 = 0.0, sidebar_extra:f32 = 0.0, docked:bool = false) -> Layout {
+    let side_inline = side && win_w >= (if docked { 893.0 } else { SIDE_MIN_W })
+    let main_w = if side_inline { win_w - 361.0 - sidebar_extra } else { win_w }
     let body_h = win_h - 48.0 - 72.0
-    let lower_h = 40.0 + lower_open.to_f32() * 56.0 + if channel { 112.0 } else { 0.0 } + if learn_bar { 36.0 } else { 0.0 }
+    let lower_h = 40.0 + lower_open.to_f32() * 56.0 + if channel { channel_height(win_h) + extra } else { 0.0 } + if learn_bar { 36.0 } else { 0.0 }
     let room = body_h - 1.0 - lower_h - 148.0 - strips
     let n = std.num.max(lanes, 1).to_f32()
     Layout {
-        side_inline,
+        docked, sidebar_extra, side_inline,
         main_w,
         time_x: 201.0,
         time_w: main_w - 201.0,
@@ -246,52 +253,50 @@ pub fn layout(win_w: f32, win_h: f32, lanes: u64, strips: f32, lower_open: u64, 
 
 pub fn Layout.shows(l: Layout, lane: u64) -> bool { lane >= l.first_lane && lane < l.after_lane }
 
-/// Keep whole rows and their automation together. The anchor stays on screen as a channel,
-/// master or learn strip opens. At the end, fill spare room with preceding tracks.
-fn fit_lanes(l: Layout, heights: Vec<f32>, start: u64, anchor: u64) -> Layout {
+// Keep the full fractional position. first_lane only culls offscreen rows.
+fn fit_lanes(l:Layout, heights:Vec<f32>, offset:f32, anchor:u64, manual:bool, time_bar:bool) -> Layout {
     let n = heights.len()
-    if n == 0 { return l }
-    let room = l.body_h - 1.0 - l.lower_h - LANES_TOP
-    let target = std.num.min(anchor, n - 1)
-    let first = std.num.min(start, target)
-    let after = first
-    let used: f32 = 0.0
-    while after < n {
-        let next = l.row_h + heights[after]
-        if used + next > room && after > target { break }
-        used = used + next
-        while used > room && first < after {
-            used = used - l.row_h - heights[first]
-            first += 1
+    let room = std.f32.max(1.0,l.body_h-1.0-l.lower_h-LANES_TOP-if time_bar { SCROLL_W } else { 0.0 })
+    let row = std.f32.max(32.0,l.row_h-if time_bar && n > 0 { SCROLL_W/n.to_f32() } else { 0.0 })
+    let total = 0.0f32
+    let pos = offset
+    for i in 0..n {
+        let bottom = total+row+heights[i]
+        if !manual && i == anchor {
+            pos = std.f32.min(total,std.f32.max(pos,bottom-room))
         }
+        total = bottom
+    }
+    pos = std.f32.clamp(pos,0.0,std.f32.max(0.0,total-room))
+    let first = 0u64
+    let y = 0.0f32
+    while first < n && y+row+heights[first] <= pos {
+        y += row+heights[first]
+        first += 1
+    }
+    let shift = pos-y
+    let after = first
+    while after < n && y < pos+room {
+        y += row+heights[after]
         after += 1
     }
-    if after == n {
-        while first > 0 && used + l.row_h + heights[first - 1] <= room {
-            first -= 1
-            used = used + l.row_h + heights[first]
-        }
-    }
-    // Share the last few points across the visible rows without introducing clip headers
-    // on only some scroll positions. The next layout always fits from the same minimum.
-    let spare = std.f32.max(room - used, 0.0)
-    let row = if first == 0 && after == n { l.row_h } else { std.f32.min(l.row_h + std.f32.floor(spare / (after - first).to_f32()), 43.0) }
-    Layout { first_lane: first, after_lane: after, row_h: row, ..l }
+    Layout { first_lane:first,after_lane:after,row_h:row,lane_room:room,lane_total:total,
+        lane_offset:pos,lane_shift:shift,time_bar,time_w:l.time_w-if total > room { SCROLL_W } else { 0.0 },..l }
 }
 
 /// Top of a lane's row. `heights` is the strip height of each lane, 0 when closed.
 /// Passing the lane count returns the bottom of the visible tracks.
 pub fn lane_top(l: Layout, heights: Vec<f32>, lane: u64) -> f32 {
-    let top = LANES_TOP
+    let top = LANES_TOP-l.lane_shift
     for i in l.first_lane..std.num.min(lane, l.after_lane) {
         top = top + l.row_h + if i < heights.len() { heights[i] } else { 0.0 }
     }
-    top
+    if lane >= l.after_lane && l.lane_room > 0.0 { std.f32.min(top,LANES_TOP+l.lane_room) } else { top }
 }
 
 /// Width the strips may use: an open drawer covers the right side.
 pub fn strip_width(l: Layout, drawer: bool) -> f32 {
-    if drawer && !l.side_inline { l.main_w - 361.0 } else { l.main_w }
+    if drawer && !l.side_inline && !l.docked { l.main_w - 361.0 - l.sidebar_extra } else { l.main_w }
 }
 
 /// 0..1 for a linear peak: -48 dB is empty.

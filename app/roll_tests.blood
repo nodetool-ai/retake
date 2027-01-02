@@ -73,7 +73,7 @@ test "a drum clip has one row per sound, in the order of the lane" {
     assert roll_lines(s) == "kick@1.1.1 hat@1.2.1"
 }
 
-test "the open roll refuses edits, and zoom and pan stay inside the clip" {
+test "the open roll protects clips, and zoom and pan stay inside the clip" {
     let s = with_roll()
     open_clip(mut s, 0, 0.0, 4.0)
     let song = s.span
@@ -83,7 +83,7 @@ test "the open roll refuses edits, and zoom and pan stay inside the clip" {
     update(mut s, Msg.DuplicateClips)
     update(mut s, Msg.SplitClips)
     update(mut s, Msg.DeleteActiveTrack)
-    assert s.out.is_empty() && s.undo.is_empty() && s.roll.is_some() && s.notice.contains("read-only")
+    assert s.out.is_empty() && s.undo.is_empty() && s.roll.is_some() && s.notice.contains("arrangement")
     update(mut s, Msg.Zoom { factor: 0.5, frac: 1.0 })
     update(mut s, Msg.Pan { frac: 9.0 })
     let .Some(r) = s.roll else { assert false; return }
@@ -92,11 +92,12 @@ test "the open roll refuses edits, and zoom and pan stay inside the clip" {
     update(mut s, Msg.ZoomFit)
     let .Some(fit) = s.roll else { assert false; return }
     assert fit.span.t0 == 0.0 && fit.span.dur == 4.0
-    // Playback stays available. A mark needs the timeline.
+    // Playback stays available. M opens feedback in the roll.
     update(mut s, Msg.TogglePlay)
     assert s.playing && s.roll.is_some()
     update(mut s, Msg.MarkDown)
-    assert s.roll.is_none()
+    update(mut s, Msg.MarkUp { held_ns:1 })
+    assert s.roll.is_some() && s.field.is_some()
 }
 
 test "a new take keeps the roll on its clip, and closes it when the clip is gone" {
@@ -151,7 +152,90 @@ test "a double click opens the roll, a note reads its values, the ruler seeks, a
 
 test "many rows scroll and never pass the last row" {
     let (row, first, after) = roll_rows(60, 500, 300.0)
-    assert row == 9.0 && after == 60 && first == 27
+    assert row == 18.0 && after == 60 && first == 44
     let (tall, top, end) = roll_rows(2, 0, 700.0)
     assert tall == 22.0 && top == 0 && end == 2
+}
+
+test "roll gestures move, shorten and transpose the source note, or select a range for feedback" {
+    for mode in 0..4u64 {
+        let w = ui.Scene.open<Msg>(64,1440.0,900.0)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.FakeShell {}
+        let s = with_roll()
+        s.win_w = 1440.0
+        s.win_h = 900.0
+        open_clip(mut s,0,0.0,4.0)
+        step(mut w,mut sh,s)
+        let .Some(box) = w.rect_of(roll_id().child("editor").child("chart")) else { assert false; return }
+        let .Some(v) = roll_view(s) else { assert false; return }
+        let (row,_,_) = roll_rows(v.rows.len(),0,roll_h(s))
+        let x = box.x + if mode == 1 { box.w*0.375-2.0 } else { box.w*0.25+6.0 }
+        let y = box.y + ROLL_BARS + if mode == 3 { 5.0 } else { (v.notes[2].row.to_f32()+0.5)*row }
+        let to = x + if mode == 2 { 0.0 } else if mode == 1 { -box.w/16.0 } else { box.w/16.0 }
+        let dest = if mode == 2 { y-row } else { y }
+        w.input_with(mut s,ui.Input.Down { x,y },draw,on)
+        w.input_with(mut s,ui.Input.Move { x:to,y:dest },draw,on)
+        w.input_with(mut s,ui.Input.Up { x:to,y:dest },draw,on)
+        if mode == 3 {
+            assert s.pending.is_empty() && s.select is .Some(sel) && sel.lane == .Some(0) && (sel.end-sel.start-0.25).abs() < 0.001
+            update(mut s,Msg.MarkSelection)
+            step(mut w,mut sh,s)
+            assert s.field.is_some() && s.focus is .Some(id) && w.rect_of(id).is_some()
+            update(mut s,Msg.Close)
+            assert s.roll.is_some() && s.field.is_none()
+            continue
+        }
+        assert s.pending.len() == 1 && s.pending[0].note == 1 && s.undo.len() == 1
+        if mode == 0 { assert s.pending[0].after.at == "1.3.3" }
+        if mode == 1 { assert s.pending[0].after.len == 2.0 }
+        if mode == 2 { assert s.pending[0].after.pitch == .Some("F4") }
+        update(mut s,Msg.Undo)
+        assert s.roll.is_some() && s.undo.is_empty()
+    }
+}
+
+test "a roll range excludes a hidden early attack from the following clip" {
+    let s = with_roll()
+    open_clip(mut s,0,0.0,4.0)
+    let w = roll_w(s)
+    roll_action(mut s,.Down { x:w*0.7,y:2.0 })
+    roll_action(mut s,.Point { x:w,y:2.0 })
+    roll_action(mut s,.Up)
+    let .Some(v) = roll_view(s) else { assert false; return }
+    let (row,_,_) = roll_rows(v.rows.len(),0,roll_h(s))
+    let y = (v.notes[2].row.to_f32()+0.5)*row
+    roll_action(mut s,.Down { x:w*0.77,y })
+    assert s.note_drag is .Some(d) && d.note == 1 && d.others.is_empty()
+    roll_action(mut s,.Point { x:w*0.8,y })
+    update(mut s,Msg.Close)
+    assert s.roll.is_some() && s.note_drag.is_none() && s.pending.is_empty()
+}
+
+test "the roll feedback input owns Backspace and Enter while a note is picked" {
+    let w = ui.Scene.open<Msg>(64,860.0,600.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let s = with_roll()
+    s.win_w = 860.0
+    s.win_h = 600.0
+    open_clip(mut s,0,0.0,4.0)
+    let .Some(v) = roll_view(s) else { assert false; return }
+    let (row,_,_) = roll_rows(v.rows.len(),0,roll_h(s))
+    roll_action(mut s,.Down { x:roll_w(s)*0.27,y:(v.notes[2].row.to_f32()+0.5)*row })
+    roll_action(mut s,.Up)
+    assert picked_note(s).is_some()
+    update(mut s,Msg.MarkDown)
+    update(mut s,Msg.MarkUp { held_ns:1 })
+    step(mut w,mut sh,s)
+    apply_focus(mut w,mut s)
+    step(mut w,mut sh,s)
+    assert w.eph.focus == feedback_input(s)
+    w.input_with(mut s,ui.Input.Commit { text:"softer!" },draw,on)
+    step(mut w,mut sh,s)
+    w.input_with(mut s,ui.Input.Key { key:ui.KeyIn.Backspace },draw,on)
+    assert s.field is .Some(f) && f.words == "softer" && f.sel.lane == .Some(0)
+    step(mut w,mut sh,s)
+    w.input_with(mut s,ui.Input.Key { key:ui.KeyIn.Enter },draw,on)
+    assert s.field.is_none() && s.pending.is_empty() && s.roll.is_some()
 }

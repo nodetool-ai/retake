@@ -48,7 +48,8 @@ test "compact tracks stay above the channel and each visible header targets the 
     let down = cols.child("mixer").child("tracks").child("down")
     step(mut w, mut sh, s)
     let top = layout_of(s)
-    assert top.first_lane == 0 && top.after_lane == 7
+    assert top.first_lane == 0 && top.after_lane == 8
+    assert lane_top(top,strip_heights(s),7)+top.row_h > LANES_TOP+top.lane_room
     let .Some(btn) = w.rect_of(down) else { assert false; return }
     w.input_with(mut s, ui.Input.Down { x: btn.x + 10.0, y: btn.y + 10.0 }, draw, on)
     w.input_with(mut s, ui.Input.Up { x: btn.x + 10.0, y: btn.y + 10.0 }, draw, on)
@@ -69,13 +70,17 @@ test "compact tracks stay above the channel and each visible header targets the 
     let l = layout_of(s)
     assert l.first_lane > 0 && l.after_lane == 11
     assert w.rect_of(lane_button_id(0)).is_none()
-    assert curve_top(s, 2, 0).is_none()
+    // At the lower limit the header has left the viewport, but part of
+    // its automation still occupies the first visible pixels.
+    assert l.first_lane == 2 && l.lane_shift >= l.row_h
+    assert curve_top(s,2,0) is .Some(y) && y <= LANES_TOP && y+CURVE_H > LANES_TOP
     let .Some(lower) = w.rect_of(main.child("lower")) else { assert false; return }
     for lane in l.first_lane..l.after_lane {
         let .Some(track) = w.rect_of(cols.child("time").child("content").child("lanes").index(lane)) else { assert false; return }
         let .Some(header) = w.rect_of(lane_button_id(lane)) else { assert false; return }
         assert header.y >= track.y && header.y + header.h <= track.y + track.h
         assert track.y + track.h <= lower.y && track.h >= 32.0
+        if track.y+track.h <= TOP_H+LANES_TOP { continue }
         drag_lane(mut s, lane, 0.1, 0.7)
         assert s.select is .Some(sel) && sel.lane == .Some(lane)
     }

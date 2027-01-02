@@ -1084,7 +1084,7 @@ priv fn picker_row(mut v: ui.View<Msg>, key: str, title: str, sub: str, badge: s
     let title_shown = truncate_text(title, std.f32.max(text_w - badge_w, 60.0), 6.9)
     let sub_shown = truncate_text(sub, text_w, 5.7)
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
-        let row_bg = if auditioning { ui.Color.mix_srgb(p.panel, p.fill, 0.75) } else { ui.Color.clear() }
+        let row_bg = if title.starts_with("✓  ") { ui.Color.scale_alpha(p.accent,0.12) } else if auditioning { ui.Color.mix_srgb(p.panel, p.fill, 0.75) } else { ui.Color.clear() }
         let st = v.style(ui.Style {
             bg: .Some(row_bg)
             hover_bg: .Some(p.fill)
@@ -1444,7 +1444,25 @@ priv fn draw_add_body(mut v: ui.View<Msg>, s: State, p: Palette, cat: PickerCata
     }
 }
 
-/// The same sheet and dismissal behavior for Add Track, Change Sound, and Delete Track.
+fn preset_browser(mut v:ui.View<Msg>,s:State,p:Palette,height:f32) {
+    if s.voice_picker is .Some(pick) && pick.retry.is_none() {
+        let width = preset_width(s)
+        let frame = v.style(ui.Style { bg:.Some(p.panel) })
+        v.row("track_at",ui.Box { w:.Fixed { pt:width+8.0 },h:.Fill,style:frame }) { mut v =>
+            let pad = v.style(ui.Style { pad:ui.Insets.all(16.0) })
+            v.col("tracks",ui.Box { w:.Fixed { pt:width },h:.Fill,gap:10.0,style:pad }) { mut v =>
+                v.row("head",ui.Box { w:.Fill,h:.Fixed { pt:24.0 },align:.Center }) { mut v =>
+                    v.text_box("title","Instrument presets",.Fill,.Hug,text_st(mut v,16.0,p.text))
+                    text_button(mut v,"close","Done",52.0,p.accent,p,Msg.TrackMenu)
+                }
+                voice_list(mut v,s,p,pick,height,width-32.0)
+            }
+            panel_grip(mut v,s,p,true,true)
+        }
+        return
+    }
+}
+
 pub fn track_sheet(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
     let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
     v.stack("track_back", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
@@ -1474,7 +1492,6 @@ pub fn track_sheet(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
                     voice_trust_view(mut v, s, p, pick, retry)
                     return
                 }
-                voice_list(mut v, s, p, pick, max_h, inner_w)
                 return
             }
             if s.track_deleting {
@@ -1496,6 +1513,7 @@ pub fn track_sheet(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
 pub struct VoicePickerState {
     pub take: u64, pub lane: u64, pub id: str, pub source: str, pub family: str,
     pub query: str = "", pub category: VoiceCategory = .All,
+    pub offset:f32 = 0.0, pub grab:Option<f32> = .None,
     pub retry: Option<VoiceRetry> = .None
 }
 
@@ -1623,6 +1641,7 @@ fn cycle_voice(mut s: State) {
     let sounds = t.lane_sounds[pick.lane]
     for i in 0..sounds.len() {
         if sounds[i] == pick.source {
+            pick.offset = 0.0
             pick.source = sounds[(i+1)%sounds.len()].clone()
             pick.family = if pick.source.starts_with("rt_sy_") { "" } else { voice_family(pick.source) }
             pick.query = ""
@@ -1639,6 +1658,12 @@ fn apply_voice(mut s: State, target: str) {
     if target != pick.source && draft_source(s,pick.id).is_some() {
         s.notice = "Apply or revert the instrument edits before replacing a sound."
         return
+    }
+    let .Some(t) = s.cur else { return }
+    // A single slot can follow queued changes unambiguously, even before rendering finishes.
+    if pick.retry.is_none() && voice_pick_current(s,pick,true) && t.lane_sounds[pick.lane].len() == 1 {
+        s.voice_picker = .Some(pick.clone())
+        s.track_menu = true
     }
     change_voice(mut s,pick,target,[],true)
 }
@@ -1683,6 +1708,23 @@ fn change_voice(mut s:State, pick:VoicePickerState, target:str, move patches:Vec
     }
 }
 
+// Navigation follows the visible search order, including cross-family results.
+fn preset_navigation(mut v:ui.View<Msg>,p:Palette,rows:Vec<VoiceChoice>,n:u64,active:str,height:f32) {
+    let index = n
+    for i in 0..n { if rows[i].id == active { index = i; break } }
+    let count = if index < n { "${index+1} of ${n}" } else { "${n} results" }
+    v.row("vhead",ui.Box { w:.Fill,h:.Fixed { pt:26.0 },align:.Center,gap:6.0 }) { mut v =>
+        v.text_box("count",count,.Fill,.Hug,text_st(mut v,12.0,p.muted))
+        if n == 0 || (n == 1 && index == 0) { return }
+        let prev = if index == 0 || index == n { n-1 } else { index-1 }
+        let next = if index+1 >= n { 0u64 } else { index+1 }
+        v.key(ui.KeyIn.Up,ui.Mods {},Msg.StepPreset { target:rows[prev].id.clone(),index:prev,height })
+        v.key(ui.KeyIn.Down,ui.Mods {},Msg.StepPreset { target:rows[next].id.clone(),index:next,height })
+        text_button(mut v,"prev","↑ Previous",80.0,p.text,p,Msg.StepPreset { target:rows[prev].id.clone(),index:prev,height })
+        text_button(mut v,"next","Next ↓",64.0,p.text,p,Msg.StepPreset { target:rows[next].id.clone(),index:next,height })
+    }
+}
+
 fn voice_list(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState, max_h: f32, width: f32) {
     let .Some(t) = s.cur else { return }
     if t.take != pick.take || pick.lane >= t.lane_sounds.len() {
@@ -1702,9 +1744,9 @@ fn voice_list(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState,
         if t.lane_sounds[pick.lane].len() > 1 { text_button(mut v, "next", "Next sound", 80.0, p.accent, p, Msg.VoiceNext) }
     }
     v.row("tabs", ui.Box { w: .Fill, gap: 2.0, style: groove(mut v, p) }) { mut v =>
-        segment(mut v, "instruments", "Instrument", 180.0, families, p, Msg.VoiceFamily { family: "" })
+        segment(mut v, "instruments", "Instrument", (width-8.0)*0.4, families, p, Msg.VoiceFamily { family: "" })
         let family = if families && active.starts_with("rt_sy_") { "BL-303" } else if families { current_fam.clone() } else { pick.family.clone() }
-        segment(mut v, "presets", "Preset · ${truncate_text(family.clone(), 176.0, 6.6)}", 252.0, !families, p, Msg.VoiceFamily { family })
+        segment(mut v, "presets", "Preset · ${truncate_text(family.clone(), width*0.6-76.0, 6.6)}", (width-8.0)*0.6, !families, p, Msg.VoiceFamily { family })
     }
     search_bar(mut v,
         if families { "Search all instruments and presets…" } else { "Filter presets in ${pick.family}…" },
@@ -1741,7 +1783,7 @@ fn voice_list(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState,
                 (VoiceCategory.All, "All"), (.Synths, "Synths"), (.Acoustic, "Acoustic"),
                 (.Drums, "Drums"), (.Other, "Other"),
             ] {
-                picker_chip(mut v, voice_category_key(c), label, 84.0, pick.category == c, p, Msg.VoiceCategory { category: c })
+                picker_chip(mut v, voice_category_key(c), label, (width-20.0)/5.0, pick.category == c, p, Msg.VoiceCategory { category: c })
             }
         }
     }
@@ -1751,7 +1793,7 @@ fn voice_list(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState,
     } else {
         "voices-${pick.family}-${query}-${voice_category_key(pick.category)}"
     }
-    let list_h = std.f32.clamp(max_h - (if families && query.is_empty() { 264.0f32 } else { 234.0 }), 100.0, 396.0)
+    let list_h = max_h - (if families && query.is_empty() { 252.0f32 } else { 224.0 })
 
     if families && !query.is_empty() {
         // Direct cross-family preset search: 3-tier ranking, audition or apply in one step.
@@ -1769,12 +1811,9 @@ fn voice_list(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState,
         for r in tier2 { matches.push(r.clone()) }
         for r in tier3 { matches.push(r.clone()) }
         let total = matches.len()
-        let shown = std.num.min(total, 60u64)
-        let meta = if total == 0 { "No matches" }
-            else if total > shown { "Showing ${shown} of ${total}" }
-            else { "${total} ${if total == 1 { "sound" } else { "sounds" }} · click to apply or ▶ preview" }
-        section_head(mut v, "vhead", "Matching presets", meta, p)
-        v.scroll(list_id, ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 4.0 }) { mut v =>
+        let shown = total
+        preset_navigation(mut v,p,matches,shown,active,list_h)
+        preset_rows(mut v,pick,p,list_id,shown,list_h,width) { mut v,first,end,cell =>
             if shown == 0 {
                 let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 8.0 } })
                 v.col("empty", ui.Box { w: .Fill, gap: 4.0, style: pad }) { mut v =>
@@ -1783,12 +1822,12 @@ fn voice_list(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState,
                 }
                 return
             }
-            for i in 0..shown {
+            for i in first..end {
                 let item = matches[i]
                 let title_txt = if item.id == active { "✓  ${item.name}" } else { item.name.clone() }
                 let sub = if item.subtitle == item.id { item.family.clone() } else { "${item.family} · ${item.subtitle}" }
                 v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
-                    picker_row(mut v, "voice", title_txt, sub, item.badge.clone(), width, p,
+                    picker_row(mut v, "voice", title_txt, sub, item.badge.clone(), cell, p,
                         Msg.VoiceApply { target: item.id.clone() }, [],
                         item.id.clone(), s.audition_sound == item.id)
                 }
@@ -1824,12 +1863,12 @@ fn voice_list(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState,
         }
         let meta = "${order.len()} ${if order.len() == 1 { "instrument" } else { "instruments" }} · ▶ preview"
         section_head(mut v, "vhead", "Instruments", meta, p)
-        v.scroll(list_id, ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 4.0 }) { mut v =>
+        preset_rows(mut v,pick,p,list_id,order.len(),list_h,width) { mut v,first,end,cell =>
             if order.is_empty() {
                 v.text("empty", "No instruments in this category.", text_st(mut v, 13.0, p.muted))
                 return
             }
-            for i in 0..order.len() {
+            for i in first..end {
                 let fam = order[i]
                 let count = counts.get(fam) ?? 0u64
                 let list: Vec<str> = try { previews.get(fam)?.clone() } catch { _ => [] }
@@ -1843,7 +1882,7 @@ fn voice_list(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState,
                 let aud = first_sound.get(fam) ?? ""
                 let badge = badges.get(fam) ?? ""
                 v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
-                    picker_row(mut v, "voice", fam.clone(), sub, badge, width, p,
+                    picker_row(mut v, "voice", fam.clone(), sub, badge, cell, p,
                         Msg.VoiceFamily { family: fam.clone() }, [],
                         aud.clone(), !aud.is_empty() && s.audition_sound == aud)
                 }
@@ -1854,29 +1893,22 @@ fn voice_list(mut v: ui.View<Msg>, s: State, p: Palette, pick: VoicePickerState,
 
     // Preset tab for the selected family.
     let rows: Vec<VoiceChoice> = []
-    let has_preview = false
     for item in choices {
         if item.family != pick.family { continue }
         if !query.is_empty() && !item.search.contains(query) { continue }
-        if can_audition_sound(item.id) { has_preview = true }
         rows.push(item.clone())
     }
-    let meta = if has_preview {
-        "${rows.len()} ${if rows.len() == 1 { "preset" } else { "presets" }} · ▶ preview"
-    } else {
-        "${rows.len()} ${if rows.len() == 1 { "preset" } else { "presets" }}"
-    }
-    section_head(mut v, "vhead", pick.family.clone(), meta, p)
-    v.scroll(list_id, ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 4.0 }) { mut v =>
+    preset_navigation(mut v,p,rows,rows.len(),active,list_h)
+    preset_rows(mut v,pick,p,list_id,rows.len(),list_h,width) { mut v,first,end,cell =>
         if rows.is_empty() {
             v.text("empty", "No matching presets in ${pick.family}.", text_st(mut v, 13.0, p.muted))
             return
         }
-        for i in 0..rows.len() {
+        for i in first..end {
             let item = rows[i]
             let title_txt = if item.id == active { "✓  ${item.name}" } else { item.name.clone() }
             v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
-                picker_row(mut v, "voice", title_txt, item.subtitle.clone(), "", width, p,
+                picker_row(mut v, "voice", title_txt, if item.subtitle == item.id { "" } else { item.subtitle.clone() }, "", cell, p,
                     Msg.VoiceApply { target: item.id.clone() }, [],
                     item.id.clone(), s.audition_sound == item.id)
             }

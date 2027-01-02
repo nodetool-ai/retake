@@ -4,6 +4,7 @@
 namespace retake.app
 
 pub struct ConsoleLayout {
+    pub offset:f32 = 0.0, pub shift:f32 = 0.0
     pub start: u64, pub count: u64, pub capacity: u64, pub last: u64
     pub width: f32, pub master_x: f32, pub master_w: f32
     pub height: f32, pub header: f32, pub name_h: f32, pub slot_h: f32
@@ -23,13 +24,13 @@ pub fn console_layout(width: f32, height: f32, lanes: u64, page: u64, learn: boo
     let name_h: f32 = if large { 42.0 } else { 32.0 }
     let slot_h: f32 = if large { 29.0 } else { 24.0 }
     let row_h: f32 = if large { 32.0 } else { 24.0 }
-    let fader_h = height-header-name_h-slot_h*8.0-row_h*3.0-64.0
+    let fader_h = height-(if last > 0 { SCROLL_W } else { 0.0 })-header-name_h-slot_h*8.0-row_h*3.0-64.0
     ConsoleLayout { start, count, capacity, last, width: w, master_x: width-master_w,
         master_w, height, header, name_h, slot_h, row_h, fader_h }
 }
 
 pub fn ConsoleLayout.x(g: ConsoleLayout, lane: u64) -> f32 {
-    if lane == MASTER { g.master_x } else { (lane-std.num.min(lane,g.start)).to_f32()*g.width }
+    if lane == MASTER { g.master_x } else { (lane-std.num.min(lane,g.start)).to_f32()*g.width-g.shift }
 }
 
 pub fn ConsoleLayout.strip_w(g: ConsoleLayout, lane: u64) -> f32 {
@@ -41,7 +42,7 @@ pub fn ConsoleLayout.line(g: ConsoleLayout, gap: u64) -> f32 {
 }
 
 pub fn ConsoleLayout.hit(g: ConsoleLayout, x: f32, y: f32) -> Option<(u64,u64)> {
-    if y < g.header || y >= g.height { return .None }
+    if x < 0.0 || (g.last > 0 && x >= g.width*g.capacity.to_f32() && x < g.master_x) || y < g.header || y >= g.height { return .None }
     for i in 0..g.count+1 {
         let lane = if i == g.count { MASTER } else { g.start+i }
         if x >= g.x(lane) && x < g.x(lane)+g.strip_w(lane) {
@@ -317,11 +318,12 @@ pub fn console_view(mut v: ui.View<Msg>, s: State, p: Palette) {
             } else {
                 v.spacer("a",.Fixed { pt: 6.0 },.Hug)
                 v.text("label","Inserts",text_st(mut v,12.0,p.muted))
-                for i in 0..6u64 {
+                let shortcuts = if workspace_width(s) < 800.0 { 3u64 } else { 6u64 }
+                for i in 0..shortcuts {
                     let plugin = retake.mixer.plugin_at(i)
                     insert_handle(mut v,"add${i}",plugin.label(),64.0,p,p.text,Origin { kind: plugin })
                 }
-                if s.win_w >= 1100.0 { v.text("help","+ for all effects  ·  Option-drag to copy",text_st(mut v,12.0,p.muted)) }
+                if workspace_width(s) >= 1100.0 { v.text("help","+ for all effects  ·  Option-drag to copy",text_st(mut v,12.0,p.muted)) }
                 v.spacer("gap",.Fill,.Hug)
                 midi_learn_pill(mut v,s,p)
             }
@@ -333,22 +335,30 @@ pub fn console_view(mut v: ui.View<Msg>, s: State, p: Palette) {
             v.spacer("end",.Fixed { pt: 8.0 },.Hug)
         }
         if g.header > 44.0 { midi_learn_banner(mut v,s,p) }
+        let viewport = g.width*std.num.min(g.capacity,lane_count(s)).to_f32()
         v.row("strips",ui.Box { w: .Fill,h: .Fill }) { mut v =>
-            for i in 0..g.count {
-                console_strip(mut v,s,p,g,g.start+i,i)
-                v.spacer("space${i}",.Fixed { pt: 2.0 },.Hug)
+            let clip = v.style(ui.Style { clip_children:true })
+            v.col("window",ui.Box { w:.Fixed { pt:viewport },h:.Fill,align:.End,style:clip }) { mut v =>
+                // End alignment puts exactly the fractional part of the first strip outside the clip.
+                v.row("bank",ui.Box { w:.Fixed { pt:viewport+g.shift },h:.Fill }) { mut v =>
+                    for i in 0..g.count {
+                        console_strip(mut v,s,p,g,g.start+i,i)
+                        v.spacer("space${i}",.Fixed { pt:2.0 },.Hug)
+                    }
+                }
             }
             v.spacer("gap",.Fill,.Hug)
             console_strip(mut v,s,p,g,MASTER,g.count)
         }
+        scroll_bar(mut v,s,p,"channels",.Mixer,viewport,viewport,g.width*lane_count(s).to_f32(),g.offset)
     }
     if g.last > 0 {
         v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
             match e.kind {
                 .Wheel { dx, dy, precise } => {
                     if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .Pass }
-                    let delta = if dx.abs() >= dy.abs() { dx } else if e.mods.shift || !precise { dy } else { return .Pass }
-                    .Send(Msg.MixScroll { delta, precise })
+                    let delta = if dx.abs() >= dy.abs() { dx } else { dy }
+                    .Send(Msg.WheelView { axis:.Mixer,dx:delta,dy:0.0,precise })
                 },
                 _ => .Pass,
             }

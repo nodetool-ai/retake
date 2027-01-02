@@ -81,7 +81,7 @@ fn replay_stage(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, m: retak
     let r = s.replay
     let view = r.view
     let count = view.rows.len()
-    let width = s.win_w-361.0
+    let width = s.win_w-361.0-lay.sidebar_extra
     let small = width < 670.0
     let pad = if small { 16.0f32 } else { std.f32.max(28.0,(width-1090.0)*0.5) }
     let full = width-2.0*pad

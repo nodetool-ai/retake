@@ -1,0 +1,359 @@
+/// The selected track's lower panel shares the mixer, patch editor and clip state.
+namespace retake.app
+
+@derive(Copy, Eq)
+pub enum DetailTab { Mix, Macros, Plugins, Notes }
+
+@derive(Copy)
+pub enum DetailAction {
+    Tab { tab:DetailTab }
+    Page { page:u64 }
+    Adjust { lane:u64, index:u64, ev:SliderEv }
+    Clip { direction:i32 }
+    Expand
+    Seek { at:f32 }
+}
+
+pub struct DetailDrag { id:str, editor:Instrument }
+
+fn detail_clip(s:State, t:TakeView, lane:u64, direction:i32 = 0) -> Option<MovedClip> {
+    if lane >= t.clips.len() { return .None }
+    let at = if s.select is .Some(sel) && sel.lane == .Some(lane) { (sel.start+sel.end)*0.5 } else { s.pos }
+    if shown_clips(s,t,lane) is .Some(list) { return detail_from_clips(list,lane,at,direction) }
+    detail_from_clips(t.clips[lane],lane,at,direction)
+}
+
+// Playback asks every frame. Borrow the lane and copy only the active clip.
+fn detail_from_clips(clips:Vec<ClipView>,lane:u64,at:f32,direction:i32) -> Option<MovedClip> {
+    let n = clips.len()
+    let k = n
+    for i in 0..n {
+        if clips[i].bars == 0 || clips[i].end <= clips[i].start { continue }
+        if k == n { k = i }
+        if at >= clips[i].start && at < clips[i].end { k = i; break }
+    }
+    if k == n { return .None }
+    if direction != 0 {
+        for _ in 0..n {
+            k = if direction > 0 { (k+1)%n } else { (k+n-1)%n }
+            if clips[k].bars > 0 && clips[k].end > clips[k].start { break }
+        }
+    }
+    .Some(MovedClip { lane,clip:clips[k].clone() })
+}
+
+fn detail_action(mut s:State, action:DetailAction) {
+    let .Some(lane) = strip_lane(s) else { return }
+    let .Some(t) = s.cur else { return }
+    match action {
+        .Tab { tab } => {
+            s.detail = tab
+            s.detail_page = 0
+            s.detail_drag = .None
+            s.typing = .None
+            s.insert_menu = .None
+        },
+        .Page { page } => { s.detail_page = page },
+        .Adjust { lane:target,index,ev } => {
+            if target == lane && s.detail == .Macros { detail_adjust(mut s,lane,index,ev) }
+        },
+        .Clip { direction } => {
+            if detail_clip(s,t,lane,direction) is .Some(m) {
+                s.picked = .None
+                s.group = .None
+                s.select = .Some(Select { lane:.Some(lane),start:m.clip.start,end:m.clip.end })
+            }
+        },
+        .Seek { at } => seek(mut s,at),
+        .Expand => if detail_clip(s,t,lane) is .Some(m) { open_roll(mut s,m) },
+    }
+}
+
+/// Keep pointer motion local and commit a single undoable patch on release.
+fn detail_adjust(mut s:State,lane:u64,index:u64,ev:SliderEv) {
+    let id = lane_id(s,lane)
+    let .Some(t) = s.cur else { return }
+    if (ev is .Drag { .. } || ev is .Drop) && s.detail_drag.is_none() { return }
+    let active = s.detail_drag.take()
+    if !can_open_instrument(s,lane) || !s.track_pending.is_empty() || draft_source(s,id).is_some() ||
+        s.recording.is_some() || s.viewing != 0 || s.b_on {
+        if ev is .Grab { .. } { s.notice = "Finish the current edit before adjusting this instrument." }
+        return
+    }
+    let d = if ev is .Drag { .. } || ev is .Drop {
+        let .Some(a) = active else { return }
+        if a.id != id || a.editor.take != t.take || a.editor.gen != t.gen || a.editor.source != chosen_sound(s,lane) { return }
+        move a.editor
+    } else { load_instrument(s,lane) }
+    if instrument_edit_blocked(mut s,mut d) { return }
+    let selected = d.selected
+    if selected >= d.voices.len() || index >= d.voices[selected].controls.len() { return }
+    let _ = d.adjust(selected,index,ev,.None,false)
+    if d.drag.is_some() { s.detail_drag = .Some(DetailDrag { id,editor:move d }); return }
+    if d.dirty() {
+        d.rebuild()
+        keep_instrument_on_close(mut s,lane,move d)
+    }
+}
+
+fn detail_width(s:State,lay:Layout) -> f32 {
+    strip_width(lay,s.drawer) - if s.win_h < 800.0 { 72.0 } else { 0.0 }
+}
+
+fn detail_buttons(mut v:ui.View<Msg>,s:State,p:Palette,lane:u64,compact:bool) {
+    for (key,label,short,tab,w) in [("mix","Mix","Mix",DetailTab.Mix,55.0f32),("macros","Instrument macros","Macros",.Macros,136.0),("plugins","Plugin chain","Plugins",.Plugins,102.0),("notes","Piano roll","Piano roll",.Notes,87.0)] {
+        let on = tab == s.detail
+        let ink = lane_hue(p,lane)
+        let look = v.style(ui.Style { bg:.Some(if on { ui.Color.scale_alpha(ink,0.16) } else { ui.Color.clear() }),
+            hover_bg:.Some(p.fill),color:.Some(if on { p.text } else { p.muted }),radius:6.0,
+            font:ui.Font.sized(12.0,ui.FACE_MEDIUM),pad:ui.Insets.zero(),text_align:.Some(ui.TextAlign.Center),
+            focus_for:v.scope_id().child(key) })
+        v.button_box(key,if compact { short } else { label },.Fixed { pt:if compact { 64.0 } else { w } },.Fixed { pt:24.0 },look,Msg.Detail { action:.Tab { tab } })
+    }
+}
+
+fn detail_tabs(mut v:ui.View<Msg>,s:State,p:Palette,lane:u64,wide:f32) {
+    let st = v.style(ui.Style { bg:.Some(p.panel),pad:ui.Insets { left:16.0,right:16.0,top:0.0,bottom:0.0 } })
+    v.row("tabs",ui.Box { w:.Fill,h:.Fixed { pt:32.0 },gap:4.0,align:.Center,style:st }) { mut v =>
+        detail_buttons(mut v,s,p,lane,wide < 530.0)
+        v.spacer("space",.Fill,.Hug)
+        if wide > 690.0 {
+            if s.detail == .Macros { v.text("hint","Shift for fine control   ·   Double-click to reset",text_st(mut v,11.0,p.muted)) }
+            if s.detail == .Plugins { text_button(mut v,"mixer","Mixer ↗",72.0,p.accent,p,Msg.ShowStrip { lane }) }
+            if s.detail == .Notes { v.text("hint","Choose a clip or follow the playhead",text_st(mut v,11.0,p.muted)) }
+        }
+    }
+}
+
+fn detail_body(mut v:ui.View<Msg>,s:State,p:Palette,lane:u64,w:f32) {
+    match s.detail {
+        .Mix => {},
+        .Macros => detail_macros(mut v,s,p,lane,w),
+        .Plugins => detail_plugins(mut v,s,p,lane,w),
+        .Notes => detail_notes(mut v,s,p,lane,w),
+    }
+}
+
+fn detail_macros(mut v:ui.View<Msg>,s:State,p:Palette,lane:u64,w:f32) {
+    let .Some(t) = s.cur else { return }
+    let sound = chosen_sound(s,lane)
+    let id = lane_id(s,lane)
+    let controls = retake.instruments.panel_controls(sound)
+    if controls.is_empty() || !can_open_instrument(s,lane) {
+        v.text("none",if voice_preview(s,t,lane).is_some() { "Saving instrument…" } else { "No instrument macros on this track. Use Mix or Plugin chain." },text_st(mut v,12.0,p.muted))
+        return
+    }
+    let voice = PanelVoice { id:sound.clone(),label:"",controls }
+    if lane < t.lane_patches.len() {
+        for patch in t.lane_patches[lane] { if patch.sound == sound { voice.draft = patch.params.clone() } }
+    }
+    if s.detail_drag is .Some(a) && a.id == id && a.editor.source == sound {
+        voice.draft = a.editor.voices[a.editor.selected].draft.clone()
+    } else if s.kept_instruments.get_view(id) is .Some(d) && d.source == sound && d.selected < d.voices.len() {
+        voice.draft = d.voices[d.selected].draft.clone()
+    }
+    let picks:Vec<u64> = []
+    let cols = std.num.clamp((w/138.0).to_u64(),1,4)
+    let rows = std.num.min(2u64+(detail_extra(s)/50.0).to_u64(),(voice.controls.len()+cols-1)/cols)
+    let acoustic = is_acoustic_panel(sound)
+    let keys:Vec<str> = if acoustic {
+        let a = acoustic_layout(sound)
+        if a.section { ["players","width","dynamics","spread_cents","stagger_ms","length","gain_db"] }
+        else { [a.x_key.clone(),a.y_key.clone(),"gesture.place","gesture.expression","choir.vibrato",
+            "exc.vib_cents","piano.felt","piano.body","gain_db"] }
+    } else if voice_family(sound) == "DXXX" {
+        ["algorithm","feedback","transpose","output_gain","lfo_speed","lfo_delay","lfo_pmd","lfo_amd"]
+    } else {
+        ["filter_cutoff","cutoff","resonance","filter_res","attack","amp_attack","a_env_attack",
+            "release","amp_release","a_env_release","brightness","tone","vibrato","decay","drive","output_gain","gain_db"]
+    }
+    for key in keys {
+        for i in 0..voice.controls.len() { if voice.controls[i].name == key && !picks.contains(i) { picks.push(i) } }
+    }
+    for i in 0..voice.controls.len() {
+        if picks.len() >= cols*rows { break }
+        if !picks.contains(i) { picks.push(i) }
+    }
+    let labels:Vec<str> = if acoustic && sound.starts_with("rt_bs_") && !acoustic_layout(sound).section {
+        retake.instruments.blood_sound.panel_labels(sound)
+    } else { [] }
+    let cell = (w+14.0)/cols.to_f32()-14.0
+    v.col("macros",ui.Box { w:.Fixed { pt:w },gap:4.0 }) { mut v =>
+        for row in 0..rows {
+            v.row_ix(row,ui.Box { gap:14.0,h:.Fixed { pt:46.0 } }) { mut v =>
+                for k in (row*cols)..((row+1)*cols) {
+                    if k >= picks.len() { break }
+                    let index = picks[k]
+                    let c = voice.controls[index]
+                    let value = voice.value(c)
+                    let label = if acoustic { acoustic_label(c.name,labels,index,acoustic_layout(sound)) } else {
+                        match c.name {
+                            "lfo_pmd" => "Pitch depth", "lfo_amd" => "Amplitude depth",
+                            "lfo_speed" => "LFO speed", "lfo_delay" => "LFO delay",
+                            "a_env_attack" => "Amp attack", "a_env_release" => "Amp release",
+                            _ => title(c.name.replace("_"," ").replace("."," ")),
+                        }
+                    }
+                    let readout = printed_value(voice_family(sound),c,value)
+                    let amount = c.position(value).to_f32()*(cell-8.0)
+                    v.col_ix(index,ui.Box { w:.Fixed { pt:cell } }) { mut v =>
+                        v.row("label",ui.Box { w:.Fill,h:.Fixed { pt:22.0 },align:.Center }) { mut v =>
+                            v.text_box("name",label.clone(),.Fill,.Hug,text_st(mut v,11.5,p.text))
+                            v.text("val",readout.clone(),text_st(mut v,11.5,p.accent))
+                        }
+                        macro_slider(mut v,p,lane,index,cell,amount,"${label}  ${readout}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn macro_slider(mut v:ui.View<Msg>,p:Palette,lane:u64,index:u64,cell:f32,amount:f32,label:str) {
+    v.stack("slider",ui.Box { w:.Fill,h:.Fixed { pt:24.0 } }) { mut v =>
+        let hit = v.style(ui.Style { bg:.Some(ui.Color.clear()),color:.Some(ui.Color.clear()),pad:ui.Insets.zero(),font:ui.Font.sized(0.0,0u8),focus_for:v.scope_id().child("hit") })
+        v.button_box("hit",label,.Fill,.Fill,hit,Msg.Detail { action:.Adjust { lane,index,ev:.Drop } })
+        v.on_input(|move e:ui.InputEvent| -> ui.Reply<Msg> {
+            let ev:SliderEv = match e.kind {
+                .Down { clicks,.. } => if clicks >= 2 { .Release } else { .Grab { x:e.rect.x+e.x } },
+                .Move => .Drag { x:e.rect.x+e.x,fine:e.mods.shift,travel:cell-8.0 },
+                .Up { .. } | .Cancel => .Drop,
+                .Key { key,.. } => match key {
+                    .Right | .Up => .Step { dir:1,fine:e.mods.shift },
+                    .Left | .Down => .Step { dir:-1,fine:e.mods.shift },
+                    _ => return .Pass,
+                },
+                _ => return .Pass,
+            }
+            .Send(Msg.Detail { action:.Adjust { lane,index,ev } })
+        })
+        v.row("rail",ui.Box { w:.Fill,h:.Fill,align:.Center }) { mut v =>
+            v.decorative()
+            v.rect("level",ui.Box { w:.Fixed { pt:amount },h:.Fixed { pt:3.0 },style:fill_st(mut v,lane_hue(p,lane)) })
+            v.rect("handle",ui.Box { w:.Fixed { pt:8.0 },h:.Fixed { pt:14.0 },style:v.style(ui.Style { radius:3.0,bg:.Some(p.text) }) })
+            v.rect("rest",ui.Box { w:.Fill,h:.Fixed { pt:3.0 },style:fill_st(mut v,p.track) })
+        }
+    }
+}
+
+fn detail_plugins(mut v:ui.View<Msg>,s:State,p:Palette,lane:u64,w:f32) {
+    let id = lane_id(s,lane)
+    let names = s.mix.chain(id)
+    if names.is_empty() {
+        v.row("empty",ui.Box { w:.Fixed { pt:w },h:.Fixed { pt:88.0 },align:.Center,gap:12.0 }) { mut v =>
+            let face = v.style(ui.Style { bg:.Some(p.fill),radius:7.0 })
+            v.row("add",ui.Box { w:.Fixed { pt:135.0 },h:.Fixed { pt:42.0 },align:.Center,style:face }) { mut v =>
+                text_button(mut v,"effect","+ Add effect",135.0,p.accent,p,Msg.Insert { action:.Menu { menu:.Add { lane,gap:0 } } })
+            }
+            if w > 380.0 { v.text("dry","No inserts on this track",text_st(mut v,12.0,p.muted)) }
+        }
+        return
+    }
+    let cols = std.num.clamp(((w-54.0)/156.0).to_u64(),1,4)
+    let rows = 2u64+(detail_extra(s)/50.0).to_u64()
+    let last = (std.num.min(names.len(),7))/(cols*rows)
+    let page = std.num.min(s.detail_page,last)
+    let width = w-if last > 0 { 50.0 } else { 0.0 }
+    let cell = (width+8.0)/cols.to_f32()-8.0
+    v.col("plugins",ui.Box { w:.Fixed { pt:width },gap:8.0 }) { mut v =>
+        for row in 0..rows {
+            if (page*rows+row)*cols > names.len() { break }
+            v.row_ix(row,ui.Box { h:.Fixed { pt:42.0 },gap:8.0 }) { mut v =>
+                for j in 0..cols {
+                    let i = (page*rows+row)*cols+j
+                    if i > names.len() { break }
+                    let face = v.style(ui.Style { bg:.Some(p.fill),radius:7.0 })
+                    v.row_ix(i,ui.Box { w:.Fixed { pt:cell },h:.Fill,align:.Center,style:face }) { mut v =>
+                        if i == names.len() {
+                            text_button(mut v,"add","+ Add effect",cell,p.accent,p,Msg.Insert { action:.Menu { menu:.Add { lane,gap:i } } })
+                        } else {
+                            let slot = retake.mixer.slot_named(names[i])
+                            let origin = Origin { kind:slot.kind,inst:slot.inst,source:.Some((lane,i)) }
+                            let on = false
+                            if slot.kind != .Unavailable {
+                                let control = slot.kind.power(false)
+                                on = s.mix.value(id,control,slot.inst) > 0.5
+                                text_button(mut v,"power",if on { "⏻" } else { "○" },28.0,if on { p.accent } else { p.muted },p,Msg.FxToggle { lane,control,inst:slot.inst })
+                            }
+                            let label = if slot.kind == .Fx { retake.mixer.Control.FxMode.spec().format(s.mix.value(id,.FxMode)) } else { slot.title() }
+                            text_button(mut v,"open","${i+1}  ${label}",cell-56.0,if on { p.text } else { p.muted },p,Msg.Insert { action:.Click { origin } })
+                            text_button(mut v,"options","⋯",28.0,p.text,p,Msg.Insert { action:.Menu { menu:.Actions { origin } } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if last > 0 {
+        v.col("pages",ui.Box { w:.Fixed { pt:50.0 },align:.Center,gap:5.0 }) { mut v =>
+            text_button(mut v,"back","‹",36.0,p.text,p,Msg.Detail { action:.Page { page:if page > 0 { page-1 } else { last } } })
+            v.text("page","${page+1}/${last+1}",text_st(mut v,11.0,p.muted))
+            text_button(mut v,"next","›",36.0,p.text,p,Msg.Detail { action:.Page { page:(page+1)%(last+1) } })
+        }
+    }
+}
+
+fn detail_notes(mut v:ui.View<Msg>,s:State,p:Palette,lane:u64,w:f32) {
+    let .Some(t) = s.cur else { return }
+    let .Some(m) = detail_clip(s,t,lane) else {
+        v.text("empty","No clips on this track.",text_st(mut v,12.0,p.muted))
+        return
+    }
+    let .Some(view) = clip_roll_view(s,m) else { return }
+    let c = view.clip
+    let r = Roll { lane:lane_id(s,lane),pattern:c.pattern.clone(),bar:c.bar,start:c.start,end:c.end,span:Span { t0:c.start,dur:c.end-c.start } }
+    v.col("piano",ui.Box { w:.Fixed { pt:w },gap:3.0 }) { mut v =>
+        v.row("nav",ui.Box { w:.Fill,h:.Fixed { pt:24.0 },align:.Center,gap:4.0 }) { mut v =>
+            text_button(mut v,"prev","‹",25.0,p.text,p,Msg.Detail { action:.Clip { direction:-1 } })
+            text_button(mut v,"next","›",25.0,p.text,p,Msg.Detail { action:.Clip { direction:1 } })
+            v.text_box("clip","${c.pattern}    ·    Bar ${c.bar}    ·    ${view.notes.len()} notes",.Fill,.Hug,text_st(mut v,12.0,p.text))
+            text_button(mut v,"expand","Expand ↗",80.0,p.accent,p,Msg.Detail { action:.Expand })
+        }
+        let count = view.rows.len()
+        if count == 0 { v.text("rest","Empty clip",text_st(mut v,12.0,p.muted)); return }
+        let height = 70.0+detail_extra(s)
+        let row_h = height/count.to_f32()
+        let chart = w-32.0
+        v.row("grid",ui.Box { w:.Fill,h:.Fixed { pt:height } }) { mut v =>
+            v.col("keys",ui.Box { w:.Fixed { pt:32.0 },h:.Fill,style:fill_st(mut v,p.track) }) { mut v =>
+                for k in 0..count {
+                    let black = if view.rows[k].midi is .Some(midi) { black_key(midi) } else { k%2==1 }
+                    v.row_ix(k,ui.Box { w:.Fill,h:.Fixed { pt:row_h },style:fill_st(mut v,if black { p.track_bg } else { p.track }) }) { mut v =>
+                        if row_h >= 10.0 && view.rows[k].midi is .Some(m) && m%12 == 0 {
+                            v.text("octave",view.rows[k].name,text_st(mut v,10.0,p.text))
+                        }
+                        if black { v.rect("key",ui.Box { w:.Fixed { pt:20.0 },h:.Fill,style:fill_st(mut v,p.bg) }) }
+                    }
+                }
+            }
+            v.stack("chart",ui.Box { w:.Fixed { pt:chart },h:.Fill }) { mut v =>
+                roll_canvas(mut v,s,p,t,r,view,chart,height,row_h,0,count)
+                let start = c.start
+                let length = c.end-c.start
+                v.on_input(|move e:ui.InputEvent| -> ui.Reply<Msg> {
+                    match e.kind {
+                        .Down { clicks,.. } => if clicks >= 2 { .Send(Msg.Detail { action:.Expand }) }
+                            else { .Send(Msg.Detail { action:.Seek { at:start+length*e.x/chart } }) },
+                        _ => .Pass,
+                    }
+                })
+                v.row("cursor",ui.Box { w:.Fill,h:.Fill,style:fill_st(mut v,p.text) }) { mut v =>
+                    v.decorative()
+                    let _ = v.live_box((first_mark_slot(s)+2*work_boxes(s,layout_of(s).time_w).len()).to_u32())
+                }
+            }
+        }
+    }
+}
+
+fn detail_playhead(s:State,lay:Layout,p:Palette) -> Option<ui.LiveBox> {
+    if s.detail != .Notes { return .None }
+    let .Some(lane) = strip_lane(s) else { return .None }
+    let .Some(t) = s.cur else { return .None }
+    let .Some(m) = detail_clip(s,t,lane) else { return .None }
+    let wide = detail_width(s,lay)
+    let w = std.f32.max(80.0,wide-std.f32.clamp(wide-720.0,136.0,224.0)-32.0)-32.0
+    let x = w*(s.pos-m.clip.start)/(m.clip.end-m.clip.start)
+    let show = x >= 0.0 && x < w
+    .Some(ui.LiveBox { fill:p.text,rect:.Some(ui.Rect.new(if show {x} else {0.0},0.0,if show {1.0} else {0.0},70.0+detail_extra(s))) })
+}

@@ -251,3 +251,110 @@ test "Change Sound publishes a complete violin replacement across preview and ba
         assert audible
     }
 }
+
+test "left preset browser resizes and switches in place by button and keyboard" {
+    let s = detail_fixture()
+    s.win_w = 1080.0
+    s.win_h = 720.0
+    let w = ui.Scene.open<Msg>(64,s.win_w,s.win_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    update(mut s,.VoicePicker { lane:0,instruments:false })
+    update(mut s,.VoiceFilter { query:"moog" })
+    step(mut w,mut sh,s)
+    let panel = ui.key("root").child("body").child("row").child("track_at")
+    let sheet = panel.child("tracks")
+    let .Some(grip) = w.rect_of(panel.child("resize").child("hit")) else { assert false; return }
+    let x = grip.x+4.0
+    let y = grip.y+100.0
+    w.input_with(mut s,ui.Input.Down { x,y },draw,on)
+    w.input_with(mut s,ui.Input.Move { x:x+90.0,y },draw,on)
+    w.input_with(mut s,ui.Input.Up { x:x+90.0,y },draw,on)
+    step(mut w,mut sh,s)
+    assert w.rect_of(sheet) is .Some(box) && box.x == 0.0 && box.w == 474.0
+    let .Some(next) = w.rect_of(sheet.child("vhead").child("next")) else { assert false; return }
+    click(mut w,mut s,next.x+12.0,next.y+10.0)
+    step(mut w,mut sh,s)
+    assert s.track_menu && s.pending_voices.len() == 1 && displayed_sound(s,0) != "rt_moog_bass"
+    w.input_with(mut s,ui.Input.Key { key:.Up },draw,on)
+    step(mut w,mut sh,s)
+    assert s.pending_voices.len() == 2 && displayed_sound(s,0) == "rt_moog_bass"
+    assert s.voice_picker is .Some(pick) && pick.query == "moog"
+    update(mut s,.PresetResize { action:.Reset })
+    assert preset_width(s) == 384.0
+    update(mut s,.Close)
+    assert !s.track_menu && s.pending_voices.len() == 2
+}
+
+test "the preset dock reserves its column beside the track panel, sidebar and mixer" {
+    for width in [860.0f32,1440.0] {
+        let s = detail_fixture()
+        s.win_w = width
+        s.drawer = true
+        s.sidebar_extra = 90.0
+        let w = ui.Scene.open<Msg>(64,width,s.win_h)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let row = ui.key("root").child("body").child("row")
+        update(mut s,.VoicePicker { lane:0,instruments:false })
+        for extra in [0.0f32,100.0] {
+            s.preset_width = 384.0+extra
+            step(mut w,mut sh,s)
+            let .Some(left) = w.rect_of(row.child("track_at")) else { assert false; return }
+            let .Some(main) = w.rect_of(row.child("main")) else { assert false; return }
+            let .Some(bottom) = w.rect_of(row.child("main").child("lower").child("channel")) else { assert false; return }
+            assert left.x == 0.0 && left.w == main.x && main.x == bottom.x && main.w == bottom.w
+            assert main.w >= 480.0
+            if width > 1300.0 {
+                let .Some(right) = w.rect_of(row.child("side")) else { assert false; return }
+                assert main.x+main.w <= right.x && right.x+right.w == width
+            } else {
+                assert main.x+main.w == width
+                assert w.rect_of(ui.key("root").child("body").child("drawer")).is_none()
+            }
+        }
+        s.console = true
+        step(mut w,mut sh,s)
+        let .Some(mix) = w.rect_of(row.child("console")) else { assert false; return }
+        assert mix.x == preset_width(s)+8.0 && mix.x+mix.w == width
+        update(mut s,.Close)
+        assert !preset_docked(s) && workspace_width(s) == width && s.drawer
+    }
+}
+
+test "preset results scroll by wheel, thumb, rail and keyboard and reset on filtering" {
+    let s = detail_fixture()
+    s.win_h = 600.0
+    let w = ui.Scene.open<Msg>(64,s.win_w,s.win_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    update(mut s,.VoicePicker { lane:0,instruments:false })
+    step(mut w,mut sh,s)
+    let sheet = ui.key("root").child("body").child("row").child("track_at").child("tracks")
+    let results = sheet.child("results")
+    let bar = results.child("scrollbar")
+    let grip = bar.child("position").child("thumb")
+    let .Some(start) = w.rect_of(grip) else { assert false; return }
+    let .Some(rail) = w.rect_of(bar.child("rail")) else { assert false; return }
+    let x = rail.x+6.0
+    w.input_with(mut s,ui.Input.Wheel { x:60.0,y:rail.y+10.0,dy:75.0,precise:true },draw,on)
+    step(mut w,mut sh,s)
+    assert s.voice_picker is .Some(pick) && pick.offset == 75.0
+    let .Some(thumb) = w.rect_of(grip) else { assert false; return }
+    assert thumb.y > start.y
+    w.input_with(mut s,ui.Input.Down { x,y:thumb.y+4.0 },draw,on)
+    w.input_with(mut s,ui.Input.Move { x,y:rail.y+rail.h },draw,on)
+    w.input_with(mut s,ui.Input.Up { x,y:rail.y+rail.h },draw,on)
+    step(mut w,mut sh,s)
+    let .Some(last) = w.rect_of(grip) else { assert false; return }
+    assert (last.y+last.h-rail.y-rail.h).abs() < 1.0
+    click(mut w,mut s,x,rail.y+2.0)
+    step(mut w,mut sh,s)
+    assert s.voice_picker is .Some(pick) && pick.offset == 0.0 && pick.grab.is_none()
+    w.input_with(mut s,ui.Input.Key { key:.Up },draw,on)
+    step(mut w,mut sh,s)
+    assert s.voice_picker is .Some(pick) && pick.offset > 0.0
+    update(mut s,.VoiceFilter { query:"growl" })
+    step(mut w,mut sh,s)
+    assert w.rect_of(bar).is_none() && s.voice_picker is .Some(pick) && pick.offset == 0.0
+}

@@ -105,6 +105,9 @@ pub enum Msg {
     VoiceCategory { category: VoiceCategory }
     VoiceFilter { query: str }
     VoiceNext
+    PresetResize { action:PanelResize }
+    PresetScroll { action:PresetScroll }
+    StepPreset { target:str, index:u64, height:f32 }
     VoiceApply { target: str }
     TrustForVoice { seq: u64 }
     AuditionSound { sound: str }
@@ -137,6 +140,8 @@ pub enum Msg {
     Devices { info: DeviceSnapshot }
     /// Enter, Space or the screen reader on a lane name. Focus goes into the strip.
     OpenLane { lane: u64 }
+    Detail { action: DetailAction }
+    PanelSize { side:bool, action:PanelResize }
     /// A pointer press on a lane name. Shift keeps other lanes open.
     ClickLane { lane: u64, shift: bool }
     /// A name in the mixer. `go` also shows the track in the timeline.
@@ -146,13 +151,13 @@ pub enum Msg {
     /// Keep the automation of a track open, or let it follow the selection again.
     PinAutomation { lane: u64 }
     FocusLane { lane: u64 }
-    ScrollLanes { dy: f32, precise: bool }
+    Bar { axis:ScrollAxis, action:BarAction }
+    WheelView { axis:ScrollAxis, dx:f32, dy:f32, precise:bool }
     OpenMaster
     Mixer
     ShowView { mixer: bool }
     Stage { action: StageAction }
     MixPage { page: u64 }
-    MixScroll { delta: f32, precise: bool }
     Insert { action: InsertAction }
     OpenPlugin { lane: u64, slot: retake.mixer.Slot }
     OpenInstrument { lane:u64 }
@@ -278,6 +283,12 @@ pub struct State {
     pub curve_drafts: Vec<Energy> = []
     /// The open piano roll.
     pub roll: Option<Roll> = .None
+    pub detail: DetailTab = .Mix
+    pub detail_extra: f32 = 0.0
+    pub resizing: Option<(bool,f32)> = .None
+    pub sidebar_extra: f32 = 0.0
+    pub detail_page: u64 = 0
+    pub detail_drag: Option<DetailDrag> = .None
     pub replay: Replay = Replay {}
     pub replay_seq: u64 = 0
     pub takes: Vec<TakeItem> = []
@@ -356,6 +367,8 @@ pub struct State {
     pub audition_sound: str = ""
     pub panel_choices: Vec<TrackTemplate> = []
     pub picker_catalog: Option<PickerCatalog> = .None
+    pub preset_width:f32 = 384.0
+    pub preset_drag:Option<f32> = .None
     pub voice_picker: Option<VoicePickerState> = .None
     /// Ordered preset changes submitted to the hand worker, including its current batch.
     pub pending_voices: Vec<VoicePickerState> = []
@@ -394,8 +407,9 @@ pub struct State {
     pub stage_track: str = ""
     pub stage_drag: Option<StageDrag> = .None
     pub mix_page: u64 = 0
-    pub mix_first: Option<u64> = .None
-    pub mix_wheel: f32 = 0.0
+    pub mix_offset:Option<f32> = .None
+    pub wheel_motion:Option<WheelMotion> = .None
+    pub bar_drag:Option<(ScrollAxis,f32)> = .None
     pub insert_drag: Option<InsertDrag> = .None
     pub insert_menu: Option<InsertMenu> = .None
     pub mix_notice: str = ""
@@ -405,9 +419,9 @@ pub struct State {
     pub audition:Option<retake.engine.Trigger> = .None
     pub window_serial: u64 = 0
     pub last_open: u64 = 0
-    pub lane_start: u64 = 0
+    pub lane_offset:f32 = 0.0
     pub lane_anchor: u64 = 0
-    pub wheel_y: f32 = 0.0
+    pub manual_scroll:bool = false
     pub mark_focus: Option<u64> = .None
     pub last_focus: ui.Id = ui.Id.none()
     pub typing: Option<Typing> = .None
@@ -529,7 +543,7 @@ pub fn song_seconds(s: State) -> f32 {
 pub fn curve_rows(s: State, lane: u64) -> u64 {
     let .Some(t) = s.cur else { return 0 }
     if lane >= t.info.len() || t.info[lane].params.is_empty() { return 0 }
-    let lower: f32 = CLOSED_LOWER_H + CHANNEL_H + if s.master_open { LINE_STRIP_H } else { 0.0 } + if s.midi_learn { 36.0 } else { 0.0 }
+    let lower: f32 = CLOSED_LOWER_H + channel_height(s.win_h) + detail_extra(s) + if s.master_open { LINE_STRIP_H } else { 0.0 } + if s.midi_learn { 36.0 } else { 0.0 }
     let strips = std.num.max(open_strips(s), 1).to_f32()
     let room = s.win_h - 48.0 - 72.0 - 1.0 - lower - 148.0 - lane_count(s).to_f32() * 32.0
     let fit = std.num.clamp(std.f32.floor(room / (strips * 44.0)), 1.0, 4.0).to_u64()
@@ -562,7 +576,10 @@ pub fn open_strips(s: State) -> u64 {
 fn side_wanted(s: State) -> bool { s.drawer || (!s.side_hidden && !s.marks.is_empty()) }
 
 /// The side panel is on the screen, beside the tracks or over them.
-pub fn side_shown(s: State) -> bool { s.drawer || (s.win_w >= SIDE_MIN_W && side_wanted(s)) }
+pub fn side_shown(s: State) -> bool {
+    if preset_docked(s) { return !s.console && layout_of(s).side_inline }
+    s.drawer || (s.win_w >= SIDE_MIN_W && side_wanted(s))
+}
 
 /// Another view needs the area under a drawer. Beside the tracks, the panel stays.
 fn close_drawer(mut s: State) { if s.win_w < SIDE_MIN_W { s.drawer = false } }
@@ -571,8 +588,8 @@ pub fn layout_of(s: State) -> Layout {
     let heights = strip_heights(s)
     let total: f32 = 0.0
     for h in heights { total = total + h }
-    let l = layout(s.win_w, s.win_h, lane_count(s), total, if s.master_open { 1 } else { 0 }, strip_lane(s).is_some(), s.midi_learn, side_wanted(s))
-    fit_lanes(l, heights, s.lane_start, s.lane_anchor)
+    let l = layout(workspace_width(s), s.win_h, lane_count(s), total, if s.master_open { 1 } else { 0 }, strip_lane(s).is_some(), s.midi_learn, side_wanted(s), detail_extra(s), sidebar_extra(s), preset_docked(s))
+    fit_lanes(l, heights, s.lane_offset, s.lane_anchor, s.manual_scroll, s.span.dur < song_seconds(s))
 }
 
 /// A fitted view always shows the whole take, including on narrow screens.
@@ -872,7 +889,7 @@ pub fn parse_value(control: retake.mixer.Control, text: str) -> Option<f32> {
 
 // ---- transport ----
 
-priv fn seek(mut s: State, t: f32) {
+fn seek(mut s: State, t: f32) {
     let to = std.f32.clamp(t, 0.0, song_seconds(s))
     s.pos = to
     s.out.push(.Seek { frame: (to * 48000.0).to_u64() })
@@ -1001,7 +1018,7 @@ pub fn open_field(mut s: State, sel: Select, reference: Option<retake.song.Momen
     s.select = .Some(range)
     s.field = .Some(Field { mark: .Ticket { n: s.ticket }, words, sel: range })
     s.open_mark = .None
-    s.focus = .Some(field_id())
+    s.focus = .Some(feedback_input(s))
     refresh_source(mut s)
 }
 
@@ -1339,6 +1356,7 @@ priv fn leaves_scope_menu(msg: Msg) -> bool {
 pub fn next_command(s: State) -> str { "build/retake next --song ${s.dir}" }
 
 pub fn update(mut s: State, move msg: Msg) {
+    if msg is .Bar { action:.Press { .. },.. } | .MixPage { .. } | .Zoom { .. } | .Close | .Mixer | .ShowView { .. } { s.wheel_motion = .None }
     if msg is .Surface { action } { instrument_action(mut s,action); return }
     if history_busy(s, msg) { return }
     if leaves_scope_menu(msg) { s.scope_menu = .None }
@@ -1350,12 +1368,20 @@ pub fn update(mut s: State, move msg: Msg) {
             .Close | .TrackMenu | .DeleteMenu => {
                 if pick.retry is .Some(request) && request.busy { return }
                 s.track_menu = false
+                s.preset_drag = .None
                 s.voice_picker = .None
                 s.audition_sound = ""
                 return
             },
             .TrustForVoice { .. } | .OpenSongFolder => if pick.retry.is_none() { return },
-            .VoiceFamily { .. } | .VoiceCategory { .. } | .VoiceFilter { .. } | .VoiceNext |
+            .Undo | .VoicePicker { .. } => {
+                if pick.retry.is_some() { return }
+                s.track_menu = false
+                s.voice_picker = .None
+                s.preset_drag = .None
+                s.audition_sound = ""
+            },
+            .Bar { .. } | .WheelView { .. } | .PresetScroll { .. } | .StepPreset { .. } | .PanelSize { .. } | .PresetResize { .. } | .VoiceFamily { .. } | .VoiceCategory { .. } | .VoiceFilter { .. } | .VoiceNext |
             .VoiceApply { .. } | .AuditionSound { .. } => if pick.retry.is_some() { return },
             .TogglePlay | .Rewind | .Devices { .. } | .Midi { .. } | .MidiAt { .. } |
             .MidiDevices { .. } | .PrepUpdateStatus { .. } => {},
@@ -1477,21 +1503,37 @@ pub fn update(mut s: State, move msg: Msg) {
         .VoicePicker { lane, instruments } => open_voice_picker(mut s,lane,instruments),
         .VoiceFamily { family } => if s.voice_picker is .Some(current) {
             let pick = current.clone()
+            pick.offset = 0.0
+            pick.grab = .None
             pick.family = move family
             pick.query = ""
             s.voice_picker = .Some(move pick)
         },
         .VoiceCategory { category } => if s.voice_picker is .Some(current) {
             let pick = current.clone()
+            pick.offset = 0.0
+            pick.grab = .None
             pick.category = category
             s.voice_picker = .Some(move pick)
         },
         .VoiceFilter { query } => if s.voice_picker is .Some(current) {
             let pick = current.clone()
+            pick.offset = 0.0
+            pick.grab = .None
             pick.query = move query
             s.voice_picker = .Some(move pick)
         },
         .VoiceNext => cycle_voice(mut s),
+        .PresetScroll { action } => scroll_presets(mut s,action),
+        .StepPreset { target,index,height } => {
+            if s.voice_picker.take() is .Some(pick) {
+                let top = index.to_f32()*48.0
+                pick.offset = std.f32.clamp(pick.offset,std.f32.max(0.0,top+44.0-height),top)
+                s.voice_picker = .Some(move pick)
+                apply_voice(mut s,target)
+            }
+        },
+        .PresetResize { action } => resize_presets(mut s,action),
         .VoiceApply { target } => apply_voice(mut s,target),
         .TrustForVoice { seq } => confirm_voice_trust(mut s, seq),
         .AuditionSound { sound } => audition_picker_sound(mut s, sound),
@@ -1597,9 +1639,11 @@ pub fn update(mut s: State, move msg: Msg) {
             }
         },
         .Devices { info } => s.devices = move info,
+        .Detail { action } => detail_action(mut s, action),
+        .PanelSize { side,action } => resize_panel(mut s,side,action),
         .OpenLane { lane } => {
             toggle_lane(mut s, lane, false)
-            if lane < s.open.len() && s.open[lane] { s.focus = .Some(lane_slider_id(lane, 0)) }
+            if lane < s.open.len() && s.open[lane] && s.detail == .Mix { s.focus = .Some(lane_slider_id(lane, 0)) }
         },
         .ClickLane { lane, shift } => toggle_lane(mut s, lane, shift),
         .PickStrip { lane, go } => {
@@ -1619,11 +1663,11 @@ pub fn update(mut s: State, move msg: Msg) {
         .Stage { action } => stage_action(mut s, action),
         .ShowView { mixer } => show_view(mut s, mixer),
         .FocusLane { lane } => focus_lane(mut s, lane),
-        .ScrollLanes { dy, precise } => scroll_lanes(mut s, dy, precise),
+        .Bar { axis,action } => move_bar(mut s,axis,action),
+        .WheelView { axis,dx,dy,precise } => wheel_view(mut s,axis,dx,dy,precise),
         .OpenMaster => {
             s.master_open = !s.master_open
         },
-        .MixScroll { delta, precise } => scroll_console(mut s,delta,precise),
         .MixPage { page } => console_page(mut s, page),
         .Insert { action } => insert_action(mut s,action),
         .Mixer => show_view(mut s, !s.console),
@@ -1799,7 +1843,11 @@ pub fn update(mut s: State, move msg: Msg) {
             }
             s.typing = .Some(Typing { lane, control, inst, text: "" })
             s.focus = .Some(if s.panel.active { panel_field_id(s,control) }
-                else if s.console { ui.key("root").child("body").child("console").child("strips").index(lane).child("value").child("field") }
+                else if s.console {
+                    let strips = ui.key("root").child("body").child("console").child("strips")
+                    let bank = if lane == MASTER { strips } else { strips.child("window").child("bank") }
+                    bank.index(lane).child("value").child("field")
+                }
                 else { value_field_id(lane, control) })
         },
         .TypeText { text } => if s.typing is .Some(t) {
@@ -1910,7 +1958,7 @@ pub fn update(mut s: State, move msg: Msg) {
                 leave_field(mut s)
                 s.select = .Some(sel)
                 s.field = .Some(Field { mark: .Id { id }, words: m.words.clone(), sel })
-                s.focus = .Some(field_id())
+                s.focus = .Some(feedback_input(s))
             }
         },
         .DiscardDraft { id } => s.out.push(.Io { cmd: .Discard { mark: .Id { id } } }),

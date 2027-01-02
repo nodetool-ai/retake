@@ -93,6 +93,11 @@ fn finish_voice_pick(mut s: State, upto: u64, error: str) {
         }
         return
     }
+    if s.voice_picker is .Some(open) && open.id == pick.id && open.retry.is_none() {
+        s.track_menu = false
+        s.voice_picker = .None
+        s.preset_drag = .None
+    }
     if !error.starts_with("this song holds code that is not trusted") { return }
     s.notice = "Playback only. The sound is unchanged."
     if s.track_menu || s.take_menu || s.settings_open || s.history.busy || s.energy.take != 0 ||

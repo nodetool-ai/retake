@@ -286,7 +286,7 @@ fn acoustic_page_count(d:Instrument) -> u64 {
     std.num.max(1u64,(more.len()+13)/14)
 }
 
-priv fn acoustic_label(key:str,labels:Vec<str>,i:u64,a:AcousticLayout) -> str {
+fn acoustic_label(key:str,labels:Vec<str>,i:u64,a:AcousticLayout) -> str {
     if key==a.x_key {return a.x_name.clone()}
     if key==a.y_key {return a.y_name.clone()}
     match key {

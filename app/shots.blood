@@ -28,7 +28,7 @@ pub fn settle(mut s: State, events: std.sync.Channel<IoEvent>, cmds: std.sync.Ch
 priv fn snap(mut s: State, mut sh: ui.Window, mut w: ui.Scene<Msg>, controls: retake.mixer.Controls, path: str)
     needs { ui.WindowHost, std.sys.Stdio }
 {
-    let values: [ui.LiveBox; 49] = [ui.LiveBox { fill: ui.Color.clear() }; 49]
+    let values: [ui.LiveBox; 50] = [ui.LiveBox { fill: ui.Color.clear() }; 50]
     for _ in 0..3u64 {
         w.invalidate()
         let kind = w.step_host_with(s, mut sh, draw)
@@ -338,14 +338,24 @@ priv fn roll_shots(mut s: State, mut sh: ui.Window, mut w: ui.Scene<Msg>, contro
         s.pos = c.start + (c.end - c.start) * 0.3
         if roll_view(s) is .Some(view) && s.roll is .Some(r) && !view.notes.is_empty() {
             let n = view.notes[view.notes.len() / 2]
-            let (row_h, first, _) = roll_rows(view.rows.len(), r.top, roll_h(s))
-            if n.row >= first { update(mut s, Msg.Roll { action: .Point { x: r.span.x(n.start, roll_w(s)) + 1.0, y: ((n.row - first).to_f32() + 0.5) * row_h } }) }
+            let (row_h,first,_,shift,_) = roll_window(view.rows.len(),r.offset,roll_h(s))
+            if n.row >= first { update(mut s, Msg.Roll { action: .Point { x: r.span.x(n.start, roll_w(s)) + 1.0, y: ((n.row - first).to_f32() + 0.5) * row_h-shift } }) }
         }
         for theme in ["dark", "light"] {
             s.dark = theme == "dark"
             snap(mut s, mut sh, mut w, controls, "${dir}/roll-${lane_id(s, lane)}-${theme}.png")
         }
         s.dark = dark
+        if lane == 0 {
+            if s.roll is .Some(r) {
+                let sel = Select { start:r.start,end:r.start+r.span.dur*0.25,lane:.Some(lane) }
+                s.field = .Some(Field { mark:.Ticket { n:0 },words:"",sel })
+                snap(mut s,mut sh,mut w,controls,"${dir}/roll-mark.png")
+                s.field = .None
+            }
+            update(mut s,.Zoom { factor:0.5,frac:0.4 })
+            snap(mut s,mut sh,mut w,controls,"${dir}/roll-scroll.png")
+        }
         update(mut s, Msg.Close)
     }
     s.select = select
@@ -404,6 +414,19 @@ pub fn shots(o: Options, dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.
                 if bus_lane(view,i) || audio_lane(view,i) || chosen_sound(s,i).is_empty() { continue }
                 update(mut s, Msg.OpenLane { lane: i })
                 snap(mut s, mut sh, mut w, controls, "${dir}/channel-sounds.png")
+                for (key,tab) in [("macros",DetailTab.Macros),("plugins",.Plugins),("notes",.Notes)] {
+                    update(mut s,.Detail { action:.Tab { tab } })
+                    snap(mut s,mut sh,mut w,controls,"${dir}/detail-${key}.png")
+                }
+                let drawer = s.drawer
+                s.drawer = true
+                s.sidebar_extra = 105.0
+                s.detail_extra = 180.0
+                snap(mut s,mut sh,mut w,controls,"${dir}/resized-panels.png")
+                s.drawer = drawer
+                s.sidebar_extra = 0.0
+                s.detail_extra = 0.0
+                update(mut s,.Detail { action:.Tab { tab:.Mix } })
                 update(mut s, Msg.VoicePicker { lane: i, instruments: true })
                 snap(mut s, mut sh, mut w, controls, "${dir}/instruments.png")
                 update(mut s, Msg.VoiceFilter { query: "rhodes" })
@@ -413,6 +436,12 @@ pub fn shots(o: Options, dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.
                 snap(mut s, mut sh, mut w, controls, "${dir}/presets-pianos.png")
                 update(mut s, Msg.VoiceFamily { family: voice_family(chosen_sound(s,i)) })
                 snap(mut s, mut sh, mut w, controls, "${dir}/presets.png")
+                s.drawer = true
+                snap(mut s,mut sh,mut w,controls,"${dir}/presets-docked.png")
+                s.drawer = drawer
+                s.console = true
+                snap(mut s,mut sh,mut w,controls,"${dir}/presets-mixer.png")
+                s.console = false
                 update(mut s, Msg.Close)
                 update(mut s, Msg.OpenLane { lane: i })
                 break
@@ -498,6 +527,14 @@ pub fn shots(o: Options, dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.
             s.focus = .None
             settle(mut s, events, cmds, 600)
             snap(mut s, mut sh, mut w, controls, "${dir}/zoom-lane.png")
+            if layout_of(s).lane_total > layout_of(s).lane_room {
+                let old_offset = s.lane_offset
+                let old_manual = s.manual_scroll
+                set_lane_offset(mut s,15.75)
+                snap(mut s,mut sh,mut w,controls,"${dir}/tracks-scroll.png")
+                s.manual_scroll = old_manual
+                s.lane_offset = old_offset
+            }
             update(mut s, Msg.CurvePick { lane: 2, param: 0, x: 40.0 })
             settle(mut s, events, cmds, 600)
             update(mut s, Msg.CurveAt { lane: 2, param: 0, x: 40.0 })
@@ -674,6 +711,12 @@ fn mixer_shots(song: State, move set: retake.mixer.LaneSet, dir: str)
     let compact = ui.Scene.new<Msg>(s.win_w,s.win_h)
     compact.prefer(.Instant)
     snap(mut s,mut small,mut compact,c,"${dir}/mixer-small.png")
+    if console_geometry(s).last > 0 {
+        let saved = s.mix_offset
+        s.mix_offset = .Some(68.5)
+        snap(mut s,mut small,mut compact,c,"${dir}/mixer-scroll.png")
+        s.mix_offset = saved
+    }
     let g = console_geometry(s)
     let origin = Origin { kind: .Comp,inst: 1,source: .Some((2,2)) }
     insert_action(mut s,.Press { origin,x: g.x(2)+50.0,y: g.line(2)+12.0,copy: true })

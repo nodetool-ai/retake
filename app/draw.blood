@@ -13,7 +13,7 @@ fn pin_id(id: u64) -> ui.Id { upper_id().child("cols").child("time").child("cont
 priv fn lower_id() -> ui.Id { ui.key("root").child("body").child("row").child("main").child("lower") }
 
 pub fn lane_button_id(lane: u64) -> ui.Id {
-    upper_id().child("cols").child("mixer").index(lane).child("name").child("body").child("n").child("hit")
+    upper_id().child("cols").child("mixer").child("rows").index(lane).child("name").child("body").child("n").child("hit")
 }
 
 /// Lane sliders in strip order: five on the first line, four on the second.
@@ -208,7 +208,7 @@ pub fn opener(mut v: ui.View<Msg>, key: str, name: str, extra: str, note: str, w
                     .Down { button: _, clicks } => if clicks >= 2 && !e.mods.shift {
                         .Send(Msg.ShowStrip { lane })
                     } else { .Send(Msg.ClickLane { lane, shift: e.mods.shift }) },
-                    .Wheel { dx: _, dy, precise } => .Send(Msg.ScrollLanes { dy, precise }),
+                    .Wheel { dx: _, dy, precise } => .Send(Msg.WheelView { axis:.Tracks,dx:0.0,dy,precise }),
                     .Key { key: k, repeat: _ } => match k {
                         .Up => .Send(Msg.FocusLane { lane: if lane == 0 { 0u64 } else { lane - 1 } }),
                         .Down => .Send(Msg.FocusLane { lane: std.num.min(lane + 1, rows - 1) }),
@@ -356,7 +356,7 @@ priv fn mixer_row(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, lane: 
 }
 
 priv fn mixer(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, gaps: Vec<f32>) {
-    let scroll = lay.first_lane > 0 || lay.after_lane < lane_count(s)
+    let scroll = lay.lane_total > lay.lane_room
     v.col("mixer", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fill }) { mut v =>
         // The names of the rows above the tracks.
         let side = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 0.0, right: 6.0, bottom: 0.0 } })
@@ -417,7 +417,7 @@ priv fn mixer(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, gaps: Vec<
                 let range = if lay.first_lane + 1 == lay.after_lane { "Track ${lay.after_lane}" } else { "${lay.first_lane + 1}–${lay.after_lane}" }
                 v.text("range", "${range} of ${lane_count(s)}", st)
                 v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-                for (id, sign, dy, enabled) in [("up", "↑", -1.0f32, lay.first_lane > 0), ("down", "↓", 1.0, lay.after_lane < lane_count(s))] {
+                for (id, sign, dy, enabled) in [("up", "↑", -1.0f32, lay.lane_offset > 0.0), ("down", "↓", 1.0, lay.lane_offset+lay.lane_room < lay.lane_total)] {
                     let arrow = v.style(ui.Style {
                         font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
                         color: .Some(if enabled { p.text } else { p.block })
@@ -425,7 +425,7 @@ priv fn mixer(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, gaps: Vec<
                         text_align: .Some(ui.TextAlign.Center), pad: ui.Insets.zero(), focus_for: v.scope_id().child(id)
                     })
                     if enabled {
-                        v.button_box(id, sign, .Fixed { pt: 38.0 }, .Fixed { pt: 24.0 }, arrow, Msg.ScrollLanes { dy, precise: false })
+                        v.button_box(id, sign, .Fixed { pt: 38.0 }, .Fixed { pt: 24.0 }, arrow, Msg.WheelView { axis:.Tracks,dx:0.0,dy:dy*lay.row_h,precise:true })
                         v.describe(0u8, if dy < 0.0 { "Scroll tracks up" } else { "Scroll tracks down" })
                     } else {
                         v.text_box(id, sign, .Fixed { pt: 38.0 }, .Fixed { pt: 24.0 }, arrow)
@@ -433,16 +433,18 @@ priv fn mixer(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, gaps: Vec<
                 }
             }
         }
-        for lane in lay.first_lane..lay.after_lane {
-            mixer_row(mut v, s, p, lay, lane)
-            hline_ix(mut v, 200 + lane, p)
-            v.col_ix(100 + lane, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: gaps[lane] } }) { mut v => }
+        v.list("rows",ui.Box { w:.Fill,h:.Fixed { pt:lay.lane_room } },scroll_at(-lay.lane_shift)) { mut v =>
+            for lane in lay.first_lane..lay.after_lane {
+                mixer_row(mut v, s, p, lay, lane)
+                hline_ix(mut v, 200 + lane, p)
+                v.col_ix(100 + lane, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: gaps[lane] } }) { mut v => }
+            }
         }
     }
     if scroll {
         v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
             match e.kind {
-                .Wheel { dx: _, dy, precise } => .Send(Msg.ScrollLanes { dy, precise }),
+                .Wheel { dx: _, dy, precise } => .Send(Msg.WheelView { axis:.Tracks,dx:0.0,dy,precise }),
                 _ => .Pass,
             }
         })
@@ -509,12 +511,19 @@ pub fn slider_cell(mut v: ui.View<Msg>, s: State, p: Palette, lane: u64, control
 /// The sliders of the open lane, below the tracks. They never cut the timeline in two.
 pub fn channel(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
     let .Some(lane) = strip_lane(s) else { return }
-    let wide = strip_width(lay, s.drawer)
+    let wide = detail_width(s,lay)
     let who = std.f32.clamp(wide - 720.0, 136.0, 224.0)
     let cell = std.f32.min(196.0, std.f32.floor((wide - 32.0 - who - 64.0) / 5.0))
-    let inset = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 0.0 } })
-    v.col("channel", ui.Box { w: .Fill, h: .Fixed { pt: 112.0 } }) { mut v =>
-        v.row_ix(lane, ui.Box { h: .Fixed { pt: 111.0 }, style: inset }) { mut v =>
+    let inset = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } })
+    v.col("channel", ui.Box { w: .Fill, h: .Fixed { pt: channel_height(s.win_h)+detail_extra(s) } }) { mut v =>
+        panel_grip(mut v,s,p,false)
+        if s.win_h >= 800.0 { detail_tabs(mut v,s,p,lane,wide) }
+        v.row_ix(lane, ui.Box { h: .Fixed { pt: 103.0+detail_extra(s) }, style: inset }) { mut v =>
+            if s.win_h < 800.0 {
+                v.col("tabs",ui.Box { w:.Fixed { pt:72.0 },h:.Fill,gap:2.0 }) { mut v =>
+                    detail_buttons(mut v,s,p,lane,true)
+                }
+            }
             v.col("who_col", ui.Box { w: .Fixed { pt: who }, h: .Fill, gap: 1.0 }) { mut v =>
                 v.row("who", ui.Box { w: .Fixed { pt: who - 12.0 }, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
                     v.rect("hue", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 16.0 }, style: fill_st(mut v, lane_hue(p, lane)) })
@@ -560,7 +569,11 @@ pub fn channel(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
                     v.button_box("del", "Delete track", .Fixed { pt: 96.0 }, .Fixed { pt: 24.0 }, del_st, Msg.DeleteTrack { lane })
                 }
             }
-            v.col("sliders", ui.Box { gap: 0.0 }) { mut v =>
+            if s.detail != .Mix {
+                detail_body(mut v,s,p,lane,std.f32.max(80.0,wide-who-32.0))
+                return
+            }
+            v.col("sliders", ui.Box { gap: detail_extra(s)*0.5 }) { mut v =>
                 v.row("l1", ui.Box { gap: 16.0 }) { mut v =>
                     for k in 0..5u64 {
                         v.col_ix(k, ui.Box { w: .Fixed { pt: cell } }) { mut v => slider_cell(mut v, s, p, lane, lane_control(k), cell, 12.0) }
@@ -705,26 +718,34 @@ pub fn upper(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout) {
             mixer(mut v, s, p, lay, gaps)
             vline(mut v, "split", p)
             timeline_with_shown(mut v, s, p, lay, gaps, shown)
+            if lay.lane_total > lay.lane_room {
+                v.col("gutter",ui.Box { w:.Fixed { pt:SCROLL_W },h:.Fill }) { mut v =>
+                    v.spacer("header",.Hug,.Fixed { pt:LANES_TOP })
+                    scroll_bar(mut v,s,p,"tracks",.Tracks,lay.lane_room,lay.lane_room,lay.lane_total,lay.lane_offset)
+                }
+            }
         }
         for lane in lay.first_lane..lay.after_lane {
             let auto_n = auto_lane_count(s, lane)
             if !s.open[lane] && auto_n == 0 { continue }
             let top = lane_top(lay, gaps, lane) + lay.row_h
-            let at = v.style(ui.Style { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } })
+            let at = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: LANES_TOP, right: 0.0, bottom: 0.0 } })
             v.col_ix(lane, ui.Box { w: .Fixed { pt: lay.main_w }, style: at }) { mut v =>
                 let rows = if s.open[lane] { curve_rows(s, lane) } else { 0u64 }
-                let wide = strip_width(lay, s.drawer)
+                let wide = std.f32.min(strip_width(lay, s.drawer),lay.time_x+lay.time_w)
                 let total_h = rows.to_f32() * 44.0 + auto_n.to_f32() * AUTO_LANE_H
-                v.col("strip", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: total_h } }) { mut v =>
-                    if rows > 0 {
-                        if lane < shown.len() {
-                            curve_list(mut v, s, lane_palette(s, p, lane), lay, lane, rows, wide, shown[lane])
-                        } else {
-                            curve_list(mut v, s, lane_palette(s, p, lane), lay, lane, rows, wide, .None)
+                v.list("viewport",ui.Box { w:.Fixed { pt:wide },h:.Fixed { pt:lay.lane_room } },scroll_at(top-LANES_TOP)) { mut v =>
+                    v.col("strip", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: total_h } }) { mut v =>
+                        if rows > 0 {
+                            if lane < shown.len() {
+                                curve_list(mut v, s, lane_palette(s, p, lane), lay, lane, rows, wide, shown[lane])
+                            } else {
+                                curve_list(mut v, s, lane_palette(s, p, lane), lay, lane, rows, wide, .None)
+                            }
                         }
-                    }
-                    if auto_n > 0 && s.cur is .Some(tv) {
-                        auto_lanes_view(mut v, s, lane_palette(s, p, lane), lay, tv, lane, wide)
+                        if auto_n > 0 && s.cur is .Some(tv) {
+                            auto_lanes_view(mut v, s, lane_palette(s, p, lane), lay, tv, lane, wide)
+                        }
                     }
                 }
             }
@@ -790,14 +811,15 @@ pub fn mark_button_at(s: State, lay: Layout, sel: Select) -> Option<(f32, f32)> 
     let x0 = span.x(sel.start, lay.time_w)
     let x1 = span.x(sel.end, lay.time_w)
     // An open drawer covers the right side.
-    let wide = strip_width(lay, s.drawer) - lay.time_x
+    let wide = std.f32.min(lay.time_w,strip_width(lay, s.drawer) - lay.time_x)
     if x1 < 0.0 || x0 > wide { return .None }
     let x = lay.time_x + std.f32.clamp(x1 - MARK_BTN_W, 0.0, std.f32.max(wide - MARK_BTN_W, 0.0))
     // All lanes: inside the top of the waveform. It has no notes, and the pins above stay free.
     let .Some(lane) = sel.lane else { return .Some((x, 78.0)) }
     if !lay.shows(lane) { return .None }
     let top = lane_top(lay, strip_heights(s), lane)
-    let bottom = lay.body_h - lay.lower_h - 25.0
+    if sel.param.is_none() && top+lay.row_h <= LANES_TOP { return .None }
+    let bottom = LANES_TOP+lay.lane_room-24.0
     let y = top - 26.0
     // A box on a curve: just above it, else just below it, so the notes stay in view.
     if sel.param is .Some(r) && s.cur is .Some(t) && curve_top(s, lane, r.param) is .Some(row) {

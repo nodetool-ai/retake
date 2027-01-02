@@ -52,6 +52,7 @@ pub struct NoteDrag {
     pub x: f32
     pub y: f32
     pub t: f32
+    pub roll_row: f32 = 0.0
     pub editable: bool
     pub edge: bool
     pub kind: DragKind
@@ -633,7 +634,7 @@ pub fn touches_any(start: f32, len: f32, list: Vec<(f32, f32)>) -> bool {
 }
 
 /// Whether the selection highlights this sounding. The drawing uses the same rule.
-priv fn in_range(sel: Select, only: Vec<u64>, lane: u64, note: u64, start: f32, len: f32) -> bool {
+fn in_range(sel: Select, only: Vec<u64>, lane: u64, note: u64, start: f32, len: f32) -> bool {
     (sel.lane is .None || sel.lane == .Some(lane)) && touches(start, len, sel.start, sel.end)
         && (only.is_empty() || only.contains(note))
 }
@@ -649,6 +650,17 @@ priv fn range_with(s: State, lane: u64, f: Found) -> Option<Select> {
 priv fn members(s: State, t: TakeView, sel: Select, pressed: u64) -> Vec<Member> {
     let out: Vec<Member> = []
     let only = only_notes(s)
+    // An early attack from the next clip can overlap this range. Restrict
+    // membership by the written occurrences displayed in the open roll.
+    if s.roll.is_some() {
+        let .Some(view) = roll_view(s) else { return [] }
+        let ids: Vec<u64> = []
+        for n in view.notes {
+            if touches(n.start,n.len,sel.start,sel.end) && (only.is_empty() || only.contains(n.note)) { ids.push(n.note) }
+        }
+        if ids.is_empty() { return [] }
+        only = move ids
+    }
     let only_set: Set<u64> = Set.new()
     if only.len() > 1 { for id in only { let _ = only_set.insert(id) } }
     let now = values_of(s, t)
@@ -685,14 +697,28 @@ pub fn instance(s: State, t: TakeView, lane: u64, note: u64, near: f32) -> Optio
 pub fn press_note(mut s: State, lane: u64, x: f32, y: f32, w: f32) -> bool {
     if s.keys.shift { return false }
     let .Some(f) = found_at(s, lane, x, y, w) else { return false }
+    begin_note(mut s,lane,x,y,shown_span(s).time(x,w),f,0.0,true)
+}
+
+fn press_roll_note(mut s:State,lane:u64,hit:RollHit,x:f32,y:f32,row:f32) -> bool {
+    let .Some(t) = s.cur else { return false }
+    let .Some(r) = s.roll else { return false }
+    let .Some(b) = instance(s,t,lane,hit.note,hit.at) else { return false }
+    let w = roll_w(s)
+    let rect = NoteRect { x0:r.span.x(b.start,w),x1:r.span.x(b.start+b.len,w),top:y,bottom:y+row }
+    let f = Found { note:b.note,start:b.start,len:b.len,rect,edge:hit.edge }
+    begin_note(mut s,lane,x,y,r.span.time(x,w),f,row,r.explicit)
+}
+
+priv fn begin_note(mut s:State,lane:u64,x:f32,y:f32,time:f32,f:Found,row:f32,group:bool) -> bool {
     let .Some(t) = s.cur else { return false }
     if f.note == NO_NOTE || f.note >= t.notes.len() { return false }
     let base = value_of(s, t, f.note)
-    let range = range_with(s, lane, f)
+    let range: Option<Select> = if group { range_with(s, lane, f) } else { .None }
     let others: Vec<Member> = if range is .Some(sel) { members(s, t, sel, f.note) } else { [] }
-    let wide = f.rect.x1 - f.rect.x0 >= EDIT_MIN_W
+    let wide = row > 0.0 || f.rect.x1 - f.rect.x0 >= EDIT_MIN_W
     s.note_drag = .Some(NoteDrag {
-        note: f.note, lane, at: f.start, x, y, t: shown_span(s).time(x, w),
+        note: f.note, lane, at: f.start, x, y, t: time, roll_row:row,
         // A selected note moves also when it is narrow: the selection says what the person wants.
         editable: wide || range.is_some(), edge: f.edge && wide, kind: .Undecided,
         base: retake.song.note_copy(base), after: retake.song.note_copy(base), others, range,
@@ -720,8 +746,9 @@ pub fn drag_note(mut s: State, x: f32, y: f32, w: f32) -> bool {
         leave_field(mut s)
         if d.others.is_empty() { pick(mut s, d.lane, d.note, d.at, t.notes[d.note].value.len.to_f32() * t.beat_s() / 4.0) }
     }
-    let span = shown_span(s)
+    let span = if s.roll is .Some(r) { r.span } else { shown_span(s) }
     let steps = (span.time(x, w) - d.t) / (t.beat_s() / 4.0)
+    if d.roll_row > 0.0 && d.base.pitch.is_some() { dy = dy * PT_PER_SEMITONE / d.roll_row }
     drag_all(mut d, t, dy, steps, !s.keys.cmd)
     if d.range is .Some(range) && !d.others.is_empty() {
         choose_group(mut s, d, range, group_shift(t, d))

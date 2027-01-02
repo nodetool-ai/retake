@@ -1,0 +1,79 @@
+namespace retake.app
+
+@derive(Copy)
+pub enum PresetScroll {
+    Wheel { delta:f32, limit:f32 }
+    Press { y:f32, top:f32, thumb:f32, scale:f32, limit:f32 }
+    Drag { y:f32, scale:f32, limit:f32 }
+    End
+}
+
+fn scroll_presets(mut s:State,action:PresetScroll) {
+    let .Some(pick) = s.voice_picker.take() else { return }
+    match action {
+        .Wheel { delta,limit } => { pick.offset = std.f32.clamp(std.f32.min(limit,pick.offset)+delta,0.0,limit) },
+        .Press { y,top,thumb,scale,limit } => {
+            let grab = if y >= top && y <= top+thumb { y-top } else { thumb*0.5 }
+            pick.grab = .Some(grab)
+            pick.offset = std.f32.clamp((y-grab)*scale,0.0,limit)
+        },
+        .Drag { y,scale,limit } => if pick.grab is .Some(grab) {
+            pick.offset = std.f32.clamp((y-grab)*scale,0.0,limit)
+        },
+        .End => { pick.grab = .None },
+    }
+    s.voice_picker = .Some(move pick)
+}
+
+// Each picker row is 44 points with a 4-point gap. The viewport and thumb
+// share a pixel offset so precise trackpad motion doesn't snap to rows.
+fn preset_rows(mut v:ui.View<Msg>,pick:VoicePickerState,p:Palette,key:str,n:u64,h:f32,w:f32,
+    body:|mut ui.View<Msg>,u64,u64,f32| -> ()) {
+    let content = n.to_f32()*48.0-4.0
+    let limit = std.f32.max(0.0,content-h)
+    let offset = std.f32.min(pick.offset,limit)
+    let first = (offset/48.0).to_u64()
+    let end = std.num.min(n,((offset+h)/48.0).to_u64()+1)
+    let at = ui.ListAt { first,end,anchor:first,top:first.to_f32()*48.0-offset,sticky:.None,count:n }
+    let width = if limit > 0.0 { w-16.0 } else { w }
+    v.row("results",ui.Box { w:.Fill,h:.Fixed { pt:h },gap:4.0 }) { mut v =>
+        v.list(key,ui.Box { w:.Fixed { pt:width },h:.Fill,gap:4.0 },at) { mut v =>
+            body(mut v,first,end,width)
+        }
+        if limit <= 0.0 { return }
+        let thumb = std.f32.max(28.0,h*h/content)
+        let scale = limit/(h-thumb)
+        let top = offset/scale
+        v.stack("scrollbar",ui.Box { w:.Fixed { pt:12.0 },h:.Fill }) { mut v =>
+            let st = v.style(ui.Style { bg:.Some(p.track),hover_bg:.Some(p.fill),radius:6.0,
+                font:ui.Font.sized(0.0,0u8),color:.Some(ui.Color.clear()),pad:ui.Insets.zero() })
+            v.button_box("rail","Scroll results",.Fill,.Fill,st,Msg.PresetScroll { action:.End })
+            v.on_input(|move e:ui.InputEvent| -> ui.Reply<Msg> {
+                let action:PresetScroll = match e.kind {
+                    .Down { .. } => .Press { y:e.y,top,thumb,scale,limit },
+                    .Move => .Drag { y:e.y,scale,limit },
+                    .Up { .. } | .Cancel => .End,
+                    _ => return .Pass,
+                }
+                .Send(Msg.PresetScroll { action })
+            })
+            v.col("position",ui.Box { w:.Fill,h:.Fill,align:.Center }) { mut v =>
+                v.decorative()
+                v.spacer("before",.Hug,.Fixed { pt:top })
+                let ink = if pick.grab.is_some() { p.accent } else { p.muted }
+                v.rect("thumb",ui.Box { w:.Fixed { pt:7.0 },h:.Fixed { pt:thumb },style:v.style(ui.Style { bg:.Some(ink),radius:3.5 }) })
+            }
+        }
+    }
+    if limit > 0.0 {
+        v.on_input(|move e:ui.InputEvent| -> ui.Reply<Msg> {
+            match e.kind {
+                .Wheel { dy,.. } => {
+                    let delta = dy
+                    .Send(Msg.PresetScroll { action:.Wheel { delta,limit } })
+                },
+                _ => .Pass,
+            }
+        })
+    }
+}

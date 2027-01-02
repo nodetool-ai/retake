@@ -255,7 +255,10 @@ fn sync_live_editors(mut tracker: LiveTracker, editors: Vec<Editor>, s: State, o
         let n = std.num.min(t.lane_ids.len(), retake.mixer.MAX_LANES)
         for lane in 0..n {
             if seen[lane] { continue }
-            let spec_opt: Option<LivePatchSpec> = if !s.kept_instruments.is_empty() && s.kept_instruments.get_view(t.lane_ids[lane]) is .Some(d) {
+            let spec_opt: Option<LivePatchSpec> = if s.detail_drag is .Some(a) && a.id == t.lane_ids[lane] &&
+                a.editor.take == t.take && a.editor.gen == t.gen && strip_lane(s) == .Some(lane) {
+                instrument_live_spec(s, lane, a.editor)
+            } else if !s.kept_instruments.is_empty() && s.kept_instruments.get_view(t.lane_ids[lane]) is .Some(d) {
                 instrument_live_spec(s, lane, d)
             } else {
                 .None

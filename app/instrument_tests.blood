@@ -195,9 +195,9 @@ test "Instrument panel launchers in the track header, channel and mixer open the
     s.cur = .Some(move t)
     let body = ui.key("root").child("body")
     let main = body.child("row").child("main")
-    let header = main.child("upper").child("cols").child("mixer").index(0).child("name").child("body").child("n").child("device").child("open")
+    let header = main.child("upper").child("cols").child("mixer").child("rows").index(0).child("name").child("body").child("n").child("device").child("open")
     let channel = main.child("lower").child("channel").index(0).child("who_col").child("who").child("open")
-    let strip = body.child("console").child("strips").index(0).child("title").child("labels").child("detail").child("instrument")
+    let strip = body.child("console").child("strips").child("window").child("bank").index(0).child("title").child("labels").child("detail").child("instrument")
     for (i,key) in [(0u64,header),(1,channel),(2,strip)] {
         if i == 1 { update(mut s,.OpenLane { lane:0 }) }
         if i == 2 { update(mut s,.Mixer) }

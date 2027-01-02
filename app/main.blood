@@ -132,7 +132,7 @@ pub fn say(line: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out("${line}\n")? } catch { _ => () }
 }
 
-// 33 live boxes: the playhead, 16 meters, and two for each of 8 marks in work.
+// Two playheads, 32 meters and two boxes for each of 8 marks in work.
 
 /// Puts the live values on the frame. The library takes all of them or none, and a box without
 /// a value shows its full base look: a full meter. So a refused set becomes empty boxes.
@@ -174,6 +174,10 @@ pub fn live_values(s: State, p: Palette, controls: retake.mixer.Controls, mut ou
         out[used] = glow
         out[used + 1] = line
         used += 2
+    }
+    if used < out.len() && detail_playhead(s,lay,p) is .Some(head) {
+        out[used] = head
+        used += 1
     }
     used
 }
@@ -266,7 +270,7 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
     let midi_times: Vec<u64> = Vec.filled(64u64, 0u64)
     let last_midi_scan: u64 = 0
     let seen_reconfig: u64 = 0
-    let values: [ui.LiveBox; 49] = [ui.LiveBox { fill: ui.Color.clear() }; 49]
+    let values: [ui.LiveBox; 50] = [ui.LiveBox { fill: ui.Color.clear() }; 50]
     let hold = Hold {}
     let heard_slot: u32 = 0
     let mix_due = false
@@ -658,6 +662,10 @@ priv fn run(o: Options, out: retake.audio.Output, controls: retake.mixer.Control
         if offscreen && now-last_tick >= 16666667 { ticked = true }
         if ticked { last_tick = now } else if now - last_tick < 50000000 && last_present != 0 { continue }
         let t_step = std.perf.now_ns()
+        if s.wheel_motion.is_some() {
+            let dt = if last_present == 0 { 0.016f32 } else { (t_step-last_present).to_f32()/1000000000.0 }
+            if advance_scroll(mut s,dt) { w.invalidate() }
+        }
         let kind = w.step_host_with(s, mut sh, draw)
         for _ in 0..8u64 {
             if !fit_triangles(mut s, sh.core.fb.tris.len()) { break }

@@ -1,0 +1,90 @@
+namespace retake.app
+
+@derive(Copy)
+pub enum PanelResize { Start { at:f32 }, Move { at:f32 }, End, Reset }
+
+// Keep the arrangement header, one lane and its first automation row in reach.
+fn detail_limit(s:State) -> f32 {
+    let fixed = 48.0+72.0+1.0+148.0+32.0+44.0+CLOSED_LOWER_H+channel_height(s.win_h)
+    let other = if s.master_open { LINE_STRIP_H } else { 0.0 } + if s.midi_learn { 36.0 } else { 0.0 }
+    std.f32.max(0.0,s.win_h-fixed-other)
+}
+
+fn detail_extra(s:State) -> f32 { std.f32.min(s.detail_extra,detail_limit(s)) }
+
+fn sidebar_limit(s:State) -> f32 {
+    if preset_docked(s) { return std.f32.max(0.0,workspace_width(s)-361.0-532.0) }
+    let keep = if s.win_w >= SIDE_MIN_W { MIN_W } else { 480.0 }
+    std.f32.max(0.0,s.win_w-361.0-keep)
+}
+
+fn sidebar_extra(s:State) -> f32 { std.f32.min(s.sidebar_extra,sidebar_limit(s)) }
+
+fn resize_panel(mut s:State,side:bool,action:PanelResize) {
+    match action {
+        .Start { at } => {
+            let size = if side { sidebar_extra(s) } else { detail_extra(s) }
+            s.resizing = .Some((side,at+size))
+        },
+        .Move { at } => if s.resizing is .Some(d) && d.0 == side {
+            if side { s.sidebar_extra = std.f32.clamp(d.1-at,0.0,sidebar_limit(s)) }
+            else { s.detail_extra = std.f32.clamp(d.1-at,0.0,detail_limit(s)) }
+        },
+        .End => { s.resizing = .None },
+        .Reset => {
+            s.resizing = .None
+            if side { s.sidebar_extra = 0.0 } else { s.detail_extra = 0.0 }
+        },
+    }
+}
+
+fn preset_docked(s:State) -> bool {
+    s.track_menu && s.voice_picker is .Some(pick) && pick.retry.is_none()
+}
+
+// The grip is part of the dock. Leave room for the tracks even in the smallest window.
+fn workspace_width(s:State) -> f32 {
+    if preset_docked(s) { s.win_w-preset_width(s)-8.0 } else { s.win_w }
+}
+
+fn preset_width(s:State) -> f32 {
+    std.f32.clamp(s.preset_width,320.0,std.f32.max(320.0,s.win_w-488.0))
+}
+
+fn resize_presets(mut s:State,action:PanelResize) {
+    match action {
+        .Start { at } => { s.preset_drag = .Some(at-preset_width(s)) },
+        .Move { at } => if s.preset_drag is .Some(origin) {
+            s.preset_width = at-origin
+            s.preset_width = preset_width(s)
+        },
+        .End => { s.preset_drag = .None },
+        .Reset => { s.preset_drag = .None; s.preset_width = 384.0 },
+    }
+}
+
+fn panel_grip(mut v:ui.View<Msg>,s:State,p:Palette,side:bool,presets:bool = false) {
+    let st = v.style(ui.Style { bg:.Some(p.panel),hover_bg:.Some(p.track),pad:ui.Insets.zero(),
+        color:.Some(ui.Color.clear()),font:ui.Font.sized(0.0,0u8) })
+    let ink = if s.preset_drag.is_some() && presets { p.accent } else if s.resizing is .Some(d) && d.0 == side { p.accent } else { p.muted }
+    v.stack("resize",ui.Box { w:if side { .Fixed { pt:8.0 } } else { .Fill },h:if side { .Fill } else { .Fixed { pt:8.0 } } }) { mut v =>
+        v.button_box("hit","Resize panel. Double-click to reset.",.Fill,.Fill,st,if presets { Msg.PresetResize { action:.End } } else { Msg.PanelSize { side,action:.End } })
+        v.cursor(if side { .ResizeEW } else { .ResizeNS })
+        v.on_input(|move e:ui.InputEvent| -> ui.Reply<Msg> {
+            let at = if side { e.rect.x+e.x } else { e.rect.y+e.y }
+            let action:PanelResize = match e.kind {
+                .Down { clicks,.. } => if clicks >= 2 { .Reset } else { .Start { at } },
+                .Move => .Move { at },
+                .Up { .. } | .Cancel => .End,
+                _ => return .Pass,
+            }
+            if presets { .Send(Msg.PresetResize { action }) } else { .Send(Msg.PanelSize { side,action }) }
+        })
+        v.row("line",ui.Box { w:.Fill,h:.Fill,align:.Center }) { mut v =>
+            v.decorative()
+            v.spacer("a",.Fill,.Hug)
+            v.rect("bar",ui.Box { w:.Fixed { pt:if side {3.0} else {60.0} },h:.Fixed { pt:if side {60.0} else {3.0} },style:fill_st(mut v,ink) })
+            v.spacer("b",.Fill,.Hug)
+        }
+    }
+}

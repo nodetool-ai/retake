@@ -422,10 +422,10 @@ pub fn timeline(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layout, gaps: Ve
 fn timeline_wheel(s: State, l: Layout, e: ui.InputEvent, dx: f32, dy: f32, precise: bool) -> ui.Reply<Msg> {
     if e.mods.ctrl || e.mods.opt || e.mods.cmd {
         .Send(Msg.Zoom { factor: std.f32.exp(dy * 0.01), frac: e.x / l.time_w })
-    } else if (l.first_lane > 0 || l.after_lane < lane_count(s)) && dy.abs() > dx.abs() {
-        .Send(Msg.ScrollLanes { dy, precise })
+    } else if e.mods.shift && dx == 0.0 {
+        .Send(Msg.WheelView { axis:.Tracks,dx:dy,dy:0.0,precise })
     } else {
-        .Send(Msg.Pan { frac: dx / l.time_w })
+        .Send(Msg.WheelView { axis:.Tracks,dx,dy,precise })
     }
 }
 
@@ -449,7 +449,7 @@ pub fn timeline_with_shown(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layou
             bars(mut v, p, t, span, w)
             mark_rail(mut v, s, p, w, look)
             waveform(mut v, p, t, span, w, s.join)
-            v.col("lanes", ui.Box { h: .Hug }) { mut v =>
+            v.list("lanes",ui.Box { w:.Fill,h:.Fixed { pt:lay.lane_room } },scroll_at(-lay.lane_shift)) { mut v =>
                 for lane in lay.first_lane..lay.after_lane {
                     let ink = lane_palette(s, p, lane)
                     if lane < shown.len() {
@@ -464,7 +464,14 @@ pub fn timeline_with_shown(mut v: ui.View<Msg>, s: State, p: Palette, lay: Layou
         if shown_select(s) is .Some((sel, marked)) && sel.param is .None && (sel.lane is .None || lay.shows(sel.lane ?? 0)) {
             let y: f32 = match sel.lane { .Some(l) => lane_top(lay, gaps, l), .None => 76.0 }
             let h: f32 = match sel.lane { .Some(_) => lay.row_h, .None => lane_top(lay, gaps, t.blocks.len()) - 76.0 }
-            if marked {
+            if sel.lane.is_some() {
+                let bottom = std.f32.min(y+h,LANES_TOP+lay.lane_room)
+                y = std.f32.max(y,LANES_TOP)
+                h = std.f32.max(0.0,bottom-y)
+            }
+            if h <= 0.0 {
+                // Only automation for this lane remains visible.
+            } else if marked {
                 stretch(mut v, "marking", span, w, sel.start, sel.end, y, h, ui.Color.scale_alpha(p.accent, 0.16))
                 stretch(mut v, "marking2", span, w, sel.start, sel.end, y, 3.0, p.accent)
             } else {

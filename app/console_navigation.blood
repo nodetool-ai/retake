@@ -4,58 +4,50 @@ namespace retake.app
 
 pub fn console_geometry(s: State) -> ConsoleLayout {
     let lanes = lane_count(s)
-    let g = console_layout(s.win_w,layout_of(s).body_h,lanes,s.mix_page,s.midi_learn)
-    // Keep a full bank at the right edge, including after a resize.
-    g.count = std.num.min(lanes,g.capacity)
-    g.start = std.num.min(s.mix_first ?? g.start,lanes-g.count)
+    let g = console_layout(workspace_width(s),layout_of(s).body_h,lanes,s.mix_page,s.midi_learn)
+    let visible = std.num.min(lanes,g.capacity)
+    let limit = (lanes-visible).to_f32()*g.width
+    g.offset = std.f32.clamp(s.mix_offset ?? g.start.to_f32()*g.width,0.0,limit)
+    g.start = if g.offset >= limit { lanes-visible } else { (g.offset/g.width).to_u64() }
+    g.shift = g.offset-g.start.to_f32()*g.width
+    g.count = std.num.min(lanes-g.start,visible+if g.shift > 0.0 { 1u64 } else { 0u64 })
     g
 }
 
-fn scroll_console(mut s: State, delta: f32, precise: bool) {
+fn scroll_console(mut s: State, delta: f32) {
     if !s.console || s.stage_view || delta == 0.0 || s.grip.is_some() || s.insert_drag.is_some() ||
         s.insert_menu.is_some() || s.typing.is_some() { return }
     let g = console_geometry(s)
     if g.last == 0 { return }
-    if !precise || delta*s.mix_wheel < 0.0 { s.mix_wheel = 0.0 }
-    // Accumulate small trackpad events. A wheel notch moves one channel.
-    let stride = g.width*0.5
-    s.mix_wheel += if precise { delta } else if delta < 0.0 { -stride } else { stride }
-    let steps = (s.mix_wheel.abs()/stride).to_u64()
-    if steps == 0 { return }
-    let last = lane_count(s)-g.capacity
-    let first = if delta < 0.0 { g.start-std.num.min(g.start,steps) }
-        else { std.num.min(g.start+steps,last) }
-    if first == g.start { s.mix_wheel = 0.0; return }
-    s.mix_wheel -= steps.to_f32()*stride*if delta < 0.0 { -1.0 } else { 1.0 }
-    s.mix_first = .Some(first)
-    s.mix_page = first/g.capacity
+    let limit = (lane_count(s)-g.capacity).to_f32()*g.width
+    s.mix_offset = .Some(std.f32.clamp(g.offset+delta,0.0,limit))
 }
 
 fn reveal_lane(mut s: State, lane: u64) {
     if lane >= lane_count(s) { return }
-    s.lane_start = layout_of(s).first_lane
+    s.lane_offset = layout_of(s).lane_offset
     s.lane_anchor = lane
-    s.wheel_y = 0.0
+    s.manual_scroll = false
 }
 
-fn scroll_lanes(mut s: State, dy: f32, precise: bool) {
+fn set_lane_offset(mut s:State,offset:f32) {
+    s.manual_scroll = true
+    s.lane_offset = offset
+    s.hover = .None
+    point_at_mark(mut s,.None)
+}
+
+fn scroll_lanes(mut s: State, dy: f32) {
     if dy == 0.0 || s.drag.is_some() || s.clip_drag.is_some() || s.note_drag.is_some() || s.curve_drag.is_some() { return }
     let l = layout_of(s)
-    if l.after_lane == 0 || (l.first_lane == 0 && l.after_lane == lane_count(s)) { return }
-    if !precise || s.wheel_y * dy < 0.0 { s.wheel_y = 0.0 }
-    s.wheel_y = s.wheel_y + if precise { dy } else if dy < 0.0 { -l.row_h } else { l.row_h }
-    let steps = (s.wheel_y.abs() / l.row_h).to_u64()
-    if steps == 0 { return }
-    let first = if dy > 0.0 { std.num.min(l.first_lane + steps, lane_count(s) - 1) } else { l.first_lane - std.num.min(l.first_lane, steps) }
-    s.wheel_y = s.wheel_y - steps.to_f32() * l.row_h * if dy > 0.0 { 1.0 } else { -1.0 }
-    s.lane_start = first
-    s.lane_anchor = first
-    s.hover = .None
-    point_at_mark(mut s, .None)
+    if l.lane_total <= l.lane_room { return }
+    set_lane_offset(mut s,std.f32.clamp(l.lane_offset+dy,0.0,l.lane_total-l.lane_room))
 }
 
 fn toggle_lane(mut s: State, lane: u64, keep: bool) {
     if lane >= s.open.len() { return }
+    s.detail_drag = .None
+    s.detail_page = 0
     reveal_lane(mut s, lane)
     if s.open[lane] {
         s.open[lane] = false
@@ -69,6 +61,8 @@ fn toggle_lane(mut s: State, lane: u64, keep: bool) {
 /// One selected track. The timeline and the mixer share it.
 fn select_lane(mut s: State, lane: u64) {
     if lane >= s.open.len() { return }
+    s.detail_drag = .None
+    s.detail_page = 0
     for i in 0..s.open.len() { s.open[i] = i == lane }
     s.last_open = lane
     reveal_lane(mut s, lane)
@@ -77,8 +71,7 @@ fn select_lane(mut s: State, lane: u64) {
 /// Page choices supersede any fractional trackpad scroll and manual offset.
 fn console_page(mut s: State, page: u64) {
     s.mix_page = page
-    s.mix_first = .None
-    s.mix_wheel = 0.0
+    s.mix_offset = .None
     s.insert_menu = .None
 }
 

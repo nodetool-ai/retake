@@ -1,0 +1,91 @@
+namespace retake.app
+
+priv fn drag_thumb(mut w:ui.Scene<Msg>,mut sh:ui.FakeShell,mut s:State,id:ui.Id,dx:f32,dy:f32) {
+    let .Some(box) = w.rect_of(id.child("position").child("thumb")) else { assert false; return }
+    let x = box.x+box.w*0.5
+    let y = box.y+box.h*0.5
+    w.input_with(mut s,ui.Input.Down { x,y },draw,on)
+    assert s.bar_drag.is_some()
+    w.input_with(mut s,ui.Input.Move { x:x+dx,y:y+dy },draw,on)
+    step(mut w,mut sh,s)
+    w.input_with(mut s,ui.Input.Up { x:x+dx,y:y+dy },draw,on)
+    assert s.bar_drag.is_none()
+}
+
+test "fractional track motion aligns headers and clips and both arrangement bars drag" {
+    let s = crowded(24)
+    let w = ui.Scene.open<Msg>(64,s.win_w,s.win_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    update(mut s,.Zoom { factor:0.5,frac:0.0 })
+    step(mut w,mut sh,s)
+    let main = ui.key("root").child("body").child("row").child("main")
+    let cols = main.child("upper").child("cols")
+    let lane = cols.child("time").child("content").child("lanes").index(1)
+    let .Some(before) = w.rect_of(lane) else { assert false; return }
+    let .Some(head) = w.rect_of(lane_button_id(1)) else { assert false; return }
+    w.input_with(mut s,ui.Input.Wheel { x:400.0,y:230.0,dx:1.75,dy:3.25,precise:true },draw,on)
+    step(mut w,mut sh,s)
+    assert layout_of(s).lane_shift == 3.25 && s.span.t0 > 0.0
+    let .Some(after) = w.rect_of(lane) else { assert false; return }
+    let .Some(header) = w.rect_of(lane_button_id(1)) else { assert false; return }
+    assert (after.y-before.y+3.25).abs() < 0.1 && (header.y-head.y+3.25).abs() < 0.1
+    drag_thumb(mut w,mut sh,mut s,cols.child("gutter").child("tracks"),0.0,20.0)
+    assert layout_of(s).lane_offset > 20.0
+    let start = s.span.t0
+    drag_thumb(mut w,mut sh,mut s,main.child("pan").child("time"),24.0,0.0)
+    assert s.span.t0 > start && s.undo.is_empty()
+}
+
+test "fractional mixer movement clips edge channels and never moves the master" {
+    let s = crowded(16)
+    s.console = true
+    let w = ui.Scene.open<Msg>(64,s.win_w,s.win_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let console = ui.key("root").child("body").child("console")
+    let strips = console.child("strips")
+    update(mut s,.WheelView { axis:.Mixer,dx:18.75,dy:0.0,precise:true })
+    step(mut w,mut sh,s)
+    let g = console_geometry(s)
+    let .Some(strip) = w.rect_of(strips.child("window").child("bank").index(1)) else { assert false; return }
+    assert (strip.x-g.width+18.75).abs() < 0.1 && g.hit(strip.x+1.0,g.line(1)) == .Some((1u64,1u64))
+    drag_thumb(mut w,mut sh,mut s,console.child("channels"),45.0,0.0)
+    assert console_geometry(s).offset > 60.0
+    let .Some(master) = w.rect_of(strips.index(MASTER)) else { assert false; return }
+    assert (master.x-g.master_x).abs() < 0.1
+}
+
+test "roll scrolls by fractions in both directions and keeps note hits aligned" {
+    let s = with_roll()
+    s.win_h = 600.0
+    open_clip(mut s,0,0.0,4.0)
+    update(mut s,.Zoom { factor:0.5,frac:0.0 })
+    let w = ui.Scene.open<Msg>(64,s.win_w,s.win_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    step(mut w,mut sh,s)
+    let editor = roll_id().child("editor")
+    w.input_with(mut s,ui.Input.Wheel { x:350.0,y:240.0,dx:2.5,dy:4.75,precise:true },draw,on)
+    step(mut w,mut sh,s)
+    let .Some(r) = s.roll else { assert false; return }
+    assert r.offset == 4.75 && r.span.t0 > 0.0
+    let .Some(view) = roll_view(s) else { assert false; return }
+    let n = view.notes[2]
+    let x = r.span.x(n.start,roll_w(s))+3.0
+    assert roll_hit(s,x,n.row.to_f32()*18.0+15.0-r.offset) is .Some(hit) && hit.row == n.row
+    drag_thumb(mut w,mut sh,mut s,editor.child("gutter").child("pitch"),0.0,10.0)
+    drag_thumb(mut w,mut sh,mut s,roll_id().child("pan").child("time"),24.0,0.0)
+    assert s.roll is .Some(next) && next.offset > 10.0 && next.span.t0 > 0.02
+}
+
+test "wheel easing converges to the exact distance and precise input stops the tail" {
+    let s = crowded(24)
+    wheel_view(mut s,.Tracks,0.0,47.375,false)
+    assert layout_of(s).lane_offset > 0.0 && layout_of(s).lane_offset < 47.375
+    for _ in 0..40u64 { let _ = advance_scroll(mut s,0.016) }
+    assert (layout_of(s).lane_offset-47.375).abs() < 0.001 && s.wheel_motion.is_none()
+    wheel_view(mut s,.Tracks,0.0,20.0,false)
+    wheel_view(mut s,.Tracks,0.0,-0.5,true)
+    assert !advance_scroll(mut s,0.016) && (layout_of(s).lane_offset-50.875).abs() < 0.001
+}

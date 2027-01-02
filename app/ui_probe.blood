@@ -176,7 +176,7 @@ fn WindowProbe.step(mut p: WindowProbe, mut w: ui.Scene<Msg>, mut s: State, reco
         p.master_comp = s.mix.free_instance("",.Comp)
         say("UI master before drag ${std.json.encode(s.mix.chain(""))}")
         let g = console_geometry(s)
-        let id = root.child("body").child("console").child("strips").index(2).child("slots").index(1).child("line").child("name")
+        let id = root.child("body").child("console").child("strips").child("window").child("bank").index(2).child("slots").index(1).child("line").child("name")
         let .Some(box) = w.rect_of(id) else { return .Failed { why:"second compressor handle" } }
         let x = box.x+box.w*0.5
         let y = box.y+box.h*0.35

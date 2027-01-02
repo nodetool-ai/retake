@@ -1418,7 +1418,7 @@ test "unarmed track headers show the chosen instrument below the name" {
     assert instrument_label(s,0,chosen_sound(s,0)) == "MOOGX"
     assert instrument_label(s,1,chosen_sound(s,1)) == "Audio"
     step(mut w,mut sh,s)
-    let labels = ui.key("root").child("body").child("row").child("main").child("upper").child("cols").child("mixer").index(0).child("name").child("body").child("n").child("look").child("labels")
+    let labels = ui.key("root").child("body").child("row").child("main").child("upper").child("cols").child("mixer").child("rows").index(0).child("name").child("body").child("n").child("look").child("labels")
     let .Some(name) = w.rect_of(labels.child("t")) else { assert false; return }
     let .Some(sub) = w.rect_of(labels.child("instrument")) else { assert false; return }
     assert sub.y >= name.y + name.h && sub.w > 40.0 && sub.h >= 12.0
@@ -1453,8 +1453,8 @@ test "channel instrument and preset buttons replace the existing voice through u
     click(mut w,mut s,a.x+10.0,a.y+10.0)
     assert s.track_menu && s.voice_picker is .Some(pick) && pick.family.is_empty()
     step(mut w,mut sh,s)
-    let sheet = body.child("track_at").child("tracks")
-    let .Some(first) = w.rect_of(sheet.child("voices--").index(0).child("voice").child("hit")) else { assert false; return }
+    let sheet = body.child("row").child("track_at").child("tracks")
+    let .Some(first) = w.rect_of(sheet.child("results").child("voices--").index(0).child("voice").child("hit")) else { assert false; return }
     click(mut w,mut s,first.x+20.0,first.y+10.0)
     assert s.voice_picker is .Some(pick) && pick.family == "MOOGX"
     update(mut s,Msg.Close)
@@ -1463,9 +1463,9 @@ test "channel instrument and preset buttons replace the existing voice through u
     assert s.voice_picker is .Some(pick) && pick.family == "MOOGX"
     update(mut s,Msg.VoiceFilter { query: "growl" })
     step(mut w,mut sh,s)
-    let .Some(row) = w.rect_of(sheet.child("voices-MOOGX-growl").index(0).child("voice").child("hit")) else { assert false; return }
+    let .Some(row) = w.rect_of(sheet.child("results").child("voices-MOOGX-growl").index(0).child("voice").child("hit")) else { assert false; return }
     click(mut w,mut s,row.x+20.0,row.y+10.0)
-    assert !s.track_menu && s.track_pending.len() == 1 && lane_count(s) == 2
+    assert s.track_menu && s.track_pending.len() == 1 && lane_count(s) == 2
     let .Io { cmd: .Track { hand } } = s.out[s.out.len()-1] else { assert false; return }
     assert hand.edit.voice is .Some(c) && c.source == "rt_moog_bass" && c.target == "rt_moog_growl"
     let seq = hand.seq
@@ -1585,14 +1585,14 @@ test "Change Sound category filters, cross-family search, and inline audition" {
     }
     update(mut s, Msg.VoicePicker { lane: 0, instruments: true })
     step(mut w, mut sh, s)
-    let sheet = ui.key("root").child("body").child("track_at").child("tracks")
+    let sheet = ui.key("root").child("body").child("row").child("track_at").child("tracks")
 
     // Filter instruments to Acoustic and audition the first family's signature sound.
     let .Some(ac_cat) = w.rect_of(sheet.child("voice_cats").child("acoustic")) else { assert false; return }
     click(mut w, mut s, ac_cat.x + ac_cat.w * 0.5, ac_cat.y + ac_cat.h * 0.5)
     assert s.voice_picker is .Some(pick) && pick.category == .Acoustic
     step(mut w, mut sh, s)
-    let .Some(fam_play) = w.rect_of(sheet.child("voices---acoustic").index(0).child("voice").child("aud_at").child("play").child("btn")) else { assert false; return }
+    let .Some(fam_play) = w.rect_of(sheet.child("results").child("voices---acoustic").index(0).child("voice").child("aud_at").child("play").child("btn")) else { assert false; return }
     click(mut w, mut s, fam_play.x + fam_play.w * 0.5, fam_play.y + fam_play.h * 0.5)
     assert s.track_menu && s.audition.take() is .Some(ft) && ft.sound.starts_with("rt_")
 
@@ -1600,14 +1600,14 @@ test "Change Sound category filters, cross-family search, and inline audition" {
     update(mut s, Msg.VoiceCategory { category: .All })
     update(mut s, Msg.VoiceFilter { query: "jazz grand" })
     step(mut w, mut sh, s)
-    let .Some(aud_btn) = w.rect_of(sheet.child("voices--jazz grand").index(0).child("voice").child("aud_at").child("play").child("btn")) else { assert false; return }
+    let .Some(aud_btn) = w.rect_of(sheet.child("results").child("voices--jazz grand").index(0).child("voice").child("aud_at").child("play").child("btn")) else { assert false; return }
     click(mut w, mut s, aud_btn.x + aud_btn.w * 0.5, aud_btn.y + aud_btn.h * 0.5)
     assert s.track_menu && s.audition.take() is .Some(jt) && jt.sound == "rt_bs_jazz_grand"
 
     // Clicking the matching preset applies it directly in one step.
-    let .Some(apply_hit) = w.rect_of(sheet.child("voices--jazz grand").index(0).child("voice").child("hit")) else { assert false; return }
+    let .Some(apply_hit) = w.rect_of(sheet.child("results").child("voices--jazz grand").index(0).child("voice").child("hit")) else { assert false; return }
     click(mut w, mut s, apply_hit.x + 20.0, apply_hit.y + 12.0)
-    assert !s.track_menu && s.audition_sound.is_empty()
+    assert s.track_menu && s.audition_sound.is_empty()
     let .Io { cmd: .Track { hand } } = s.out[s.out.len() - 1] else { assert false; return }
     assert hand.edit.voice is .Some(vc) && vc.source == "rt_moog_bass" && vc.target == "rt_bs_jazz_grand"
 }

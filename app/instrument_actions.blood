@@ -456,6 +456,10 @@ fn printed_value(family:str, c:retake.instruments.Parameter, n:f64) -> str {
         return "${number_on_face(n.round())} Hz"
     }
     if key.ends_with("_cents") { return "${number_on_face(n)} ct" }
+    if family == "DXXX" && key == "transpose" {
+        let offset = n.round().to_i64() - 24
+        return if offset > 0 { "+${offset} st" } else { "${offset} st" }
+    }
     if key == "transpose" || key == "tuning" || (key == "tune" && c.low == -12.0) {
         return "${number_on_face(n)} st"
     }
@@ -471,7 +475,7 @@ fn Instrument.remember(mut d:Instrument, voice:u64, move before:Vec<retake.song.
     d.changes.push(KnobEdit { voice,before })
 }
 
-priv fn Instrument.adjust(mut d:Instrument, voice:u64, index:u64, ev:SliderEv, choice:Option<f64>, flip:bool) -> bool {
+fn Instrument.adjust(mut d:Instrument, voice:u64, index:u64, ev:SliderEv, choice:Option<f64>, flip:bool) -> bool {
     if voice >= d.voices.len() || index >= d.voices[voice].controls.len() { return false }
     let c = d.voices[voice].controls[index].clone()
     let old = d.voices[voice].value(c)

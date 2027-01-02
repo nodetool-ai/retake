@@ -1,0 +1,156 @@
+namespace retake.app
+
+priv fn detail_fixture() -> State {
+    let s = with_clips()
+    let .Some(t) = s.cur.take() else { assert false; return s }
+    t.lane_sounds = [["rt_moog_bass"],["rt_808_bd"]]
+    s.cur = .Some(move t)
+    update(mut s,.OpenLane { lane:0 })
+    s
+}
+
+test "track detail tabs share the selected channel and open the chosen clip" {
+    let s = detail_fixture()
+    let w = ui.Scene.open<Msg>(64,1440.0,900.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let channel = ui.key("root").child("body").child("row").child("main").child("lower").child("channel")
+    for (name,tab) in [("macros",DetailTab.Macros),("plugins",.Plugins),("mix",.Mix),("notes",.Notes)] {
+        step(mut w,mut sh,s)
+        let .Some(r) = w.rect_of(channel.child("tabs").child(name)) else { assert false; return }
+        click(mut w,mut s,r.x+r.w*0.5,r.y+r.h*0.5)
+        step(mut w,mut sh,s)
+        assert s.detail == tab && strip_lane(s) == .Some(0)
+        assert w.rect_of(lane_slider_id(0,0)).is_some() == (tab == .Mix)
+    }
+    update(mut s,.Detail { action:.Clip { direction:1 } })
+    update(mut s,.Detail { action:.Expand })
+    assert s.roll is .Some(r) && r.bar == 5 && r.pattern == "q"
+}
+
+test "track detail macro commits one patch per drag and ignores a stale release" {
+    let s = detail_fixture()
+    update(mut s,.Detail { action:.Tab { tab:.Macros } })
+    let start = s.seq
+    for ev in [SliderEv.Grab { x:10.0 },.Drag { x:30.0,fine:true,travel:100.0 },.Drag { x:65.0,fine:false,travel:100.0 }] {
+        update(mut s,.Detail { action:.Adjust { lane:0,index:0,ev } })
+        assert s.detail_drag.is_some() && s.seq == start
+    }
+    update(mut s,.Detail { action:.Adjust { lane:0,index:0,ev:.Drop } })
+    assert s.detail_drag.is_none() && s.seq == start+1 && s.track_pending.len() == 1
+    assert s.kept_instruments.contains("bass")
+    update(mut s,.ClickLane { lane:1,shift:false })
+    update(mut s,.Detail { action:.Adjust { lane:0,index:0,ev:.Drop } })
+    assert s.seq == start+1
+}
+
+test "track detail plugin chain opens the second instance and offers inserts" {
+    let s = detail_fixture()
+    add_insert(mut s,0,.Comp)
+    add_insert(mut s,0,.Comp)
+    update(mut s,.Detail { action:.Tab { tab:.Plugins } })
+    let w = ui.Scene.open<Msg>(64,1440.0,900.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    step(mut w,mut sh,s)
+    let row = ui.key("root").child("body").child("row").child("main").child("lower").child("channel").index(0).child("plugins").index(0)
+    let .Some(r) = w.rect_of(row.index(1).child("open")) else { assert false; return }
+    click(mut w,mut s,r.x+r.w*0.5,r.y+r.h*0.5)
+    assert !s.console && s.windows.len() == 1 && s.windows[0].target.slot.inst == 1
+    let .Some(a) = w.rect_of(row.index(2).child("add")) else { assert false; return }
+    click(mut w,mut s,a.x+a.w*0.5,a.y+a.h*0.5)
+    step(mut w,mut sh,s)
+    assert s.insert_menu is .Some(.Add { lane:0,gap:2 })
+}
+
+test "compact detail tabs leave room for the roll and seek within its clip" {
+    let s = detail_fixture()
+    s.win_h = MIN_H
+    s.win_w = MIN_W
+    let w = ui.Scene.open<Msg>(64,s.win_w,s.win_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let row = ui.key("root").child("body").child("row").child("main").child("lower").child("channel").index(0)
+    step(mut w,mut sh,s)
+    let .Some(tab) = w.rect_of(row.child("tabs").child("notes")) else { assert false; return }
+    click(mut w,mut s,tab.x+8.0,tab.y+8.0)
+    step(mut w,mut sh,s)
+    let .Some(grid) = w.rect_of(row.child("piano").child("grid").child("chart")) else { assert false; return }
+    assert grid.x+grid.w <= s.win_w && grid.y+grid.h <= s.win_h
+    click(mut w,mut s,grid.x+grid.w*0.5,grid.y+12.0)
+    assert s.pos > 3.9 && s.pos < 4.1
+}
+
+test "DXXX transpose reads in semitones relative to concert pitch" {
+    for c in retake.instruments.panel_controls("rt_epiano") {
+        if c.name == "transpose" {
+            assert printed_value("DXXX",c,12.0) == "-12 st"
+            assert printed_value("DXXX",c,24.0) == "0 st"
+            assert printed_value("DXXX",c,36.0) == "+12 st"
+            return
+        }
+    }
+    assert false
+}
+
+test "dragging the track panel grip grows the roll and respects window limits" {
+    let s = detail_fixture()
+    update(mut s,.Detail { action:.Tab { tab:.Notes } })
+    let w = ui.Scene.open<Msg>(64,s.win_w,s.win_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    step(mut w,mut sh,s)
+    let channel = ui.key("root").child("body").child("row").child("main").child("lower").child("channel")
+    let chart = channel.index(0).child("piano").child("grid").child("chart")
+    let .Some(grip) = w.rect_of(channel.child("resize").child("hit")) else { assert false; return }
+    let .Some(before) = w.rect_of(chart) else { assert false; return }
+    let x = grip.x+grip.w*0.5
+    let y = grip.y+4.0
+    w.input_with(mut s,ui.Input.Down { x,y },draw,on)
+    for delta in [50.0f32,120.0] {
+        w.input_with(mut s,ui.Input.Move { x,y:y-delta },draw,on)
+        step(mut w,mut sh,s)
+        assert detail_extra(s) == delta
+    }
+    w.input_with(mut s,ui.Input.Up { x,y:y-120.0 },draw,on)
+    step(mut w,mut sh,s)
+    assert s.resizing.is_none()
+    let .Some(after) = w.rect_of(chart) else { assert false; return }
+    assert after.h == before.h+120.0 && after.y == before.y-120.0
+    s.win_h = MIN_H
+    s.master_open = true
+    s.midi_learn = true
+    assert detail_extra(s) == detail_limit(s)
+    assert layout_of(s).shows(0)
+    s.win_h = 900.0
+    assert detail_extra(s) == 120.0
+    update(mut s,.PanelSize { side:false,action:.Reset })
+    assert detail_extra(s) == 0.0
+}
+
+test "the sidebar grip resizes an inline panel and a drawer without a selected track" {
+    for width in [1440.0f32,1080.0] {
+        let s = loaded()
+        s.win_w = width
+        s.drawer = true
+        let w = ui.Scene.open<Msg>(64,width,s.win_h)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        step(mut w,mut sh,s)
+        let body = ui.key("root").child("body")
+        let row = if width >= SIDE_MIN_W { body.child("row") } else { body.child("drawer").child("edge") }
+        let .Some(grip) = w.rect_of(row.child("resize").child("hit")) else { assert false; return }
+        let x = grip.x+4.0
+        let y = grip.y+100.0
+        w.input_with(mut s,ui.Input.Down { x,y },draw,on)
+        w.input_with(mut s,ui.Input.Move { x:x-100.0,y },draw,on)
+        w.input_with(mut s,ui.Input.Up { x:x-100.0,y },draw,on)
+        step(mut w,mut sh,s)
+        assert sidebar_extra(s) == 100.0
+        assert strip_width(layout_of(s),s.drawer) == width-461.0
+        let .Some(side) = w.rect_of(row.child("side")) else { assert false; return }
+        assert side.x+side.w == width
+        update(mut s,.PanelSize { side:true,action:.Reset })
+        assert strip_width(layout_of(s),s.drawer) == width-361.0
+    }
+}

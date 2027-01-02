@@ -1,9 +1,9 @@
-/// The piano roll: the notes of one clip, to read and never to change. Pure state and geometry.
+/// The piano roll: the notes of one clip, with shared note edits and marks. Pure state and geometry.
 namespace retake.app
 
 pub const ROLL_TOP: f32 = 56.0
 pub const ROLL_BARS: f32 = 24.0
-priv const ROLL_ROW_MIN: f32 = 9.0
+priv const ROLL_ROW_MIN: f32 = 18.0
 priv const ROLL_ROW_MAX: f32 = 22.0
 /// A melody shows at least this many semitones, so its shape is not blown up.
 priv const ROLL_LEAST: i64 = 24
@@ -15,10 +15,13 @@ pub enum RollAction {
     /// The clip under a point of the timeline.
     OpenAt { x: f32, y: f32, w: f32 }
     Seek { x: f32 }
+    Down { x:f32, y:f32 }
+    Up
+    Cancel
     /// `y` is from the top of the notes.
     Point { x: f32, y: f32 }
     Leave
-    Scroll { dy: f32, precise: bool }
+    Scroll { dy: f32 }
 }
 
 pub struct Roll {
@@ -30,15 +33,15 @@ pub struct Roll {
     pub start: f32
     pub end: f32
     pub span: Span
-    /// The first row on screen.
-    pub top: u64 = 0
-    pub wheel: f32 = 0.0
+    pub offset:f32 = 0.0
+    /// Only a user-drawn range moves as a group. Opening selects the clip for marking.
+    pub explicit:bool = false
     pub hover: Option<RollHit> = .None
 }
 
 /// The note under the pointer: which sounding, and which row of a chord.
 @derive(Copy, Eq)
-pub struct RollHit { pub at: f32, pub note: u64, pub row: u64 }
+pub struct RollHit { pub edge:bool = false, pub at: f32, pub note: u64, pub row: u64 }
 
 /// One key, or one sound of a drum lane.
 pub struct RollRow { pub midi: Option<i64>, pub name: str }
@@ -63,8 +66,8 @@ pub fn black_key(midi: i64) -> bool {
     k == 1 || k == 3 || k == 6 || k == 8 || k == 10
 }
 
-fn roll_w(s: State) -> f32 { s.win_w - 201.0 }
-fn roll_h(s: State) -> f32 { layout_of(s).body_h - ROLL_TOP - ROLL_BARS }
+fn roll_w(s: State) -> f32 { s.win_w - 201.0 - SCROLL_W }
+fn roll_h(s: State) -> f32 { layout_of(s).body_h - ROLL_TOP - ROLL_BARS - SCROLL_W }
 
 /// The clip of the open roll with its lane, as the person left it.
 fn roll_clip(s: State) -> Option<MovedClip> {
@@ -83,8 +86,12 @@ fn roll_clip(s: State) -> Option<MovedClip> {
 /// Rows from high to low for keys, then the sounds without a pitch in the order of the lane.
 pub fn roll_view(s: State) -> Option<RollView> {
     let .Some(found) = roll_clip(s) else { return .None }
+    clip_roll_view(s,found)
+}
+
+fn clip_roll_view(s:State, found:MovedClip) -> Option<RollView> {
     let .Some(t) = s.cur else { return .None }
-    let clip = found.clip
+    let clip = found.clip.clone()
     let lane = found.lane
     let first = ((clip.bar - 1) * t.beats_per_bar * 4).to_f32()
     let last = first + (clip.bars * t.beats_per_bar * 4).to_f32()
@@ -102,7 +109,21 @@ pub fn roll_view(s: State) -> Option<RollView> {
         let loudest: u64 = 1
         for x in value.velocities { loudest = std.num.max(loudest, x) }
         let keys: Vec<i64> = []
-        if value.pitch is .Some(text) {
+        // Measure the keyboard from committed pitches so it stays still during a drag.
+        if value.pitch is .Some(base) {
+            for one in base.split(" ") {
+                if retake.song.parse_pitch(one) is .Some(m) {
+                    low = std.num.min(low,m.to_i64())
+                    high = std.num.max(high,m.to_i64())
+                }
+            }
+        }
+        let pitch = value.pitch.clone()
+        if s.note_drag is .Some(d) && d.kind == .Value {
+            if d.note == b.note { pitch = d.after.pitch.clone() }
+            for o in d.others { if o.note == b.note { pitch = o.after.pitch.clone() } }
+        }
+        if pitch is .Some(text) {
             for one in text.split(" ") { if retake.song.parse_pitch(one) is .Some(m) { keys.push(m.to_i64()) } }
         }
         if keys.is_empty() {
@@ -111,8 +132,6 @@ pub fn roll_view(s: State) -> Option<RollView> {
             continue
         }
         for i in 0..keys.len() {
-            low = std.num.min(low, keys[i])
-            high = std.num.max(high, keys[i])
             let velocity: Option<u64> = if i < value.velocities.len() { .Some(value.velocities[i]) } else { .None }
             let softer: f32 = if velocity is .Some(x) { 20.0 * std.f32.log10(std.num.max(x, 1).to_f32() / loudest.to_f32()) } else { 0.0 }
             raw.push((.Some(keys[i]), "", RollNote { row: 0, start: b.start, len: b.len, note: b.note, at: b.at.clone(), velocity, db: level + softer }))
@@ -146,6 +165,7 @@ pub fn roll_view(s: State) -> Option<RollView> {
     for name in sounds { rows.push(RollRow { midi: .None, name: name.clone() }) }
     let notes: Vec<RollNote> = []
     for x in raw {
+        if x.0 is .Some(m) && (m > high || m < low) { continue }
         let row: u64 = if x.0 is .Some(m) { (high - m).to_u64() } else {
             let at: u64 = 0
             for i in 0..sounds.len() { if sounds[i] == x.1 { at = i } }
@@ -171,21 +191,29 @@ pub fn roll_rows(count: u64, top: u64, h: f32) -> (f32, u64, u64) {
     (row, first, first + fit)
 }
 
+fn roll_window(count:u64,requested:f32,h:f32) -> (f32,u64,u64,f32,f32) {
+    let (row,_,_) = roll_rows(count,0,h)
+    let offset = std.f32.clamp(requested,0.0,std.f32.max(0.0,count.to_f32()*row-h))
+    let first = (offset/row).to_u64()
+    let after = std.num.min(count,((offset+h)/row).to_u64()+1)
+    (row,first,after,offset-first.to_f32()*row,offset)
+}
+
 /// The note under a point. The last one drawn wins, as the eye expects.
 fn roll_hit(s: State, x: f32, y: f32) -> Option<RollHit> {
     let .Some(r) = s.roll else { return .None }
     let .Some(view) = roll_view(s) else { return .None }
     let w = roll_w(s)
-    let (row_h, first, after) = roll_rows(view.rows.len(), r.top, roll_h(s))
-    if y < 0.0 { return .None }
-    let row = first + (y / row_h).to_u64()
+    let (row_h, first, after,shift,_) = roll_window(view.rows.len(), r.offset, roll_h(s))
+    if y < 0.0 || y >= roll_h(s) { return .None }
+    let row = first + ((y+shift) / row_h).to_u64()
     if row >= after { return .None }
     let found: Option<RollHit> = .None
     for n in view.notes {
         if n.row != row { continue }
         let x0 = r.span.x(n.start, w)
         let x1 = std.f32.max(r.span.x(n.start + n.len, w), x0 + 4.0)
-        if x >= x0 && x < x1 { found = .Some(RollHit { at: n.start, note: n.note, row }) }
+        if x >= x0 && x < x1 { found = .Some(RollHit { at: n.start, note: n.note, row, edge:x1-x <= std.f32.min(7.0,(x1-x0)*0.33) }) }
     }
     found
 }
@@ -194,11 +222,17 @@ fn roll_hit(s: State, x: f32, y: f32) -> Option<RollHit> {
 fn roll_words(s: State, view: RollView) -> str {
     let .Some(r) = s.roll else { return "" }
     let .Some(t) = s.cur else { return "" }
+    if s.note_drag is .Some(d) && d.kind != .Undecided && instance_in(t.blocks[d.lane],d.note,d.at) is .Some(was) {
+        return drag_words(t,d,was,places(t,d.lane,d.note))
+    }
     let .Some(h) = r.hover else { return "" }
     for n in view.notes {
         if n.note != h.note || n.row != h.row || n.start != h.at { continue }
         let value = value_of(s, t, n.note)
         let words = "${view.rows[n.row].name}   at ${n.at}   ${sixteenths(value.len.to_f32())}"
+        if value.pitch is .Some(pitches) && pitches.contains(" ") {
+            words = "Chord ${pitches}   ·   ${words}"
+        }
         if n.velocity is .Some(x) { words = "${words}   velocity ${x}" }
         if n.db != 0.0 { words = "${words}   ${number(n.db)} dB" }
         if value.from is .Some(from) { words = "${words}   glide from ${from}" }
@@ -227,7 +261,7 @@ priv fn clip_around(s: State, t: TakeView, lane: u64, at: f32) -> Option<MovedCl
     .None
 }
 
-priv fn open_roll(mut s: State, m: MovedClip) {
+fn open_roll(mut s: State, m: MovedClip) {
     let .Some(t) = s.cur else { return }
     if s.recording.is_some() { s.notice = "Finish recording before opening the notes."; return }
     if s.replay.id != 0 { s.replay = Replay {} }
@@ -253,7 +287,7 @@ fn roll_action(mut s: State, action: RollAction) {
     let .Some(t) = s.cur else { return }
     match action {
         .Toggle => {
-            if s.roll.is_some() { s.roll = .None; return }
+            if s.roll.is_some() { leave_field(mut s); close_roll(mut s); return }
             if clip_to_read(s, t) is .Some(m) { open_roll(mut s, m) } else { s.notice = "Select a clip, then press P." }
         },
         .OpenAt { x, y, w } => {
@@ -268,30 +302,57 @@ fn roll_action(mut s: State, action: RollAction) {
             update(mut s, Msg.Timeline { p: .Down { x, y, w } })
         },
         .Seek { x } => if s.roll is .Some(r) { seek(mut s, std.f32.clamp(r.span.time(x, roll_w(s)), r.start, r.end)) },
+        .Down { x,y } => {
+            s.wheel_motion = .None
+            if s.field.is_some() { return }
+            let .Some(r) = s.roll else { return }
+            let .Some(view) = roll_view(s) else { return }
+            if !s.keys.shift && roll_hit(s,x,y) is .Some(hit) {
+                let (row,_,_) = roll_rows(view.rows.len(),0,roll_h(s))
+                if press_roll_note(mut s,view.lane,hit,x,y,row) { return }
+            }
+            s.drag = .Some(Drag { x,t:r.span.time(x,roll_w(s)),lane:.Some(view.lane),moved:false })
+        },
+        .Up => {
+            if drop_note(mut s) { return }
+            if s.drag.take() is .Some(d) {
+                if !d.moved { s.select = .None; s.picked = .None; s.group = .None; seek(mut s,d.t) }
+                refresh_source(mut s)
+            }
+        },
+        .Cancel => { cancel_drag(mut s); s.drag = .None; s.cursor = .Default },
         .Point { x, y } => {
+            let w = roll_w(s)
+            if drag_note(mut s,x,y,w) { return }
+            if s.drag is .Some(d) && s.roll is .Some(r) {
+                if !d.moved && (x-d.x).abs() < 4.0 { return }
+                let at = std.f32.clamp(r.span.time(x,w),r.start,r.end)
+                s.drag = .Some(Drag { x:d.x,t:d.t,lane:d.lane,moved:true })
+                s.select = .Some(Select { start:std.f32.min(d.t,at),end:std.f32.max(d.t,at),lane:d.lane })
+                s.group = .None
+                s.picked = .None
+                if s.roll.take() is .Some(next) { next.explicit = true; next.hover = .None; s.roll = .Some(move next) }
+                return
+            }
             let hit = roll_hit(s, x, y)
+            s.cursor = if hit is .Some(h) { if h.edge { .ResizeEW } else { .Pointer } } else { .Default }
             if s.roll.take() is .Some(r) { r.hover = hit; s.roll = .Some(move r) }
         },
-        .Leave => if s.roll.take() is .Some(r) { r.hover = .None; s.roll = .Some(move r) },
-        .Scroll { dy, precise } => {
+        .Leave => if s.roll.take() is .Some(r) { s.cursor = .Default; r.hover = .None; s.roll = .Some(move r) },
+        .Scroll { dy } => {
             let .Some(view) = roll_view(s) else { return }
             let h = roll_h(s)
             let .Some(r) = s.roll.take() else { return }
-            let (row_h, first, after) = roll_rows(view.rows.len(), r.top, h)
-            if !precise || r.wheel * dy < 0.0 { r.wheel = 0.0 }
-            r.wheel = r.wheel + if precise { dy } else if dy < 0.0 { -3.0 * row_h } else if dy > 0.0 { 3.0 * row_h } else { 0.0 }
-            let steps = (r.wheel.abs() / row_h).to_u64()
-            let down = r.wheel > 0.0
-            r.wheel = r.wheel - steps.to_f32() * row_h * if down { 1.0 } else { -1.0 }
-            r.top = if down { std.num.min(first + steps, view.rows.len() - (after - first)) } else { first - std.num.min(first, steps) }
-            if steps != 0 { r.hover = .None }
+            let (row,_,_,_,offset) = roll_window(view.rows.len(),r.offset,h)
+            r.offset = std.f32.clamp(offset+dy,0.0,std.f32.max(0.0,view.rows.len().to_f32()*row-h))
+            r.hover = .None
             s.roll = .Some(move r)
         },
     }
 }
 
 /// Zoom and pan stay inside the clip.
-priv fn roll_span(mut s: State, factor: f32, frac: f32, by: f32) {
+fn roll_span(mut s: State, factor: f32, frac: f32, by: f32) {
     let .Some(r) = s.roll.take() else { return }
     let whole = r.end - r.start
     let local = Span { t0: r.span.t0 - r.start, dur: r.span.dur }
@@ -301,14 +362,26 @@ priv fn roll_span(mut s: State, factor: f32, frac: f32, by: f32) {
     s.roll = .Some(move r)
 }
 
+fn close_roll(mut s:State) {
+    cancel_drag(mut s)
+    s.drag = .None
+    s.cursor = .Default
+    s.roll = .None
+}
+
 /// True if the open roll took the message. It never lets an edit reach the hidden timeline.
 fn route_roll(mut s: State, msg: Msg) -> bool {
     let .Some(r) = s.roll else { return false }
+    if s.drag.is_some() || s.note_drag.is_some() {
+        if msg is .WheelView { .. } | .Zoom { .. } | .Pan { .. } | .ZoomStep { .. } | .ZoomFit | .WholeSong | .ZoomSmart { .. } | .DeleteNote | .Undo | .UndoLast | .MarkDown | .MarkSelection | .MarkPress { .. } { return true }
+    }
     match msg {
         .Close => {
             // A menu above the roll closes first.
             if s.take_menu || s.settings_open || s.sound_menu || s.track_menu || s.midi_map_open || s.midi_learn || s.scope_menu.is_some() { return false }
-            s.roll = .None
+            if s.field.is_some() { update(mut s,Msg.DiscardMark); return true }
+            if s.note_drag.is_some() || s.drag.is_some() { roll_action(mut s,.Cancel); return true }
+            close_roll(mut s)
         },
         .Zoom { factor, frac } => roll_span(mut s, factor, frac, 0.0),
         .Pan { frac } => roll_span(mut s, 1.0, 0.0, frac),
@@ -317,12 +390,13 @@ fn route_roll(mut s: State, msg: Msg) -> bool {
             roll_span(mut s, if dir > 0 { 0.6667 } else { 1.5 }, if at >= 0.0 && at <= 1.0 { at } else { 0.5 }, 0.0)
         },
         .ZoomFit | .WholeSong | .ZoomSmart { .. } => roll_span(mut s, 100000.0, 0.0, 0.0),
-        .DeleteNote | .CutClips | .PasteClips | .DuplicateClips | .SplitClips | .SelectAll | .Unlock | .DeleteActiveTrack =>
-            s.notice = "The piano roll is read-only. Press Esc to edit in the timeline.",
+        .DeleteNote => if picked_note(s).is_some() { return false } else { s.notice = "Select a note to delete it." },
+        .CopyClips | .CutClips | .PasteClips | .DuplicateClips | .SplitClips | .SelectAll | .DeleteActiveTrack =>
+            s.notice = "Press Esc to edit clips or tracks in the arrangement.",
         // These work on the timeline or the side panel, so they go back to it.
-        .Undo | .UndoLast | .UndoMark { .. } | .MarkDown | .MarkPress { .. } | .MarkSelection | .OpenMark { .. } | .StepMark { .. } |
+        .OpenMark { .. } | .StepMark { .. } |
         .Energy { .. } | .Mixer | .ToggleRecord | .TrackMenu | .DeleteMenu | .MidiLearn | .Drawer | .ShowTab { .. } => {
-            s.roll = .None
+            close_roll(mut s)
             return false
         },
         _ => return false,
@@ -352,6 +426,7 @@ fn sync_roll(mut s: State) {
 fn follow_roll(mut s: State, was: f32) -> bool {
     let .Some(r) = s.roll else { return false }
     let end = r.span.t0 + r.span.dur
+    if s.drag.is_some() || s.note_drag.is_some() { return false }
     if !s.playing || was < r.span.t0 || was > end || (s.pos >= r.span.t0 && s.pos < end) { return false }
     if s.pos < r.start || s.pos >= r.end { return false }
     let t0 = std.f32.clamp(s.pos, r.start, std.f32.max(r.end - r.span.dur, r.start))

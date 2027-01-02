@@ -17,7 +17,7 @@ pub struct Badge { pub mark: u64, pub x: f32, pub y: f32 }
 pub fn in_work(m: retake.song.Mark) -> bool { (m.state == .Working && m.claimed) || m.state == .Ready }
 
 /// Marks that show on the timeline. The mark in the open field draws itself.
-priv fn on_view(s: State, i: u64) -> bool {
+fn on_view(s: State, i: u64) -> bool {
     let m = s.marks[i]
     if m.range.seconds.len() != 2 || (m.state == .Rejected && !s.show_rejected) { return false }
     let .Some(f) = s.field else { return true }
@@ -68,6 +68,10 @@ priv fn boxes_of(s: State, i: u64, w: f32) -> Vec<MarkBox> {
                 box.h = std.f32.min(top + r.bottom + 4.0, top + lay.row_h - 1.0) - box.y
             }
         }
+        let bottom = std.f32.min(box.y+box.h,LANES_TOP+lay.lane_room)
+        box.y = std.f32.max(box.y,LANES_TOP)
+        box.h = bottom-box.y
+        if box.h <= 0.0 { continue }
         if box.x1 <= 1.0 || box.x0 >= w - 1.0 { continue }
         box.x0 = std.f32.max(box.x0, 0.0)
         box.x1 = std.f32.min(box.x1, w)

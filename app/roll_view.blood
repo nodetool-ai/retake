@@ -3,6 +3,10 @@ namespace retake.app
 
 fn roll_id() -> ui.Id { ui.key("root").child("body").child("roll") }
 
+fn feedback_input(s:State) -> ui.Id {
+    if s.roll.is_some() { roll_id().child("top").child("input") } else { field_id() }
+}
+
 /// The keyboard, or the names of the sounds.
 priv fn roll_keys(mut v: ui.View<Msg>, p: Palette, view: RollView, row_h: f32, first: u64, after: u64) {
     let label = v.style(ui.Style { font: ui.Font.sized(std.f32.min(row_h - 1.0, 11.0), ui.FACE_MEDIUM), color: .Some(p.muted) })
@@ -26,7 +30,7 @@ priv fn roll_keys(mut v: ui.View<Msg>, p: Palette, view: RollView, row_h: f32, f
     }
 }
 
-priv fn roll_canvas(mut v: ui.View<Msg>, s: State, p: Palette, t: TakeView, r: Roll, view: RollView, w: f32, h: f32, row_h: f32, first: u64, after: u64) {
+fn roll_canvas(mut v: ui.View<Msg>, s: State, p: Palette, t: TakeView, r: Roll, view: RollView, w: f32, h: f32, row_h: f32, first: u64, after: u64) {
     let tris: Vec<ui.engine.TriInst> = []
     let dark_key = ui.Color.scale_alpha(p.text, if p.dark { 0.012 } else { 0.035 })
     for k in first..after {
@@ -48,6 +52,25 @@ priv fn roll_canvas(mut v: ui.View<Msg>, s: State, p: Palette, t: TakeView, r: R
         if x > 0.0 && x < w - 2.0 { quad(mut tris, x, 0.0, bottom, x + 2.0, 0.0, bottom, p.block) }
     }
     let hue = lane_hue(p, view.lane)
+    let only = only_notes(s)
+    let selected = s.roll.is_some() && (r.explicit || s.picked.is_some() || s.field.is_some())
+    if selected && shown_select(s) is .Some(pair) {
+        let a = std.f32.max(0.0,r.span.x(pair.0.start,w))
+        let b = std.f32.min(w,r.span.x(pair.0.end,w))
+        if b > a {
+            quad(mut tris,a,0.0,bottom,b,0.0,bottom,ui.Color.scale_alpha(p.accent,0.18))
+            for x in [a,b-1.0] { quad(mut tris,x,0.0,bottom,x+1.0,0.0,bottom,p.accent) }
+        }
+    }
+    if s.roll.is_some() {
+        for i in 0..s.marks.len() {
+            let m = s.marks[i]
+            if !on_view(s,i) || (!m.lanes.is_empty() && !m.lanes.contains(r.lane)) { continue }
+            let a = std.f32.max(0.0,r.span.x(m.range.seconds[0].s.to_f32(),w))
+            let b = std.f32.min(w,r.span.x(m.range.seconds[1].s.to_f32(),w))
+            if b > a { quad(mut tris,a,0.0,3.0,b,0.0,3.0,p.accent) }
+        }
+    }
     for n in view.notes {
         if n.row < first || n.row >= after { continue }
         let x0 = r.span.x(n.start, w)
@@ -55,14 +78,19 @@ priv fn roll_canvas(mut v: ui.View<Msg>, s: State, p: Palette, t: TakeView, r: R
         if x1 <= 0.0 || x0 >= w { continue }
         x0 = std.f32.max(x0, 0.0)
         x1 = std.f32.min(x1, w)
-        let y0 = (n.row - first).to_f32() * row_h + 1.0
-        let y1 = y0 + row_h - 2.0
-        let on = r.hover is .Some(x) && x.note == n.note && x.row == n.row && x.at == n.start
-        if on { quad(mut tris, x0 - 1.5, y0 - 1.5, y1 + 1.5, x1 + 1.5, y0 - 1.5, y1 + 1.5, p.text) }
+        let pad = std.f32.min(1.0,row_h*0.2)
+        let y0 = (n.row - first).to_f32() * row_h + pad
+        let y1 = y0 + row_h - 2.0*pad
+        let on = s.field.is_none() && s.drag.is_none() && s.note_drag.is_none() && r.hover is .Some(x) && x.note == n.note && x.at == n.start
+        let chosen = selected && shown_select(s) is .Some(pair) && in_range(pair.0,only,view.lane,n.note,n.start,n.len)
+        if on || chosen { quad(mut tris, x0 - 1.5, y0 - 1.5, y1 + 1.5, x1 + 1.5, y0 - 1.5, y1 + 1.5, if chosen { p.text } else { ui.Color.scale_alpha(p.text,0.55) }) }
         // A soft note is paler. It stays visible at any level.
         let strength = std.f32.clamp(1.0 + n.db / 30.0, 0.4, 1.0)
         let ink = ui.Color.mix_srgb(p.track_bg, hue, strength)
         quad(mut tris, x0, y0, y1, x1, y0, y1, ink)
+        if s.roll.is_some() && x1-x0 >= 10.0 && r.span.x(n.start+n.len,w) <= w {
+            quad(mut tris,x1-4.0,y0+3.0,y1-3.0,x1-2.0,y0+3.0,y1-3.0,ui.Color.scale_alpha(p.text,if on || chosen { 1.0 } else { 0.55 }))
+        }
         // The start edge keeps repeated notes apart.
         quad(mut tris, x0, y0, y1, std.f32.min(x0 + 2.0, x1), y0, y1, ui.Color.mix_srgb(ink, p.text, 0.45))
     }
@@ -78,30 +106,44 @@ fn roll_editor(mut v: ui.View<Msg>, s: State, plain: Palette, view: RollView) {
     let p = lane_palette(s, plain, view.lane)
     let w = roll_w(s)
     let h = roll_h(s)
-    let (row_h, first, after) = roll_rows(view.rows.len(), r.top, h)
+    let (row_h,first,after,shift,offset) = roll_window(view.rows.len(),r.offset,h)
     let c = view.clip
     let margin = v.style(ui.Style { pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 0.0 }, bg: .Some(plain.panel) })
     let label = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(plain.muted) })
     v.col("roll", ui.Box.fill()) { mut v =>
         v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: ROLL_TOP }, style: margin, align: .Center, gap: 14.0 }) { mut v =>
             v.rect("hue", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 20.0 }, style: fill_st(mut v, lane_hue(p, view.lane)) })
-            line(mut v, "title", "${lane_name(s, view.lane)}   /   ${c.pattern}", 16.0, plain.text, std.f32.min(350.0, s.win_w * 0.28))
-            let bars = if c.bars == 1 { "Bar ${c.bar}" } else { "Bars ${c.bar}–${c.bar + c.bars - 1}" }
-            v.text("where", bars, label)
-            v.spacer("gap", .Fill, .Hug)
-            let words = roll_words(s, view)
-            let count = "${view.notes.len()} ${if view.notes.len() == 1 { "note" } else { "notes" }}  ·  read-only"
-            line(mut v, "read", if words.is_empty() { count } else { words }, 13.0, if words.is_empty() { plain.muted } else { plain.text }, std.f32.min(460.0, s.win_w * 0.4))
-            text_button(mut v, "close", "Close", 56.0, plain.text, plain, Msg.Close)
+            if s.field is .Some(f) {
+                let target = if f.sel.lane is .Some(l) { lane_name(s,l) } else { "All lanes" }
+                line(mut v,"target","${target}   ${clock_text(f.sel.start)}",14.0,plain.text,180.0)
+                v.field("input","What would you change?",f.words,ui.FieldSpec { w:.Fill },{ move text => Msg.Words { text } })
+                v.on_key(.Enter,ui.Mods {},Msg.SendMark)
+                v.on_key(.Escape,ui.Mods {},Msg.DiscardMark)
+                text_button(mut v,"send","Send",56.0,plain.accent,plain,Msg.SendMark)
+                text_button(mut v,"three","Try three",80.0,plain.text,plain,Msg.Variant { action:.Request { draft:.None } })
+                text_button(mut v,"discard","Discard",68.0,plain.text,plain,Msg.DiscardMark)
+            } else {
+                line(mut v, "title", "${lane_name(s, view.lane)}   /   ${c.pattern}", 16.0, plain.text, std.f32.min(350.0, s.win_w * 0.28))
+                let bars = if c.bars == 1 { "Bar ${c.bar}" } else { "Bars ${c.bar}–${c.bar + c.bars - 1}" }
+                v.text("where", bars, label)
+                v.spacer("gap", .Fill, .Hug)
+                let words = roll_words(s, view)
+                let count = "${view.notes.len()} ${if view.notes.len() == 1 { "note" } else { "notes" }}  ·  Drag to move or trim"
+                line(mut v, "read", if words.is_empty() { count } else { words }, 13.0, if words.is_empty() { plain.muted } else { plain.text }, std.f32.min(460.0, s.win_w * 0.32))
+                if s.select.is_some() { text_button(mut v,"mark","Mark",52.0,plain.accent,plain,Msg.MarkSelection) }
+                text_button(mut v, "close", "Close", 56.0, plain.text, plain, Msg.Close)
+            }
         }
         v.row("editor", ui.Box { w: .Fill, h: .Fixed { pt: ROLL_BARS + h } }) { mut v =>
             v.col("keys", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fill, style: fill_st(mut v, plain.panel) }) { mut v =>
                 v.spacer("ruler", .Fill, .Fixed { pt: ROLL_BARS })
-                roll_keys(mut v, plain, view, row_h, first, after)
+                v.list("pitches",ui.Box { w:.Fill,h:.Fixed { pt:h } },scroll_at(-shift)) { mut v =>
+                    roll_keys(mut v, plain, view, row_h, first, after)
+                }
             }
             v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                 match e.kind {
-                    .Wheel { dx: _, dy, precise } => .Send(Msg.Roll { action: .Scroll { dy, precise } }),
+                    .Wheel { dx: _, dy, precise } => .Send(Msg.WheelView { axis:.Pitch,dx:0.0,dy,precise }),
                     _ => .Pass,
                 }
             })
@@ -110,7 +152,9 @@ fn roll_editor(mut v: ui.View<Msg>, s: State, plain: Palette, view: RollView) {
             v.stack("chart", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: ring }) { mut v =>
                 v.col("layers", ui.Box.fill()) { mut v =>
                     bars(mut v, plain, t, r.span, w)
-                    roll_canvas(mut v, s, p, t, r, view, w, h, row_h, first, after)
+                    v.list("viewport",ui.Box { w:.Fill,h:.Fixed { pt:h } },scroll_at(-shift)) { mut v =>
+                        roll_canvas(mut v,s,p,t,r,view,w,h+row_h,row_h,first,after)
+                    }
                 }
                 if view.notes.is_empty() {
                     v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -124,19 +168,29 @@ fn roll_editor(mut v: ui.View<Msg>, s: State, plain: Palette, view: RollView) {
             }
             v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                 match e.kind {
-                    .Down { .. } => if e.y < ROLL_BARS { .Send(Msg.Roll { action: .Seek { x: e.x } }) } else { .Pass },
+                    .Down { .. } => if e.y < ROLL_BARS { .Send(Msg.Roll { action: .Seek { x: e.x } }) } else { .Send(Msg.Roll { action:.Down { x:e.x,y:e.y-ROLL_BARS } }) },
+                    .Up { .. } => .Send(Msg.Roll { action:.Up }),
+                    .Cancel => .Send(Msg.Roll { action:.Cancel }),
                     .Move => .Send(Msg.Roll { action: .Point { x: e.x, y: e.y - ROLL_BARS } }),
-                    .Leave | .Cancel => .Send(Msg.Roll { action: .Leave }),
+                    .Leave => .Send(Msg.Roll { action: .Leave }),
                     .Wheel { dx, dy, precise } => if e.mods.ctrl || e.mods.opt || e.mods.cmd {
                         .Send(Msg.Zoom { factor: std.f32.exp(dy * 0.01), frac: e.x / e.rect.w })
-                    } else if dy.abs() > dx.abs() {
-                        .Send(Msg.Roll { action: .Scroll { dy, precise } })
+                    } else if e.mods.shift && dx == 0.0 {
+                        .Send(Msg.WheelView { axis:.Pitch,dx:dy,dy:0.0,precise })
                     } else {
-                        .Send(Msg.Pan { frac: dx / e.rect.w })
+                        .Send(Msg.WheelView { axis:.Pitch,dx,dy,precise })
                     },
                     _ => .Pass,
                 }
             })
+            v.col("gutter",ui.Box { w:.Fixed { pt:SCROLL_W },h:.Fill }) { mut v =>
+                v.spacer("header",.Hug,.Fixed { pt:ROLL_BARS })
+                scroll_bar(mut v,s,plain,"pitch",.Pitch,h,h,view.rows.len().to_f32()*row_h,offset)
+            }
+        }
+        v.row("pan",ui.Box { w:.Fill,h:.Fixed { pt:SCROLL_W } }) { mut v =>
+            v.spacer("left",.Fixed { pt:201.0 },.Hug)
+            scroll_bar(mut v,s,plain,"time",.Clip,w,r.span.dur,r.end-r.start,r.span.t0-r.start)
         }
     }
 }
