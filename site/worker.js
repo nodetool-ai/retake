@@ -11,6 +11,10 @@ export default {
     if (!url.pathname.startsWith("/retake/")) return fetch(request);
     url.pathname = url.pathname.slice("/retake".length);
     if (url.pathname === "/") url.pathname = "/index.html";
+    // This download is over the 25 MiB limit for one asset (see docs/.assetsignore). GitHub Pages has it.
+    if (url.pathname === "/webclap/Retake-WebCLAP.zip") {
+      return Response.redirect("https://nodetool-ai.github.io/retake/webclap/Retake-WebCLAP.zip", 302);
+    }
     const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get("range") ?? "");
     if (!range || !/\.(mp4|mp3|m4a)$/i.test(url.pathname) || request.method !== "GET") {
       return env.ASSETS.fetch(new Request(url, request));

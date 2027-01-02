@@ -1,0 +1,2 @@
+# Over the 25 MiB limit for one Cloudflare asset. site/worker.js sends this address to GitHub Pages.
+/webclap/Retake-WebCLAP.zip
