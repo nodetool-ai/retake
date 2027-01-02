@@ -85,10 +85,10 @@ def main():
             interact(out, song, env)
 
 
-def first_start(song, env, cli=RETAKE):
+def first_start(song, env, cli=RETAKE, take=1):
     # The first start builds and renders the song, then opens the window.
     start = time.time()
-    rendered = os.path.join(song, "cache", "001", "render.json")
+    rendered = os.path.join(song, "cache", f"{take:03d}", "render.json")
     first = subprocess.Popen([cli, "open", song], env=env)
     try:
         while first.poll() is None and not os.path.exists(rendered) and time.time() - start < 240:
@@ -254,10 +254,10 @@ def pictures(out, song, env):
     check(size > 60000, f"the picture has content ({size} bytes)")
 
 
-def play(out, song, env):
+def play(out, song, env, app=APP):
     capture = os.path.join(env["RETAKE_HOME"], "device.f32")
     shot = os.path.join(out, "playing.png")
-    command = [APP, song, "--probe", "6", "--trace", "--probe-capture", capture, "--probe-shot", shot]
+    command = [app, song, "--probe", "6", "--trace", "--probe-capture", capture, "--probe-shot", shot]
     code, text = run(command, env, 90)
     print(text)
     Path(out, "playback.log").write_text(text, encoding="utf-8")
@@ -322,7 +322,7 @@ def pulse(out, song, env):
     print("ok   stereo callback samples reached the PulseAudio sink in order")
 
 
-def interact(out, song, env):
+def interact(out, song, env, app=APP, cli=RETAKE):
     """Drive the running window while the normal audio and file workers are active."""
     home = Path(env["RETAKE_HOME"])
     mixer = Path(song, "mixer.json")
@@ -336,7 +336,7 @@ def interact(out, song, env):
     (folder / "not-a-directory").write_bytes(b"keep")
     previous = folder / "how-low-60s-take-1.wav"
     previous.write_bytes(b"old mix")
-    code, text = run([APP, song, "--probe-ui", str(folder), "--trace",
+    code, text = run([app, song, "--probe-ui", str(folder), "--trace",
                       "--size", "1440x900"], env, 120)
     print(text)
     Path(out, "interactions.log").write_text(text, encoding="utf-8")
@@ -361,7 +361,7 @@ def interact(out, song, env):
     mark = json.loads(Path(song, "marks", "001.json").read_bytes())
     check(mark["words"] == "Bring the bass forward" and mark["state"] == "working",
           "the typed mark reached the song folder")
-    code, text = run([RETAKE, "next", "--song", song, "--timeout", "10"], env, 120)
+    code, text = run([cli, "next", "--song", song, "--timeout", "10"], env, 120)
     check(code == 0 and "Bring the bass forward" in text, "the CLI received the window's mark")
     check(previous.read_bytes() == b"old mix" and (folder / "not-a-directory").read_bytes() == b"keep",
           "export preserved existing files")

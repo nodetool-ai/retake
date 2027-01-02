@@ -65,7 +65,7 @@ The installer and later song builds look there automatically. This leaves your s
 
 The [CI workflow](.github/workflows/ci.yml) builds and tests desktop archives on every CI run. Manual runs, nightly builds and version tags retain the downloads. It targets macOS arm64, Linux arm64 and x64, and Windows x64. Each archive contains the CLI, desktop app, bundled examples, source used for song builds and licenses.
 
-Each platform tests the installer against a local release server. It rejects a corrupt checksum and an occupied destination, then exercises the installed CLI, offscreen studio, a mixed physical and blood-sound take, and custom-code detection with an isolated home and toolchain-free path.
+[Desktop binary E2E](.github/workflows/binary-e2e.yml) runs on fresh machines with the packaged artifacts, test harness and installers. It verifies checksum rejection, installation, editing, reopening, rebuilding an older take, playback, mixer changes, agent marks and stereo WAV export without installing Blood. Publication requires all four platforms to pass. Use the workflow’s **Run workflow** button with an existing tag to retest the public downloads against the published checksums.
 
 A pushed version tag such as `v0.3.0` publishes the four archives and `SHA256SUMS` to GitHub Releases after all matrix jobs succeed. A suffix such as `-rc.1` marks a prerelease. Manual and nightly artifacts expire after seven days. The packaging check unpacks each archive, creates a temporary project and renders a note from the example. No release is created on a normal push.
 

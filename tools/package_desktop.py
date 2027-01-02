@@ -31,6 +31,10 @@ EXE = ".exe" if os.name == "nt" else ""
 EXAMPLES = ("how-low-60s", "nodetool-showcase", "fablesynth-showcase")
 
 
+def archive_name():
+    return f"Retake-{target()}" + (".zip" if EXE else ".tar.gz")
+
+
 def build_renderers(folder, env):
     """Compile from the archived inputs, never a developer's working song."""
     cli = folder / "build" / ("retake" + EXE)
@@ -70,7 +74,7 @@ def build_renderers(folder, env):
             raise RuntimeError(deps)
 
 
-def verify_install(app, tmp, first_start=None):
+def verify_install(app, tmp, exercise=None):
     """Exercise extracted release files with no toolchain or shared caches."""
     home = tmp / "empty-home"
     home.mkdir()
@@ -99,10 +103,10 @@ def verify_install(app, tmp, first_start=None):
         raise RuntimeError("Missing compiled take or unexpected compiler invocation")
     subprocess.run([app / "build" / ("retake-app" + EXE), "--probe-instruments"],
                    cwd=app, env=env, check=True, timeout=120)
-    if first_start:
-        first_start(str(starter), env, str(cli))
+    if exercise:
+        exercise(app, starter, env, tmp)
         if list((app / "build/work").glob("*/.db")):
-            raise RuntimeError("The first take invoked the compiler")
+            raise RuntimeError("The installed app invoked the compiler")
     # A changed band must never silently use the stock binary.
     (starter / "instruments/extra.blood").write_text("invalid custom code\n")
     reject = subprocess.run([cli, "prepare", starter, "keys", "rt_violin", tmp / "reject", "60"],

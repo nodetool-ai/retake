@@ -102,18 +102,14 @@ jobs:
         if: ${{ !cancelled() && steps.check.outcome == 'success' }}
         run: python3 tests/e2e.py
 
-      - name: Package desktop and test the download without a compiler
-        if: success()
-        run: |
-          python3 tools/package_desktop.py
-          python3 tests/release_install.py
+      - name: Package desktop
+        run: python3 tools/package_desktop.py
 
       - uses: actions/upload-artifact@v4
-        if: success() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         with:
           name: desktop-${{ matrix.os }}
           path: build/desktop/Retake-*
-          retention-days: 7
+          retention-days: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 7 || 1 }}
           if-no-files-found: error
           compression-level: 0
 
@@ -164,9 +160,13 @@ jobs:
           path: smoke
           if-no-files-found: ignore
 
+  binary-e2e:
+    needs: test
+    uses: ./.github/workflows/binary-e2e.yml
+
   release:
     name: Publish tagged desktop release
-    needs: test
+    needs: [test, binary-e2e]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
