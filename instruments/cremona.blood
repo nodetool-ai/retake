@@ -43,22 +43,31 @@ fn Arm.move_bow(mut arm: Arm, time: f64, held: bool, model: Model) {
     arm.lean += k*(arm.rng.noise()*(6.0/k).sqrt()-arm.lean)
     arm.sway += 2.0*STEP*(arm.rng.noise()*(3.0/STEP).sqrt()-arm.sway)
     arm.angle += 3.0*STEP*(arm.sway-arm.angle)
-    let turn = 0.4*std.f64.clamp(arm.angle,-1.2,1.2)
+    let violin = model is .Violin
+    let turn = (if violin { 0.12 } else { 0.4 })*std.f64.clamp(arm.angle,-1.2,1.2)
     arm.turn_l = turn.cos()
     arm.turn_r = turn.sin()
     let drift = std.f64.clamp(arm.drift,-2.0,2.0)
     let on: f64 = if held { 1.0 } else { 0.0 }
-    let attack: f64 = if model is .DoubleBass { 0.062 } else if model is .Cello { 0.042 } else { 0.03 }
+    let attack: f64 = if model is .DoubleBass { 0.062 } else if model is .Cello { 0.042 } else { 0.044 }
     let speed = 0.368*(1.0+0.062*drift+0.025*(TAU*2.1*time).sin())
+    // Settle into the stroke after the hair catches, then lean into long notes.
+    if violin {
+        speed *= 1.0 - 0.22*(-time/0.28).exp() + 0.075*arm.wave
+    }
     let kv = STEP*2.0/(if held { attack } else { 0.08 })
     arm.first += kv*(on*speed-arm.first)
     arm.speed += kv*(arm.first-arm.speed)
     arm.amp += STEP/0.02*(speed-arm.amp)
     arm.force += STEP/(if held { attack*0.3 } else { 0.08 })*(on-arm.force)
     arm.weight += STEP/0.007*((if held || arm.force > 0.02 { 1.0 } else { 0.0 })-arm.weight)
-    arm.depth += STEP/0.34*((if time > 0.1 { on } else { 0.0 })-arm.depth)
-    arm.phase += TAU*STEP*(if model is .DoubleBass { 4.4 } else if model is .Cello { 5.0 } else { 5.6 })*(1.0+0.035*drift)
-    arm.wave = (arm.phase.sin()-0.2+0.08*(2.0*arm.phase).sin())*arm.depth
+    let delay = if violin { 0.065 } else { 0.1 }
+    let rise = if violin { 0.22 } else { 0.34 }
+    arm.depth += STEP/rise*((if time > delay { on } else { 0.0 })-arm.depth)
+    let rate = if model is .DoubleBass { 4.4 } else if model is .Cello { 5.0 }
+        else { 5.35+0.35*arm.depth+0.15*arm.lean }
+    arm.phase += TAU*STEP*rate*(1.0+0.035*drift)
+    arm.wave = (arm.phase.sin()-(if violin { 0.04 } else { 0.2 })+0.08*(2.0*arm.phase).sin())*arm.depth
 }
 
 fn Course.control(mut s: Course, arm: Arm, model: Model, time: f64, bend: f64, pair: bool) {
@@ -67,12 +76,20 @@ fn Course.control(mut s: Course, arm: Arm, model: Model, time: f64, bend: f64, p
     // Reduce initial pressure and rosin on the long bass strings. Their
     // first few periods span most of the bow attack.
     let low = if model is .DoubleBass { std.f64.clamp((110.0-s.target)/55.0,0.0,1.0) } else { 0.0 }
-    let cents = 3.0*low + arm.wave*(if model is .DoubleBass { 14.0 } else { 20.0 }) + 4.0*bite
+    // Approach a stopped pitch from just below it as the fingertip settles.
+    let finger = if model is .Violin {
+        // Compensate for flattening under bow load.
+        4.0 + (if (s.target-s.open_hz).abs() > 0.01 {
+            -14.0*(-time/0.045).exp()+1.8*arm.sway
+        } else { 0.0 })
+    } else { 0.0 }
+    let cents = finger + 3.0*low + arm.wave*(if model is .DoubleBass { 14.0 } else { 20.0 }) + 4.0*bite
     s.hz = std.f64.clamp(s.target*std.f64.exp2(cents/1200.0+bend/6.0), 16.0, 12550.0)
     let high = std.f64.clamp((s.hz-700.0)/500.0, 0.0, 1.0)
-    let place: f64 = (if model is .DoubleBass { 0.076 } else { 0.11 })*(1.0+0.45*(1.0-arm.tone))
+    let place: f64 = (if model is .DoubleBass { 0.076 } else if model is .Violin { 0.128 } else { 0.11 })*(1.0+0.45*(1.0-arm.tone))
     let catch_up = (-std.f64.max(0.0, time-0.06)/0.05).exp()
-    let beta = (place*(1.0+(0.07-0.063*low)*std.f64.clamp(arm.lean,-1.5,1.5)) + (std.f64.min(0.07+0.006*low,place)-place)*catch_up)*(1.0-(0.45-0.34*low)*s.near)
+    let catch_place = if model is .Violin { 0.098 } else { 0.07+0.006*low }
+    let beta = (place*(1.0+(0.07-0.063*low)*std.f64.clamp(arm.lean,-1.5,1.5)) + (std.f64.min(catch_place,place)-place)*catch_up)*(1.0-(0.45-0.34*low)*s.near)
     s.beta += STEP/(if arm.weight < 0.3 { 0.003 } else if s.near > 0.1 { 0.01 } else { 0.025 })*(beta-s.beta)
     let ceiling = 0.72*std.f64.pow(std.f64.min(1.0,s.beta/0.08),0.7)
     let floor = std.f64.min(0.26,ceiling*0.75)
@@ -90,7 +107,8 @@ fn Course.control(mut s: Course, arm: Arm, model: Model, time: f64, bend: f64, p
     let decay = if (s.open_hz-s.target).abs() < 0.01 { 1.9 } else { 0.18+0.5*std.f64.min(1.0,time/0.4) }
     s.tune(decay*std.f64.pow(440.0/s.hz,0.4)*1.07177,
         (6200.0+2300.0*i)*(1.0+free)*(1.0+0.5*high), 13000.0*(1.0+0.8*free))
-    s.bow(arm.speed, force, (0.5-0.02*i)*(0.25-0.19*low)*(1.0+0.6*bite)*(1.0+0.75*high), 1.0-0.85*high)
+    let rosin = if model is .Violin { 0.30 } else { 0.25-0.19*low }
+    s.bow(arm.speed, force, (0.5-0.02*i)*rosin*(1.0+0.6*bite)*(1.0+0.75*high), 1.0-0.85*high)
     s.gain = 0.2*(s.beta/0.1).sqrt()*s.level
 }
 
@@ -107,7 +125,7 @@ pub struct Bowed {
     strings: Vec<Course>, body: Body, arm: Arm,
     aa: retake.instruments.Biquad, bb: retake.instruments.Biquad, low_bridge: retake.instruments.Biquad,
     first: u64 = 0, count: u64 = 0, body_scale: f64 = 1.0,
-    fast: f64 = 0.0, slow: f64 = 0.0, round: f64 = 0.0,
+    grain: f64 = 0.0, fast: f64 = 0.0, slow: f64 = 0.0, round: f64 = 0.0,
     direct: f64 = 0.0, ramp: f64 = 0.0, corner: f64 = 0.0,
     level: f64 = 0.0, gain: f64 = 0.0,
 }
@@ -123,6 +141,19 @@ pub fn Bowed.new(model: Model) -> Bowed {
         strings.push(Course.new(j,hz))
     }
     let rows = plate()
+    if model is .Violin {
+        // Fill the radiation dip between the upper body and local plate modes.
+        rows.push((585.0, 7.0, -0.155, -0.145))
+        // Favour the air and main wood modes without changing the feedback
+        // poles. Let the lower plate modes ring longer than the upper ones.
+        for j in 0..rows.len() {
+            let (hz,q,l,r) = rows[j]
+            let wood = std.f64.clamp((2050.0-hz)/900.0,0.0,1.0)
+            let damping = if j < 4 { 1.0 } else { 0.55+0.22*wood }
+            let gain = damping.sqrt()*(1.0+0.55*wood)
+            rows[j] = (hz,q*damping,l*gain,r*gain)
+        }
+    }
     let body = Body.new(rows.len())
     Bowed { model, scale, table: compensation(), rows: move rows, strings: move strings,
         body: move body, arm: Arm { rng: retake.engine.Rng.new(0) },
@@ -147,10 +178,12 @@ fn Bowed.prepare(mut v: Bowed, base: f64, count: u64, level: f64, seed: u64) {
     v.level = level
     while v.first+count < 4 && base >= v.strings[v.first+1].open_hz-0.01 { v.first += 1 }
     v.arm = Arm { rng: retake.engine.Rng.new(seed) }
+    if v.model is .Violin { v.arm.phase = TAU*(seed%1024).to_f64()/1024.0 }
     v.aa = retake.instruments.Biquad {}
     v.bb = retake.instruments.Biquad {}
     v.aa.set_lowpass(4680.0,0.5412)
     v.bb.set_lowpass(4680.0,1.3066)
+    v.grain = 0.0
     v.fast = 0.0
     v.slow = 0.0
     v.round = 0.0
@@ -163,6 +196,7 @@ fn Bowed.prepare(mut v: Bowed, base: f64, count: u64, level: f64, seed: u64) {
         else if v.model is .Cello { 0.14*std.f64.clamp((base-950.0)/700.0,0.0,1.0) } else { 0.0 }
     v.ramp = std.f64.max(5.0,base/6.0)
     v.corner = std.f64.pow(10.0,-dark[v.first]/20.0)
+    if v.model is .Violin { v.corner *= 0.68 }
 }
 
 fn Bowed.finger(mut v: Bowed, j: u64, key: u64, target: f64, ratio: f64) {
@@ -186,14 +220,21 @@ pub fn Bowed.tick(mut v: Bowed, i: u64, gate: f64, bend: f64) -> (f32,f32) {
             Course.control(mut v.strings[j],v.arm,v.model,time,bend,v.count>1)
         }
     }
+    // The initial scrape excites all open strings. As the stroke settles,
+    // let the matching partials of the played note dominate.
+    let scrape = if v.model is .Violin {
+        (0.045+0.085*std.f64.clamp(1.0-time/0.125,0.0,1.0))*v.grain
+    } else { 0.0 }
     let x = 0.0
     for sub in 0..4 {
         let pull = 0.0
         let sum = 0.0
+        let driven = 0.0
         let field = 0.0
         for j in 0..4 {
             let f = Course.arrive(mut v.strings[j])
             sum += f
+            if j >= v.first && j < v.first+v.count { driven += f }
             field += f*v.strings[j].gain
             pull += v.strings[j].friction
         }
@@ -201,18 +242,34 @@ pub fn Bowed.tick(mut v: Bowed, i: u64, gate: f64, bend: f64) -> (f32,f32) {
         v.slow += 0.003919*(v.fast-v.slow)
         let hair = 0.08*(v.fast-v.slow)
         let bridge = 0.003*sum + 0.0022*v.body.mobility
-        for j in 0..4 { Course.advance(mut v.strings[j],bridge,hair) }
+        // Drive the unbowed courses through the bridge. Keep their own
+        // return at normal bridge impedance so they can ring after bow lift.
+        // Bow friction also excites open notes between coincident partials.
+        let sympathetic = bridge + 0.007*driven + scrape
+        for j in 0..4 {
+            let free = v.model is .Violin && (j < v.first || j >= v.first+v.count)
+            Course.advance(mut v.strings[j],if free { sympathetic } else { bridge },hair)
+        }
         x = v.bb.process(v.aa.process(field))
     }
     v.round += 0.23033*(x-v.round)
-    let (l,r) = v.body.tick(1.2975*(v.round+(x-v.round)*v.corner))
+    // Low-frequency friction excites the air and wood even between
+    // harmonics. Smooth the bow texture at 480 Hz before driving the plate.
+    if v.model is .Violin {
+        let grain = 0.0
+        for j in v.first..v.first+v.count {
+            grain += v.strings[j].force*v.strings[j].coarse*v.strings[j].clump
+        }
+        v.grain += 0.0609*(grain-v.grain)
+    }
+    let (l,r) = v.body.tick(1.2975*(v.round+(x-v.round)*v.corner+0.29*v.grain))
     let bass_air = if bass { 0.18*v.low_bridge.process(x) } else { 0.0 }
     l += v.direct*x+bass_air
     r += v.direct*x+bass_air
     let env = retake.instruments.chimerax.release(time,gate+0.22,0.28)
     // Let the low string establish a regular slip before full radiation.
     let attack = if bass { std.f64.clamp(time*v.ramp,0.0,1.0) } else { 1.0 }
-    v.gain = 1.16*v.level*env*attack
+    v.gain = (if v.model is .Violin { 0.84 } else { 1.16 })*v.level*env*attack
     ((v.gain*(l*v.arm.turn_l-r*v.arm.turn_r)).to_f32(),
         (v.gain*(r*v.arm.turn_l+l*v.arm.turn_r)).to_f32())
 }

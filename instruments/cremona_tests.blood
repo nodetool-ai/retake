@@ -85,3 +85,30 @@ test "Cremona double bass prepares and sounds all four open strings at concert p
         assert (a*a+b*b).sqrt()/13200.0 > 0.006
     }
 }
+
+test "Cremona violin keeps a clear fundamental across the D5 plate dip" {
+    let hz = retake.song.pitch_hz(74.0)
+    for seed in [120u64,217,55544] {
+        let .Some(s) = play_builtin(trig("rt_violin",[hz],0.5,seed)) else { assert false; return }
+        // Short windows follow the vibrato without cancelling successive cycles.
+        let fundamental = 0.0
+        let third = 0.0
+        for window in 5..24 {
+            let a = 0.0
+            let b = 0.0
+            let c = 0.0
+            let d = 0.0
+            for i in window*960..(window+1)*960 {
+                let x = (s.samples[2*i]+s.samples[2*i+1]).to_f64()
+                let phase = TAU*hz*i.to_f64()/RATE
+                a += x*phase.sin()
+                b += x*phase.cos()
+                c += x*(3.0*phase).sin()
+                d += x*(3.0*phase).cos()
+            }
+            fundamental += a*a+b*b
+            third += c*c+d*d
+        }
+        assert fundamental > third
+    }
+}

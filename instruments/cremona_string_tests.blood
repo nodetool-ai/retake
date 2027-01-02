@@ -1,0 +1,26 @@
+namespace retake.instruments.cremona
+
+test "Cremona open D rings after bow lift most strongly at its octave" {
+    let v = Bowed.new(.Violin)
+    let energy: [f64; 2] = [0.0,0.0]
+    for j in 0..2 {
+        // C#5 and D5 both use the A string. Measure the unbowed D alone.
+        v.start(retake.song.pitch_hz(73.0+j.to_f64()),1.0,217)
+        // Project onto the second partial to exclude static displacement
+        // and the independent response at the open fundamental.
+        let a = 0.0
+        let b = 0.0
+        for i in 0..33600 {
+            let _ = v.tick(i,0.45,0.0)
+            if i >= 28800 {
+                let x = v.strings[1].incoming
+                let phase = TAU*2.0*v.strings[1].open_hz*i.to_f64()/RATE
+                a += x*phase.sin()
+                b += x*phase.cos()
+            }
+        }
+        energy[j] = a*a+b*b
+        assert v.strings[1].force == 0.0
+    }
+    assert energy[0] > 0.0 && energy[1] > 2.0*energy[0]
+}
